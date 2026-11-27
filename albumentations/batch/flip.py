@@ -31,6 +31,7 @@ _FLIP_DTYPES: Final = frozenset(
     }
 )
 _WORD_BITS: Final = 30
+_MAX_CUDA_SAMPLE_DIMS: Final = 25
 _BINARY64_ZEROS: Final = (struct.pack(">d", 0.0), struct.pack(">d", -0.0))
 
 
@@ -203,6 +204,17 @@ def _cuda_flip_backend(device: torch.device) -> ModuleType | None:
         return None
 
 
+def _flip_pytorch_cuda(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
+    # CUDA flip and where accept at most 25 uncoalesced sample axes. Slice a middle axis to preserve B and H/W.
+    if values.ndim > _MAX_CUDA_SAMPLE_DIMS + 1:
+        for index in range(values.size(1)):
+            _flip_pytorch_cuda(values.select(1, index), selected, dim)
+        return
+    for index in range(values.size(0)):
+        sample = values[index]
+        torch.where(selected[index], sample.flip((dim,)), sample, out=sample)
+
+
 def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
     if (
         values.is_cuda
@@ -214,15 +226,13 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
         if backend is not None and backend.try_flip(values, selected, dim):
             return
 
-    if values.ndim > 65:
-        # torch.flip supports up to 64 axes per sample. Dropping singleton middle axes preserves storage and H/W.
+    if values.ndim > _MAX_CUDA_SAMPLE_DIMS + 1:
+        # Drop singleton middle axes before splitting CUDA samples or exceeding the CPU flip rank limit.
         middle = (size for size in values.shape[1:-2] if size != 1)
         values = values.view(values.size(0), *middle, *values.shape[-2:])
 
     if values.is_cuda:
-        for index in range(values.size(0)):
-            sample = values[index]
-            torch.where(selected[index], sample.flip((dim,)), sample, out=sample)
+        _flip_pytorch_cuda(values, selected, dim)
     else:
         for index, chosen in enumerate(selected.tolist()):
             if chosen:
@@ -234,7 +244,8 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
     Contiguous CUDA inputs can use Triton to swap selected pixels in place. The PyTorch CUDA path
-    uses one temporary sample and tests the selection on the device. On CPU only selected samples are flipped.
+    uses at most one sample of temporary pixel storage and tests the selection on the device. On CPU only selected
+    samples are flipped.
     If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
     batch and retry with fresh inputs.
 

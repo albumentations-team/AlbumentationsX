@@ -124,6 +124,36 @@ def test_high_rank_strided_view(device: torch.device, rank: int, direction: Flip
     assert torch.equal(parent, expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("sample_rank", [25, 26])
+@pytest.mark.parametrize("chosen", [False, True])
+def test_cuda_flip_uncoalescible_axes(sample_rank: int, chosen: bool, direction: FlipDirection) -> None:
+    # Each stride spans the inner axes and differs from twice its neighbor, so PyTorch cannot coalesce them.
+    strides = tuple((2 ** (axis + 2) + 1) // 3 for axis in reversed(range(sample_rank)))
+    shape = (2,) * sample_rank
+    expected = np.arange(1 + sum(strides), dtype=np.uint8)
+    storage = torch.from_numpy(expected).to("cuda")
+    values = storage.as_strided((1, *shape), (expected.size, *strides))
+    if chosen:
+        raster = np.ndarray(shape, dtype=np.uint8, buffer=expected, strides=strides)
+        raster[...] = np.flip(raster, axis=-1 if direction == "horizontal" else -2)
+    plan = FlipPlan(direction, torch.tensor([chosen], device="cuda"))
+
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    previous_sync = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        result = apply_flip_(values, plan)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_sync)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - before <= values[0].numel() * values.element_size()
+    assert result is values
+    assert torch.equal(storage.cpu(), torch.from_numpy(expected))
+
+
 def test_manual_plan_snapshots_a_view_of_the_target(device: torch.device) -> None:
     mask = torch.tensor([[[True, False]]], device=device)
     plan = FlipPlan("horizontal", mask[:, 0, 0])

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import struct
 import sys
 from contextlib import nullcontext
@@ -14,7 +13,6 @@ import torch
 from torch import randint
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from types import ModuleType
 
 FlipDirection = Literal["horizontal", "vertical"]
@@ -47,7 +45,6 @@ def _validate_plain_tensor(tensor: torch.Tensor) -> None:
         or tensor.device.type not in {"cpu", "cuda"}
         or tensor.layout is not torch.strided
         or tensor.is_nested
-        or tensor.is_quantized
         or tensor._is_zerotensor()  # noqa: SLF001 -- immutable virtual storage also reports a strided layout
     ):
         raise ValueError("Flipping requires a plain strided CPU or CUDA tensor.")
@@ -60,8 +57,8 @@ class FlipPlan:
 
     Args:
         direction (FlipDirection): `"horizontal"` reflects width and `"vertical"` reflects height.
-        selected (torch.Tensor): One-dimensional strided boolean CPU or CUDA tensor. The plan
-            takes a snapshot on this device, even when the input shares storage with a target.
+        selected (torch.Tensor): One-dimensional strided boolean CPU or CUDA tensor. The plan takes
+            a snapshot so flipping a mask that shares this storage cannot change later decisions.
 
     """
 
@@ -82,7 +79,7 @@ class FlipPlan:
 
     @property
     def selected(self) -> torch.Tensor:
-        """Get an independent copy of the per-sample decisions."""
+        """Return a copy so edits cannot change later flips of the image or its mask."""
         return self._selected.clone()
 
 
@@ -196,30 +193,6 @@ def _validate_values(values: torch.Tensor, selected: torch.Tensor) -> None:
                 span += (size - 1) * stride
 
 
-def _raster_views(values: torch.Tensor) -> Iterator[torch.Tensor]:
-    if values.ndim <= 5:
-        yield values
-        return
-    middle = [
-        (size, stride) for size, stride in zip(values.shape[1:-2], values.stride()[1:-2], strict=True) if size > 1
-    ]
-    if len(middle) <= 2:
-        sizes = (values.size(0), *(size for size, _ in middle), *values.shape[-2:])
-        strides = (values.stride(0), *(stride for _, stride in middle), *values.stride()[-2:])
-        yield values.as_strided(sizes, strides, storage_offset=values.storage_offset())
-        return
-    # Keep the batch axis on each spatial plane so all planes can reuse the same sample indices.
-    sizes = (values.size(0), *values.shape[-2:])
-    strides = (values.stride(0), *values.stride()[-2:])
-    for ordinal in range(math.prod(size for size, _ in middle)):
-        offset = values.storage_offset()
-        remaining = ordinal
-        for size, stride in reversed(middle):
-            remaining, position = divmod(remaining, size)
-            offset += position * stride
-        yield values.as_strided(sizes, strides, storage_offset=offset)
-
-
 @cache
 def _cuda_flip_backend(device: torch.device) -> ModuleType | None:
     try:
@@ -230,63 +203,38 @@ def _cuda_flip_backend(device: torch.device) -> ModuleType | None:
         return None
 
 
-def _try_triton_flip(values: torch.Tensor, selected: torch.Tensor, dim: int) -> bool:
-    if (
-        values.ndim != 4
-        or values.dtype not in (torch.uint8, torch.float32)
-        or not values.is_contiguous()
-        or torch.compiler.is_compiling()
-        or torch._C._are_functorch_transforms_active()  # noqa: SLF001 - transformed tensors may lack addressable storage.
-    ):
-        return False
-    backend = _cuda_flip_backend(values.device)
-    return backend is not None and backend.try_flip(values, selected, dim)
-
-
-def _flip_samples(values: torch.Tensor, indices: list[int], dim: int) -> None:
-    if not indices:
-        return
-    for view in _raster_views(values):
-        for index in indices:
-            sample = view[index]
-            sample.copy_(sample.flip((dim,)))
-
-
-def _flip_cuda_indexed(values: torch.Tensor, indices: torch.Tensor, dim: int) -> None:
-    count = indices.numel()
-    if count == 0:
-        return
-    if count == 1:
-        _flip_samples(values, [int(indices.item())], dim)
-        return
-    destinations = None
-    for view in _raster_views(values):
-        flipped = view[indices].flip((dim,))
-        if torch.are_deterministic_algorithms_enabled() and not view.is_contiguous():
-            # Deterministic advanced scatter would copy the whole destination, including unselected pixels.
-            if destinations is None:
-                destinations = indices.tolist()
-            for index, source in zip(destinations, flipped.unbind(), strict=True):
-                view[index].copy_(source)
-        else:
-            view[indices] = flipped
-
-
 def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
-    if values.is_cuda and _try_triton_flip(values, selected, dim):
-        return
-    indices = selected.nonzero().flatten()
+    if (
+        values.is_cuda
+        and values.is_contiguous()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()  # noqa: SLF001 - transforms may lack addressable storage.
+    ):
+        backend = _cuda_flip_backend(values.device)
+        if backend is not None and backend.try_flip(values, selected, dim):
+            return
+
+    if values.ndim > 65:
+        # torch.flip supports up to 64 axes per sample. Dropping singleton middle axes preserves storage and H/W.
+        middle = (size for size in values.shape[1:-2] if size != 1)
+        values = values.view(values.size(0), *middle, *values.shape[-2:])
+
     if values.is_cuda:
-        _flip_cuda_indexed(values, indices, dim)
+        for index in range(values.size(0)):
+            sample = values[index]
+            torch.where(selected[index], sample.flip((dim,)), sample, out=sample)
     else:
-        _flip_samples(values, indices.tolist(), dim)
+        for index, chosen in enumerate(selected.tolist()):
+            if chosen:
+                sample = values[index]
+                sample.copy_(sample.flip((dim,)))
 
 
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
-    On CUDA, contiguous BCHW uint8 and float32 inputs can use an installed Triton backend.
-    The PyTorch fallback reuses the selected sample indices.
+    Contiguous CUDA inputs can use Triton to swap selected pixels in place. The PyTorch CUDA path
+    uses one temporary sample and tests the selection on the device. On CPU only selected samples are flipped.
     If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
     batch and retry with fresh inputs.
 

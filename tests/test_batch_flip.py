@@ -21,6 +21,7 @@ from albumentations.batch import FlipPlan, apply_flip_, sample_flip
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
 
     from albumentations.batch.flip import FlipDirection
@@ -591,13 +592,26 @@ def test_cuda_6d_flip_without_host_sync(
     assert result is values and torch.equal(parent, expected)
 
 
-def test_cpu_flip_buffers_one_sample_at_a_time(tmp_path: Path) -> None:
-    values = torch.zeros((16, 3, 64, 64), dtype=torch.float32)
-    plan = FlipPlan("horizontal", torch.arange(len(values)) % 2 == 0)
-    _, control_peak = measure_peak_tensor_bytes(values.clone, tmp_path / "control.json")
-    assert control_peak == values.nbytes
-    _, peak = measure_peak_tensor_bytes(lambda: apply_flip_(values, plan), tmp_path / "flip.json")
-    assert peak <= values[0].nbytes
+@pytest.mark.parametrize("layout", ["contiguous", "channels_last", "transpose"])
+def test_flip_buffers_one_sample_at_a_time(device: torch.device, layout: str, tmp_path: Path) -> None:
+    values = _layout(torch.zeros((16, 3, 64, 64), dtype=torch.float32, device=device), layout)
+    plan = FlipPlan("horizontal", torch.arange(len(values), device=device) % 2 == 0)
+    apply_flip_(values, plan)
+
+    def measure(operation: Callable[[], torch.Tensor], trace: str) -> tuple[torch.Tensor, int]:
+        if device.type == "cpu":
+            return measure_peak_tensor_bytes(operation, tmp_path / trace)
+        torch.cuda.synchronize(device)
+        before = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        result = operation()
+        torch.cuda.synchronize(device)
+        return result, torch.cuda.max_memory_allocated(device) - before
+
+    _, control_peak = measure(values.clone, "control.json")
+    assert control_peak >= values.nbytes
+    result, peak = measure(lambda: apply_flip_(values, plan), "flip.json")
+    assert result is values and peak <= values[0].nbytes
 
 
 def test_sample_flip_owns_its_generated_mask(tmp_path: Path) -> None:

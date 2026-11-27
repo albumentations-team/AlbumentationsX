@@ -46,11 +46,10 @@ def _validate_plain_tensor(tensor: torch.Tensor) -> None:
         or tensor.device.type not in {"cpu", "cuda"}
         or tensor.layout is not torch.strided
         or tensor.is_nested
+        or tensor.is_neg()
         or tensor._is_zerotensor()  # noqa: SLF001 -- immutable virtual storage also reports a strided layout
     ):
-        raise ValueError("Flipping requires a plain strided CPU or CUDA tensor.")
-    if tensor.is_neg() or any(getattr(tensor, "names", ())):
-        raise ValueError("Flipping requires unnamed axes and materialized values.")
+        raise ValueError("Flipping requires a plain strided CPU or CUDA tensor with materialized values.")
 
 
 class FlipPlan:
@@ -72,6 +71,14 @@ class FlipPlan:
             raise ValueError("Flip selection must be a one-dimensional boolean tensor.")
         self._direction = direction
         self._selected = selected.clone(memory_format=torch.contiguous_format)
+
+    @classmethod
+    def _from_owned_selection(cls, direction: FlipDirection, selected: torch.Tensor) -> FlipPlan:
+        # sample_flip has validated the direction and generated this mask solely for the plan.
+        self = cls.__new__(cls)
+        self._direction = direction
+        self._selected = selected
+        return self
 
     @property
     def direction(self) -> FlipDirection:
@@ -169,7 +176,8 @@ def sample_flip(
     _validate_direction(direction)
     ratio = _probability_ratio(p)
     actual_device = _generator_device(device, generator)
-    return FlipPlan(direction, _sample_selection(batch_size, ratio, actual_device, generator))
+    selected = _sample_selection(batch_size, ratio, actual_device, generator)
+    return FlipPlan._from_owned_selection(direction, selected)  # noqa: SLF001
 
 
 def _validate_values(values: torch.Tensor, selected: torch.Tensor) -> None:

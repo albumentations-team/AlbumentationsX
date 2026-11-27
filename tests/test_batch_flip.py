@@ -360,16 +360,19 @@ def test_invalid_target_and_plan_before_writing(device: torch.device) -> None:
         plan = FlipPlan("horizontal", mask)
         for invalid in (
             parent,
-            target.to(torch.complex64),
             target[:1],
             target[:1].expand_as(target),
             target.as_strided((2, 1, 2), (1, 2, 1)),
             target.detach().requires_grad_(),
-            target.to_sparse(),
             target.to("meta"),
         ):
             with pytest.raises(ValueError):
                 apply_flip_(invalid, plan)
+        for independent in (target.to(torch.complex64), target.to_sparse()):
+            before = independent.clone()
+            with pytest.raises(ValueError):
+                apply_flip_(independent, plan)
+            torch.testing.assert_close(independent, before, rtol=0, atol=0)
         for invalid_mask in (mask.long(), mask.view(2, 1), mask.to_sparse()):
             with pytest.raises(ValueError):
                 FlipPlan("horizontal", invalid_mask)
@@ -591,6 +594,18 @@ def test_cuda_6d_flip_without_host_sync(
 def test_cpu_flip_buffers_one_sample_at_a_time(tmp_path: Path) -> None:
     values = torch.zeros((16, 3, 64, 64), dtype=torch.float32)
     plan = FlipPlan("horizontal", torch.arange(len(values)) % 2 == 0)
+    _, control_peak = measure_peak_tensor_bytes(values.clone, tmp_path / "control.json")
+    assert control_peak == values.nbytes
     _, peak = measure_peak_tensor_bytes(lambda: apply_flip_(values, plan), tmp_path / "flip.json")
-    sample_bytes = values[0].numel() * values.element_size()
-    assert peak <= sample_bytes
+    assert peak <= values[0].nbytes
+
+
+def test_sample_flip_owns_its_generated_mask(tmp_path: Path) -> None:
+    generator = torch.Generator().manual_seed(137)
+    batch_size = 4096
+    plan, peak = measure_peak_tensor_bytes(
+        lambda: sample_flip(batch_size=batch_size, direction="horizontal", p=1, device="cpu", generator=generator),
+        tmp_path / "selection.json",
+    )
+    assert peak == batch_size
+    assert plan.selected.all()

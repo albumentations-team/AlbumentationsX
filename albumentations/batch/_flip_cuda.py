@@ -50,7 +50,7 @@ def _swap_pairs(
 
 
 def try_flip(values: torch.Tensor, selected: torch.Tensor, dim: int) -> bool:
-    """Return False when the grid does not fit. Propagate errors from the kernel launch."""
+    """Return False for unsupported grids or unbacked tensors. Propagate errors from the kernel launch."""
     batch, *middle, height, width = values.shape
     planes = prod(middle)
     horizontal = dim == -1
@@ -65,6 +65,8 @@ def try_flip(values: torch.Tensor, selected: torch.Tensor, dim: int) -> bool:
         return False
     word_dtype = _WORD_DTYPES[values.element_size()]
     words = values if values.dtype == word_dtype else values.view(word_dtype)
+    if not words.data_ptr() or not selected.data_ptr():
+        return False
     with torch.cuda.device(values.device):
         try:
             _swap_pairs[tiles, grid_y, grid_z](

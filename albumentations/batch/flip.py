@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import struct
-import sys
-from contextlib import nullcontext
 from functools import cache
 from importlib import import_module
 from typing import TYPE_CHECKING, Final, Literal
 
 import torch
-from torch import randint
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -30,142 +26,58 @@ _FLIP_DTYPES: Final = frozenset(
         torch.float64,
     }
 )
-_WORD_BITS: Final = 30
 _MAX_CUDA_SAMPLE_DIMS: Final = 25
-_BINARY64_ZEROS: Final = (struct.pack(">d", 0.0), struct.pack(">d", -0.0))
 
 
-def _validate_direction(direction: FlipDirection) -> None:
-    if not isinstance(direction, str) or direction not in ("horizontal", "vertical"):
-        raise ValueError("Flip direction must be 'horizontal' or 'vertical'.")
-
-
-def _validate_plain_tensor(tensor: torch.Tensor) -> None:
-    if (
-        type(tensor) is not torch.Tensor
-        or tensor.device.type not in {"cpu", "cuda"}
-        or tensor.layout is not torch.strided
-        or tensor.is_nested
-        or tensor.is_neg()
-        or tensor._is_zerotensor()  # noqa: SLF001 -- immutable virtual storage also reports a strided layout
-    ):
-        raise ValueError("Flipping requires a plain strided CPU or CUDA tensor with materialized values.")
+def _flip_dim(direction: FlipDirection) -> int:
+    if direction == "horizontal":
+        return -1
+    if direction == "vertical":
+        return -2
+    raise ValueError("Flip direction must be 'horizontal' or 'vertical'.")
 
 
 class FlipPlan:
-    """A direction and one reusable decision per sample, shared across raster targets.
+    """Share one flip decision per sample across images and masks, including targets that use different resolutions.
 
     Args:
         direction (FlipDirection): `"horizontal"` reflects width and `"vertical"` reflects height.
-        selected (torch.Tensor): One-dimensional strided boolean CPU or CUDA tensor. The plan takes
-            a snapshot so flipping a mask that shares this storage cannot change later decisions.
+        selected (torch.Tensor): One-dimensional boolean selection on the batch device. Manual construction
+            snapshots these flags once. The public `selected` field exposes the stored tensor, so edits to its
+            values affect subsequent applications of the plan.
 
     """
 
-    __slots__ = ("_direction", "_selected")
+    __slots__ = ("direction", "selected")
 
     def __init__(self, direction: FlipDirection, selected: torch.Tensor) -> None:
-        _validate_direction(direction)
-        _validate_plain_tensor(selected)
-        if selected.dtype is not torch.bool or selected.ndim != 1:
+        _flip_dim(direction)
+        if selected.dtype != torch.bool or selected.ndim != 1:
             raise ValueError("Flip selection must be a one-dimensional boolean tensor.")
-        self._direction = direction
-        self._selected = selected.clone(memory_format=torch.contiguous_format)
+        self.direction = direction
+        self.selected = selected.clone(memory_format=torch.contiguous_format)
 
     @classmethod
     def _from_owned_selection(cls, direction: FlipDirection, selected: torch.Tensor) -> FlipPlan:
-        # sample_flip has validated the direction and generated this mask solely for the plan.
-        self = cls.__new__(cls)
-        self._direction = direction
-        self._selected = selected
-        return self
-
-    @property
-    def direction(self) -> FlipDirection:
-        """Spatial direction of the flip."""
-        return self._direction
-
-    @property
-    def selected(self) -> torch.Tensor:
-        """Return a copy so edits cannot change later flips of the image or its mask."""
-        return self._selected.clone()
-
-
-def _generator_device(device: torch.device | str, generator: torch.Generator) -> torch.device:
-    if not isinstance(generator, torch.Generator) or not isinstance(device, (str, torch.device)):
-        raise ValueError("Expected a CPU or CUDA device and a torch.Generator.")  # noqa: TRY004
-    actual = generator.device
-    canonical = str(actual) if isinstance(device, str) else actual
-    if device == canonical and actual.type in ("cpu", "cuda"):
-        return actual
-    if isinstance(device, str):
-        try:
-            requested = torch.device(device)
-        except (ValueError, RuntimeError) as exc:
-            raise ValueError(f"Invalid flip device {device!r}.") from exc
-        # torch.device can narrow an explicit index, e.g. "cpu:256" to cpu:0.
-        index = int(device.partition(":")[2]) if ":" in device else requested.index
-    else:
-        requested = device
-        index = requested.index
-    if requested.type == "cpu" and actual.type == "cpu" and index in (None, 0):
-        return actual
-    if requested.type == "cuda" and actual.type == "cuda":
-        if index is None:
-            index = torch.cuda.current_device()
-        if index == actual.index:
-            return actual
-    raise ValueError(f"Flip device {device} must match the CPU or CUDA generator device {actual}.")
-
-
-def _probability_ratio(probability: float) -> tuple[int, int]:
-    if isinstance(probability, float):
-        if sys.float_info.min <= probability <= 1.0:
-            return float.as_integer_ratio(probability)
-        # Compare the stored bits near zero because flush-to-zero makes subnormals compare equal to zero.
-        encoded = struct.pack(">d", probability)
-        if encoded in _BINARY64_ZEROS:
-            return 0, 1
-        bits = int.from_bytes(encoded, "big")
-        if bits < 1 << 52:
-            # A positive subnormal is its fraction bits divided by 2**1074. Reduce before sampling.
-            divisor = bits & -bits
-            return bits // divisor, (1 << 1074) // divisor
-    elif isinstance(probability, int) and not isinstance(probability, bool) and probability in (0, 1):
-        return probability, 1
-    raise ValueError("Flip probability must be a finite number between zero and one.")
-
-
-def _sample_selection(
-    count: int, ratio: tuple[int, int], device: torch.device, generator: torch.Generator
-) -> torch.Tensor:
-    numerator, denominator = ratio
-    if not count or denominator == 1:
-        return torch.full((count,), numerator == 1, dtype=torch.bool, device=device)
-    bits = denominator.bit_length() - 1
-    # Compare a uniform integer to the binary64 numerator, least significant word first.
-    limit = 1 << min(bits, _WORD_BITS)
-    selected = randint(limit, (count,), dtype=torch.int32, device=device, generator=generator) < (numerator % limit)
-    for shift in range(_WORD_BITS, bits, _WORD_BITS):
-        limit = 1 << min(bits - shift, _WORD_BITS)
-        digit = (numerator >> shift) % limit
-        word = randint(limit, (count,), dtype=torch.int32, device=device, generator=generator)
-        selected = (word < digit) | ((word == digit) & selected)
-    return selected
+        plan = cls.__new__(cls)
+        plan.direction = direction
+        plan.selected = selected
+        return plan
 
 
 def sample_flip(
     *, batch_size: int, direction: FlipDirection, device: torch.device | str, generator: torch.Generator, p: float = 0.5
 ) -> FlipPlan:
-    """Select each sample independently with probability `p` for a flip in one direction.
+    """Draw one horizontal or vertical flip decision per sample in a collated batch and reuse the plan across images
+    and masks at different resolutions.
 
     Args:
         batch_size (int): Number of samples, including zero.
         direction (FlipDirection): `"horizontal"` or `"vertical"`.
-        device (torch.device | str): CPU or CUDA device of the batch. CPU accepts no index or index zero.
-        generator (torch.Generator): Generator on that device. An empty batch or a probability
-            of zero or one leaves its state unchanged.
-        p (float): Exact Python float probability in [0, 1]. Defaults to 0.5.
+        device (torch.device | str): CPU or CUDA device of the batch.
+        generator (torch.Generator): Generator on the batch device. Each nonempty call draws one uniform
+            value per sample, including at probabilities zero and one.
+        p (float): Probability of flipping each sample, in [0, 1]. Defaults to 0.5.
 
     Returns:
         FlipPlan: Sampled decisions for reuse with any compatible raster target.
@@ -173,33 +85,20 @@ def sample_flip(
     """
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 0:
         raise ValueError("Flip batch size must be a nonnegative integer.")
-    _validate_direction(direction)
-    ratio = _probability_ratio(p)
-    actual_device = _generator_device(device, generator)
-    selected = _sample_selection(batch_size, ratio, actual_device, generator)
-    return FlipPlan._from_owned_selection(direction, selected)  # noqa: SLF001
-
-
-def _validate_values(values: torch.Tensor, selected: torch.Tensor) -> None:
-    _validate_plain_tensor(values)
-    if values.dtype not in _FLIP_DTYPES or values.ndim < 3:
-        raise ValueError("Flip values must have a supported raster dtype and shape [B, ..., H, W].")
-    if values.shape[0] != selected.numel() or values.device != selected.device:
-        raise ValueError("Flip selection and values must have matching batch sizes and devices.")
-    in_inference_mode = torch.is_inference_mode_enabled()
-    if values.is_inference() and not in_inference_mode:
-        raise ValueError("An inference tensor can only be flipped inside inference mode.")
-    # Inference mode hides the tangent of a dual created by the caller before entering that mode.
-    with torch.inference_mode(False) if in_inference_mode else nullcontext():
-        if values.requires_grad or torch.autograd.forward_ad.unpack_dual(values).tangent is not None:
-            raise ValueError("In-place flips require values outside autograd.")
-    if values.numel() and not values.is_contiguous():
-        span = 1
-        for stride, size in sorted(zip(values.stride(), values.shape, strict=True)):
-            if size > 1:
-                if stride < span:
-                    raise ValueError("Flip values require non-overlapping strides with disjoint axis spans.")
-                span += (size - 1) * stride
+    _flip_dim(direction)
+    if not 0 <= p <= 1:
+        raise ValueError("Flip probability must be between zero and one.")
+    target = torch.device(device)
+    if not isinstance(generator, torch.Generator):
+        raise TypeError("Flip sampling requires an explicit torch.Generator.")
+    if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
+        raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
+    if target.type == "cuda":
+        index = torch.cuda.current_device() if target.index is None else target.index
+        if generator.device.index != index:
+            raise ValueError("Flip generator and batch must use the same CUDA device.")
+    selected = torch.rand(batch_size, device=target, generator=generator) < p
+    return FlipPlan._from_owned_selection(direction, selected)  # noqa: SLF001 -- the sampler owns this fresh mask
 
 
 @cache
@@ -227,6 +126,7 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
     if (
         values.is_cuda
         and values.is_contiguous()
+        and selected.is_contiguous()
         and not torch.compiler.is_compiling()
         and not torch._C._are_functorch_transforms_active()  # noqa: SLF001 - transforms may lack addressable storage.
     ):
@@ -258,10 +158,9 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     batch and retry with fresh inputs.
 
     Args:
-        values (torch.Tensor): Writable, unnamed strided CPU or CUDA raster of shape
-            `[B, ..., H, W]`, outside autograd. Supports bool, uint8, signed integers
-            and float16, bfloat16, float32, float64. Strides of non-singleton axes in ascending
-            order must each span all preceding axes. An inference tensor requires inference mode.
+        values (torch.Tensor): Writable strided CPU or CUDA raster of shape `[B, ..., H, W]` with
+            non-overlapping elements, used before the model reads the batch and outside autograd.
+            Supports bool, uint8, signed integers and float16, bfloat16, float32, float64.
         plan (FlipPlan): Reusable selection on the same device with one decision per sample.
 
     Returns:
@@ -283,9 +182,12 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """
     if not isinstance(plan, FlipPlan):
         raise ValueError("In-place flips require a FlipPlan.")  # noqa: TRY004
-    selected = plan._selected  # noqa: SLF001 -- applying a plan reads its owned snapshot directly
-    _validate_values(values, selected)
-    dim = -1 if plan.direction == "horizontal" else -2
+    selected = plan.selected
+    if values.dtype not in _FLIP_DTYPES or values.ndim < 3 or values.device.type not in {"cpu", "cuda"}:
+        raise ValueError("Flip values must be a CPU or CUDA raster with a supported dtype and shape [B, ..., H, W].")
+    if selected.dtype != torch.bool or selected.shape != (values.shape[0],) or selected.device != values.device:
+        raise ValueError("Flip selection must be a boolean vector on the batch device with one flag per sample.")
+    dim = _flip_dim(plan.direction)
     if values.numel() and values.size(dim) > 1:
         _flip_selected(values, selected, dim)
     return values

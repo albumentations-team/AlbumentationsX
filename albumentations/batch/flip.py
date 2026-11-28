@@ -93,9 +93,11 @@ def sample_flip(
         raise TypeError("Flip sampling requires an explicit torch.Generator.")
     if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
         raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
-    if target.type == "cuda":
-        index = torch.cuda.current_device() if target.index is None else target.index
-        if generator.device.index != index:
+    if target.type == "cuda" and target != generator.device:
+        current = torch.cuda.current_device()
+        target_index = current if target.index is None else target.index
+        generator_index = current if generator.device.index is None else generator.device.index
+        if target_index != generator_index:
             raise ValueError("Flip generator and batch must use the same CUDA device.")
     selected = torch.rand(batch_size, device=target, generator=generator) < p
     return FlipPlan._from_owned_selection(direction, selected)  # noqa: SLF001 -- the sampler owns this fresh mask

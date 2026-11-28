@@ -316,9 +316,10 @@ def test_cpu_zero_index_matches_generator(device: torch.device | str) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_cuda_generator_device_mismatch_preserves_state() -> None:
+@pytest.mark.parametrize("indexed_generator", [False, True])
+def test_cuda_generator_device_mismatch_preserves_state(indexed_generator: bool) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
-    generator = torch.Generator(device=device).manual_seed(137)
+    generator = torch.Generator(device=device if indexed_generator else "cuda").manual_seed(137)
     before = generator.get_state()
     for requested in ("cpu", f"cuda:{device.index + 1}"):
         with pytest.raises(ValueError):
@@ -329,13 +330,18 @@ def test_cuda_generator_device_mismatch_preserves_state() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_cuda_sampling_without_host_sync() -> None:
-    first, reference = (torch.Generator(device="cuda").manual_seed(137) for _ in range(2))
-    expected = torch.rand(8, device="cuda", generator=reference) < 0.2
+@pytest.mark.parametrize("indexed_generator", [False, True])
+@pytest.mark.parametrize("indexed_target", [False, True])
+def test_cuda_sampling_without_host_sync(indexed_generator: bool, indexed_target: bool) -> None:
+    current = torch.device("cuda", torch.cuda.current_device())
+    generator_device = current if indexed_generator else torch.device("cuda")
+    target = current if indexed_target else torch.device("cuda")
+    first, reference = (torch.Generator(device=generator_device).manual_seed(137) for _ in range(2))
+    expected = torch.rand(8, device=target, generator=reference) < 0.2
     previous = torch.cuda.get_sync_debug_mode()
     try:
         torch.cuda.set_sync_debug_mode("error")
-        plan = sample_flip(batch_size=8, direction="horizontal", p=0.2, device="cuda", generator=first)
+        plan = sample_flip(batch_size=8, direction="horizontal", p=0.2, device=target, generator=first)
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     assert torch.equal(plan.selected, expected)

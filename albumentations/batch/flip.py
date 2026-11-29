@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from functools import cache
 from importlib import import_module
+from itertools import compress
 from typing import TYPE_CHECKING, Final, Literal
 
+import numpy as np
 import torch
 
 if TYPE_CHECKING:
@@ -42,27 +44,36 @@ class FlipPlan:
 
     Args:
         direction (FlipDirection): `"horizontal"` reflects width and `"vertical"` reflects height.
-        selected (torch.Tensor): One-dimensional boolean selection on the batch device. Manual construction
-            snapshots these flags once. The public `selected` field exposes the stored tensor, so edits to its
-            values affect subsequent applications of the plan.
+        selected (torch.Tensor): One-dimensional boolean selection on the batch device. The plan copies
+            supplied flags on construction and on assignment to `plan.selected`. Editing the stored tensor
+            through `plan.selected` changes subsequent flips.
 
     """
 
-    __slots__ = ("direction", "selected")
+    __slots__ = ("_selected", "direction")
 
     def __init__(self, direction: FlipDirection, selected: torch.Tensor) -> None:
         _flip_dim(direction)
         if selected.dtype != torch.bool or selected.ndim != 1:
             raise ValueError("Flip selection must be a one-dimensional boolean tensor.")
         self.direction = direction
-        self.selected = selected.clone(memory_format=torch.contiguous_format)
+        self.selected = selected
+
+    @property
+    def selected(self) -> torch.Tensor:
+        """The plan's editable selection, shared by all applications of the plan."""
+        return self._selected
+
+    @selected.setter
+    def selected(self, flags: torch.Tensor) -> None:
+        self._selected = flags.clone(memory_format=torch.contiguous_format)
 
     @classmethod
     def _from_owned_selection(cls, direction: FlipDirection, selected: torch.Tensor) -> FlipPlan:
-        plan = cls.__new__(cls)
-        plan.direction = direction
-        plan.selected = selected
-        return plan
+        self = cls.__new__(cls)
+        self.direction = direction
+        self._selected = selected
+        return self
 
 
 def sample_flip(
@@ -144,10 +155,16 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
     if values.is_cuda:
         _flip_pytorch_cuda(values, selected, dim)
     else:
-        for index, chosen in enumerate(selected.tolist()):
-            if chosen:
-                sample = values[index]
-                sample.copy_(sample.flip((dim,)))
+        indices = range(values.size(0))
+        # Eager CPU flags can share a buffer with NumPy. Compiled tensors may lack a data pointer.
+        flags = (
+            (selected[index] for index in indices)
+            if torch.compiler.is_compiling()
+            else np.from_dlpack(selected, copy=False).data
+        )
+        for index in compress(indices, flags):
+            sample = values[index]
+            sample.copy_(sample.flip((dim,)))
 
 
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:

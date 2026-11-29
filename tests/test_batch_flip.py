@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import math
+import tracemalloc
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -152,16 +154,22 @@ def test_cuda_flip_uncoalescible_axes(sample_rank: int, chosen: bool, direction:
     assert torch.equal(storage.cpu(), torch.from_numpy(expected))
 
 
-def test_manual_plan_snapshots_a_view_of_the_target(device: torch.device) -> None:
-    mask = torch.tensor([[[True, False]]], device=device)
-    plan = FlipPlan("horizontal", mask[:, 0, 0])
-    image = torch.tensor([[[10, 20]]], device=device)
+@pytest.mark.parametrize("replace", [False, True], ids=["constructor", "assignment"])
+def test_plan_snapshots_flags_sharing_target_storage(device: torch.device, replace: bool) -> None:
+    storage = torch.tensor([True, False, True, True, False], device=device)
+    flags, mask = storage[:2], storage[1:].view(2, 1, 2)
+    plan = FlipPlan("horizontal", ~flags if replace else flags)
+    if replace:
+        plan.selected = flags
+    image = torch.tensor([[[10, 20, 30]], [[40, 50, 60]]], device=device)
     apply_flip_(mask, plan)
     apply_flip_(image, plan)
-    assert mask.tolist() == [[[False, True]]]
-    assert image.tolist() == [[[20, 10]]]
-    assert plan.selected.tolist() == [True]
+    assert mask.tolist() == [[[True, False]], [[True, False]]]
+    assert image.tolist() == [[[30, 20, 10]], [[40, 50, 60]]]
+    assert plan.selected.tolist() == [True, False]
 
+
+def test_editing_public_plan_fields_changes_later_flips(device: torch.device) -> None:
     source = torch.tensor([True, True, False, True], device=device)
     plan = FlipPlan("vertical", source[::2])
     source.fill_(False)
@@ -501,6 +509,7 @@ def test_flip_buffers_one_sample_at_a_time(device: torch.device, layout: str, tm
     def measure(operation: Callable[[], torch.Tensor], trace: str) -> tuple[torch.Tensor, int]:
         if device.type == "cpu":
             return measure_peak_tensor_bytes(operation, tmp_path / trace)
+        gc.collect()  # Release CUDA tensors held in cycles before measuring the allocator baseline.
         torch.cuda.synchronize(device)
         before = torch.cuda.memory_allocated(device)
         torch.cuda.reset_peak_memory_stats(device)
@@ -512,6 +521,35 @@ def test_flip_buffers_one_sample_at_a_time(device: torch.device, layout: str, tm
     assert control_peak >= values.nbytes
     result, peak = measure(lambda: apply_flip_(values, plan), "flip.json")
     assert result is values and peak <= values[0].nbytes
+
+
+@pytest.mark.parametrize("selected_count", [0, 4096])
+def test_cpu_selection_uses_bounded_python_memory(selected_count: int) -> None:
+    batch_size = 100_000
+    values = torch.zeros((batch_size, 1, 2), dtype=torch.uint8)
+    plan = FlipPlan("horizontal", torch.arange(batch_size) < selected_count)
+    tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        apply_flip_(values, plan)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert peak - before < 8 * 1024  # Allow Python bookkeeping, well below even one bit per flag.
+
+
+def test_compiled_cpu_flip_reads_current_flags() -> None:
+    apply = torch.compile(apply_flip_, backend="eager")
+    values = torch.tensor([[[1, 2]], [[3, 4]]])
+    plan = FlipPlan("horizontal", torch.tensor([True, False]))
+    assert apply(values, plan) is values
+    assert values.tolist() == [[[2, 1]], [[3, 4]]]
+    plan.selected.logical_not_()
+    apply(values, plan)
+    assert values.tolist() == [[[2, 1]], [[4, 3]]]
 
 
 @pytest.mark.parametrize("manual", [True, False], ids=["manual", "sampled"])

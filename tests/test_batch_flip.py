@@ -140,8 +140,7 @@ def test_cuda_flip_uncoalescible_axes(sample_rank: int, chosen: bool, direction:
     plan = FlipPlan(direction, torch.tensor([chosen], device="cuda"))
 
     torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
+    allocated = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
     previous_sync = torch.cuda.get_sync_debug_mode()
     try:
         torch.cuda.set_sync_debug_mode("error")
@@ -149,7 +148,7 @@ def test_cuda_flip_uncoalescible_axes(sample_rank: int, chosen: bool, direction:
     finally:
         torch.cuda.set_sync_debug_mode(previous_sync)
     torch.cuda.synchronize()
-    assert torch.cuda.max_memory_allocated() - before <= values[0].numel() * values.element_size()
+    assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == allocated
     assert result is values
     assert torch.equal(storage.cpu(), torch.from_numpy(expected))
 
@@ -458,7 +457,7 @@ def test_cuda_planes_above_grid_y_limit(batch: int, planes: int) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("failure", ["non_nvidia", "capability", "import"])
-def test_cuda_unavailable_backend_uses_pytorch(failure: str) -> None:
+def test_cuda_unavailable_triton_uses_fallback(failure: str) -> None:
     values = torch.arange(24, device="cuda").reshape(2, 2, 2, 3)
     plan = FlipPlan("vertical", torch.tensor([False, True], device="cuda"))
     expected = values.clone()
@@ -472,12 +471,13 @@ def test_cuda_unavailable_backend_uses_pytorch(failure: str) -> None:
         ):
             if failure == "capability":
                 capability.side_effect = RuntimeError("Device query failed")
-            assert apply_flip_(values, plan) is values
+            assert flipping._cuda_flip_backend(values.device) is None
         if failure == "non_nvidia":
             capability.assert_not_called()
         else:
             capability.assert_called_once_with(values.device)
         assert backend_import.call_count == int(failure == "import")
+        assert apply_flip_(values, plan) is values
         assert torch.equal(values, expected)
     finally:
         flipping._cuda_flip_backend.cache_clear()
@@ -506,20 +506,23 @@ def test_cuda_flip_error_after_write_invalidates_saved_tensor() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("route", ["auto", "pytorch", "strided"])
+@pytest.mark.parametrize("route", ["auto", "fallback", "strided_fallback"])
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_cuda_6d_flip_without_host_sync(
-    monkeypatch: pytest.MonkeyPatch, route: str, deterministic: bool, direction: FlipDirection
+@pytest.mark.parametrize("select_odd", [False, True], ids=["none", "mixed"])
+def test_cuda_6d_flip_without_host_sync_or_pixel_copy(
+    monkeypatch: pytest.MonkeyPatch, route: str, deterministic: bool, select_odd: bool, direction: FlipDirection
 ) -> None:
-    width = 128 if route == "strided" else 64
+    strided = route == "strided_fallback"
+    width = 128 if strided else 64
     generator = torch.Generator(device="cuda").manual_seed(137)
     parent = torch.randint(256, (4, 2, 3, 2, 32, width), device="cuda", dtype=torch.uint8, generator=generator)
-    values = parent[..., ::2] if route == "strided" else parent
+    values = parent[..., ::2] if strided else parent
     expected = parent.clone()
-    target = expected[..., ::2] if route == "strided" else expected
-    target[1::2].copy_(_reverse(target[1::2], direction))
-    plan = FlipPlan(direction, torch.tensor([False, True, False, True], device="cuda"))
-    if route == "pytorch":
+    if select_odd:
+        target = expected[..., ::2] if strided else expected
+        target[1::2].copy_(_reverse(target[1::2], direction))
+    plan = FlipPlan(direction, torch.tensor([False, select_odd, False, select_odd], device="cuda"))
+    if route != "auto":
         monkeypatch.setattr(flipping, "_cuda_flip_backend", lambda _device: None)
     previous_sync = torch.cuda.get_sync_debug_mode()
     previous_determinism = torch.get_deterministic_debug_mode()
@@ -528,20 +531,56 @@ def test_cuda_6d_flip_without_host_sync(
         apply_flip_(values, plan)
         apply_flip_(values, plan)
         torch.cuda.synchronize()
-        before = torch.cuda.memory_allocated()
-        torch.cuda.reset_peak_memory_stats()
+        allocated = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
         torch.cuda.set_sync_debug_mode("error")
+        version = parent._version
         result = apply_flip_(values, plan)
     finally:
         torch.cuda.set_sync_debug_mode(previous_sync)
         torch.set_deterministic_debug_mode(previous_determinism)
     torch.cuda.synchronize()
-    assert torch.cuda.max_memory_allocated() - before <= values[0].numel() * values.element_size()
+    assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == allocated
+    assert parent._version == version + 1
     assert result is values and torch.equal(parent, expected)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_flip_operator_checks_arguments_before_launch() -> None:
+    values = torch.arange(12, device="cuda").view(2, 2, 3)
+    flags = torch.ones(4, device="cuda", dtype=torch.bool)
+    version = values._version
+    with patch("albumentations.batch._flip_strided.launch_flip") as launch:
+        for selected, dim in ((flags[:1], -1), (flags[::2], -1), (flags[:2].cpu(), -1), (flags[:2], 1)):
+            with pytest.raises(ValueError, match="CUDA flip requires"):
+                torch.ops.albumentationsx.flip_strided_(values, selected, dim)
+    launch.assert_not_called()
+    assert values._version == version
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_fallback_graph_replays_current_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flipping, "_cuda_flip_backend", lambda _device: None)
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        parent = torch.arange(24, device="cuda").reshape(2, 2, 6)
+        values = parent[..., ::2]
+        expected = parent.clone()
+        plan = FlipPlan("horizontal", torch.zeros(2, dtype=torch.bool, device="cuda"))
+        apply_flip_(values, plan)  # Warm the fallback on the capture stream.
+        with torch.cuda.graph(graph, stream=stream):
+            apply_flip_(values, plan)
+
+        graph.replay()
+        assert torch.equal(parent, expected)
+        plan.selected[1] = True
+        graph.replay()
+        expected[1, :, ::2] = _reverse(expected[1, :, ::2], "horizontal")
+        assert torch.equal(parent, expected)
+
+
 @pytest.mark.parametrize("layout", ["contiguous", "channels_last", "transpose"])
-def test_flip_buffers_one_sample_at_a_time(device: torch.device, layout: str, tmp_path: Path) -> None:
+def test_flip_temporary_storage_is_at_most_one_sample(device: torch.device, layout: str, tmp_path: Path) -> None:
     values = _layout(torch.zeros((16, 3, 64, 64), dtype=torch.float32, device=device), layout)
     plan = FlipPlan("horizontal", torch.arange(len(values), device=device) % 2 == 0)
     apply_flip_(values, plan)

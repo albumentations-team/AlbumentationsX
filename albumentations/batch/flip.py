@@ -12,6 +12,8 @@ import torch
 from torch._C._functorch import is_functorch_wrapped_tensor
 from torch.compiler import is_compiling
 
+from ._flip_strided import flip_strided_
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -30,7 +32,6 @@ _FLIP_DTYPES: Final = frozenset(
         torch.float64,
     }
 )
-_MAX_CUDA_SAMPLE_DIMS: Final = 25
 
 
 def _flip_dim(direction: FlipDirection) -> int:
@@ -151,17 +152,6 @@ def _cuda_flip_backend(device: torch.device) -> ModuleType | None:
         return None
 
 
-def _flip_pytorch_cuda(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
-    # CUDA flip and where accept at most 25 uncoalesced sample axes. Slice a middle axis to preserve B and H/W.
-    if values.ndim > _MAX_CUDA_SAMPLE_DIMS + 1:
-        for index in range(values.size(1)):
-            _flip_pytorch_cuda(values.select(1, index), selected, dim)
-        return
-    for index in range(values.size(0)):
-        sample = values[index]
-        torch.where(selected[index], sample.flip((dim,)), sample, out=sample)
-
-
 def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
     if (
         values.is_cuda
@@ -174,32 +164,32 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
         if backend is not None and backend.try_flip(values, selected, dim):
             return
 
-    if values.ndim > _MAX_CUDA_SAMPLE_DIMS + 1:
-        # Drop singleton middle axes before splitting CUDA samples or exceeding the CPU flip rank limit.
+    if values.is_cuda:
+        flip_strided_(values, selected, dim)
+        return
+
+    if values.ndim > 64:
+        # Drop singleton middle axes before exceeding the CPU flip rank limit.
         middle = (size for size in values.shape[1:-2] if size != 1)
         values = values.view(values.size(0), *middle, *values.shape[-2:])
 
-    if values.is_cuda:
-        _flip_pytorch_cuda(values, selected, dim)
-    else:
-        indices = range(values.size(0))
-        # Eager CPU flags can share a buffer with NumPy. Compiled tensors may lack a data pointer.
-        flags = (
-            (selected[index] for index in indices)
-            if torch.compiler.is_compiling()
-            else np.from_dlpack(selected, copy=False).data
-        )
-        for index in compress(indices, flags):
-            sample = values[index]
-            sample.copy_(sample.flip((dim,)))
+    indices = range(values.size(0))
+    # Eager CPU flags can share a buffer with NumPy. Compiled tensors may lack a data pointer.
+    flags = (
+        (selected[index] for index in indices)
+        if torch.compiler.is_compiling()
+        else np.from_dlpack(selected, copy=False).data
+    )
+    for index in compress(indices, flags):
+        sample = values[index]
+        sample.copy_(sample.flip((dim,)))
 
 
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
-    Contiguous CUDA inputs can use Triton to swap selected pixels in place. The PyTorch CUDA path
-    uses at most one sample of temporary pixel storage and tests the selection on the device. On CPU only selected
-    samples are flipped.
+    On CUDA, the GPU checks each sample's flag before reading its pixels and swaps selected pairs
+    in place without a temporary pixel buffer. On CPU only selected samples are flipped.
     If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
     batch and retry with fresh inputs.
 

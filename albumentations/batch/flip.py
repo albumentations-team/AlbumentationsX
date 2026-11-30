@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import numpy as np
 import torch
+from torch._C._functorch import is_functorch_wrapped_tensor
+from torch.compiler import is_compiling
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -66,11 +68,16 @@ class FlipPlan:
     @property
     def selected(self) -> torch.Tensor:
         """An editable view of the plan's owned selection."""
-        if torch.compiler.is_compiling():
+        if is_compiling():
             return self._selected.detach()
-        if self._editable is None or not self._editable.is_set_to(self._selected):
-            self._editable = self._selected.detach()
-        return self._editable
+        view = self._editable
+        if view is not None and view.is_set_to(self._selected):
+            return view
+        view = self._selected.detach()
+        # vmap has no batching rule for is_set_to, so only cache views of ordinary tensors.
+        if not is_functorch_wrapped_tensor(view):
+            self._editable = view
+        return view
 
     @selected.setter
     def selected(self, flags: torch.Tensor) -> None:

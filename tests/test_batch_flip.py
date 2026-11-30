@@ -207,6 +207,18 @@ def test_editing_public_plan_fields_changes_later_flips(device: torch.device) ->
     assert values.tolist() == [[[2, 3], [0, 1]], [[7, 6], [5, 4]]]
 
 
+def test_vmap_reads_edited_plan_selection() -> None:
+    def invert_flags(flags: torch.Tensor) -> torch.Tensor:
+        plan = FlipPlan("horizontal", flags)
+        plan.selected.logical_not_()
+        return plan.selected
+
+    flags = torch.tensor([[True, False], [False, False]])
+    result = torch.vmap(invert_flags)(flags)
+    assert result.tolist() == [[False, True], [True, True]]
+    assert flags.tolist() == [[True, False], [False, False]]
+
+
 def _layout(values: torch.Tensor, layout: str) -> torch.Tensor:
     if layout == "channels_last":
         return values.contiguous(memory_format=torch.channels_last)

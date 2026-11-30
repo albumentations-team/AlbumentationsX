@@ -169,6 +169,26 @@ def test_plan_snapshots_flags_sharing_target_storage(device: torch.device, repla
     assert plan.selected.tolist() == [True, False]
 
 
+@pytest.mark.parametrize(("step", "compiled"), [(1, False), (2, False), (1, True)])
+def test_rebinding_selection_view_keeps_plan_flags(device: torch.device, step: int, compiled: bool) -> None:
+    original = torch.tensor([[[True, True, False]], [[True, True, False]]], device=device)
+    mask = original.repeat_interleave(step, dim=-1)[..., ::step]
+    flags = mask[0, 0, 1:]
+    plan = FlipPlan("horizontal", flags)
+    apply = torch.compile(apply_flip_, backend="eager", fullgraph=device.type == "cuda") if compiled else apply_flip_
+    handle = plan.selected
+    apply(mask, plan)
+    apply(mask, plan)
+    handle.set_(flags if step == 1 else torch.from_dlpack(flags))
+    image = torch.tensor([[[1, 2]], [[3, 4]]], device=device)
+    apply(mask, plan)
+    apply(image, plan)
+    assert mask.tolist() == [[[False, True, True]], [[True, True, False]]]
+    assert image.tolist() == [[[2, 1]], [[3, 4]]]
+    assert plan.selected.tolist() == [True, False]
+    assert plan.selected is not handle
+
+
 def test_editing_public_plan_fields_changes_later_flips(device: torch.device) -> None:
     source = torch.tensor([True, True, False, True], device=device)
     plan = FlipPlan("vertical", source[::2])
@@ -329,10 +349,14 @@ def test_cuda_generator_device_mismatch_preserves_state(indexed_generator: bool)
     device = torch.device("cuda", torch.cuda.current_device())
     generator = torch.Generator(device=device if indexed_generator else "cuda").manual_seed(137)
     before = generator.get_state()
-    for requested in ("cpu", f"cuda:{device.index + 1}"):
+    for requested in ("cpu", f"cuda:{device.index + 1}", "cuda:255", f"cuda:{device.index + 256}"):
         with pytest.raises(ValueError):
             sample_flip(batch_size=4, direction="horizontal", device=requested, generator=generator)
     assert torch.equal(before, generator.get_state())
+    reference = torch.Generator(device=device).manual_seed(137)
+    plan = sample_flip(batch_size=4, direction="horizontal", device=str(device), generator=generator)
+    assert torch.equal(plan.selected, torch.rand(4, device=device, generator=reference) < 0.5)
+    assert torch.equal(generator.get_state(), reference.get_state())
     with pytest.raises(ValueError):
         apply_flip_(torch.zeros(2, 3, 4), FlipPlan("vertical", torch.ones(2, dtype=torch.bool, device=device)))
 
@@ -421,7 +445,7 @@ def test_cuda_planes_above_grid_y_limit(batch: int, planes: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("failure", ["capability", "import"])
+@pytest.mark.parametrize("failure", ["non_nvidia", "capability", "import"])
 def test_cuda_unavailable_backend_uses_pytorch(failure: str) -> None:
     values = torch.arange(24, device="cuda").reshape(2, 2, 2, 3)
     plan = FlipPlan("vertical", torch.tensor([False, True], device="cuda"))
@@ -430,13 +454,17 @@ def test_cuda_unavailable_backend_uses_pytorch(failure: str) -> None:
     flipping._cuda_flip_backend.cache_clear()
     try:
         with (
+            patch.object(torch.version, "cuda", None if failure == "non_nvidia" else "12.0"),
             patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)) as capability,
             patch.object(flipping, "import_module", side_effect=ImportError("Triton unavailable")) as backend_import,
         ):
             if failure == "capability":
                 capability.side_effect = RuntimeError("Device query failed")
             assert apply_flip_(values, plan) is values
-        capability.assert_called_once_with(values.device)
+        if failure == "non_nvidia":
+            capability.assert_not_called()
+        else:
+            capability.assert_called_once_with(values.device)
         assert backend_import.call_count == int(failure == "import")
         assert torch.equal(values, expected)
     finally:

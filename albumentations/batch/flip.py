@@ -45,12 +45,16 @@ class FlipPlan:
     Args:
         direction (FlipDirection): `"horizontal"` reflects width and `"vertical"` reflects height.
         selected (torch.Tensor): One-dimensional boolean selection on the batch device. The plan copies
-            supplied flags on construction and on assignment to `plan.selected`. Editing the stored tensor
-            through `plan.selected` changes subsequent flips.
+            supplied flags on construction and on assignment to `plan.selected`. The returned view shares
+            element edits with the plan. Rebinding the view with `set_` only changes that view.
+            To replace the plan's flags or change their shape, assign to `plan.selected`.
 
     """
 
-    __slots__ = ("_selected", "direction")
+    __slots__ = ("_editable", "_selected", "direction")
+
+    _editable: torch.Tensor | None
+    _selected: torch.Tensor
 
     def __init__(self, direction: FlipDirection, selected: torch.Tensor) -> None:
         _flip_dim(direction)
@@ -61,19 +65,43 @@ class FlipPlan:
 
     @property
     def selected(self) -> torch.Tensor:
-        """The plan's editable selection, shared by all applications of the plan."""
-        return self._selected
+        """An editable view of the plan's owned selection."""
+        if torch.compiler.is_compiling():
+            return self._selected.detach()
+        if self._editable is None or not self._editable.is_set_to(self._selected):
+            self._editable = self._selected.detach()
+        return self._editable
 
     @selected.setter
     def selected(self, flags: torch.Tensor) -> None:
         self._selected = flags.clone(memory_format=torch.contiguous_format)
+        self._editable = None
 
     @classmethod
     def _from_owned_selection(cls, direction: FlipDirection, selected: torch.Tensor) -> FlipPlan:
         self = cls.__new__(cls)
         self.direction = direction
         self._selected = selected
+        self._editable = None
         return self
+
+
+def _cuda_index(device: torch.device) -> int:
+    return torch.cuda.current_device() if device.index is None else device.index
+
+
+def _sampling_device(device: torch.device | str, source: torch.device) -> torch.device:
+    if isinstance(device, str) and device.startswith("cuda:"):
+        # torch.device("cuda:256") can wrap to cuda:0. Compare the original ordinal before parsing it.
+        if source.type != "cuda" or device != f"cuda:{_cuda_index(source)}":
+            raise ValueError("Flip generator and batch must use the same CUDA device.")
+        return source
+    target = device if isinstance(device, torch.device) else torch.device(device)
+    if target.type not in {"cpu", "cuda"} or source.type != target.type:
+        raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
+    if target.type == "cuda" and target != source and _cuda_index(target) != _cuda_index(source):
+        raise ValueError("Flip generator and batch must use the same CUDA device.")
+    return target
 
 
 def sample_flip(
@@ -99,17 +127,9 @@ def sample_flip(
     _flip_dim(direction)
     if not 0 <= p <= 1:
         raise ValueError("Flip probability must be between zero and one.")
-    target = torch.device(device)
     if not isinstance(generator, torch.Generator):
         raise TypeError("Flip sampling requires an explicit torch.Generator.")
-    if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
-        raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
-    if target.type == "cuda" and target != generator.device:
-        current = torch.cuda.current_device()
-        target_index = current if target.index is None else target.index
-        generator_index = current if generator.device.index is None else generator.device.index
-        if target_index != generator_index:
-            raise ValueError("Flip generator and batch must use the same CUDA device.")
+    target = _sampling_device(device, generator.device)
     selected = torch.rand(batch_size, device=target, generator=generator) < p
     return FlipPlan._from_owned_selection(direction, selected)  # noqa: SLF001 -- the sampler owns this fresh mask
 
@@ -201,12 +221,13 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """
     if not isinstance(plan, FlipPlan):
         raise ValueError("In-place flips require a FlipPlan.")  # noqa: TRY004
-    selected = plan.selected
-    if values.dtype not in _FLIP_DTYPES or values.ndim < 3 or values.device.type not in {"cpu", "cuda"}:
+    selected = plan._selected  # noqa: SLF001 -- use the owned flags without exposing a public view.
+    shape, device = values.shape, values.device
+    if values.dtype not in _FLIP_DTYPES or len(shape) < 3 or device.type not in {"cpu", "cuda"}:
         raise ValueError("Flip values must be a CPU or CUDA raster with a supported dtype and shape [B, ..., H, W].")
-    if selected.dtype != torch.bool or selected.shape != (values.shape[0],) or selected.device != values.device:
+    if selected.dtype != torch.bool or selected.shape != (shape[0],) or selected.device != device:
         raise ValueError("Flip selection must be a boolean vector on the batch device with one flag per sample.")
     dim = _flip_dim(plan.direction)
-    if values.numel() and values.size(dim) > 1:
+    if values.numel() and shape[dim] > 1:
         _flip_selected(values, selected, dim)
     return values

@@ -14,6 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from torch.utils._triton import has_triton
 
 import albumentations as A
 import albumentations.batch._flip_rtc as rtc
@@ -93,6 +94,12 @@ def cuda_flip_available() -> bool:
 def native_cuda_flip(cuda_flip_available: bool) -> None:
     if not cuda_flip_available:
         pytest.skip("Native CUDA flip kernel unavailable")
+
+
+@pytest.fixture(scope="module")
+def cuda_inductor() -> None:
+    if not torch.cuda.is_available() or not has_triton():
+        pytest.skip("CUDA Inductor requires a usable Triton backend")
 
 
 def _reverse(values: torch.Tensor, direction: FlipDirection) -> torch.Tensor:
@@ -215,20 +222,30 @@ def test_rebinding_selection_view_keeps_plan_flags(device: torch.device, step: i
     assert plan.selected is not handle
 
 
-@pytest.mark.parametrize("rewrap", [False, True], ids=["view", "dlpack"])
-def test_flip_uses_starting_flags_when_the_raster_shares_their_storage(device: torch.device, rewrap: bool) -> None:
+@pytest.mark.parametrize("mode", ["eager", "dlpack", "compile"])
+def test_flip_uses_starting_flags_when_the_raster_shares_their_storage(
+    device: torch.device, mode: str, request: pytest.FixtureRequest
+) -> None:
+    if mode == "compile" and device.type == "cuda":
+        request.getfixturevalue("cuda_inductor")
     plan = FlipPlan("horizontal", torch.tensor([True, False], device=device))
     handle = plan.selected
-    handle.resize_(4)
-    handle[2:].copy_(handle[:2])
-    mask = (torch.from_dlpack(handle) if rewrap else handle).view(2, 1, 2)
-    assert apply_flip_(mask, plan) is mask
-    assert mask.tolist() == [[[False, True]], [[True, False]]]
-    assert plan.selected.tolist() == [False, True]
+    handle.resize_(11)
+    handle.copy_(torch.tensor([1, 0, 0, 1, 1, 0, 1, 1, 0, 1, 0], device=device, dtype=torch.bool))
+    # Flipping sample zero overwrites the decision for sample one. The crop leaves gaps between pixels and samples.
+    mask = handle[1:].view(2, 1, 5)[..., :4:2]
+    if mode == "dlpack":
+        mask = torch.from_dlpack(mask)
+    apply = torch.compile(apply_flip_, fullgraph=device.type == "cuda") if mode == "compile" else apply_flip_
+    assert apply(mask, plan).is_set_to(mask)
+    assert handle.tolist() == [1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0]
+    assert plan.selected.tolist() == [True, True]
 
     image = torch.tensor([[[1, 2]], [[3, 4]]], device=device)
-    apply_flip_(image, plan)
-    assert image.tolist() == [[[1, 2]], [[4, 3]]]
+    apply(image, plan)
+    assert image.tolist() == [[[2, 1]], [[4, 3]]]
+    apply(mask, plan)
+    assert handle.tolist() == [1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0]
 
 
 def test_editing_public_plan_fields_changes_later_flips(device: torch.device) -> None:
@@ -504,7 +521,7 @@ def test_cuda_flip_setup_failure(
     expected = values.clone()
     expected[1] = _reverse(values[1], "vertical")
     monkeypatch.setattr(rtc, "device_info", cache(rtc.device_info.__wrapped__))
-    monkeypatch.setattr(rtc, "_runtime", cache(rtc._runtime.__wrapped__))
+    monkeypatch.setattr(strided, "get_runtime", cache(strided.get_runtime.__wrapped__))
     monkeypatch.setattr(rtc, "_KERNELS", {})
     owner, name = (
         (torch.cuda, "get_device_properties") if failure == "properties" else (rtc.cuda_utils, "_get_gpu_rtc_library")
@@ -516,11 +533,11 @@ def test_cuda_flip_setup_failure(
         assert torch.equal(values, original)
         if failure == "properties":
             assert rtc.device_info(values.device) == ("", 0)
-        else:
-            plan.direction = "horizontal"
-            apply_flip_(values, plan)
-            assert torch.equal(values[1], _reverse(original[1], "horizontal"))
-            assert caplog.text.count("Device setup unavailable") == 1
+        plan.direction = "horizontal"
+        apply_flip_(values, plan)
+        assert torch.equal(values[1], _reverse(original[1], "horizontal"))
+        assert caplog.text.count("Batch Flip is using PyTorch") == 1
+        assert strided.get_runtime(values.device) is None
     query.assert_called_once()
 
 
@@ -658,7 +675,7 @@ def test_cuda_step_two_flip_reuses_recent_slice_addresses(monkeypatch: pytest.Mo
             apply_flip_(images[index : index + 1], plan)
             pixels = expected[index, :, 1::2]
             pixels.copy_(_reverse(pixels, "horizontal"))
-            blocks.append(launch.call_args.args[-1][0])
+            blocks.append(launch.call_args.args[4][0])
     assert torch.equal(parent.cpu(), expected)
     cold, reused = blocks[:2]
     assert cold < reused
@@ -697,7 +714,7 @@ def test_cuda_flip_negative_view_preserves_complex_storage(
     assert torch.equal(values.cpu(), -expected.imag[:, 1::2, 1::2])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.usefixtures("cuda_inductor")
 @pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
 def test_compiled_cuda_flip_preserves_bool_bytes(step: int) -> None:
     expected = torch.tensor([[[0, 2, 255, 1, 128, 137]], [[91, 37, 12, 7, 0, 1]]], dtype=torch.uint8)
@@ -718,7 +735,7 @@ def test_compiled_cuda_flip_preserves_bool_bytes(step: int) -> None:
     assert torch.equal(backing.cpu(), expected)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.usefixtures("cuda_inductor")
 @pytest.mark.parametrize("view_inside", [False, True], ids=["external-view", "compiled-view"])
 @pytest.mark.parametrize(
     ("dtype", "word", "nan_bits"),

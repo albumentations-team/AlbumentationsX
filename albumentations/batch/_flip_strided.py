@@ -8,7 +8,7 @@ from threading import local
 
 import torch
 
-from ._flip_rtc import device_info, launch_flip
+from ._flip_rtc import device_info, get_runtime, launch_flip
 
 _BLOCK_SIZE = 256
 _MAX_GRID_DIM = 65535
@@ -294,10 +294,14 @@ def _layout(
 
 def try_flip(values: torch.Tensor, selected: torch.Tensor, dim: int) -> bool:
     """Swap disjoint pixel pairs on the current stream, or return False before any writes."""
+    runtime = get_runtime(values.device)
+    if runtime is None:
+        return False
     shape, strides, word_bytes = tuple(values.shape), values.stride(), values.element_size()
     streaming = (
         shape[0] == 1 and dim == -1 and strides[-1] == 2 and word_bytes in (1, 4) and _streams_single_image(values)
     )
     dense_bytes = (8 if values.data_ptr() % 8 == 0 else word_bytes) if values.is_contiguous() else 0
     source, layout, grid = _layout(shape, strides, word_bytes, dim, values.device, streaming, dense_bytes)
-    return launch_flip(source, values, selected, layout, grid)
+    launch_flip(source, values, selected, layout, grid, runtime)
+    return True

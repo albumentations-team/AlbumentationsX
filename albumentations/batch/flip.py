@@ -65,11 +65,11 @@ class FlipPlan:
     def selected(self) -> torch.Tensor:
         """An editable view of the plan's owned selection."""
         if is_compiling():
-            return self._selected.detach()
+            return self._selected.view_as(self._selected)
         view = self._editable
         if view is not None and view.is_set_to(self._selected):
             return view
-        view = self._selected.detach()
+        view = self._selected.view_as(self._selected)
         # vmap has no batching rule for is_set_to, so only cache views of ordinary tensors.
         if not is_functorch_wrapped_tensor(view):
             self._editable = view
@@ -220,6 +220,7 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
 
     Returns:
         torch.Tensor: The original object. All channels and slices of a selected sample move together.
+            When a compiled call mutates aliased inputs, PyTorch may return a view of the same storage.
 
     Examples:
         >>> import torch

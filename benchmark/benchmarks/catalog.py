@@ -228,10 +228,10 @@ def make_instance_masks(size_name: str = "small") -> np.ndarray:
     return np.expand_dims(make_mask(size_name), axis=0)
 
 
-def make_bboxes(size_name: str = "small") -> list[list[float]]:
+def make_bboxes(size_name: str = "small") -> np.ndarray:
     """Create one pascal_voc bbox safely inside the benchmark image."""
     height, width = SIZES[size_name]
-    return [[width * 0.2, height * 0.2, width * 0.65, height * 0.7]]
+    return np.array([[width * 0.2, height * 0.2, width * 0.65, height * 0.7]], dtype=np.float32)
 
 
 def _reference_images(size_name: str, channels: int) -> list[np.ndarray]:

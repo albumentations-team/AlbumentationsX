@@ -260,7 +260,7 @@ If `True`, removes bboxes with invalid coordinates (e.g., x_min >= x_max) during
 
 ```python
 # Input: User format
-bboxes = [[10, 20, 100, 150], [50, 60, 200, 250]]  # pascal_voc
+bboxes = np.array([[10, 20, 100, 150], [50, 60, 200, 250]], dtype=np.float32)  # pascal_voc
 
 # Convert to Albumentations format (normalized)
 bboxes_normalized = [
@@ -622,7 +622,7 @@ test_cases = [
 ]
 
 for bbox in test_cases:
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
     assert validate_bbox(result["bboxes"])
 ```
 

@@ -175,12 +175,11 @@ def test_mosaic_identity_with_targets() -> None:
     np.testing.assert_allclose(result_bboxes_with_labels, expected_bboxes_with_labels, atol=1e-6)
 
 
-@pytest.mark.parametrize("empty_as_array", [False, True], ids=["list", "array"])
 @pytest.mark.parametrize("empty_donor_index", [0, 1, 2])
-def test_mosaic_empty_donors_preserve_labels(empty_as_array: bool, empty_donor_index: int) -> None:
+def test_mosaic_empty_donors_preserve_labels(empty_donor_index: int) -> None:
     image = np.zeros((32, 32, 3), dtype=np.uint8)
-    empty_bboxes = np.empty((0, 4), dtype=np.float32) if empty_as_array else []
-    empty_keypoints = np.empty((0, 2), dtype=np.float32) if empty_as_array else []
+    empty_bboxes = np.empty((0, 4), dtype=np.float32)
+    empty_keypoints = np.empty((0, 2), dtype=np.float32)
     empty_donor = {
         "image": image,
         "bboxes": empty_bboxes,
@@ -207,9 +206,9 @@ def test_mosaic_empty_donors_preserve_labels(empty_as_array: bool, empty_donor_i
         donors = [
             {
                 "image": image,
-                "bboxes": [(0.2, 0.2, 0.8, 0.8)],
+                "bboxes": np.array([(0.2, 0.2, 0.8, 0.8)], dtype=np.float32),
                 "bbox_labels": {"bbox_classes": labels[index : index + 1]},
-                "keypoints": [(16, 16)],
+                "keypoints": np.array([(16, 16)], dtype=np.float32),
                 "keypoint_labels": {"kp_classes": labels[index : index + 1]},
             }
             for index in (1, 2)
@@ -217,9 +216,9 @@ def test_mosaic_empty_donors_preserve_labels(empty_as_array: bool, empty_donor_i
         donors.insert(empty_donor_index, empty_donor)
         result = pipeline(
             image=image,
-            bboxes=[(0.2, 0.2, 0.8, 0.8)],
+            bboxes=np.array([(0.2, 0.2, 0.8, 0.8)], dtype=np.float32),
             bbox_classes=labels[:1],
-            keypoints=[(16, 16)],
+            keypoints=np.array([(16, 16)], dtype=np.float32),
             kp_classes=labels[:1],
             mosaic_metadata=donors,
         )
@@ -237,8 +236,8 @@ def test_mosaic_empty_donors_preserve_labels(empty_as_array: bool, empty_donor_i
 def test_mosaic_donor_labels_preserve_object_identity(donor_label_data, replay: bool) -> None:
     primary_labels, donor_label = donor_label_data
     image = np.full((96, 128, 3), 17, dtype=np.uint8)
-    bboxes = [[16, 12, 64, 48]]
-    keypoints = [[32, 24]]
+    bboxes = np.array([[16, 12, 64, 48]], dtype=np.float32)
+    keypoints = np.array([[32, 24]], dtype=np.float32)
     donors = [
         {
             "image": np.full_like(image, 34),
@@ -251,9 +250,9 @@ def test_mosaic_donor_labels_preserve_object_identity(donor_label_data, replay: 
     donors.extend(
         {
             "image": np.full_like(image, color),
-            "bboxes": [],
+            "bboxes": np.empty((0, 4), dtype=np.float32),
             "bbox_labels": {"classes": []},
-            "keypoints": [],
+            "keypoints": np.empty((0, 2), dtype=np.float32),
             "keypoint_labels": {"landmarks": []},
         }
         for color in (51, 68)
@@ -294,8 +293,7 @@ def test_mosaic_donor_labels_preserve_object_identity(donor_label_data, replay: 
             assert_contract_values_equal(replayed[field], result[field], field)
 
 
-@pytest.mark.parametrize("empty_as_array", [False, True], ids=["list", "array"])
-def test_mosaic_empty_primary_annotation_representations(empty_as_array: bool) -> None:
+def test_mosaic_empty_primary_annotations() -> None:
     image = np.zeros((96, 128, 3), dtype=np.uint8)
     pipeline = Compose(
         [Mosaic(target_size=(192, 256), cell_shape=(96, 128), center_range=(0.5, 0.5), p=1)],
@@ -306,9 +304,9 @@ def test_mosaic_empty_primary_annotation_representations(empty_as_array: bool) -
     )
     result = pipeline(
         image=image,
-        bboxes=np.empty((0, 4), dtype=np.float32) if empty_as_array else [],
+        bboxes=np.empty((0, 4), dtype=np.float32),
         classes=[],
-        keypoints=np.empty((0, 2), dtype=np.float32) if empty_as_array else [],
+        keypoints=np.empty((0, 2), dtype=np.float32),
         landmarks=[],
         mosaic_metadata=[],
     )
@@ -717,3 +715,25 @@ def test_mosaic_simplified_deterministic() -> None:
     assert "keypoints" in result
     assert result["keypoints"].shape[0] > 0  # Expect some keypoints
     assert result["keypoints"].shape[1] == 5  # x, y, Z, angle, scale
+
+
+@pytest.mark.parametrize("target", ["bboxes", "keypoints"])
+def test_mosaic_rejects_python_sequence_annotations(target: str) -> None:
+    pipeline = Compose(
+        [Mosaic(target_size=(192, 256), cell_shape=(96, 128), center_range=(0.5, 0.5), p=1)],
+        bbox_params=BboxParams(coord_format="pascal_voc", label_fields=["classes"]),
+        keypoint_params=KeypointParams(coord_format="xy", label_fields=["landmarks"], label_mapping={}),
+        seed=137,
+        telemetry=False,
+    )
+    data = {
+        "image": np.zeros((96, 128, 3), dtype=np.uint8),
+        "bboxes": np.empty((0, 4), dtype=np.float32),
+        "classes": [],
+        "keypoints": np.empty((0, 2), dtype=np.float32),
+        "landmarks": [],
+        "mosaic_metadata": [],
+    }
+    data[target] = []
+    with pytest.raises(TypeError, match=r"np\.ndarray"):
+        pipeline(**data)

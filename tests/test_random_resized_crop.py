@@ -304,7 +304,7 @@ def test_random_resized_crop_normalizes_large_finite_obb_angles() -> None:
 
 def test_random_resized_crop_preserves_one_random_box() -> None:
     image = np.zeros((100, 100, 3), dtype=np.uint8)
-    bbox_sets = [[(5, 5, 15, 15)], [(80, 80, 90, 90)]]
+    bbox_sets = [np.array([[5, 5, 15, 15]], dtype=np.float32), np.array([[80, 80, 90, 90]], dtype=np.float32)]
     selected_counts: Counter[int] = Counter()
     transform = A.ReplayCompose(
         [
@@ -344,7 +344,7 @@ def test_random_resized_crop_preserves_one_random_box() -> None:
 
 def test_random_resized_crop_selects_boxes_even_when_scale_needs_relaxing() -> None:
     image = np.zeros((100, 100, 3), dtype=np.uint8)
-    bboxes = [(0, 0, 10, 10), (20, 20, 90, 90)]
+    bboxes = np.array([[0, 0, 10, 10], [20, 20, 90, 90]], dtype=np.float32)
     large_box_count = 0
     small_box_count = 0
     transform = A.ReplayCompose(
@@ -378,8 +378,8 @@ def test_random_resized_crop_selects_boxes_even_when_scale_needs_relaxing() -> N
 
 def test_random_resized_crop_preserves_boxes_from_all_bbox_fields() -> None:
     image = np.zeros((128, 160, 3), dtype=np.uint8)
-    bboxes = [(10, 10, 50, 40)]
-    auxiliary_bboxes = [(95, 70, 135, 110)]
+    bboxes = np.array([[10, 10, 50, 40]], dtype=np.float32)
+    auxiliary_bboxes = np.array([[95, 70, 135, 110]], dtype=np.float32)
     transform = A.ReplayCompose(
         [
             A.RandomResizedCrop(
@@ -409,7 +409,7 @@ def test_random_resized_crop_preserves_boxes_from_all_bbox_fields() -> None:
 
 def test_random_resized_crop_preserves_an_alias_without_main_bbox_key() -> None:
     image = np.zeros((128, 160, 3), dtype=np.uint8)
-    alias_bbox = [(20, 25, 80, 85)]
+    alias_bbox = np.array([[20, 25, 80, 85]], dtype=np.float32)
     transform = A.ReplayCompose(
         [A.RandomResizedCrop(size=(48, 48), bbox_preservation="all_boxes", p=1.0)],
         bbox_params=A.BboxParams(coord_format="pascal_voc"),
@@ -442,7 +442,7 @@ def test_random_resized_crop_uses_full_frame_for_selected_invisible_box() -> Non
         seed=137,
     )
 
-    result = transform(image=image, bboxes=[(150, 150, 160, 160)])
+    result = transform(image=image, bboxes=np.array([[150, 150, 160, 160]], dtype=np.float32))
 
     crop_coords = result["replay"]["transforms"][0]["params"]["params"]["crop_coords"]
     assert crop_coords == (0, 0, 100, 100)
@@ -451,8 +451,8 @@ def test_random_resized_crop_uses_full_frame_for_selected_invisible_box() -> Non
 def test_random_resized_crop_preserves_boxes_across_bound_frames() -> None:
     image = np.zeros((2, 100, 120, 3), dtype=np.uint8)
     frame_annotations = [
-        {"bboxes": [(5, 5, 35, 35)], "labels": [0]},
-        {"bboxes": [(80, 60, 115, 95)], "labels": [1]},
+        {"bboxes": np.array([[5, 5, 35, 35]], dtype=np.float32), "labels": [0]},
+        {"bboxes": np.array([[80, 60, 115, 95]], dtype=np.float32), "labels": [1]},
     ]
     transform = A.ReplayCompose(
         [
@@ -501,7 +501,7 @@ def test_random_resized_crop_preserves_visible_part_of_out_of_frame_hbb() -> Non
         seed=137,
     )
 
-    result = transform(image=image, bboxes=[(-20, 30, 40, 70)], labels=[137])
+    result = transform(image=image, bboxes=np.array([[-20, 30, 40, 70]], dtype=np.float32), labels=[137])
     crop_coords = result["replay"]["transforms"][0]["params"]["params"]["crop_coords"]
 
     assert crop_coords == (0, 30, 40, 70)
@@ -520,7 +520,7 @@ def test_random_resized_crop_uses_ordinary_path_for_boxes_outside_frame() -> Non
         bbox_params=A.BboxParams(coord_format="pascal_voc", clip_after_transform=False),
         seed=137,
     )
-    bboxes = [(150, 150, 160, 160)]
+    bboxes = np.array([[150, 150, 160, 160]], dtype=np.float32)
 
     ordinary_result = ordinary(image=image, bboxes=bboxes)
     configured_result = configured(image=image, bboxes=bboxes)
@@ -536,7 +536,7 @@ def test_random_resized_crop_keeps_bbox_params_min_area_filter() -> None:
         seed=137,
     )
 
-    result = transform(image=image, bboxes=[(20, 20, 40, 40)], labels=[137])
+    result = transform(image=image, bboxes=np.array([[20, 20, 40, 40]], dtype=np.float32), labels=[137])
 
     assert len(result["bboxes"]) == 0
     assert result["labels"] == []
@@ -591,7 +591,7 @@ def test_random_resized_crop_keeps_the_best_ratio_when_scale_is_too_small() -> N
         seed=137,
     )
 
-    result = transform(image=image, bboxes=[(300, 200, 900, 600)], labels=[137])
+    result = transform(image=image, bboxes=np.array([[300, 200, 900, 600]], dtype=np.float32), labels=[137])
     crop_x_min, crop_y_min, crop_x_max, crop_y_max = result["replay"]["transforms"][0]["params"]["params"][
         "crop_coords"
     ]
@@ -607,7 +607,7 @@ def test_random_resized_crop_replay_reuses_sampled_bbox_crop(
     bbox_preservation: Literal["one_box", "all_boxes"],
 ) -> None:
     image = np.arange(128 * 160, dtype=np.uint8).reshape(128, 160, 1)
-    bboxes = [(10, 15, 45, 55), (100, 65, 150, 115)]
+    bboxes = np.array([[10, 15, 45, 55], [100, 65, 150, 115]], dtype=np.float32)
     labels = [11, 29]
     transform = A.ReplayCompose(
         [

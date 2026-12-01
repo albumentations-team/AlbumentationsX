@@ -71,24 +71,27 @@ CUBIC_SYMMETRY_ORDERS = (
 def _make_2d_data(bbox_type: BboxType) -> dict[str, object]:
     image = np.arange(4 * 6, dtype=np.uint8).reshape(4, 6, 1)
     volume = np.arange(2 * 4 * 6, dtype=np.uint8).reshape(2, 4, 6, 1)
-    bboxes: list[list[float]] = [[0.2, 0.3, 0.4, 0.6]]
+    bboxes = np.array([[0.2, 0.3, 0.4, 0.6]], dtype=np.float32)
     if bbox_type == "obb":
-        bboxes[0].append(30.0)
+        bboxes = np.array([[0.2, 0.3, 0.4, 0.6, 30.0]], dtype=np.float32)
     return {
         "image": image,
         "mask": image[..., 0] % 3,
         "volume": volume,
         "mask3d": volume[..., 0] % 5,
-        "keypoints": [
-            [1.0, 1.0, 0.1],
-            [4.0, 2.0, 1.5 * np.pi],
-            [2.0, 1.0, -1e-6],
-            [3.0, 1.0, 0.5 * np.pi - 1e-6],
-            [3.0, 2.0, 0.5 * np.pi + 1e-6],
-            [2.0, 2.0, np.pi - 1e-6],
-            [2.0, 3.0, np.pi + 1e-6],
-            [1.0, 3.0, 2.0 * np.pi - 1e-6],
-        ],
+        "keypoints": np.array(
+            [
+                [1.0, 1.0, 0.1],
+                [4.0, 2.0, 1.5 * np.pi],
+                [2.0, 1.0, -1e-6],
+                [3.0, 1.0, 0.5 * np.pi - 1e-6],
+                [3.0, 2.0, 0.5 * np.pi + 1e-6],
+                [2.0, 2.0, np.pi - 1e-6],
+                [2.0, 3.0, np.pi + 1e-6],
+                [1.0, 3.0, 2.0 * np.pi - 1e-6],
+            ],
+            dtype=np.float32,
+        ),
         "bboxes": bboxes,
     }
 
@@ -158,7 +161,7 @@ def test_fixed_flip3d_is_an_involution(flip_axes: tuple[int, ...]) -> None:
     data: dict[str, object] = {
         "volume": volume,
         "mask3d": volume[..., 0] % 3,
-        "keypoints": [[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]],
+        "keypoints": np.array([[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]], dtype=np.float32),
     }
     compose = A.Compose(
         [A.Flip3D(flip_axes=flip_axes, p=1.0)],
@@ -187,7 +190,7 @@ def test_fixed_3d_r90_has_order_four_for_every_axis_pair(axis_pair: tuple[int, i
     data: dict[str, object] = {
         "volume": volume,
         "mask3d": volume[..., 0] % 3,
-        "keypoints": [[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]],
+        "keypoints": np.array([[0.0, 0.0, 0.0], [4.0, 2.0, 1.0]], dtype=np.float32),
     }
     compose = A.Compose(
         [A.RandomRotate90_3D(axis_pair=axis_pair, group_element="r90", p=1.0)],

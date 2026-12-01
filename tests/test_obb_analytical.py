@@ -133,7 +133,7 @@ def test_obb_rotation_centered_square_box_square_image(rotation_deg: int) -> Non
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Compute expected using polygon rotation
@@ -193,7 +193,7 @@ def test_obb_rotation_centered_rectangular_box_square_image(rotation_deg: int) -
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     expected = compute_obb_after_rotation(input_bbox, 0.5, 0.5, rotation_deg)
@@ -239,7 +239,7 @@ def test_obb_rotation_with_initial_angle(rotation_deg: int, initial_angle: float
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     expected = compute_obb_after_rotation(input_bbox, 0.5, 0.5, rotation_deg)
@@ -286,7 +286,7 @@ def test_obb_rotation_offset_box(offset_x: float, offset_y: float, rotation_deg:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     expected = compute_obb_after_rotation(input_bbox, 0.5, 0.5, rotation_deg)
@@ -328,7 +328,7 @@ def test_obb_horizontal_flip_centered_box() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # For centered box: center should remain at (0.5, 0.5)
@@ -385,7 +385,7 @@ def test_obb_vertical_flip_centered_box() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # For centered box: center should remain at (0.5, 0.5)
@@ -448,7 +448,7 @@ def test_obb_horizontal_flip_offset_box(offset_x: float, offset_y: float) -> Non
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Expected center after horizontal flip
@@ -502,7 +502,7 @@ def test_obb_vertical_flip_offset_box(offset_x: float, offset_y: float) -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Expected center after vertical flip
@@ -653,7 +653,7 @@ def test_obb_transpose_centered_box() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # For centered box: should stay centered
@@ -716,7 +716,7 @@ def test_obb_transpose_offset_box(offset_x: float, offset_y: float) -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # After transpose: center coordinates swap
@@ -759,7 +759,7 @@ def test_obb_identity_transform() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     np.testing.assert_allclose(
@@ -795,7 +795,7 @@ def test_obb_360_rotation_is_identity() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Position should be same (within numerical tolerance)
@@ -833,7 +833,7 @@ def test_obb_combined_flip_and_rotate_centered() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Compute expected: HFlip then Rotate
@@ -885,7 +885,7 @@ def test_obb_multiple_rotations_accumulate() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Compute expected: three successive rotations
@@ -948,7 +948,7 @@ def test_obb_affine_pure_translation(translate_x: float, translate_y: float) -> 
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Center should shift by exact translate amount
@@ -1069,7 +1069,7 @@ def test_obb_affine_translate_rotate_preserves_dimensions() -> None:
             ),
         )
         image = np.zeros((*shape, 3), dtype=np.uint8)
-        result = transform(image=image, bboxes=obb.tolist())
+        result = transform(image=image, bboxes=obb.astype(np.float32))
         out_bboxes = result["bboxes"]
         if len(out_bboxes) == 0:
             return  # filtered out
@@ -1135,7 +1135,7 @@ def test_obb_affine_translate_rotate_preserves_dimensions_parametrized(
         ),
     )
     image = np.zeros((*shape, 3), dtype=np.uint8)
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     out_obb = np.array(result["bboxes"], dtype=np.float32)
     out_shape = result["image"].shape[:2]
     min_after, max_after = _obb_oriented_dims(out_obb, out_shape)
@@ -1186,7 +1186,7 @@ def test_obb_affine_pure_rotation_preserves_dims_and_angle(rotate: float) -> Non
         ),
     )
     image = np.zeros((*shape, 3), dtype=np.uint8)
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     out_obb = np.array(result["bboxes"], dtype=np.float32)
     out_shape = result["image"].shape[:2]
     min_after, max_after = _obb_oriented_dims(out_obb, out_shape)
@@ -1285,7 +1285,7 @@ def test_obb_affine_rotation_matches_analytical_center_bbox(rotate: float) -> No
         ),
     )
     image = np.zeros((*shape, 3), dtype=np.uint8)
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     affined = np.array(result["bboxes"], dtype=np.float32)[0]
 
     _assert_obb_geometrically_equivalent(
@@ -1366,7 +1366,7 @@ def test_obb_affine_clip_bboxes_on_input_preserves_orientation() -> None:
         ),
     )
     image = np.zeros((*shape, 3), dtype=np.uint8)
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     out_bboxes = result["bboxes"]
     assert len(out_bboxes) > 0, "OBB should not be filtered"
     out_obb = np.array(out_bboxes, dtype=np.float32)
@@ -1428,7 +1428,7 @@ def test_obb_affine_pure_translate_px_analytical(
             clip_after_transform=False,
         ),
     )
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     out_obb = np.array(result["bboxes"], dtype=np.float32)
 
     # Center shifts by (tx/w, ty/h) in normalized coords
@@ -1496,7 +1496,7 @@ def test_obb_affine_pure_scale_analytical(scale: float) -> None:
             clip_after_transform=False,
         ),
     )
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     out_obb = np.array(result["bboxes"], dtype=np.float32)
 
     # Center stays near (0.5, 0.5); with center()=(w/2-0.5,h/2-0.5), scaled center shifts slightly
@@ -1571,7 +1571,7 @@ def test_obb_affine_pure_shear_preserves_area(shear_x: float, shear_y: float) ->
             clip_after_transform=False,
         ),
     )
-    result = transform(image=image, bboxes=obb.tolist())
+    result = transform(image=image, bboxes=obb.astype(np.float32))
     out_obb = np.array(result["bboxes"], dtype=np.float32)
     area_after = _obb_area_normalized(out_obb[0])
 
@@ -1628,7 +1628,7 @@ def test_obb_affine_pure_scaling(scale: float) -> None:
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Center stays near (0.5, 0.5); center()=(w/2-0.5,h/2-0.5) causes ~0.5px shift
@@ -1698,7 +1698,7 @@ def test_obb_affine_rotation_vs_rotate_transform(rotation_deg: int) -> None:
         ),
     )
 
-    affine_result = affine_transform(image=image, bboxes=[input_bbox])
+    affine_result = affine_transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     affine_bbox = affine_result["bboxes"][0]
 
     # Apply Rotate transform
@@ -1713,7 +1713,7 @@ def test_obb_affine_rotation_vs_rotate_transform(rotation_deg: int) -> None:
         ),
     )
 
-    rotate_result = rotate_transform(image=image, bboxes=[input_bbox])
+    rotate_result = rotate_transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     rotate_bbox = rotate_result["bboxes"][0]
 
     # Results should be very close
@@ -1772,7 +1772,7 @@ def test_obb_affine_combined_scale_rotate(scale: float, rotation_deg: int) -> No
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Compute expected: scale then rotate the polygon
@@ -1835,7 +1835,7 @@ def test_obb_affine_different_image_sizes(image_size: int) -> None:
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Center stays near (0.5, 0.5); center() causes ~0.5px shift
@@ -1897,7 +1897,7 @@ def test_obb_affine_very_small_boxes(box_size: float, rotation_deg: int) -> None
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Center stays near (0.5, 0.5); center() causes ~0.5px shift
@@ -1967,7 +1967,7 @@ def test_obb_affine_shear_transforms(shear_x: float, shear_y: float) -> None:
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # After shear, center should stay approximately at (0.5, 0.5) for centered box
@@ -2031,7 +2031,7 @@ def test_obb_affine_non_square_images(image_height: int, image_width: int) -> No
         ),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Center stays near (0.5, 0.5); center() causes ~0.5px shift
@@ -2093,7 +2093,7 @@ def test_obb_affine_fit_output(rotation_deg: int) -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
 
     # With fit_output, bbox should be preserved (not filtered)
     assert len(result["bboxes"]) == 1, "Box should be preserved with fit_output=True"

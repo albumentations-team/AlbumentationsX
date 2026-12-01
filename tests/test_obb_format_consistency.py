@@ -40,7 +40,7 @@ def test_obb_format_preservation(bbox_format: str, input_bbox: list, transform: 
     )
 
     np.random.seed(137)  # For consistent RandomRotate90
-    result = aug(image=image, bboxes=[input_bbox])
+    result = aug(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Verify format consistency
@@ -80,7 +80,7 @@ def test_obb_matches_hbb_for_axis_aligned_flips(
         [transform],
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="hbb"),
     )
-    result_hbb = aug_hbb(image=image, bboxes=[bbox_coords])
+    result_hbb = aug_hbb(image=image, bboxes=np.array([bbox_coords], dtype=np.float32))
     bbox_hbb = result_hbb["bboxes"][0]
 
     # OBB with angle=0
@@ -88,7 +88,7 @@ def test_obb_matches_hbb_for_axis_aligned_flips(
         [transform],
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
-    result_obb = aug_obb(image=image, bboxes=[[*bbox_coords, 0.0]])
+    result_obb = aug_obb(image=image, bboxes=np.array([[*bbox_coords, 0.0]], dtype=np.float32))
     bbox_obb = result_obb["bboxes"][0]
 
     # Check that OBB coords match HBB coords (ignoring the angle)
@@ -147,7 +147,7 @@ def test_obb_format_roundtrip_with_angle(bbox_format: str, input_bbox: list) -> 
         bbox_params=A.BboxParams(coord_format=bbox_format, bbox_type="obb"),
     )
 
-    result = aug(image=image, bboxes=[input_bbox])
+    result = aug(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Should be very close to input
@@ -183,7 +183,7 @@ def test_obb_format_preserved_through_pipeline(bbox_format: str, input_bbox: lis
         bbox_params=A.BboxParams(coord_format=bbox_format, bbox_type="obb"),
     )
 
-    result = aug(image=image, bboxes=[input_bbox])
+    result = aug(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Verify format consistency (same checks as test_obb_format_preservation)
@@ -249,7 +249,7 @@ def test_compose_allows_imageonly_with_obb():
 
     # Verify it works at runtime
     image = np.zeros((100, 100, 3), dtype=np.uint8)
-    bboxes = [[10, 20, 50, 60, 0.0]]
+    bboxes = np.array([[10, 20, 50, 60, 0.0]], dtype=np.float32)
     result = compose(image=image, bboxes=bboxes)
     assert "bboxes" in result
 
@@ -259,7 +259,7 @@ def test_no_runtime_obb_errors():
     """Verify that OBB errors happen at Compose init, not at runtime."""
     # This tests the principle: validation at init, not at call
     image = np.zeros((100, 100, 3), dtype=np.uint8)
-    bboxes = [[0.1, 0.2, 0.5, 0.6, 0.0]]  # OBB format
+    bboxes = np.array([[0.1, 0.2, 0.5, 0.6, 0.0]], dtype=np.float32)  # OBB format
 
     # If this passes __init__, it should work at __call__ time
     compose = A.Compose(
@@ -347,7 +347,7 @@ def test_obb_affine_filters_out_of_bounds_boxes() -> None:
 
     # Create a bbox that will be pushed far out of bounds by rotation
     # When rotated 90 degrees with shift, this should go completely outside the image
-    bboxes = [[0.8, 0.8, 0.95, 0.95, 0.0]]  # OBB near bottom-right corner
+    bboxes = np.array([[0.8, 0.8, 0.95, 0.95, 0.0]], dtype=np.float32)  # OBB near bottom-right corner
 
     transform = A.Compose(
         [
@@ -374,7 +374,7 @@ def test_obb_affine_preserves_in_bounds_boxes() -> None:
     image = np.zeros((100, 100, 3), dtype=np.uint8)
 
     # Create a bbox in the center that will stay in bounds
-    bboxes = [[0.4, 0.4, 0.6, 0.6, 0.0]]  # OBB in center
+    bboxes = np.array([[0.4, 0.4, 0.6, 0.6, 0.0]], dtype=np.float32)  # OBB in center
 
     transform = A.Compose(
         [

@@ -95,7 +95,7 @@ def test_fisheye_fits_box_edges_between_the_corners(bbox_type: str, angle: tuple
         bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type=bbox_type),
     )
 
-    result = pipeline(image=image, bboxes=[source])
+    result = pipeline(image=image, bboxes=np.array([source], dtype=np.float32))
     np.testing.assert_allclose(result["bboxes"], [expected], atol=0.3, rtol=0)
 
 
@@ -108,7 +108,11 @@ def test_fisheye_box_edges_share_pixel_center_warp() -> None:
         keypoint_params=A.KeypointParams(coord_format="xy"),
     )
 
-    result = pipeline(image=image, bboxes=[[20, 40, 50, 57]], keypoints=[[19.5, 48.0]])
+    result = pipeline(
+        image=image,
+        bboxes=np.array([[20, 40, 50, 57]], dtype=np.float32),
+        keypoints=np.array([[19.5, 48.0]], dtype=np.float32),
+    )
 
     assert result["bboxes"][0, 0] == pytest.approx(result["keypoints"][0, 0] + 0.5, abs=1e-5)
 
@@ -121,7 +125,7 @@ def test_fisheye_min_visibility_uses_unclipped_contour(
     check_each_transform: bool,
 ) -> None:
     image = np.zeros((96, 128), dtype=np.uint8)
-    bboxes = [(1, 20, 40, 40, *angle), (50, 36, 76, 60, *angle)]
+    bboxes = np.array([(1, 20, 40, 40, *angle), (50, 36, 76, 60, *angle)], dtype=np.float32)
     labels = ["partial", "inside"]
     for threshold, expected in [(0.4, labels), (0.9, ["inside"]), (1.0, ["inside"])]:
         pipeline = A.Compose(
@@ -152,8 +156,8 @@ def test_fisheye_drops_invisible_annotations_and_keeps_labels(bbox_type: str, an
 
     result = pipeline(
         image=image,
-        bboxes=[(1, 1, 7, 6, *angle), (1, 34, 48, 62, *angle)],
-        keypoints=[(3, 4), (64, 48)],
+        bboxes=np.array([(1, 1, 7, 6, *angle), (1, 34, 48, 62, *angle)], dtype=np.float32),
+        keypoints=np.array([(3, 4), (64, 48)], dtype=np.float32),
         labels=["outside", "crossing"],
     )
 
@@ -186,7 +190,7 @@ def test_optical_distortion_uses_configured_keypoint_fallback(
 
     rasterize = mocker.spy(fgeometric, "remap_keypoints_via_mask")
     height, width = shape
-    result = transform(image=image, keypoints=[(width / 2 + 0.1, height / 2 + 0.1)])
+    result = transform(image=image, keypoints=np.array([(width / 2 + 0.1, height / 2 + 0.1)], dtype=np.float32))
 
     rasterize.assert_called_once()
     np.testing.assert_array_equal(result["keypoints"], rasterize.spy_return[:, :2])

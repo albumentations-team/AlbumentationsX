@@ -41,7 +41,7 @@ def test_obb_format_preservation_through_crops(bbox_format: str, input_bbox: lis
     )
 
     np.random.seed(137)
-    result = aug(image=image, bboxes=[input_bbox])
+    result = aug(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
     output_bbox = result["bboxes"]
 
     # Verify format consistency - output should be in same format as input
@@ -73,7 +73,7 @@ def test_obb_fully_inside_crop_keeps_angle() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
     output_bbox = result["bboxes"][0]
 
     # Should still have 5 elements (OBB format preserved)
@@ -104,7 +104,7 @@ def test_obb_partially_cropped_refits() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Box should still exist (not filtered out)
     assert len(result["bboxes"]) == 1
@@ -131,7 +131,7 @@ def test_obb_completely_outside_crop_filtered() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Box should be filtered out
     assert len(result["bboxes"]) == 0
@@ -150,7 +150,7 @@ def test_obb_with_extra_fields_preserved() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     if len(result["bboxes"]) > 0:
         output_bbox = result["bboxes"][0]
@@ -168,11 +168,14 @@ def test_multiple_obb_crop() -> None:
     image = np.zeros((100, 100, 3), dtype=np.uint8)
 
     # Multiple OBBs
-    bboxes = [
-        [0.2, 0.2, 0.4, 0.4, 15.0],
-        [0.5, 0.5, 0.8, 0.8, 45.0],
-        [0.1, 0.7, 0.3, 0.9, -30.0],
-    ]
+    bboxes = np.array(
+        [
+            [0.2, 0.2, 0.4, 0.4, 15.0],
+            [0.5, 0.5, 0.8, 0.8, 45.0],
+            [0.1, 0.7, 0.3, 0.9, -30.0],
+        ],
+        dtype=np.float32,
+    )
 
     transform = A.Compose(
         [A.CenterCrop(height=70, width=70, p=1.0)],
@@ -202,7 +205,7 @@ def test_obb_angle_preserved_after_crop() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     if len(result["bboxes"]) > 0:
         output_bbox = result["bboxes"][0]
@@ -227,7 +230,7 @@ def test_random_crop_near_bbox_with_obb() -> None:
     )
 
     np.random.seed(137)
-    result = transform(image=image, bboxes=[bbox], crop_bbox=cropping_bbox)
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32), crop_bbox=cropping_bbox)
 
     # Should not raise an error
     assert "bboxes" in result
@@ -251,7 +254,7 @@ def test_random_sized_bbox_safe_crop_with_obb() -> None:
     )
 
     np.random.seed(137)
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Should not raise an error
     assert "bboxes" in result
@@ -304,7 +307,7 @@ def test_pad_with_obb() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Image shape should increase by padding
     assert result["image"].shape == (120, 120, 3)
@@ -338,7 +341,7 @@ def test_pad_with_obb_different_sides() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Image shape: width = 100 + 5 + 15 = 120, height = 100 + 10 + 20 = 130
     assert result["image"].shape == (130, 120, 3)
@@ -366,7 +369,7 @@ def test_pad_if_needed_with_obb() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Image should be padded to at least 100x100
     assert result["image"].shape[0] >= 100
@@ -395,7 +398,7 @@ def test_pad_if_needed_divisor_with_obb() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     # Image should be padded to be divisible by 32
     assert result["image"].shape[0] % 32 == 0
@@ -425,7 +428,7 @@ def test_pad_with_obb_extra_fields() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, bboxes=[bbox])
+    result = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     output_bbox = result["bboxes"][0]
 
@@ -444,11 +447,14 @@ def test_pad_with_multiple_obb() -> None:
     """Test Pad with multiple OBBs."""
     image = np.zeros((100, 100, 3), dtype=np.uint8)
 
-    bboxes = [
-        [0.2, 0.2, 0.4, 0.4, 15.0],
-        [0.5, 0.5, 0.8, 0.8, 45.0],
-        [0.1, 0.7, 0.3, 0.9, -30.0],
-    ]
+    bboxes = np.array(
+        [
+            [0.2, 0.2, 0.4, 0.4, 15.0],
+            [0.5, 0.5, 0.8, 0.8, 45.0],
+            [0.1, 0.7, 0.3, 0.9, -30.0],
+        ],
+        dtype=np.float32,
+    )
 
     transform = A.Compose(
         [A.Pad(padding=20, p=1.0)],

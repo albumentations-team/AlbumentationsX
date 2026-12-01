@@ -482,7 +482,11 @@ def test_mosaic_canonical_invalid_donor_keeps_warning_and_skip_policy() -> None:
 def test_mosaic_alias_preserves_annotation_and_mask_alignment(fit_mode: Literal["cover", "contain"]) -> None:
     items: list[dict[str, Any]] = [_paired_item(index, np.uint8, "hw") for index in range(4)]
     for index, item in enumerate(items):
-        item.update(mask=np.full((5, 7), index + 1, dtype=np.uint8), bboxes=[[1, 1, 5, 4]], keypoints=[[2, 2]])
+        item.update(
+            mask=np.full((5, 7), index + 1, dtype=np.uint8),
+            bboxes=np.array([[1, 1, 5, 4]], np.float32),
+            keypoints=np.array([[2, 2]], np.float32),
+        )
         if index:
             item.update(bbox_labels={"classes": [f"class{index}"]}, keypoint_labels={"landmarks": [f"point{index}"]})
         else:
@@ -1070,8 +1074,8 @@ def test_mosaic_semantic_alias_with_images_and_annotations(empty: bool) -> None:
     for index, item in enumerate(items):
         item.update(
             thermal=_paired_item(index, np.uint8, "hw")["thermal"],
-            bboxes=np.empty((0, 4), np.float32) if empty else [[1, 1, 5, 4]],
-            keypoints=np.empty((0, 2), np.float32) if empty else [[2, 2]],
+            bboxes=np.empty((0, 4), np.float32) if empty else np.array([[1, 1, 5, 4]], np.float32),
+            keypoints=np.empty((0, 2), np.float32) if empty else np.array([[2, 2]], np.float32),
         )
         labels = [] if empty else [index]
         if index:

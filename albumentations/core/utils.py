@@ -358,17 +358,11 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
     def prepare_coordinates(self, name: str, value: Any) -> np.ndarray:
         """Validate annotation row structure before adding labels or frame IDs."""
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            if not len(value):
-                return self._create_empty_array()
-            try:
-                value = np.asarray(value, dtype=np.float32)
-            except (TypeError, ValueError) as error:
-                raise ValueError(f"{name} must contain rectangular rows of numeric coordinates.") from error
         if not isinstance(value, np.ndarray):
-            raise TypeError(f"{name} must be an annotation array or a sequence of rows, got {type(value).__name__}")
-        if value.shape == (0,):
-            return self._create_empty_array()
+            raise TypeError(
+                f"{name} must be a np.ndarray of shape (rows, columns), got {type(value).__name__}. "
+                "Wrap Python sequences with np.asarray(..., dtype=np.float32).",
+            )
         if value.ndim != 2:
             raise TypeError(f"{name} must have shape (rows, columns), got {value.shape}")
         required = self._coordinate_count

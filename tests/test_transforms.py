@@ -1301,7 +1301,11 @@ def test_perspective_keep_size():
         x2 = np.random.randint(x1 + 1, width)
         y2 = np.random.randint(y1 + 1, height)
         bboxes.append([x1, y1, x2, y2])
-    keypoints = [(np.random.randint(0, width), np.random.randint(0, height), np.random.random()) for _ in range(10)]
+    bboxes = np.array(bboxes, dtype=np.float32)
+    keypoints = np.array(
+        [(np.random.randint(0, width), np.random.randint(0, height), np.random.random()) for _ in range(10)],
+        dtype=np.float32,
+    )
 
     transform_1 = A.Compose(
         [A.Perspective(keep_size=True, p=1)],
@@ -1681,6 +1685,7 @@ def test_safe_rotate(angle: float, targets: dict, expected: dict):
         seed=137,
         strict=True,
     )
+    targets = {key: np.array(value, dtype=np.float32) for key, value in targets.items()}
     res = t(image=image, **targets)
 
     for key, value in expected.items():
@@ -1746,6 +1751,7 @@ def test_rotate_equal(img, aug_cls, angle):
         seed=137,
         strict=True,
     )
+    kp = np.array(kp, dtype=np.float32)
     res_a = a(image=img, keypoints=kp)
     res_b = b(image=img, keypoints=kp)
     np.testing.assert_array_equal(res_a["image"], res_b["image"])

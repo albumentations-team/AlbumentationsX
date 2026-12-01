@@ -7,6 +7,7 @@ import math
 import tracemalloc
 from importlib import import_module
 from pathlib import Path
+from threading import local
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -570,7 +571,9 @@ def test_cuda_horizontal_flip_handles_single_pair_in_last_tile(monkeypatch: pyte
 def test_cuda_step_two_flip_reuses_recent_slice_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
     parent = torch.arange(3 * 37 * 128, dtype=torch.float32, device="cuda").reshape(3, 37, 128)
     images = parent[..., 1::2]
+    monkeypatch.setattr(strided, "_RECENT_IMAGES", local())
     monkeypatch.setattr(strided, "_l2_cache_bytes", lambda _device: 2 * parent[0].nbytes)
+    monkeypatch.setattr(strided, "_layout", strided._layout.__wrapped__)
     plan = FlipPlan("horizontal", torch.ones(1, dtype=torch.bool, device="cuda"))
     expected = parent.cpu()
     blocks = []
@@ -635,6 +638,8 @@ def test_cuda_flip_negative_view_preserves_complex_storage(select_odd: bool, dir
 def test_compiled_cuda_flip_negative_view(view_inside: bool, direction: FlipDirection) -> None:
     ramp = torch.arange(4 * 10 * 14, dtype=torch.float32).reshape(4, 10, 14)
     expected = torch.complex(ramp, 2 * ramp - 137)
+    # Check that resolving and copying back the negative view preserves signed zero and a NaN payload.
+    expected.imag.view(torch.int32)[1, 1, 1:6:2] = torch.tensor([0, -(2**31), 0x7F800089], dtype=torch.int32)
     backing = expected.to("cuda")
     view = backing[:, 1::2, 1::2].conj().imag
     plan = FlipPlan(direction, torch.zeros(4, dtype=torch.bool, device="cuda"))
@@ -653,8 +658,8 @@ def test_compiled_cuda_flip_negative_view(view_inside: bool, direction: FlipDire
         assert result.is_neg() and result.data_ptr() == view.data_ptr() and result.stride() == view.stride()
         if not view_inside:
             assert result is view
-        assert torch.equal(backing.cpu(), expected)
-        assert torch.equal(result.cpu(), -expected.imag[:, 1::2, 1::2])
+        assert torch.equal(backing.cpu().view(torch.int32), expected.view(torch.int32))
+        torch.testing.assert_close(result.cpu(), -expected.imag[:, 1::2, 1::2], rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

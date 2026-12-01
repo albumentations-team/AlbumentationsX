@@ -19,6 +19,8 @@ using Offset = unsigned long long;
 constexpr int axes = AXIS_COUNT;
 constexpr unsigned int pairs_per_lane = PAIRS_PER_LANE;
 constexpr int reverse_bytes = REVERSE_BYTES;
+constexpr bool dense = reverse_bytes >= 0;
+constexpr bool horizontal = reverse_bytes > 0;
 using DenseWord = DENSE_WORD;
 struct Layout {
     Offset batch, batch_stride, pairs, flip_span;
@@ -42,9 +44,9 @@ __device__ DenseWord reflect_word(DenseWord pixels) {
     Offset word = pixels;
     if (reverse_bytes == 1 && sizeof(DenseWord) >= 2)
         word = ((word & 0x00ff00ff00ff00ffULL) << 8) | ((word >> 8) & 0x00ff00ff00ff00ffULL);
-    if (reverse_bytes > 0 && reverse_bytes <= 2 && sizeof(DenseWord) >= 4)
+    if (horizontal && reverse_bytes <= 2 && sizeof(DenseWord) >= 4)
         word = ((word & 0x0000ffff0000ffffULL) << 16) | ((word >> 16) & 0x0000ffff0000ffffULL);
-    if (reverse_bytes > 0 && reverse_bytes <= 4 && sizeof(DenseWord) == 8)
+    if (horizontal && reverse_bytes <= 4 && sizeof(DenseWord) == 8)
         word = (word << 32) | (word >> 32);
     return static_cast<DenseWord>(word);
 }
@@ -55,7 +57,7 @@ __device__ void swap_dense(DenseWord* words, const Layout& layout, Index slot) {
     const Index col = slot - (row << layout.row_shift);
     if (col >= static_cast<Index>(layout.dense.columns)) return;
     const Index first = row * static_cast<Index>(layout.dense.width) + col;
-    const Index second = first + static_cast<Index>(layout.flip_span) - 2 * (reverse_bytes ? col : first - col);
+    const Index second = first + static_cast<Index>(layout.flip_span) - 2 * (horizontal ? col : first - col);
     DenseWord left = words[first], right = words[second];
     words[first] = reflect_word(right);
     words[second] = reflect_word(left);
@@ -63,7 +65,7 @@ __device__ void swap_dense(DenseWord* words, const Layout& layout, Index slot) {
 
 template <class Index>
 __device__ void swap_pair(void* data, const Layout& layout, Offset base, Index pair) {
-    if (reverse_bytes >= 0) {
+    if (dense) {
         swap_dense(static_cast<DenseWord*>(data) + base, layout, pair);
         return;
     }
@@ -89,7 +91,7 @@ __device__ void swap_pair(void* data, const Layout& layout, Offset base, Index p
 }
 
 __device__ __forceinline__ void swap_index(void* data, const Layout& layout, Offset base, Offset pair) {
-    if (layout.pairs <= 0xffffffffULL && (reverse_bytes < 0 || layout.dense.plane_words <= 0xffffffffULL))
+    if (layout.pairs <= 0xffffffffULL && (!dense || layout.dense.plane_words <= 0xffffffffULL))
         swap_pair(data, layout, base, static_cast<unsigned int>(pair));
     else
         swap_pair(data, layout, base, pair);
@@ -97,8 +99,8 @@ __device__ __forceinline__ void swap_index(void* data, const Layout& layout, Off
 
 __device__ __forceinline__ void swap_grouped(void* data, const Layout& layout, Offset base) {
     // Dense slots are coalesced. Step-two crops group neighboring pairs for each lane or pair of lanes.
-    const unsigned int lanes = reverse_bytes >= 0 ? blockDim.x : (pairs_per_lane == 3 ? 1 : 2);
-    const unsigned int first = reverse_bytes >= 0 ? threadIdx.x
+    const unsigned int lanes = dense ? blockDim.x : (pairs_per_lane == 3 ? 1 : 2);
+    const unsigned int first = dense ? threadIdx.x
         : (threadIdx.x / lanes) * (lanes * pairs_per_lane) + threadIdx.x % lanes;
     const Offset tile_size = static_cast<Offset>(blockDim.x) * pairs_per_lane;
     for (Offset tile = static_cast<Offset>(blockIdx.x) * tile_size;
@@ -117,12 +119,12 @@ extern "C" __global__ void flip_pairs(void* data, const unsigned char* selected,
     const Offset step = static_cast<Offset>(gridDim.x) * blockDim.x;
     for (Offset sample = blockIdx.z; sample < layout.batch; sample += gridDim.z) {
         if (!selected[sample]) continue;
-        const bool grouped = reverse_bytes >= 0 || (pairs_per_lane > 1 && (layout.batch == 1 ||
+        const bool grouped = dense || (pairs_per_lane > 1 && (layout.batch == 1 ||
             __syncthreads_and(threadIdx.x >= layout.batch || selected[threadIdx.x])));
-        const Offset planes = reverse_bytes >= 0 ? layout.dense.planes : 1;
+        const Offset planes = dense ? layout.dense.planes : 1;
         for (Offset plane = blockIdx.y; plane < planes; plane += gridDim.y) {
             const Offset base = sample * layout.batch_stride
-                + (reverse_bytes >= 0 ? plane * layout.dense.plane_words : 0);
+                + (dense ? plane * layout.dense.plane_words : 0);
             if (grouped) {
                 swap_grouped(data, layout, base);
             } else {

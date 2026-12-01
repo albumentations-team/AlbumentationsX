@@ -202,12 +202,12 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
     On CUDA the eager kernel checks each sample's flag before reading its pixels and swaps pairs
-    in place. If the kernel is unavailable, or PyTorch transforms the call, PyTorch flips one
+    in place. If the runtime compiler is unavailable, or PyTorch transforms the call, PyTorch flips one
     sample at a time and selects the result on the device. This fallback reads every sample and
     needs at most one sample of temporary pixel storage for ordinary eager tensors. PyTorch
     transforms and compiler backends may make additional copies. On CPU only selected samples are flipped.
-    If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
-    batch and retry with fresh inputs.
+    Compilation and launch errors propagate. If execution fails after writes begin, the tensor may be
+    partially flipped. Discard the affected batch and retry with fresh inputs.
 
     Args:
         values (torch.Tensor): Writable strided CPU or CUDA raster of shape `[B, ..., H, W]` with

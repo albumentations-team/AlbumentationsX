@@ -1,6 +1,7 @@
 """Compile the header-free flip kernel with the runtime compiler shipped with PyTorch."""
 
 import ctypes
+import logging
 from collections.abc import Callable
 from functools import cache
 from threading import Lock
@@ -10,7 +11,8 @@ from torch.cuda import _utils as cuda_utils
 
 _COMPILE_LOCK = Lock()
 _Kernel = tuple[Callable[..., int], ctypes.c_void_p]
-_KERNELS: dict[tuple[str, torch.device], _Kernel] = {}
+_KERNELS: dict[tuple[str, torch.device], _Kernel | None] = {}
+_LOGGER = logging.getLogger(__name__)
 
 
 @cache
@@ -53,9 +55,21 @@ def _target(rtc: ctypes.CDLL, device: torch.device) -> tuple[bytes, bool]:
     return f"--gpu-architecture=compute_{virtual}".encode(), False
 
 
-def _compile(source: str, device: torch.device) -> ctypes.Array[ctypes.c_char]:
-    rtc = cuda_utils._get_gpu_rtc_library()  # noqa: SLF001
-    target, native = _target(rtc, device)
+@cache
+def _runtime(device: torch.device) -> tuple[ctypes.CDLL, ctypes.CDLL, bytes, bool] | None:
+    try:
+        rtc = cuda_utils._get_gpu_rtc_library()  # noqa: SLF001
+        driver = cuda_utils._get_gpu_runtime_library()  # noqa: SLF001
+        target, native = _target(rtc, device)
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
+        _LOGGER.warning(
+            "Batch Flip is using PyTorch on %s because the GPU runtime compiler is unavailable: %s", device, error
+        )
+        return None
+    return rtc, driver, target, native
+
+
+def _compile(source: str, rtc: ctypes.CDLL, target: bytes, native: bool) -> ctypes.Array[ctypes.c_char]:
     program = ctypes.c_void_p()
     _check(rtc.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"flip_pairs.cu", 0, None, None), "creation")
     try:
@@ -77,9 +91,12 @@ def _compile(source: str, device: torch.device) -> ctypes.Array[ctypes.c_char]:
     return code
 
 
-def _load_kernel(source: str, device: torch.device) -> _Kernel:
-    code = _compile(source, device)
-    driver = cuda_utils._get_gpu_runtime_library()  # noqa: SLF001
+def _load_kernel(source: str, device: torch.device) -> _Kernel | None:
+    runtime = _runtime(device)
+    if runtime is None:
+        return None
+    rtc, driver, target, native = runtime
+    code = _compile(source, rtc, target, native)
     module = ctypes.c_void_p()
     _check(driver.cuModuleLoadData(ctypes.byref(module), code), "module load")
     function = ctypes.c_void_p()
@@ -92,7 +109,7 @@ def _load_kernel(source: str, device: torch.device) -> _Kernel:
     return driver.cuLaunchKernel, function
 
 
-def _kernel(source: str, device: torch.device) -> _Kernel:
+def _kernel(source: str, device: torch.device) -> _Kernel | None:
     key = (source, device)
     if key not in _KERNELS:
         # ctypes releases the GIL. Recheck while holding the lock before loading a module.
@@ -109,13 +126,13 @@ def launch_flip(
     layout: ctypes.Structure,
     grid: tuple[int, int, int],
 ) -> bool:
-    """Return False if the kernel cannot be prepared. Once a launch begins, propagate failures."""
+    """Return False when the runtime compiler is unavailable. Propagate compilation and launch errors."""
     device_index = values.get_device()
     with torch.cuda.device(device_index):
-        try:
-            launch, function = _kernel(source, values.device)
-        except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
+        kernel = _kernel(source, values.device)
+        if kernel is None:
             return False
+        launch, function = kernel
         pixels = ctypes.c_void_p(values.data_ptr())
         flags = ctypes.c_void_p(selected.data_ptr())
         args = (ctypes.c_void_p * 3)(ctypes.addressof(pixels), ctypes.addressof(flags), ctypes.addressof(layout))

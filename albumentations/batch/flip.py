@@ -2,20 +2,15 @@
 
 from __future__ import annotations
 
-from functools import cache
-from importlib import import_module
 from itertools import compress
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final, Literal
 
 import numpy as np
 import torch
 from torch._C._functorch import is_functorch_wrapped_tensor
 from torch.compiler import is_compiling
 
-from ._flip_strided import flip_strided_
-
-if TYPE_CHECKING:
-    from types import ModuleType
+from ._flip_strided import try_flip
 
 FlipDirection = Literal["horizontal", "vertical"]
 _FLIP_DTYPES: Final = frozenset(
@@ -142,34 +137,48 @@ def sample_flip(
     return FlipPlan._from_owned_selection(direction, selected)  # noqa: SLF001 -- the sampler owns this fresh mask
 
 
-@cache
-def _cuda_flip_backend(device: torch.device) -> ModuleType | None:
-    try:
-        if torch.version.cuda is None or torch.cuda.get_device_capability(device) < (8, 0):
-            return None
-        return import_module("albumentations.batch._flip_cuda")
-    except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
-        return None
+def _flip_pytorch_(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
+    if is_compiling() and values.dtype == torch.bool:
+        _flip_bool_bytes_(values, selected, dim)
+        return
+    if not is_compiling() and values.is_neg():
+        # Swapping the stored words also flips the logical negative view, preserving NaN payloads.
+        values = torch._neg_view(values)  # noqa: SLF001
+    # CUDA flip/where accept at most 25 uncoalesced sample axes.
+    if values.ndim > 26:
+        middle = (size for size in values.shape[1:-2] if size != 1)
+        values = values.view(values.size(0), *middle, *values.shape[-2:])
+        if values.ndim > 26:
+            for index in range(values.size(1)):
+                _flip_pytorch_(values.select(1, index), selected, dim)
+            return
+    for index in range(values.size(0)):
+        sample = values[index]
+        if is_compiling():
+            # Dynamo requires a contiguous out= tensor. Keep the write to the original view explicit.
+            sample.copy_(torch.where(selected[index], sample.flip((dim,)), sample))
+        else:
+            torch.where(selected[index], sample.flip((dim,)), sample, out=sample)
+
+
+@torch.library.custom_op("albumentationsx::flip_bool_bytes_", mutates_args={"values"}, device_types="cuda")
+def _flip_bool_bytes_(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
+    """Keep the byte swap opaque to Inductor, which lowers boolean loads to one-bit predicates."""
+    if values.dtype != torch.bool:
+        raise ValueError("Boolean flip requires a boolean raster.")
+    _flip_pytorch_(values.view(torch.uint8), selected, dim)
 
 
 def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
-    if (
-        values.is_cuda
-        and values.is_contiguous()
-        and selected.is_contiguous()
-        and not torch.compiler.is_compiling()
-        and not torch._C._are_functorch_transforms_active()  # noqa: SLF001 - transforms may lack addressable storage.
-    ):
-        backend = _cuda_flip_backend(values.device)
-        if backend is not None and backend.try_flip(values, selected, dim):
-            return
-
     if values.is_cuda:
-        # Inductor can track copy_ back into a negative view, including the imaginary lanes of a complex base.
-        pixels = values.resolve_neg() if is_compiling() else values
-        flip_strided_(pixels, selected, dim)
-        if pixels is not values:
-            values.copy_(pixels)
+        if (
+            is_compiling()
+            or torch._C._are_functorch_transforms_active()  # noqa: SLF001 - transforms may lack addressable storage.
+            or type(values) is not torch.Tensor
+            or type(selected) is not torch.Tensor
+            or not try_flip(values, selected, dim)
+        ):
+            _flip_pytorch_(values, selected, dim)
         return
 
     if values.ndim > 64:
@@ -192,10 +201,11 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
-    The CUDA kernel checks each sample's flag before reading its pixels and swaps selected pairs
-    in place. Under `torch.compile`, a lazy negative CUDA view is materialized for the swap and
-    copied back into its original storage. The compiler backend may also copy other inputs.
-    On CPU only selected samples are flipped.
+    On CUDA the eager kernel checks each sample's flag before reading its pixels and swaps pairs
+    in place. If the kernel is unavailable, or PyTorch transforms the call, PyTorch flips one
+    sample at a time and selects the result on the device. This fallback reads every sample and
+    needs at most one sample of temporary pixel storage for ordinary eager tensors. PyTorch
+    transforms and compiler backends may make additional copies. On CPU only selected samples are flipped.
     If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
     batch and retry with fresh inputs.
 
@@ -204,6 +214,9 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
             non-overlapping elements, used before the model reads the batch and outside autograd.
             Supports bool, uint8, signed integers and float16, bfloat16, float32, float64.
         plan (FlipPlan): Reusable selection on the same device with one decision per sample.
+            Each call uses the flags at its start. If the raster shares their storage, writes
+            to the raster also edit the flags seen by the next call. Compiled calls and calls
+            after growing the flag storage take a snapshot of one byte per sample.
 
     Returns:
         torch.Tensor: The original object. All channels and slices of a selected sample move together.
@@ -232,5 +245,9 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
         raise ValueError("Flip selection must be a boolean vector on the batch device with one flag per sample.")
     dim = _flip_dim(plan.direction)
     if values.numel() and shape[dim] > 1:
+        # The owned B-byte buffer can only hold a non-overlapping raster of 2+ pixels per
+        # sample after a resize. Compiled graphs can be reused with different backing storage.
+        if is_compiling() or selected.untyped_storage().nbytes() > shape[0]:
+            selected = selected.clone()
         _flip_selected(values, selected, dim)
     return values

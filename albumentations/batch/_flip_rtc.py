@@ -6,9 +6,22 @@ from functools import cache
 from threading import Lock
 
 import torch
-from torch.cuda._utils import _get_gpu_rtc_library, _get_gpu_runtime_library
+from torch.cuda import _utils as cuda_utils
 
 _COMPILE_LOCK = Lock()
+_Kernel = tuple[Callable[..., int], ctypes.c_void_p]
+_KERNELS: dict[tuple[str, torch.device], _Kernel] = {}
+
+
+@cache
+def device_info(device: torch.device) -> tuple[str, int]:
+    try:
+        props = torch.cuda.get_device_properties(device)
+        arch = props.gcnArchName if torch.version.hip else f"{props.major}{props.minor}"
+        return arch, getattr(props, "L2_cache_size", 0)
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        # NVRTC can emit portable PTX without a device query. Disable cache-size tuning in this case.
+        return "", 0
 
 
 def _check(status: int, operation: str) -> None:
@@ -18,27 +31,30 @@ def _check(status: int, operation: str) -> None:
 
 def _target(rtc: ctypes.CDLL, device: torch.device) -> tuple[bytes, bool]:
     """Return the compiler target and whether to extract a native binary."""
-    properties = torch.cuda.get_device_properties(device)
+    arch, _ = device_info(device)
     if torch.version.hip:
-        return f"--offload-arch={properties.gcnArchName}".encode(), True
+        if not arch:
+            raise RuntimeError("HIPRTC requires a target architecture")
+        return f"--offload-arch={arch}".encode(), True
 
-    major, minor = properties.major, properties.minor
-    capability = major * 10 + minor
     count = ctypes.c_int()
     _check(rtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)), "compiler architecture query")
     supported = (ctypes.c_int * count.value)()
     _check(rtc.nvrtcGetSupportedArchs(supported), "compiler architecture query")
+    if not arch:
+        return f"--gpu-architecture=compute_{min(supported)}".encode(), False
+    capability = int(arch)
     if capability in supported:
-        return f"--gpu-architecture=sm_{capability}".encode(), True
+        return f"--gpu-architecture=sm_{arch}".encode(), True
     # A newer GPU can JIT PTX from the latest compatible architecture known to this NVRTC.
     virtual = max((arch for arch in supported if arch <= capability), default=0)
     if not virtual:
-        raise RuntimeError(f"NVRTC cannot target the GPU's compute capability {major}.{minor}")
+        raise RuntimeError(f"NVRTC cannot target the GPU's compute capability {arch}")
     return f"--gpu-architecture=compute_{virtual}".encode(), False
 
 
 def _compile(source: str, device: torch.device) -> ctypes.Array[ctypes.c_char]:
-    rtc = _get_gpu_rtc_library()
+    rtc = cuda_utils._get_gpu_rtc_library()  # noqa: SLF001
     target, native = _target(rtc, device)
     program = ctypes.c_void_p()
     _check(rtc.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"flip_pairs.cu", 0, None, None), "creation")
@@ -61,10 +77,9 @@ def _compile(source: str, device: torch.device) -> ctypes.Array[ctypes.c_char]:
     return code
 
 
-@cache
-def _kernel(source: str, device: torch.device) -> tuple[Callable[..., int], ctypes.c_void_p]:
+def _load_kernel(source: str, device: torch.device) -> _Kernel:
     code = _compile(source, device)
-    driver = _get_gpu_runtime_library()
+    driver = cuda_utils._get_gpu_runtime_library()  # noqa: SLF001
     module = ctypes.c_void_p()
     _check(driver.cuModuleLoadData(ctypes.byref(module), code), "module load")
     function = ctypes.c_void_p()
@@ -77,19 +92,30 @@ def _kernel(source: str, device: torch.device) -> tuple[Callable[..., int], ctyp
     return driver.cuLaunchKernel, function
 
 
+def _kernel(source: str, device: torch.device) -> _Kernel:
+    key = (source, device)
+    if key not in _KERNELS:
+        # ctypes releases the GIL. Recheck while holding the lock before loading a module.
+        with _COMPILE_LOCK:
+            if key not in _KERNELS:
+                _KERNELS[key] = _load_kernel(source, device)
+    return _KERNELS[key]
+
+
 def launch_flip(
     source: str,
     values: torch.Tensor,
     selected: torch.Tensor,
     layout: ctypes.Structure,
     grid: tuple[int, int, int],
-) -> None:
-    """Launch flip_pairs on the current PyTorch stream for the raster device."""
+) -> bool:
+    """Return False if the kernel cannot be prepared. Once a launch begins, propagate failures."""
     device_index = values.get_device()
     with torch.cuda.device(device_index):
-        # ctypes releases the GIL during compilation; load each device module just once.
-        with _COMPILE_LOCK:
+        try:
             launch, function = _kernel(source, values.device)
+        except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
+            return False
         pixels = ctypes.c_void_p(values.data_ptr())
         flags = ctypes.c_void_p(selected.data_ptr())
         args = (ctypes.c_void_p * 3)(ctypes.addressof(pixels), ctypes.addressof(flags), ctypes.addressof(layout))
@@ -97,3 +123,4 @@ def launch_flip(
         # Raw writes bypass PyTorch's in-place operators. Invalidate saved views once the kernel is ready.
         torch.autograd.graph.increment_version(values)
         _check(launch(function, *grid, 256, 1, 1, 0, stream, args, None), "kernel launch")
+    return True

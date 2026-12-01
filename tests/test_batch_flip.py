@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import tracemalloc
 from functools import cache
 from pathlib import Path
@@ -84,10 +85,18 @@ def direction(request: pytest.FixtureRequest) -> FlipDirection:
 
 @pytest.fixture(scope="module")
 def cuda_flip_available() -> bool:
+    require_native = os.environ.get("ALBU_TEST_REQUIRE_CUDA_FLIP") == "1"
     if not torch.cuda.is_available():
+        if require_native:
+            pytest.fail("The native Batch Flip test profile requires CUDA")
         pytest.skip("CUDA required")
-    values = torch.zeros((1, 1, 2), device="cuda")
-    return strided.try_flip(values, torch.ones(1, dtype=torch.bool, device="cuda"), -1)
+    values = torch.arange(2, dtype=torch.uint8, device="cuda").view(1, 1, 2)
+    available = strided.try_flip(values, torch.ones(1, dtype=torch.bool, device="cuda"), -1)
+    if require_native and not available:
+        pytest.fail("The native Batch Flip test profile requires a working runtime kernel")
+    if available:
+        assert values.flatten().tolist() == [1, 0]
+    return available
 
 
 @pytest.fixture

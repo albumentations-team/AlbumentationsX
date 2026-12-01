@@ -1,7 +1,7 @@
 """Predicated in-place swaps for strided CUDA and ROCm tensors."""
 
 import ctypes
-from functools import lru_cache
+from functools import cache, lru_cache
 from math import prod
 
 import torch
@@ -13,6 +13,7 @@ _MAX_GRID_DIM = 65535
 _SOURCE = """
 using Offset = unsigned long long;
 constexpr int axes = AXIS_COUNT;
+constexpr unsigned int pairs_per_lane = PAIRS_PER_LANE;
 struct Layout {
     Offset batch, batch_stride, pairs, flip_span;
     unsigned int flip_axis, word_bytes;
@@ -50,17 +51,40 @@ __device__ void swap_pair(void* data, const Layout& layout, Offset base, Index p
     }
 }
 
+__device__ __forceinline__ void swap_index(void* data, const Layout& layout, Offset base, Offset pair) {
+    if (layout.pairs <= 0xffffffffULL)
+        swap_pair(data, layout, base, static_cast<unsigned int>(pair));
+    else
+        swap_pair(data, layout, base, pair);
+}
+
+__device__ __forceinline__ void swap_grouped(void* data, const Layout& layout, Offset base) {
+    // Two neighboring lanes share a run of eight consecutive pairs on the strided raster.
+    const unsigned int first = (threadIdx.x / 2) * (2 * pairs_per_lane) + threadIdx.x % 2;
+    const Offset tile_size = static_cast<Offset>(blockDim.x) * pairs_per_lane;
+    for (Offset tile = static_cast<Offset>(blockIdx.x) * tile_size;
+         tile < layout.pairs; tile += static_cast<Offset>(gridDim.x) * tile_size) {
+        #pragma unroll
+        for (unsigned int i = 0; i < pairs_per_lane; ++i) {
+            const Offset pair = tile + first + 2 * i;
+            if (pair >= layout.pairs) break;
+            swap_index(data, layout, base, pair);
+        }
+    }
+}
+
 extern "C" __global__ void flip_pairs(void* data, const unsigned char* selected, const Layout layout) {
     const Offset start = static_cast<Offset>(blockIdx.x) * blockDim.x + threadIdx.x;
     const Offset step = static_cast<Offset>(gridDim.x) * blockDim.x;
     for (Offset sample = blockIdx.y; sample < layout.batch; sample += gridDim.y) {
         if (!selected[sample]) continue;
         const Offset base = sample * layout.batch_stride;
-        for (Offset pair = start; pair < layout.pairs; pair += step) {
-            if (layout.pairs <= 0xffffffffULL)
-                swap_pair(data, layout, base, static_cast<unsigned int>(pair));
-            else
-                swap_pair(data, layout, base, pair);
+        if (pairs_per_lane > 1 && (layout.batch == 1 || __syncthreads_and(
+                threadIdx.x >= layout.batch || selected[threadIdx.x]))) {
+            swap_grouped(data, layout, base);
+        } else {
+            for (Offset pair = start; pair < layout.pairs; pair += step)
+                swap_index(data, layout, base, pair);
         }
     }
 }
@@ -68,7 +92,7 @@ extern "C" __global__ void flip_pairs(void* data, const unsigned char* selected,
 
 
 @lru_cache(maxsize=64)
-def _layout_type(axes: int) -> tuple[str, type[ctypes.Structure]]:
+def _layout_type(axes: int, pairs_per_lane: int) -> tuple[str, type[ctypes.Structure]]:
     # The kernel takes this structure by value. Only the collapsed rank affects its ABI.
     axis_array = ctypes.c_uint64 * max(axes, 1)
 
@@ -84,12 +108,23 @@ def _layout_type(axes: int) -> tuple[str, type[ctypes.Structure]]:
             ("strides", axis_array),
         )
 
-    return _SOURCE.replace("AXIS_COUNT", str(axes)), Layout
+    source = _SOURCE.replace("AXIS_COUNT", str(axes)).replace("PAIRS_PER_LANE", str(pairs_per_lane))
+    return source, Layout
+
+
+@cache
+def _l2_cache_bytes(device: torch.device) -> int:
+    return torch.cuda.get_device_properties(device).L2_cache_size
 
 
 @lru_cache(maxsize=128)
 def _layout(
-    shape: tuple[int, ...], strides: tuple[int, ...], word_bytes: int, dim: int
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    word_bytes: int,
+    dim: int,
+    device: torch.device,
+    backing_bytes: int,
 ) -> tuple[str, ctypes.Structure, tuple[int, int, int]]:
     # Enumerate one half of the flip axis. Each logical index owns both pixels of its pair.
     sizes: list[int] = []
@@ -110,7 +145,18 @@ def _layout(
             sizes.append(size)
             steps.append(stride)
     pairs = prod(sizes)
-    source, layout_type = _layout_type(len(sizes))
+    # Group loads on horizontal step-two views when the batch streams through L2.
+    # For a single image dispatched from a batch, sibling views can share the same backing allocation.
+    grouped = (
+        dim == -1
+        and strides[-1] == 2
+        and word_bytes in (1, 4)
+        and pairs > _BLOCK_SIZE
+        and shape[0] <= _BLOCK_SIZE
+        and max(2 * prod(shape) * word_bytes, backing_bytes) > _l2_cache_bytes(device)
+    )
+    pairs_per_lane = 4 if grouped else 1
+    source, layout_type = _layout_type(len(sizes), pairs_per_lane)
     axis_array = ctypes.c_uint64 * max(len(sizes), 1)
     # When the half-axis is a singleton, its coordinate is always zero.
     layout = layout_type(
@@ -123,12 +169,15 @@ def _layout(
         axis_array(*sizes),
         axis_array(*steps),
     )
-    grid = (min((pairs + _BLOCK_SIZE - 1) // _BLOCK_SIZE, _MAX_GRID_DIM), min(shape[0], _MAX_GRID_DIM), 1)
+    tile_size = _BLOCK_SIZE * pairs_per_lane
+    grid = (min((pairs + tile_size - 1) // tile_size, _MAX_GRID_DIM), min(shape[0], _MAX_GRID_DIM), 1)
     return source, layout, grid
 
 
 _OP = "albumentationsx::flip_strided_"
 torch.library.define(_OP, "(Tensor(a!) values, Tensor selected, int dim) -> ()")
+# Swapping stored pixels commutes with negation, so a negative view can keep its original storage.
+torch.library.impl(_OP, "Negative", torch.library.fallthrough_kernel)
 
 
 def _has_pairs(values: torch.Tensor, selected: torch.Tensor, dim: int) -> bool:
@@ -155,7 +204,9 @@ def _run_flip(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
     """Swap disjoint pixel pairs on the current stream, consulting each sample flag on the device."""
     if not _has_pairs(values, selected, dim):
         return
-    source, layout, grid = _layout(tuple(values.shape), values.stride(), values.element_size(), dim)
+    shape, strides = tuple(values.shape), values.stride()
+    backing_bytes = values.untyped_storage().nbytes() if shape[0] == 1 and dim == -1 and strides[-1] == 2 else 0
+    source, layout, grid = _layout(shape, strides, values.element_size(), dim, values.device, backing_bytes)
     launch_flip(source, values, selected, layout, grid)
 
 

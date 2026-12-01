@@ -15,6 +15,7 @@ import pytest
 import torch
 
 import albumentations as A
+import albumentations.batch._flip_strided as strided
 import albumentations.batch.flip as flipping
 from albumentations.batch import FlipPlan, apply_flip_, sample_flip
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
@@ -545,6 +546,27 @@ def test_cuda_6d_flip_without_host_sync_or_pixel_copy(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_horizontal_flip_handles_single_pair_in_last_tile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(strided, "_l2_cache_bytes", lambda _device: 1)
+    monkeypatch.setattr(strided, "_MAX_GRID_DIM", 1)
+    monkeypatch.setattr(strided, "_layout", strided._layout.__wrapped__)
+    # Five rows of width 411 give 1025 pairs, leaving one pair after the first 1024.
+    expected = torch.arange(3 * 5 * 822, dtype=torch.float32).reshape(3, 5, 822)
+    parent = expected.to("cuda")
+    values = parent[..., 1::2]
+    plan = FlipPlan("horizontal", torch.ones(3, dtype=torch.bool, device="cuda"))
+    pixels = expected[..., 1::2]
+    pixels.copy_(_reverse(pixels, "horizontal"))
+    assert apply_flip_(values, plan) is values
+    assert torch.equal(parent.cpu(), expected)
+
+    plan.selected[:] = torch.tensor([False, True, False], device="cuda")
+    pixels[1].copy_(_reverse(pixels[1], "horizontal"))
+    apply_flip_(values, plan)
+    assert torch.equal(parent.cpu(), expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_flip_operator_checks_arguments_before_launch() -> None:
     values = torch.arange(12, device="cuda").view(2, 2, 3)
     flags = torch.ones(4, device="cuda", dtype=torch.bool)
@@ -555,6 +577,37 @@ def test_cuda_flip_operator_checks_arguments_before_launch() -> None:
                 torch.ops.albumentationsx.flip_strided_(values, selected, dim)
     launch.assert_not_called()
     assert values._version == version
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("select_odd", [False, True], ids=["none", "mixed"])
+def test_cuda_flip_negative_view_preserves_complex_storage(select_odd: bool, direction: FlipDirection) -> None:
+    # Check dispatch before passing an aliased negative view to the mutating kernel.
+    assert torch._C._dispatch_has_kernel_for_dispatch_key("albumentationsx::flip_strided_", "Negative")
+    ramp = torch.arange(4 * 9 * 11, dtype=torch.float32).reshape(4, 9, 11)
+    expected = torch.complex(ramp * 7 - 257, ramp * 0.25 - 15)
+    storage = expected.to("cuda")
+    crop = storage[:, 1::2, 1::2]
+    values = crop.conj().imag
+    assert values.is_neg() and values.data_ptr() == crop.imag.data_ptr()
+    if select_odd:
+        chosen = expected.imag[1::2, 1::2, 1::2]
+        chosen.copy_(_reverse(chosen, direction))
+    plan = FlipPlan(direction, torch.tensor([False, select_odd, False, select_odd], device="cuda"))
+    apply_flip_(values, plan)
+    apply_flip_(values, plan)
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_stats()["allocated_bytes.all.allocated"]
+    previous_sync = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        result = apply_flip_(values, plan)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_sync)
+    assert torch.cuda.memory_stats()["allocated_bytes.all.allocated"] == allocated
+    assert result is values and values.data_ptr() == crop.imag.data_ptr()
+    assert torch.equal(storage.cpu(), expected)
+    assert torch.equal(values.cpu(), -expected.imag[:, 1::2, 1::2])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

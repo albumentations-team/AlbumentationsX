@@ -188,8 +188,9 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
-    On CUDA, the GPU checks each sample's flag before reading its pixels and swaps selected pairs
-    in place without a temporary pixel buffer. On CPU only selected samples are flipped.
+    The CUDA kernel checks each sample's flag before reading its pixels and swaps selected pairs
+    in place. A `torch.compile` backend may copy the input before calling the kernel.
+    On CPU only selected samples are flipped.
     If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
     batch and retry with fresh inputs.
 

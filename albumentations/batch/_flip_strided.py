@@ -1,8 +1,10 @@
 """Predicated in-place swaps for strided CUDA and ROCm tensors."""
 
 import ctypes
+from collections import deque
 from functools import cache, lru_cache
 from math import prod
+from threading import local
 
 import torch
 
@@ -10,6 +12,8 @@ from ._flip_rtc import launch_flip
 
 _BLOCK_SIZE = 256
 _MAX_GRID_DIM = 65535
+_MAX_RECENT_IMAGES = 32
+_RECENT_IMAGES = local()
 _SOURCE = """
 using Offset = unsigned long long;
 constexpr int axes = AXIS_COUNT;
@@ -59,14 +63,15 @@ __device__ __forceinline__ void swap_index(void* data, const Layout& layout, Off
 }
 
 __device__ __forceinline__ void swap_grouped(void* data, const Layout& layout, Offset base) {
-    // Two neighboring lanes share a run of eight consecutive pairs on the strided raster.
-    const unsigned int first = (threadIdx.x / 2) * (2 * pairs_per_lane) + threadIdx.x % 2;
+    // A lane owns three consecutive pairs, or two neighbors share a run of eight.
+    constexpr unsigned int lanes = pairs_per_lane == 3 ? 1 : 2;
+    const unsigned int first = (threadIdx.x / lanes) * (lanes * pairs_per_lane) + threadIdx.x % lanes;
     const Offset tile_size = static_cast<Offset>(blockDim.x) * pairs_per_lane;
     for (Offset tile = static_cast<Offset>(blockIdx.x) * tile_size;
          tile < layout.pairs; tile += static_cast<Offset>(gridDim.x) * tile_size) {
         #pragma unroll
         for (unsigned int i = 0; i < pairs_per_lane; ++i) {
-            const Offset pair = tile + first + 2 * i;
+            const Offset pair = tile + first + lanes * i;
             if (pair >= layout.pairs) break;
             swap_index(data, layout, base, pair);
         }
@@ -117,6 +122,29 @@ def _l2_cache_bytes(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).L2_cache_size
 
 
+def _streams_single_image(values: torch.Tensor) -> bool:
+    # A horizontal step-two scan touches about twice the logical pixel bytes in cache lines.
+    image_bytes = 2 * values.nbytes
+    capacity = _l2_cache_bytes(values.device) // image_bytes
+    if capacity == 0:
+        return True
+    if capacity > _MAX_RECENT_IMAGES:
+        # Small images use one pair per lane without tracking their addresses.
+        return False
+    # Track addresses only. A CPU thread can submit a whole batch one image at a time or revisit one crop.
+    key = (values.get_device(), image_bytes)
+    if getattr(_RECENT_IMAGES, "key", None) != key:
+        _RECENT_IMAGES.key = key
+        _RECENT_IMAGES.addresses = deque(maxlen=capacity)
+    address = values.data_ptr()
+    recent = _RECENT_IMAGES.addresses
+    reused = address in recent
+    if reused:
+        recent.remove(address)
+    recent.append(address)
+    return not reused
+
+
 @lru_cache(maxsize=128)
 def _layout(
     shape: tuple[int, ...],
@@ -124,7 +152,7 @@ def _layout(
     word_bytes: int,
     dim: int,
     device: torch.device,
-    backing_bytes: int,
+    streaming_image: bool,
 ) -> tuple[str, ctypes.Structure, tuple[int, int, int]]:
     # Enumerate one half of the flip axis. Each logical index owns both pixels of its pair.
     sizes: list[int] = []
@@ -145,17 +173,17 @@ def _layout(
             sizes.append(size)
             steps.append(stride)
     pairs = prod(sizes)
-    # Group loads on horizontal step-two views when the batch streams through L2.
-    # For a single image dispatched from a batch, sibling views can share the same backing allocation.
     grouped = (
         dim == -1
         and strides[-1] == 2
         and word_bytes in (1, 4)
         and pairs > _BLOCK_SIZE
         and shape[0] <= _BLOCK_SIZE
-        and max(2 * prod(shape) * word_bytes, backing_bytes) > _l2_cache_bytes(device)
+        and (streaming_image or 2 * prod(shape) * word_bytes > _l2_cache_bytes(device))
     )
-    pairs_per_lane = 4 if grouped else 1
+    pairs_per_lane = 1
+    if grouped:
+        pairs_per_lane = 3 if shape[0] == 1 and word_bytes == 4 else 4
     source, layout_type = _layout_type(len(sizes), pairs_per_lane)
     axis_array = ctypes.c_uint64 * max(len(sizes), 1)
     # When the half-axis is a singleton, its coordinate is always zero.
@@ -204,9 +232,11 @@ def _run_flip(values: torch.Tensor, selected: torch.Tensor, dim: int) -> None:
     """Swap disjoint pixel pairs on the current stream, consulting each sample flag on the device."""
     if not _has_pairs(values, selected, dim):
         return
-    shape, strides = tuple(values.shape), values.stride()
-    backing_bytes = values.untyped_storage().nbytes() if shape[0] == 1 and dim == -1 and strides[-1] == 2 else 0
-    source, layout, grid = _layout(shape, strides, values.element_size(), dim, values.device, backing_bytes)
+    shape, strides, word_bytes = tuple(values.shape), values.stride(), values.element_size()
+    streaming = (
+        shape[0] == 1 and dim == -1 and strides[-1] == 2 and word_bytes in (1, 4) and _streams_single_image(values)
+    )
+    source, layout, grid = _layout(shape, strides, word_bytes, dim, values.device, streaming)
     launch_flip(source, values, selected, layout, grid)
 
 

@@ -165,7 +165,11 @@ def _flip_selected(values: torch.Tensor, selected: torch.Tensor, dim: int) -> No
             return
 
     if values.is_cuda:
-        flip_strided_(values, selected, dim)
+        # Inductor can track copy_ back into a negative view, including the imaginary lanes of a complex base.
+        pixels = values.resolve_neg() if is_compiling() else values
+        flip_strided_(pixels, selected, dim)
+        if pixels is not values:
+            values.copy_(pixels)
         return
 
     if values.ndim > 64:
@@ -189,7 +193,8 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     """Flip selected samples in place across the last axis (horizontal) or penultimate axis (vertical).
 
     The CUDA kernel checks each sample's flag before reading its pixels and swaps selected pairs
-    in place. A `torch.compile` backend may copy the input before calling the kernel.
+    in place. Under `torch.compile`, a lazy negative CUDA view is materialized for the swap and
+    copied back into its original storage. The compiler backend may also copy other inputs.
     On CPU only selected samples are flipped.
     If execution fails after writes begin, the tensor may be partially flipped. Discard the affected
     batch and retry with fresh inputs.

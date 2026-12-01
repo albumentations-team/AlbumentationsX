@@ -85,14 +85,15 @@ def launch_flip(
     grid: tuple[int, int, int],
 ) -> None:
     """Launch flip_pairs on the current PyTorch stream for the raster device."""
-    with torch.cuda.device(values.device):
+    device_index = values.get_device()
+    with torch.cuda.device(device_index):
         # ctypes releases the GIL during compilation; load each device module just once.
         with _COMPILE_LOCK:
             launch, function = _kernel(source, values.device)
         pixels = ctypes.c_void_p(values.data_ptr())
         flags = ctypes.c_void_p(selected.data_ptr())
         args = (ctypes.c_void_p * 3)(ctypes.addressof(pixels), ctypes.addressof(flags), ctypes.addressof(layout))
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        stream = ctypes.c_void_p(torch.cuda.current_stream(device_index).cuda_stream)
         # Raw writes bypass PyTorch's in-place operators. Invalidate saved views once the kernel is ready.
         torch.autograd.graph.increment_version(values)
         _check(launch(function, *grid, 256, 1, 1, 0, stream, args, None), "kernel launch")

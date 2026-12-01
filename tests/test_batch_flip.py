@@ -567,6 +567,26 @@ def test_cuda_horizontal_flip_handles_single_pair_in_last_tile(monkeypatch: pyte
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_step_two_flip_reuses_recent_slice_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = torch.arange(3 * 37 * 128, dtype=torch.float32, device="cuda").reshape(3, 37, 128)
+    images = parent[..., 1::2]
+    monkeypatch.setattr(strided, "_l2_cache_bytes", lambda _device: 2 * parent[0].nbytes)
+    plan = FlipPlan("horizontal", torch.ones(1, dtype=torch.bool, device="cuda"))
+    expected = parent.cpu()
+    blocks = []
+    with patch.object(strided, "launch_flip", wraps=strided.launch_flip) as launch:
+        for index in (0, 0, 1, 0, 0, 1, 2, 0):
+            apply_flip_(images[index : index + 1], plan)
+            pixels = expected[index, :, 1::2]
+            pixels.copy_(_reverse(pixels, "horizontal"))
+            blocks.append(launch.call_args.args[-1][0])
+    assert torch.equal(parent.cpu(), expected)
+    cold, reused = blocks[:2]
+    assert cold < reused
+    assert blocks == [cold, reused, cold, reused, reused, reused, cold, cold]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_flip_operator_checks_arguments_before_launch() -> None:
     values = torch.arange(12, device="cuda").view(2, 2, 3)
     flags = torch.ones(4, device="cuda", dtype=torch.bool)
@@ -608,6 +628,33 @@ def test_cuda_flip_negative_view_preserves_complex_storage(select_odd: bool, dir
     assert result is values and values.data_ptr() == crop.imag.data_ptr()
     assert torch.equal(storage.cpu(), expected)
     assert torch.equal(values.cpu(), -expected.imag[:, 1::2, 1::2])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("view_inside", [False, True], ids=["external-view", "compiled-view"])
+def test_compiled_cuda_flip_negative_view(view_inside: bool, direction: FlipDirection) -> None:
+    ramp = torch.arange(4 * 10 * 14, dtype=torch.float32).reshape(4, 10, 14)
+    expected = torch.complex(ramp, 2 * ramp - 137)
+    backing = expected.to("cuda")
+    view = backing[:, 1::2, 1::2].conj().imag
+    plan = FlipPlan(direction, torch.zeros(4, dtype=torch.bool, device="cuda"))
+
+    @torch.compile(fullgraph=True)
+    def flip(tensor: torch.Tensor) -> torch.Tensor:
+        values = tensor[:, 1::2, 1::2].conj().imag if view_inside else tensor
+        return apply_flip_(values, plan)
+
+    for mixed in (False, True):
+        plan.selected[1::2] = mixed
+        if mixed:
+            chosen = expected.imag[1::2, 1::2, 1::2]
+            chosen.copy_(_reverse(chosen, direction))
+        result = flip(backing if view_inside else view)
+        assert result.is_neg() and result.data_ptr() == view.data_ptr() and result.stride() == view.stride()
+        if not view_inside:
+            assert result is view
+        assert torch.equal(backing.cpu(), expected)
+        assert torch.equal(result.cpu(), -expected.imag[:, 1::2, 1::2])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

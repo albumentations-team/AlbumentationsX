@@ -58,6 +58,61 @@ def test_compose():
     assert second.called
 
 
+@pytest.mark.parametrize("with_mask", [False, True], ids=["image", "image-and-mask"])
+def test_empty_compose_returns_original_arrays(with_mask: bool) -> None:
+    image = np.zeros((4, 8, 3), dtype=np.uint8)[:, 1:-1]
+    targets = {"image": image}
+    if with_mask:
+        targets["mask"] = np.zeros(image.shape[:2], dtype=np.uint8, order="F")
+
+    pipeline = Compose([])
+    with patch.object(pipeline, "_new_invocation_context") as new_invocation:
+        result = pipeline(**targets)
+
+    new_invocation.assert_not_called()
+    for name, original in targets.items():
+        assert result[name] is original
+
+
+@pytest.mark.parametrize(
+    ("probability", "force_apply", "status", "labels"),
+    [(1.0, False, "applied", [2]), (0.0, False, "skipped_probability", [1, 2]), (0.0, True, "applied", [2])],
+)
+def test_empty_compose_preserves_root_processing(
+    probability: float,
+    force_apply: bool,
+    status: str,
+    labels: list[int],
+) -> None:
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    mask = np.zeros(image.shape[:2], dtype=np.uint8, order="F")
+    with pytest.warns(UserWarning, match="Got processor"):
+        pipeline = Compose(
+            [],
+            p=probability,
+            bbox_params=BboxParams("pascal_voc", min_area=4, label_fields=["labels"]),
+            additional_targets={"other_mask": "mask"},
+            save_applied_params=True,
+        )
+
+    other_mask = mask.copy(order="F")
+    targets = {
+        "image": image,
+        "mask": mask,
+        "other_mask": other_mask,
+        "bboxes": [[0, 0, 1, 1], [0, 0, 3, 3]],
+        "labels": [1, 2],
+    }
+    traced = pipeline.run_with_trace(**targets, force_apply=force_apply)
+
+    assert [record.status for record in traced.records] == [status]
+    for result in (pipeline(**targets, force_apply=force_apply), traced.data):
+        assert result["labels"] == labels
+        assert result["applied_transforms"] == []
+        assert result["mask"] is mask
+        assert result["other_mask"] is other_mask
+
+
 @pytest.mark.parametrize("target_as_params", ([], ["image"], ["image", "mask"], ["image", "mask", "keypoints"]))
 def test_one_of(target_as_params):
     transforms = [
@@ -957,18 +1012,19 @@ def test_non_contiguous_input_imageonly(augmentation_cls, params):
         {"image": np.ones((20, 20, 3), dtype=np.uint8), "masks": np.stack([np.ones((30, 20))])},
     ],
 )
-def test_compose_image_mask_equal_size(targets):
-    transforms = Compose([A.NoOp()])
+@pytest.mark.parametrize("transforms", [[], [A.NoOp()]], ids=["empty", "noop"])
+def test_compose_image_mask_equal_size(targets, transforms):
+    pipeline = Compose(transforms)
 
     with pytest.raises(ValueError) as exc_info:
-        transforms(**targets)
+        pipeline(**targets)
 
     assert "image (20, 20)" in str(exc_info.value)
     assert "(30, 20) must match" in str(exc_info.value)
     assert "is_check_shapes=False" in str(exc_info.value)
     # test after disabling shapes check
-    transforms = Compose([A.NoOp()], is_check_shapes=False)
-    transforms(**targets)
+    pipeline = Compose(transforms, is_check_shapes=False)
+    pipeline(**targets)
 
 
 def test_additional_targets_overwrite():

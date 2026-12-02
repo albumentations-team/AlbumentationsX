@@ -2304,6 +2304,9 @@ class Compose(BaseCompose, HubMixin):
             self.preprocess(prepared_data, tensor_boundary_state)
         self._ensure_contiguous(prepared_data)
         result = self.postprocess(self._apply_children(prepared_data, invocation))
+        if not self.main_compose and not self.transforms:
+            # postprocess skips channel restoration on a Compose previously registered as a child.
+            self._remove_grayscale_channels(result)
         if tensor_boundary_state.annotation_targets:
             self._restore_tensor_annotations(result, tensor_boundary_state)
         self._emit_trace_composition(invocation.trace_session)

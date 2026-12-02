@@ -74,6 +74,22 @@ def test_empty_compose_returns_original_arrays(with_mask: bool) -> None:
         assert result[name] is original
 
 
+@pytest.mark.parametrize("probability", [1.0, 0.5])
+def test_direct_call_to_nested_empty_compose_preserves_optional_channels(probability: float) -> None:
+    inner = Compose([], p=probability)
+    Compose([inner])  # Register it as a child before calling it directly.
+    image = np.arange(24, dtype=np.uint8).reshape(4, 6)
+    mask = np.zeros(image.shape, dtype=np.uint8, order="F")
+
+    ordinary = inner(image=image, mask=mask, invocation_seed=137)
+    traced = inner.run_with_trace(image=image, mask=mask, invocation_seed=137)
+
+    assert [(record.node_path, record.status) for record in traced.records] == [((), "applied")]
+    for result in (traced.data, ordinary):
+        assert result["image"] is image
+        assert result["mask"] is mask
+
+
 @pytest.mark.parametrize(
     ("probability", "force_apply", "status", "labels"),
     [(1.0, False, "applied", [2]), (0.0, False, "skipped_probability", [1, 2]), (0.0, True, "applied", [2])],

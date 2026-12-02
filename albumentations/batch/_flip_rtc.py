@@ -9,21 +9,12 @@ from threading import Lock
 import torch
 from torch.cuda import _utils as cuda_utils
 
+THREADS_PER_BLOCK = 128
 _COMPILE_LOCK = Lock()
 _Kernel = tuple[Callable[..., int], ctypes.c_void_p]
 _Runtime = tuple[ctypes.CDLL, ctypes.CDLL, bytes, bool]
 _KERNELS: dict[tuple[str, torch.device], _Kernel] = {}
 _LOGGER = logging.getLogger(__name__)
-
-
-@cache
-def device_info(device: torch.device) -> tuple[str, int]:
-    try:
-        props = torch.cuda.get_device_properties(device)
-        arch = props.gcnArchName if torch.version.hip else f"{props.major}{props.minor}"
-        return arch, getattr(props, "L2_cache_size", 0)
-    except (AttributeError, OSError, RuntimeError, ValueError):
-        return "", 0
 
 
 def _check(status: int, operation: str) -> None:
@@ -33,12 +24,11 @@ def _check(status: int, operation: str) -> None:
 
 def _target(rtc: ctypes.CDLL, device: torch.device) -> tuple[bytes, bool]:
     """Return the compiler target and whether to extract a native binary."""
-    arch, _ = device_info(device)
-    if not arch:
-        raise RuntimeError("GPU architecture unavailable")
+    props = torch.cuda.get_device_properties(device)
     if torch.version.hip:
-        return f"--offload-arch={arch}".encode(), True
+        return f"--offload-arch={props.gcnArchName}".encode(), True
 
+    arch = f"{props.major}{props.minor}"
     count = ctypes.c_int()
     _check(rtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)), "compiler architecture query")
     supported = (ctypes.c_int * count.value)()
@@ -130,6 +120,8 @@ def launch_flip(
         flags = ctypes.c_void_p(selected.data_ptr())
         args = (ctypes.c_void_p * 3)(ctypes.addressof(pixels), ctypes.addressof(flags), ctypes.addressof(layout))
         stream = ctypes.c_void_p(torch.cuda.current_stream(device_index).cuda_stream)
-        # Raw writes bypass PyTorch's in-place operators. Invalidate saved views once the kernel is ready.
-        torch.autograd.graph.increment_version(values)
-        _check(launch(function, *grid, 256, 1, 1, 0, stream, args, None), "kernel launch")
+        try:
+            _check(launch(function, *grid, THREADS_PER_BLOCK, 1, 1, 0, stream, args, None), "kernel launch")
+        finally:
+            # A launch can fail after submitting writes that PyTorch's in-place tracking cannot see.
+            torch.autograd.graph.increment_version(values)

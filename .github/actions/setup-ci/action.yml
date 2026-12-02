@@ -49,18 +49,6 @@ runs:
         mode: verify
         python: python
 
-    - name: Activate MSVC for Windows CPU Inductor tests
-      if: runner.os == 'Windows' && inputs.dependency-group == 'ci-test' && inputs.runtime-profile == 'torch-cpu'
-      shell: pwsh
-      run: |
-        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $devShell = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find Common7\Tools\Launch-VsDevShell.ps1
-        & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-        (Get-Command cl.exe -ErrorAction Stop).Source
-        foreach ($name in 'PATH', 'INCLUDE', 'LIB', 'LIBPATH') {
-          "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
-        }
-
     - name: Record CI environment contract
       shell: bash
       env:

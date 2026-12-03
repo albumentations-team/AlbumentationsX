@@ -45,6 +45,8 @@ Link the first meaningful mention of a transform in each section, including head
 Repeated mentions in the same paragraph may use plain backticked names. Keep code fences runnable, without links.
 For parameter renames, link the transform separately and put the parameter name in code.
 
+Link only transforms that have an Explore page, that is, classes exported from `albumentations` that subclass `BasicTransform`. Batch helpers in `albumentations.batch` (`MixUpPlan`, `apply_mixup`, `FlipPlan`, `InputNormalizer`) have no Explore page; link their API reference instead, for example [MixUp](https://albumentations.ai/docs/api-reference/albumentations/batch/mixup/).
+
 Do **not** link:
 - Core classes (`Compose`, `BboxParams`, `KeypointParams`, `BasicTransform`, `BaseDistortion`).
 - Parameter names (`angle_range`, `blur_range`).

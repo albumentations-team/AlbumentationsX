@@ -1,5 +1,6 @@
 import pickle
 from copy import deepcopy
+from typing import Any
 
 import numpy as np
 import pytest
@@ -213,7 +214,7 @@ def test_frame_binding_combines_with_instance_binding_and_empty_frames() -> None
             "instances": [
                 {
                     "mask": np.ones((16, 20), dtype=np.uint8),
-                    "bbox": [2, 3, 10, 12],
+                    "bbox": np.array([2, 3, 10, 12], dtype=np.float32),
                     "keypoints": np.array([[4, 5]], dtype=np.float32),
                 },
             ],
@@ -246,8 +247,8 @@ def test_frame_instance_filtering_does_not_change_other_frames(nested: bool) -> 
     inside_mask = np.zeros((16, 20), dtype=np.uint8)
     inside_mask[6:10, 10:14] = 1
     annotations = [
-        {"instances": [{"mask": outside_mask, "bbox": [0, 0, 2, 2]}]},
-        {"instances": [{"mask": inside_mask, "bbox": [10, 6, 14, 10]}]},
+        {"instances": [{"mask": outside_mask, "bbox": np.array([0, 0, 2, 2], dtype=np.float32)}]},
+        {"instances": [{"mask": inside_mask, "bbox": np.array([10, 6, 14, 10], dtype=np.float32)}]},
     ]
     transform = A.CenterCrop(height=8, width=10, p=1)
     compose = A.Compose(
@@ -272,11 +273,19 @@ def test_frame_instance_visibility_filter_is_frame_local(check_each_transform: b
     mask = np.zeros((16, 20), dtype=np.uint8)
     mask[6:10, 10:14] = 1
     annotations = [
-        {"instances": [{"mask": mask, "bbox": [10, 6, 14, 10], "bbox_labels": {"label": "keep"}}]},
         {
             "instances": [
-                {"mask": mask, "bbox": [0, 0, 14, 10], "bbox_labels": {"label": "drop"}},
-                {"mask": mask, "bbox": [10, 6, 14, 10], "bbox_labels": {"label": "keep too"}},
+                {"mask": mask, "bbox": np.array([10, 6, 14, 10], dtype=np.float32), "bbox_labels": {"label": "keep"}}
+            ]
+        },
+        {
+            "instances": [
+                {"mask": mask, "bbox": np.array([0, 0, 14, 10], dtype=np.float32), "bbox_labels": {"label": "drop"}},
+                {
+                    "mask": mask,
+                    "bbox": np.array([10, 6, 14, 10], dtype=np.float32),
+                    "bbox_labels": {"label": "keep too"},
+                },
             ]
         },
     ]
@@ -951,3 +960,27 @@ def test_frame_binding_sampler_sees_only_declared_targets(monkeypatch: pytest.Mo
     assert seen == [("images", "images")]
     for frame, mask in zip(result["frame_annotations"], masks, strict=True):
         np.testing.assert_array_equal(frame["mask"], mask)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("bbox", [2, 3, 10, 12]), ("keypoints", [[4, 5]]), ("keypoints", np.empty((0,), dtype=np.float32))],
+)
+def test_frame_bound_instances_require_numpy_annotations(key: str, value: Any) -> None:
+    instance = {
+        "mask": np.ones((16, 20), dtype=np.uint8),
+        "bbox": np.array([2, 3, 10, 12], dtype=np.float32),
+        "keypoints": np.array([[4, 5]], dtype=np.float32),
+        key: value,
+    }
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        frame_binding=["images", "frame_annotations"],
+        telemetry=False,
+    )
+
+    with pytest.raises(TypeError, match=rf"instances\[0\]\['{key}'\]"):
+        compose(images=_clip(frame_count=1, height=16, width=20), frame_annotations=[{"instances": [instance]}])

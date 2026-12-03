@@ -361,10 +361,14 @@ class DataProcessor(ABC, Generic[ParamsT]):
         if not isinstance(value, np.ndarray):
             raise TypeError(
                 f"{name} must be a np.ndarray of shape (rows, columns), got {type(value).__name__}. "
-                "Wrap Python sequences with np.asarray(..., dtype=np.float32).",
+                "Wrap rows with np.asarray(..., dtype=np.float32); "
+                f"pass np.empty((0, {self._coordinate_count}), dtype=np.float32) for no rows.",
             )
         if value.ndim != 2:
-            raise TypeError(f"{name} must have shape (rows, columns), got {value.shape}")
+            raise TypeError(
+                f"{name} must have shape (rows, columns), got {value.shape}. "
+                f"Use shape (0, {self._coordinate_count}) for no rows.",
+            )
         required = self._coordinate_count
         if value.shape[1] < required:
             raise ValueError(f"{name} needs at least {required} coordinate columns, got shape {value.shape}")

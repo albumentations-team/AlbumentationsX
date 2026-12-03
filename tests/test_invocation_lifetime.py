@@ -466,7 +466,9 @@ def test_processor_and_binding_states_release(binding: str, temporary_references
             options["instance_binding"] = ["masks", "bboxes"]
             data = {
                 "image": image,
-                "instances": [{"mask": mask, "bbox": [2, 3, 10, 12], "bbox_labels": {"label": "cat"}}],
+                "instances": [
+                    {"mask": mask, "bbox": np.array([2, 3, 10, 12], dtype=np.float32), "bbox_labels": {"label": "cat"}}
+                ],
             }
         elif binding == "frames":
             options["frame_binding"] = ["images", "frame_annotations"]

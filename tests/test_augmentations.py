@@ -1152,7 +1152,7 @@ def test_constrained_coarse_dropout_with_bboxes(bbox_labels, bboxes, expected_nu
 
     # Extract labels for bbox_params
     labels = [bbox[4] for bbox in bboxes]
-    bboxes_without_labels = [bbox[:4] for bbox in bboxes]
+    bboxes_without_labels = np.array([bbox[:4] for bbox in bboxes], dtype=np.float32)
 
     transform(image=image, bboxes=bboxes_without_labels, class_labels=labels)
 

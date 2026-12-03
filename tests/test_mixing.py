@@ -401,7 +401,7 @@ def test_copy_and_paste_donor_labels_preserve_object_identity(donor_label_data, 
     )
     data = {
         "image": image,
-        "bboxes": [[0, 0, 128, 96]],
+        "bboxes": np.array([[0, 0, 128, 96]], dtype=np.float32),
         "classes": primary_labels,
         "copy_paste_metadata": [
             {"image": np.full_like(image, 34), "mask": mask, "bbox_labels": {"classes": donor_label}},

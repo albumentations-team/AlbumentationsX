@@ -195,7 +195,10 @@ class TestRandomScale:
             bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
             telemetry=False,
         )
-        output = transform(image=np.zeros((height, width, 3), dtype=np.uint8), bboxes=[(0.2, 0.3, 0.4, 0.5, 45)])
+        output = transform(
+            image=np.zeros((height, width, 3), dtype=np.uint8),
+            bboxes=np.array([[0.2, 0.3, 0.4, 0.5, 45]], dtype=np.float32),
+        )
 
         output_height, output_width = output["image"].shape[:2]
         assert (output_height, output_width) == (52, 106)

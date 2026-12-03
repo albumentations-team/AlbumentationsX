@@ -460,10 +460,10 @@ def test_compose_with_keypoint_noop(keypoints, keypoint_format: str, labels: int
             keypoint_params={"coord_format": keypoint_format, "label_fields": ["labels"]},
             strict=True,
         )
-        transformed = aug(image=image, keypoints=keypoints, labels=labels)
+        transformed = aug(image=image, keypoints=np.array(keypoints, dtype=np.float32), labels=labels)
     else:
         aug = A.Compose([A.NoOp(p=1.0)], keypoint_params={"coord_format": keypoint_format}, strict=True)
-        transformed = aug(image=image, keypoints=keypoints)
+        transformed = aug(image=image, keypoints=np.array(keypoints, dtype=np.float32))
 
     np.testing.assert_array_equal(transformed["image"], image)
     np.testing.assert_allclose(transformed["keypoints"], keypoints)
@@ -485,8 +485,8 @@ def test_compose_with_keypoint_noop_error_label_fields() -> None:
     ["keypoints", "keypoint_format", "labels"],
     [
         ([(20, 30, 60, 80)], "xy", {"label": [1]}),
-        ([], "xy", {}),
-        ([], "xy", {"label": []}),
+        (np.empty((0, 2), dtype=np.float32), "xy", {}),
+        (np.empty((0, 2), dtype=np.float32), "xy", {"label": []}),
         ([(20, 30, 60, 80)], "xy", {"id": [3]}),
         ([(20, 30, 60, 80), (30, 40, 40, 50)], "xy", {"id": [3, 1]}),
     ],
@@ -501,10 +501,9 @@ def test_compose_with_keypoint_noop_label_outside(keypoints, keypoint_format: st
         },
         strict=True,
     )
-    transformed = aug(image=image, keypoints=keypoints, **labels)
+    transformed = aug(image=image, keypoints=np.array(keypoints, dtype=np.float32), **labels)
 
     np.testing.assert_array_equal(transformed["image"], image)
-    # Handle comparison when input is empty list vs output is empty array with shape
     if len(keypoints) == 0:
         assert len(transformed["keypoints"]) == 0
     else:
@@ -535,7 +534,7 @@ def test_keypoint_flips_transform_3x3(aug: BasicTransform, keypoints, expected) 
     image = np.ones((3, 3, 3))
     transformed = transform(
         image=image,
-        keypoints=keypoints,
+        keypoints=np.array(keypoints, dtype=np.float32),
         labels=np.ones(len(keypoints)),
     )
     np.testing.assert_allclose(expected, transformed["keypoints"])
@@ -566,7 +565,7 @@ def test_keypoint_transform_format_xyas(aug: BasicTransform, keypoints, expected
     image = np.ones((100, 100, 3))
     transformed = transform(
         image=image,
-        keypoints=keypoints,
+        keypoints=np.array(keypoints, dtype=np.float32),
         labels=np.ones(len(keypoints)),
     )
     np.testing.assert_allclose(expected, transformed["keypoints"])
@@ -614,8 +613,8 @@ def test_keypoint_scale(keypoint, expected, scale: float) -> None:
 
 def test_compose_with_additional_targets() -> None:
     image = np.ones((100, 100, 3))
-    keypoints = [(10, 10), (50, 50)]
-    kp1 = [(15, 15), (55, 55)]
+    keypoints = np.array([[10, 10], [50, 50]], dtype=np.float32)
+    kp1 = np.array([[15, 15], [55, 55]], dtype=np.float32)
 
     aug = A.Compose(
         [A.CenterCrop(50, 50, p=1)],
@@ -998,7 +997,7 @@ def test_resize_and_center_alignment_keypoints_match_affine_scale(
     alignment: str,
 ) -> None:
     image = np.zeros((100, 100), dtype=np.uint8)
-    keypoints = [(40.25, 40.75), (50, 50), (59.75, 59.25)]
+    keypoints = np.array([[40.25, 40.75], [50, 50], [59.75, 59.25]], dtype=np.float32)
     align_transform = (
         A.CenterCrop(height=100, width=100, p=1)
         if alignment == "crop"
@@ -1045,7 +1044,7 @@ def test_resized_keypoint_tracks_image_blob(transform: BasicTransform) -> None:
         [transform],
         keypoint_params=A.KeypointParams(coord_format="xy", remove_invisible=False),
         telemetry=False,
-    )(image=image, keypoints=[(center_x - 0.5, center_y - 0.5)])
+    )(image=image, keypoints=np.array([[center_x - 0.5, center_y - 0.5]], dtype=np.float32))
 
     output_image = augmented["image"]
     output_height, output_width = output_image.shape
@@ -1065,7 +1064,7 @@ def test_downscaled_edge_keypoint_remains_visible() -> None:
         [A.Resize(height=2, width=2, p=1)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
         telemetry=False,
-    )(image=np.ones((4, 4), dtype=np.float32), keypoints=[(0, 0)])
+    )(image=np.ones((4, 4), dtype=np.float32), keypoints=np.array([[0, 0]], dtype=np.float32))
 
     np.testing.assert_array_equal(augmented["keypoints"], [(-0.25, -0.25)])
 
@@ -1075,7 +1074,7 @@ def test_keypoint_on_image_boundary_survives_horizontal_flip() -> None:
         [A.HorizontalFlip(p=1)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
         telemetry=False,
-    )(image=np.ones((4, 4), dtype=np.float32), keypoints=[(-0.5, 1)])
+    )(image=np.ones((4, 4), dtype=np.float32), keypoints=np.array([[-0.5, 1]], dtype=np.float32))
 
     np.testing.assert_array_equal(augmented["keypoints"], [(3.5, 1)])
 
@@ -1085,7 +1084,7 @@ def test_flipped_boundary_keypoint_survives_mask_remap() -> None:
         [A.HorizontalFlip(p=1), A.GridDistortion(num_steps=2, distort_range=(0, 0), p=1)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
         telemetry=False,
-    )(image=np.ones((8, 10), dtype=np.float32), keypoints=[(-0.5, 3)])
+    )(image=np.ones((8, 10), dtype=np.float32), keypoints=np.array([[-0.5, 3]], dtype=np.float32))
 
     assert augmented["keypoints"].shape == (1, 2)
 

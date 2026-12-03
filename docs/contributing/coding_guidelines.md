@@ -280,7 +280,7 @@ For **CopyAndPaste** (one object per dictionary), values are scalars:
     "mask": object_mask,
     "bbox": [10, 20, 50, 80],
     "bbox_labels": {"class_id": 3, "is_crowd": 0},
-    "keypoints": [[25, 40]],
+    "keypoints": np.array([[25, 40]], dtype=np.float32),
     "keypoint_labels": {"joint_name": "left_eye"},
 }
 ```
@@ -290,9 +290,9 @@ For **Mosaic** (one full image per dictionary), values are lists — one entry p
 ```python
 {
     "image": image,
-    "bboxes": [[10, 20, 50, 80], [5, 5, 30, 30]],
+    "bboxes": np.array([[10, 20, 50, 80], [5, 5, 30, 30]], dtype=np.float32),
     "bbox_labels": {"class_id": [3, 7], "is_crowd": [0, 1]},
-    "keypoints": [[25, 40]],
+    "keypoints": np.array([[25, 40]], dtype=np.float32),
     "keypoint_labels": {"joint_name": ["left_eye"]},
 }
 ```

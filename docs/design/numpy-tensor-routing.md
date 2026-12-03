@@ -104,7 +104,8 @@ their canonical target type.
 
 Tensor `bboxes` and `keypoints` use two-dimensional `float32` matrices shaped as `N,K`. Their processors temporarily
 use NumPy for preprocessing, filtering, and postprocessing, then restore Tensor output with the resulting row count.
-NumPy annotations return as NumPy arrays. Python sequence annotations remain Python sequences.
+NumPy annotations are two-dimensional `N,K` arrays and return as NumPy arrays; an empty set is `0,K`. Python lists and
+tuples are rejected with `TypeError`; convert them with `np.asarray(..., dtype=np.float32)` first.
 
 Annotation containers do not need to match image or mask containers.
 

@@ -150,7 +150,12 @@ def test_direct_image_and_seeded_replay_preserve_annotations() -> None:
     image = np.random.default_rng(137).random((9, 13, 5), dtype=np.float32)
     direct = A.GibbsRinging(retained_fraction_range=(0.5, 0.5), p=1)(image=image)["image"]
     np.testing.assert_allclose(direct, _full_fft_reference(image, 0.5), atol=2e-6)
-    inputs = {"image": image, "other": image.copy(), "mask": np.zeros((9, 13), dtype=np.uint8), "keypoints": [[3, 2]]}
+    inputs = {
+        "image": image,
+        "other": image.copy(),
+        "mask": np.zeros((9, 13), dtype=np.uint8),
+        "keypoints": np.array([[3, 2]], dtype=np.float32),
+    }
     pipeline = A.ReplayCompose(
         [A.GibbsRinging(p=1)],
         additional_targets={"other": "image"},
@@ -176,7 +181,7 @@ def test_mixed_image_volume_aliases_share_cutoff_and_preserve_volume_labels() ->
         "volume": rng.random((7, 9, 13, 3), dtype=np.float32),
         "other": rng.integers(0, 256, (7, 9, 13, 5), dtype=np.uint8),
         "mask3d": rng.integers(0, 4, (7, 9, 13), dtype=np.uint8),
-        "keypoints": [[3, 2, 1]],
+        "keypoints": np.array([[3, 2, 1]], dtype=np.float32),
     }
     pipeline = A.ReplayCompose(
         [A.GibbsRinging(p=1)],

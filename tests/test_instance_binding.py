@@ -137,14 +137,14 @@ class TestUnpackRepack:
         surviving_mask = _make_mask(region=(20, 40, 20, 40))
         instances = [
             {
-                "bbox": [8, 8, 4, 4],
-                "keypoints": [[6, 6]],
+                "bbox": np.array([8, 8, 4, 4], dtype=np.float32),
+                "keypoints": np.array([[6, 6]], dtype=np.float32),
                 "keypoint_labels": {"name": ["discarded"]},
                 "mask": _make_mask(region=(4, 8, 4, 8)),
             },
             {
-                "bbox": [20, 20, 40, 40],
-                "keypoints": [[30, 30]],
+                "bbox": np.array([20, 20, 40, 40], dtype=np.float32),
+                "keypoints": np.array([[30, 30]], dtype=np.float32),
                 "keypoint_labels": {"name": ["kept"]},
                 "mask": surviving_mask,
             },
@@ -1099,15 +1099,15 @@ class TestChannelMask:
             return bboxes[first_kept:]
 
         image, instances = self._filtering_data()
-        instances[0]["keypoints"] = [[2, 2]]
-        instances[1]["keypoints"] = [[50, 48]]
+        instances[0]["keypoints"] = np.array([[2, 2]], dtype=np.float32)
+        instances[1]["keypoints"] = np.array([[50, 48]], dtype=np.float32)
         instances.insert(
             1,
             {
                 "mask": _make_mask(128, 128, (8, 12, 8, 12)),
-                "bbox": [8, 8, 12, 12],
+                "bbox": np.array([8, 8, 12, 12], dtype=np.float32),
                 "bbox_labels": {"class_id": 22},
-                "keypoints": [[10, 10]],
+                "keypoints": np.array([[10, 10]], dtype=np.float32),
             },
         )
         transform = A.Compose(
@@ -3086,3 +3086,50 @@ class TestStructuralInvariantContract:
 
         with pytest.raises(RuntimeError, match=r"packed mask instance count=1 != len\(bboxes\)=2"):
             aug(image=image, instances=instances)
+
+
+_VALID_INSTANCE = {
+    "mask": np.ones((16, 16), dtype=np.uint8),
+    "bbox": np.array([2, 2, 14, 14], dtype=np.float32),
+    "keypoints": np.array([[4, 5]], dtype=np.float32),
+}
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("bbox", [2, 2, 14, 14], r"\['bbox'\] must be a one-dimensional np\.ndarray.*got list"),
+        ("bbox", np.array([[2, 2, 14, 14]], dtype=np.float32), r"\['bbox'\].*got array of shape \(1, 4\)"),
+        ("keypoints", [[4, 5]], r"\['keypoints'\] must be a np\.ndarray of shape \(rows, columns\).*got list"),
+        ("keypoints", [], r"\['keypoints'\].*got list"),
+        ("keypoints", np.empty((0,), dtype=np.float32), r"\['keypoints'\].*got array of shape \(0,\)"),
+    ],
+)
+def test_instance_annotations_require_numpy_arrays(key: str, value: Any, message: str) -> None:
+    transform = A.Compose(
+        [A.NoOp(p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        telemetry=False,
+    )
+    instance = {**_VALID_INSTANCE, key: value}
+
+    with pytest.raises(TypeError, match=message):
+        transform(image=np.zeros((16, 16, 3), dtype=np.uint8), instances=[instance])
+
+
+def test_instance_without_keypoints_uses_two_dimensional_empty_array() -> None:
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        telemetry=False,
+    )
+    instance = {**_VALID_INSTANCE, "keypoints": np.empty((0, 2), dtype=np.float32)}
+
+    result = transform(image=np.zeros((16, 16, 3), dtype=np.uint8), instances=[instance])
+
+    assert result["instances"][0]["keypoints"].shape == (0, 2)
+    np.testing.assert_allclose(result["instances"][0]["bbox"], [2, 2, 14, 14])

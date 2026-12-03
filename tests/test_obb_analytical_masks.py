@@ -94,7 +94,7 @@ def test_obb_rotation_centered_square_analytical(rotation_deg: int) -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     rotated_mask = result["mask"]
 
@@ -141,7 +141,7 @@ def test_obb_rotation_centered_rectangular_analytical(rotation_deg: int) -> None
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     rotated_mask = result["mask"]
 
@@ -189,7 +189,7 @@ def test_obb_rotation_with_initial_angle_analytical(rotation_deg: int, initial_a
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     rotated_mask = result["mask"]
 
@@ -238,7 +238,7 @@ def test_obb_rotation_offset_box_analytical(offset_x: float, offset_y: float, ro
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     rotated_mask = result["mask"]
 
@@ -278,7 +278,7 @@ def test_obb_horizontal_flip_centered_box_analytical() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     flipped_mask = result["mask"]
 
@@ -318,7 +318,7 @@ def test_obb_vertical_flip_centered_box_analytical() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     flipped_mask = result["mask"]
 
@@ -366,7 +366,7 @@ def test_obb_horizontal_flip_offset_box_analytical(offset_x: float, offset_y: fl
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     flipped_mask = result["mask"]
 
@@ -414,7 +414,7 @@ def test_obb_vertical_flip_offset_box_analytical(offset_x: float, offset_y: floa
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     flipped_mask = result["mask"]
 
@@ -538,7 +538,7 @@ def test_obb_transpose_centered_box_analytical() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transposed_mask = result["mask"]
 
@@ -586,7 +586,7 @@ def test_obb_transpose_offset_box_analytical(offset_x: float, offset_y: float) -
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transposed_mask = result["mask"]
 
@@ -626,7 +626,7 @@ def test_obb_identity_transform_analytical() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     output_image_mask = result["mask"]
 
@@ -664,7 +664,7 @@ def test_obb_360_rotation_analytical() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     result["mask"]
 
@@ -707,7 +707,7 @@ def test_obb_combined_transforms_analytical() -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transformed_mask = result["mask"]
 
@@ -808,7 +808,7 @@ def test_obb_affine_identity_and_simple_transforms_mask(scale: float, rotation_d
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transformed_mask = result["mask"]
 
@@ -862,7 +862,7 @@ def test_obb_affine_translation_mask(translate_x: float, translate_y: float) -> 
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transformed_mask = result["mask"]
 
@@ -912,7 +912,7 @@ def test_obb_affine_scaling_mask(scale: float) -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transformed_mask = result["mask"]
 
@@ -966,7 +966,7 @@ def test_obb_affine_shear_mask(shear_x: float, shear_y: float) -> None:
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transformed_mask = result["mask"]
 
@@ -1020,7 +1020,7 @@ def test_obb_affine_combined_transforms_mask(scale: float, rotation_deg: int, tr
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"),
     )
 
-    result = transform(image=image, mask=input_mask, bboxes=[input_obb])
+    result = transform(image=image, mask=input_mask, bboxes=np.array([input_obb], dtype=np.float32))
     output_obb = result["bboxes"][0]
     transformed_mask = result["mask"]
 

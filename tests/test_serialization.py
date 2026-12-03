@@ -292,6 +292,7 @@ def test_transform_pipeline_serialization_with_bboxes(
     serialized_aug = A.to_dict(aug)
     deserialized_aug = A.from_dict(serialized_aug)
     deserialized_aug.set_random_seed(seed)
+    bboxes = np.array(bboxes, dtype=np.float32)
     aug_data = aug(image=image, bboxes=bboxes, labels=labels)
     deserialized_aug_data = deserialized_aug(image=image, bboxes=bboxes, labels=labels)
     np.testing.assert_array_equal(aug_data["image"], deserialized_aug_data["image"])
@@ -351,6 +352,7 @@ def test_transform_pipeline_serialization_with_keypoints(
     deserialized_aug = A.from_dict(serialized_aug)
     deserialized_aug.set_random_seed(seed)
 
+    keypoints = np.array(keypoints, dtype=np.float32)
     aug_data = aug(image=image, keypoints=keypoints, labels=labels)
     deserialized_aug_data = deserialized_aug(
         image=image,
@@ -770,11 +772,11 @@ def test_replay_without_donor_labels_preserves_new_input_labels() -> None:
         seed=137,
         telemetry=False,
     )
-    recorded = pipeline(image=image, bboxes=[[16, 12, 64, 48]], labels=["cat"])
+    recorded = pipeline(image=image, bboxes=np.array([[16, 12, 64, 48]], dtype=np.float32), labels=["cat"])
     replayed = A.ReplayCompose.replay(
         recorded["replay"],
         image=image,
-        bboxes=[[16, 12, 64, 48]],
+        bboxes=np.array([[16, 12, 64, 48]], dtype=np.float32),
         labels=["dog"],
     )
 
@@ -786,7 +788,7 @@ def test_replay_without_donor_labels_preserves_new_input_labels() -> None:
 @pytest.mark.parametrize("empty_primary", [False, True])
 def test_replay_donor_label_state_survives_transport_and_later_calls(empty_primary: bool) -> None:
     image = np.zeros((96, 128, 3), dtype=np.uint8)
-    bboxes = [[16, 12, 64, 48]]
+    bboxes = np.array([[16, 12, 64, 48]], dtype=np.float32)
     pipeline = A.ReplayCompose(
         [A.Mosaic(target_size=(192, 256), cell_shape=(96, 128), center_range=(0.5, 0.5), p=1)],
         bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
@@ -797,7 +799,7 @@ def test_replay_donor_label_state_survives_transport_and_later_calls(empty_prima
     for primary_label, donor_label in (("zebra", "ant"), ("dog", "horse")):
         data = {
             "image": image,
-            "bboxes": [] if empty_primary else bboxes,
+            "bboxes": np.empty((0, 4), dtype=np.float32) if empty_primary else bboxes,
             "labels": [] if empty_primary else [primary_label],
             "mosaic_metadata": [
                 {"image": image.copy(), "bboxes": bboxes, "bbox_labels": {"labels": np.array([donor_label])}},
@@ -821,10 +823,14 @@ def test_replay_donor_labels_reject_incompatible_primary_encoding() -> None:
     image = np.zeros((96, 128, 3), dtype=np.uint8)
     data = {
         "image": image,
-        "bboxes": [[16, 12, 64, 48]],
+        "bboxes": np.array([[16, 12, 64, 48]], dtype=np.float32),
         "labels": ["cat"],
         "mosaic_metadata": [
-            {"image": image.copy(), "bboxes": [[16, 12, 64, 48]], "bbox_labels": {"labels": ["elephant"]}},
+            {
+                "image": image.copy(),
+                "bboxes": np.array([[16, 12, 64, 48]], dtype=np.float32),
+                "bbox_labels": {"labels": ["elephant"]},
+            },
         ],
     }
     pipeline = A.ReplayCompose(
@@ -844,16 +850,16 @@ def test_replay_donor_labels_reject_missing_processors(missing_processors: tuple
     image = np.zeros((96, 128, 3), dtype=np.uint8)
     data = {
         "image": image,
-        "bboxes": [[16, 12, 64, 48]],
+        "bboxes": np.array([[16, 12, 64, 48]], dtype=np.float32),
         "classes": ["cat"],
-        "keypoints": [[32, 24]],
+        "keypoints": np.array([[32, 24]], dtype=np.float32),
         "landmarks": ["head"],
         "mosaic_metadata": [
             {
                 "image": image.copy(),
-                "bboxes": [[16, 12, 64, 48]],
+                "bboxes": np.array([[16, 12, 64, 48]], dtype=np.float32),
                 "bbox_labels": {"classes": ["elephant"]},
-                "keypoints": [[32, 24]],
+                "keypoints": np.array([[32, 24]], dtype=np.float32),
                 "keypoint_labels": {"landmarks": ["paw"]},
             },
         ],

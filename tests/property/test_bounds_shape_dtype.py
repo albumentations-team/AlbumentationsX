@@ -82,7 +82,7 @@ def test_crop_and_flip_preserve_subpixel_edges_and_labels(height: int, width: in
         image=image,
         keypoints=keypoints,
         point_labels=point_labels,
-        bboxes=[(0.75, 0.75, 1.25, 1.25), (0.125, 1.25, 0.875, 2.25)],
+        bboxes=np.array([(0.75, 0.75, 1.25, 1.25), (0.125, 1.25, 0.875, 2.25)], dtype=np.float32),
         box_labels=["partial", "outside"],
     )
 

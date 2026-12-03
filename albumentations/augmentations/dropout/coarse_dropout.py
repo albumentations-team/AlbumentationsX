@@ -458,7 +458,7 @@ class ConstrainedCoarseDropout(BaseDropout):
         >>> # Apply to image and its bounding boxes
         >>> transformed = transform(
         ...     image=image,
-        ...     bboxes=[[0, 0, 100, 100, 'car'], [150, 150, 300, 300, 'person']],
+        ...     bboxes=np.array([[0, 0, 100, 100], [150, 150, 300, 300]], dtype=np.float32),
         ...     labels=['car', 'person']
         ... )
 

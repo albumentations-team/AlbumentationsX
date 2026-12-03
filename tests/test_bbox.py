@@ -754,7 +754,7 @@ def test_bbox_processor_roundtrip_with_angle_and_labels(bbox_format, bboxes, lab
 
     data = {
         "image": np.zeros((100, 200, 3)),
-        "bboxes": bboxes,
+        "bboxes": np.array(bboxes, dtype=np.float32),
         "labels": labels,
     }
 
@@ -781,7 +781,7 @@ def test_bbox_processor_roundtrip_with_angle_and_labels(bbox_format, bboxes, lab
 def test_obb_supported_for_perspective(transform):
     """Smoke test: verify OBB works with Perspective transform."""
     image = np.zeros((100, 100, 3), dtype=np.uint8)
-    bboxes = [(0.1, 0.2, 0.3, 0.4, 10.0)]
+    bboxes = np.array([[0.1, 0.2, 0.3, 0.4, 10.0]], dtype=np.float32)
     aug = A.Compose([transform], bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb"), strict=True)
     aug(image=image, bboxes=bboxes)
 
@@ -789,7 +789,7 @@ def test_obb_supported_for_perspective(transform):
 def test_cxcywh_obb_compose_roundtrip():
     """Verify cxcywh + OBB works through Compose with geometric transform."""
     image = np.zeros((100, 200, 3), dtype=np.uint8)
-    bboxes = [(50, 50, 30, 40, 45.0)]
+    bboxes = np.array([[50, 50, 30, 40, 45.0]], dtype=np.float32)
     aug = A.Compose(
         [A.RandomRotate90(p=1.0)],
         bbox_params=A.BboxParams(coord_format="cxcywh", bbox_type="obb", clip_after_transform=False),
@@ -1132,7 +1132,7 @@ def test_bbox_processor_roundtrip(bbox_format, bboxes, labels):
 
     data = {
         "image": np.zeros((100, 100, 3)),
-        "bboxes": bboxes,
+        "bboxes": np.array(bboxes, dtype=np.float32),
         "labels": labels,
     }
 
@@ -1163,7 +1163,7 @@ def test_bbox_processor_roundtrip_multiple_labels(bbox_format, bboxes, labels1, 
 
     data = {
         "image": np.zeros((100, 100, 3)),
-        "bboxes": bboxes,
+        "bboxes": np.array(bboxes, dtype=np.float32),
         "labels1": labels1,
         "labels2": labels2,
     }
@@ -1205,10 +1205,10 @@ def test_compose_with_bbox_noop(
             bbox_params={"coord_format": bbox_format, "label_fields": ["labels"]},
             strict=True,
         )
-        transformed = aug(image=image, bboxes=bboxes, labels=labels)
+        transformed = aug(image=image, bboxes=np.array(bboxes, dtype=np.float32), labels=labels)
     else:
         aug = Compose([NoOp(p=1.0)], bbox_params={"coord_format": bbox_format}, strict=True)
-        transformed = aug(image=image, bboxes=bboxes)
+        transformed = aug(image=image, bboxes=np.array(bboxes, dtype=np.float32))
     np.testing.assert_array_equal(transformed["image"], image)
     np.testing.assert_allclose(transformed["bboxes"], bboxes, rtol=1e-5, atol=1e-8, equal_nan=False)
 
@@ -1217,8 +1217,8 @@ def test_compose_with_bbox_noop(
     ["bboxes", "bbox_format", "labels"],
     [
         [[(20, 30, 60, 80)], "pascal_voc", {"label": [1]}],
-        [[], "pascal_voc", {}],
-        [[], "pascal_voc", {"label": []}],
+        [np.empty((0, 4), dtype=np.float32), "pascal_voc", {}],
+        [np.empty((0, 4), dtype=np.float32), "pascal_voc", {"label": []}],
         [[(20, 30, 60, 80)], "pascal_voc", {"id": [3]}],
         [[(20, 30, 60, 80), (30, 40, 40, 50)], "pascal_voc", {"id": [3, 1]}],
         [
@@ -1245,9 +1245,8 @@ def test_compose_with_bbox_noop_label_outside(
         bbox_params={"coord_format": bbox_format, "label_fields": list(labels.keys())},
         strict=True,
     )
-    transformed = aug(image=image, bboxes=bboxes, **labels)
+    transformed = aug(image=image, bboxes=np.array(bboxes, dtype=np.float32), **labels)
     np.testing.assert_array_equal(transformed["image"], image)
-    # Handle comparison when input is empty list vs output is empty array with shape
     if len(bboxes) == 0:
         assert len(transformed["bboxes"]) == 0
     else:
@@ -1258,7 +1257,7 @@ def test_compose_with_bbox_noop_label_outside(
 
 def test_random_sized_crop_size() -> None:
     image = np.ones((100, 100, 3))
-    bboxes = [(0.2, 0.3, 0.6, 0.8, 2), (0.3, 0.4, 0.7, 0.9, 99)]
+    bboxes = np.array([[0.2, 0.3, 0.6, 0.8, 2], [0.3, 0.4, 0.7, 0.9, 99]], dtype=np.float32)
     aug = A.Compose(
         [RandomSizedCrop(min_max_height=(70, 90), size=(50, 50), p=1.0)],
         bbox_params={"coord_format": "albumentations"},
@@ -1272,7 +1271,7 @@ def test_random_sized_crop_size() -> None:
 
 def test_random_resized_crop_size() -> None:
     image = np.ones((100, 100, 3))
-    bboxes = [(0.2, 0.3, 0.6, 0.8, 2), (0.3, 0.4, 0.7, 0.9, 99)]
+    bboxes = np.array([[0.2, 0.3, 0.6, 0.8, 2], [0.3, 0.4, 0.7, 0.9, 99]], dtype=np.float32)
     aug = A.Compose(
         [RandomResizedCrop(size=(50, 50), p=1.0)],
         bbox_params={"coord_format": "albumentations"},
@@ -1286,7 +1285,7 @@ def test_random_resized_crop_size() -> None:
 
 def test_random_rotate() -> None:
     image = np.ones((192, 192, 3))
-    bboxes = [(78, 42, 142, 80, 1), (32, 12, 42, 72, 2)]
+    bboxes = np.array([[78, 42, 142, 80, 1], [32, 12, 42, 72, 2]], dtype=np.float32)
     aug = A.Compose(
         [Rotate(angle_range=(-15, 15), p=1.0, border_mode=cv2.BORDER_CONSTANT)],
         bbox_params={"coord_format": "pascal_voc"},
@@ -1298,7 +1297,7 @@ def test_random_rotate() -> None:
 
 def test_crop_boxes_replay_compose() -> None:
     image = np.ones((512, 384, 3))
-    bboxes = [(78, 42, 142, 80), (32, 12, 42, 72), (200, 100, 300, 200)]
+    bboxes = np.array([[78, 42, 142, 80], [32, 12, 42, 72], [200, 100, 300, 200]], dtype=np.float32)
     labels = [0, 1, 2]
     transform = ReplayCompose(
         [RandomCrop(256, 256, p=1.0)],
@@ -1324,14 +1323,14 @@ def test_bounding_box_partially_outside_no_clip() -> None:
     )
 
     # Bounding box that exceeds the image dimensions
-    bbox = (110, 50, 140, 90)  # x_min, y_min, x_max, y_max in pixel values
+    bbox = [110, 50, 140, 90]  # x_min, y_min, x_max, y_max in pixel values
     labels = [1]
 
     # Test should raise an error since bbox is out of image bounds and clipping is not enabled
     with pytest.raises(ValueError):
         transform(
             image=np.zeros((100, 100, 3), dtype=np.uint8),
-            bboxes=[bbox],
+            bboxes=np.array([bbox], dtype=np.float32),
             labels=labels,
         )
 
@@ -1356,7 +1355,7 @@ def test_bounding_box_outside_clip(
     )
     transformed = transform(
         image=np.zeros((*image_size, 3), dtype=np.uint8),
-        bboxes=[bbox],
+        bboxes=np.array([bbox], dtype=np.float32),
         labels=[1],
     )
     np.testing.assert_almost_equal(transformed["bboxes"][0], expected_bbox)
@@ -1380,7 +1379,7 @@ def test_bounding_box_hflip(bbox, expected_bbox) -> None:
         strict=True,
     )
 
-    transformed = transform(image=image, bboxes=[bbox])
+    transformed = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     np.testing.assert_almost_equal(transformed["bboxes"][0], expected_bbox)
 
@@ -1403,7 +1402,7 @@ def test_bounding_box_vflip(bbox, expected_bbox) -> None:
         strict=True,
     )
 
-    transformed = transform(image=image, bboxes=[bbox])
+    transformed = transform(image=image, bboxes=np.array([bbox], dtype=np.float32))
 
     np.testing.assert_almost_equal(transformed["bboxes"][0], expected_bbox)
 
@@ -1446,8 +1445,7 @@ def test_bbox_clipping(
         strict=True,
     )
 
-    res = aug(image=image, bboxes=bboxes)["bboxes"]
-    # Handle comparison when expected is empty list vs result is empty array with shape
+    res = aug(image=image, bboxes=np.array(bboxes, dtype=np.float32))["bboxes"]
     if len(expected) == 0:
         assert len(res) == 0
     else:
@@ -1816,7 +1814,7 @@ def test_small_bbox(bbox_format, bbox, expected):
     )
     transformed = transform(
         image=np.zeros((4, 4, 3), dtype=np.uint8),
-        bboxes=bbox,
+        bboxes=np.array(bbox, dtype=np.float32),
         category_id=[1] * len(bbox),
     )
 
@@ -1979,7 +1977,9 @@ def test_random_resized_crop():
     )
     boxes = [[10, 10, 20, 20], [5, 5, 10, 10], [450, 450, 5, 5], [250, 250, 5, 5]]
     labels = [1, 2, 3, 4]
-    res = transform(image=np.zeros((500, 500, 3), dtype="uint8"), bboxes=boxes, label=labels)
+    res = transform(
+        image=np.zeros((500, 500, 3), dtype="uint8"), bboxes=np.array(boxes, dtype=np.float32), label=labels
+    )
     assert len(res["bboxes"]) == len(res["label"])
 
 
@@ -2493,7 +2493,7 @@ def test_bbox_processor_invalid_no_filter(bbox_format, bboxes):
 
     data = {
         "image": np.zeros((100, 100, 3)),
-        "bboxes": bboxes,
+        "bboxes": np.array(bboxes, dtype=np.float32),
     }
 
     # Should raise ValueError due to invalid bboxes
@@ -2515,7 +2515,7 @@ def test_bbox_processor_invalid_no_filter(bbox_format, bboxes):
         # cxcywh format: [x_center, y_center, width, height] in pixels
         ("cxcywh", [[50, 50, -10, 40], [50, 50, 30, 40]], [[50, 50, 30, 40]]),
         # Test with empty bboxes array
-        ("pascal_voc", [], []),
+        ("pascal_voc", np.empty((0, 4), dtype=np.float32), []),
         # Test with additional columns (labels)
         ("pascal_voc", [[10, 10, 5, 20, 1], [10, 10, 30, 30, 2]], [[10, 10, 30, 30, 2]]),
     ],
@@ -2527,7 +2527,7 @@ def test_bbox_processor_filter_invalid(bbox_format, bboxes, expected_bboxes):
 
     data = {
         "image": np.zeros((100, 100, 3)),
-        "bboxes": bboxes,
+        "bboxes": np.array(bboxes, dtype=np.float32),
     }
 
     # Preprocess data (this is where filtering should occur)
@@ -2561,7 +2561,7 @@ def test_bbox_processor_clip_and_filter():
     # without clipping
     data = {
         "image": np.zeros((100, 100, 3)),
-        "bboxes": [[80, 80, 120, 120]],  # Goes beyond image boundaries
+        "bboxes": np.array([[80, 80, 120, 120]], dtype=np.float32),  # Goes beyond image boundaries
     }
 
     processor.preprocess(data)

@@ -211,17 +211,19 @@ def perspective_images(
             )
             out = np.moveaxis(warped, -1, 0)  # view (N,H',W')
         else:
-            out = np.empty((n, dsize[1], dsize[0]), dtype=images.dtype)
+            # albucore takes (H, W, C) images, so each frame keeps an explicit channel axis.
+            framed = np.empty((n, dsize[1], dsize[0], 1), dtype=images.dtype)
             for i in range(n):
                 warp_perspective(
-                    flat[i],
+                    flat[i][:, :, np.newaxis],
                     adjusted_matrix,
                     dsize,
                     flags=interpolation,
                     border_mode=border_mode,
                     border_value=border_val,
-                    dst=out[i],
+                    dst=framed[i],
                 )
+            return framed if images.ndim == 4 else framed[:, :, :, 0]
         return out[:, :, :, np.newaxis] if images.ndim == 4 else out
 
     result = np.empty((n, dsize[1], dsize[0], *images.shape[3:]), dtype=images.dtype)

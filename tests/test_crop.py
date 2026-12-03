@@ -168,7 +168,7 @@ def test_bbox_params_edges(
         ),
         strict=True,
     )
-    res = aug(image=image, bboxes=bboxes)["bboxes"]
+    res = aug(image=image, bboxes=np.array(bboxes, dtype=np.float32))["bboxes"]
     # Handle comparison when expected is empty list vs result is empty array with shape
     if len(expected_bboxes) == 0:
         assert len(res) == 0
@@ -201,8 +201,8 @@ def test_fixed_crop_pads_undersized_input_even_when_padding_is_disabled(crop_cls
         images=images,
         masks=masks,
         mask3d=mask3d,
-        bboxes=[(5, 5, 15, 15)],
-        keypoints=[(10, 10)],
+        bboxes=np.array([(5, 5, 15, 15)], dtype=np.float32),
+        keypoints=np.array([(10, 10)], dtype=np.float32),
     )
 
     assert result["image"].shape == (60, 70, 3)

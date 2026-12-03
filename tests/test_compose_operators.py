@@ -23,13 +23,13 @@ def sample_mask():
 @pytest.fixture
 def sample_bboxes():
     """Create sample bounding boxes in pascal_voc format."""
-    return [[10, 10, 50, 50, 1], [60, 60, 90, 90, 2]]
+    return np.array([[10, 10, 50, 50, 1], [60, 60, 90, 90, 2]], dtype=np.float32)
 
 
 @pytest.fixture
 def sample_keypoints():
     """Create sample keypoints in xy format."""
-    return [[20, 30], [70, 80]]
+    return np.array([[20, 30], [70, 80]], dtype=np.float32)
 
 
 @pytest.fixture

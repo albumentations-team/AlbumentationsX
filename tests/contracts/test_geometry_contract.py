@@ -11,6 +11,10 @@ from albumentations.core.transform_params import SampledParams, SampledParamsErr
 from tests.helpers import obb_corners_equivalent
 
 
+def _rows(values):
+    return np.array(values, dtype=np.float32)
+
+
 def _replay_with_params(pipeline, data, params):
     record = A.to_dict(pipeline)["transform"]
     record.update(applied=True, params=None)
@@ -43,7 +47,7 @@ def test_rounded_resize_obb_contains_transformed_corners(transform, resized_shap
         bbox_params=A.BboxParams(coord_format="cxcywh", bbox_type="obb", label_fields=["labels"]),
     )
 
-    result = pipeline(image=image, bboxes=[bbox], labels=[137])
+    result = pipeline(image=image, bboxes=_rows([bbox]), labels=[137])
 
     assert result["image"].shape == output_shape
     assert result["labels"] == [137]
@@ -125,7 +129,7 @@ def test_crop_resize_refits_obb_in_output_pixels(transform, input_shape, output_
         seed=137,
     )
 
-    result = pipeline(image=image, bboxes=[[*bbox, 23]], labels=[137])
+    result = pipeline(image=image, bboxes=_rows([[*bbox, 23]]), labels=[137])
 
     assert result["image"].shape == output_shape
     recorded = result["replay"]["transforms"][0]["params"]["params"]
@@ -155,7 +159,7 @@ def test_perspective_refits_obb_in_pixels_on_rectangular_frame(keep_size, fit_ou
         seed=137,
     )
 
-    result = pipeline(image=image, bboxes=[[*bbox, 23]], labels=[137])
+    result = pipeline(image=image, bboxes=_rows([[*bbox, 23]]), labels=[137])
 
     recorded = result["replay"]["transforms"][0]["params"]["params"]
     height, width = result["image"].shape[:2]
@@ -178,8 +182,8 @@ def test_perspective_keep_size_shares_output_matrix(mocker, recorded_shape):
         "image": image,
         "images": np.stack((image, image)),
         "mask": image[..., 0].copy(),
-        "bboxes": [(20, 10, 42, 27)],
-        "keypoints": [(20, 10)],
+        "bboxes": _rows([(20, 10, 42, 27)]),
+        "keypoints": _rows([(20, 10)]),
     }
     pipeline = A.ReplayCompose(
         [A.Perspective(scale=(0.12, 0.12), keep_size=True, interpolation=cv2.INTER_NEAREST, p=1)],
@@ -225,7 +229,7 @@ def test_perspective_keep_size_shares_output_matrix(mocker, recorded_shape):
 @pytest.mark.parametrize("legacy_record", [False, True], ids=["current-record", "scale-only-record"])
 def test_resize_replay_maps_keypoints_to_current_frame(transform, output_shape, legacy_record):
     pipeline = A.ReplayCompose([transform], keypoint_params=A.KeypointParams(coord_format="xy"))
-    keypoints = [(4.0, 2.0)]
+    keypoints = _rows([(4.0, 2.0)])
     replay = pipeline(image=np.zeros((7, 11), dtype=np.uint8), keypoints=keypoints)["replay"]
     if legacy_record:
         replay["transforms"][0]["params"]["params"].pop("output_shape")
@@ -261,9 +265,9 @@ def test_fixed_resize_replay_preserves_output_geometry_and_maps_current_annotati
     )
     recorded = pipeline(
         image=np.zeros((12, 32), dtype=np.uint8),
-        bboxes=[(16, 6, 5, 3, 24)],
+        bboxes=_rows([(16, 6, 5, 3, 24)]),
         labels=[137],
-        keypoints=[(16, 6, 17, 2)],
+        keypoints=_rows([(16, 6, 17, 2)]),
     )["replay"]
     image = np.arange(24 * 18, dtype=np.uint8).reshape(24, 18)
     mask = image % 4
@@ -274,9 +278,9 @@ def test_fixed_resize_replay_preserves_output_geometry_and_maps_current_annotati
         recorded,
         image=image,
         mask=mask,
-        bboxes=[[*bbox, 23]],
+        bboxes=_rows([[*bbox, 23]]),
         labels=[137],
-        keypoints=[(x, y, angle, scale)],
+        keypoints=_rows([(x, y, angle, scale)]),
     )
 
     expected_image = cv2.resize(image, (24, 9), interpolation=cv2.INTER_NEAREST)
@@ -324,7 +328,7 @@ def test_remap_refits_obb_to_warped_rotated_support():
         seed=137,
     )
 
-    result = pipeline(image=image, mask=mask, bboxes=[[*bbox, 23]], labels=[137])
+    result = pipeline(image=image, mask=mask, bboxes=_rows([[*bbox, 23]]), labels=[137])
 
     assert not np.array_equal(result["mask"], mask)
     expected = cv2.boxPoints(cv2.minAreaRect(cv2.findNonZero(result["mask"])))
@@ -438,7 +442,7 @@ def test_affine_shared_replay_preserves_the_annotation_frame():
     )
     replay = pipeline(image=image)["replay"]
 
-    result = A.ReplayCompose.replay(replay, image=image, bboxes=[(1, 2, 5, 7)])
+    result = A.ReplayCompose.replay(replay, image=image, bboxes=_rows([(1, 2, 5, 7)]))
     np.testing.assert_allclose(result["bboxes"], [(4, 2, 8, 7)])
 
     with pytest.raises(SampledParamsError, match="requires aligned spatial targets"):
@@ -448,8 +452,8 @@ def test_affine_shared_replay_preserves_the_annotation_frame():
 @pytest.mark.parametrize(
     ("annotation", "value", "options"),
     [
-        ("bboxes", [(1, 1, 4, 4)], {"bbox_params": A.BboxParams(coord_format="pascal_voc")}),
-        ("keypoints", [(1, 1)], {"keypoint_params": A.KeypointParams(coord_format="xy")}),
+        ("bboxes", _rows([(1, 1, 4, 4)]), {"bbox_params": A.BboxParams(coord_format="pascal_voc")}),
+        ("keypoints", _rows([(1, 1)]), {"keypoint_params": A.KeypointParams(coord_format="xy")}),
         ("gradient", np.zeros((8, 12, 2), dtype=np.float32), {}),
     ],
     ids=["bboxes", "keypoints", "gradient"],
@@ -470,9 +474,9 @@ def test_grid_elastic_shares_cell_matrices_across_targets(mocker, legacy_replay)
         "image": image,
         "images": np.stack((image, image)),
         "mask": mask,
-        "bboxes": [(3, 2, 12, 9)],
+        "bboxes": _rows([(3, 2, 12, 9)]),
         "labels": [137],
-        "keypoints": [(4, 3), (8, 3), (8, 6), (12, 9)],
+        "keypoints": _rows([(4, 3), (8, 3), (8, 6), (12, 9)]),
     }
     pipeline = A.ReplayCompose(
         [A.GridElasticDeform((2, 2), 2, interpolation=cv2.INTER_NEAREST)],
@@ -523,7 +527,7 @@ def test_grid_elastic_recovers_cells_without_a_homography():
     image = np.arange(1, 65, dtype=np.uint8).reshape(8, 8)
     mask = np.zeros_like(image)
     mask[2:6, 2:6] = 3
-    data = {"image": image, "mask": mask, "keypoints": [(4, 4)]}
+    data = {"image": image, "mask": mask, "keypoints": _rows([(4, 4)])}
     pipeline = A.ReplayCompose(
         [A.GridElasticDeform((2, 2), 2, interpolation=cv2.INTER_NEAREST)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
@@ -553,7 +557,7 @@ def test_grid_elastic_warps_bbox_masks_on_wide_images():
         seed=137,
     )
 
-    result = transform(image=image, mask=mask, bboxes=[(32, 2, 64, 6)])
+    result = transform(image=image, mask=mask, bboxes=_rows([(32, 2, 64, 6)]))
 
     assert result["mask"].shape == mask.shape
     x, y, width, height = cv2.boundingRect(result["mask"])
@@ -577,7 +581,7 @@ def test_crop_and_pad_to_single_pixel_maps_annotations(px, pixel, pad_width):
         keypoint_params=A.KeypointParams(coord_format="xy"),
     )
     y, x = pixel
-    data = {"image": image, "mask": mask, "bboxes": [(0, 0, 9, 7)], "keypoints": [(x, y)]}
+    data = {"image": image, "mask": mask, "bboxes": _rows([(0, 0, 9, 7)]), "keypoints": _rows([(x, y)])}
 
     result = pipeline(**data)
 
@@ -600,7 +604,7 @@ def test_large_asymmetric_padding_preserves_fill_and_annotation_offsets():
         keypoint_params=A.KeypointParams(coord_format="xy"),
     )
 
-    result = pipeline(image=image, mask=mask, bboxes=[(1, 1, 4, 4)], keypoints=[(1.25, 2.5)])
+    result = pipeline(image=image, mask=mask, bboxes=_rows([(1, 1, 4, 4)]), keypoints=_rows([(1.25, 2.5)]))
 
     pad_width = ((3, 79), (137, 11))
     np.testing.assert_array_equal(result["image"], np.pad(image, pad_width, constant_values=37))
@@ -628,7 +632,7 @@ def test_affine_near_zero_axis_scale_preserves_subpixel_annotations():
         keypoint_params=A.KeypointParams(coord_format="xy"),
     )
 
-    result = pipeline(image=image, mask=mask, bboxes=[(0, 0, 9, 5)], keypoints=[(3.25, 1.25)])
+    result = pipeline(image=image, mask=mask, bboxes=_rows([(0, 0, 9, 5)]), keypoints=_rows([(3.25, 1.25)]))
 
     expected_image = np.full_like(image, 37)
     expected_mask = np.full_like(mask, 7)
@@ -660,7 +664,9 @@ def test_strong_perspective_on_single_row_frame_keeps_targets_aligned(keep_size,
         seed=137,
     )
 
-    result = pipeline(image=image, mask=mask, bboxes=[(0, 0, 3, 1)], labels=[137], keypoints=[(0.5, 0.25)])
+    result = pipeline(
+        image=image, mask=mask, bboxes=_rows([(0, 0, 3, 1)]), labels=[137], keypoints=_rows([(0.5, 0.25)])
+    )
 
     assert result["image"].shape == result["mask"].shape == output_shape
     assert result["image"].dtype == result["mask"].dtype == np.uint8

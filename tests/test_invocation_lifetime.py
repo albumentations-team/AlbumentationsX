@@ -466,17 +466,28 @@ def test_processor_and_binding_states_release(binding: str, temporary_references
             options["instance_binding"] = ["masks", "bboxes"]
             data = {
                 "image": image,
-                "instances": [{"mask": mask, "bbox": [2, 3, 10, 12], "bbox_labels": {"label": "cat"}}],
+                "instances": [
+                    {"mask": mask, "bbox": np.array([2, 3, 10, 12], dtype=np.float32), "bbox_labels": {"label": "cat"}}
+                ],
             }
         elif binding == "frames":
             options["frame_binding"] = ["images", "frame_annotations"]
             data = {
                 "images": np.stack([image, image]),
-                "frame_annotations": [{"mask": mask, "bboxes": [[2, 3, 10, 12]], "label": ["cat"]}, {}],
+                "frame_annotations": [
+                    {"mask": mask, "bboxes": np.array([[2, 3, 10, 12]], dtype=np.float32), "label": ["cat"]},
+                    {},
+                ],
             }
         else:
             options["keypoint_params"] = A.KeypointParams(coord_format="xy")
-            data = {"image": image, "mask": mask, "bboxes": [[2, 3, 10, 12]], "label": ["cat"], "keypoints": [[4, 5]]}
+            data = {
+                "image": image,
+                "mask": mask,
+                "bboxes": np.array([[2, 3, 10, 12]], dtype=np.float32),
+                "label": ["cat"],
+                "keypoints": np.array([[4, 5]], dtype=np.float32),
+            }
         references = []
         watch_array_references(data, references)
         result = A.Compose([A.Blur(p=1)], seed=137, **options)(**data)

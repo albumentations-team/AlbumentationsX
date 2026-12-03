@@ -163,7 +163,10 @@ def test_resize_3d_keypoint_tracks_volume_blob() -> None:
         [A.Resize3D(size=(29, 94, 155), p=1)],
         keypoint_params=A.KeypointParams(coord_format="xyz", remove_invisible=False),
         telemetry=False,
-    )(volume=volume[..., None], keypoints=[(center_x - 0.5, center_y - 0.5, center_z - 0.5)])
+    )(
+        volume=volume[..., None],
+        keypoints=np.array([(center_x - 0.5, center_y - 0.5, center_z - 0.5)], dtype=np.float32),
+    )
 
     output_volume = augmented["volume"][..., 0]
     output_depth, output_height, output_width = output_volume.shape
@@ -184,7 +187,7 @@ def test_resize_3d_keeps_edge_keypoint_inside_volume() -> None:
         [A.Resize3D(size=(2, 2, 2), p=1)],
         keypoint_params=A.KeypointParams(coord_format="xyz"),
         telemetry=False,
-    )(volume=np.ones((4, 4, 4, 1), dtype=np.float32), keypoints=[(0, 0, 0)])
+    )(volume=np.ones((4, 4, 4, 1), dtype=np.float32), keypoints=np.array([(0, 0, 0)], dtype=np.float32))
 
     np.testing.assert_array_equal(augmented["keypoints"], [(-0.25, -0.25, -0.25)])
 

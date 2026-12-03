@@ -1,5 +1,6 @@
 import pickle
 from copy import deepcopy
+from typing import Any
 
 import numpy as np
 import pytest
@@ -114,9 +115,9 @@ def test_frame_annotation_binding_processes_each_frame_and_its_labels() -> None:
     annotations = [
         {
             "mask": mask,
-            "bboxes": [[2, 3, 10, 12]],
+            "bboxes": np.array([[2, 3, 10, 12]], dtype=np.float32),
             "class_id": ["cat"],
-            "keypoints": [[4, 5]],
+            "keypoints": np.array([[4, 5]], dtype=np.float32),
             "point_id": ["left"],
         },
         {},
@@ -143,8 +144,8 @@ def test_frame_annotation_binding_processes_each_frame_and_its_labels() -> None:
 
 def test_frame_labels_keep_their_own_encoding_and_container_type() -> None:
     annotations = [
-        {"bboxes": [[1, 2, 4, 5]], "label": [137]},
-        {"bboxes": [[1, 2, 4, 5]], "label": np.array(["cat"])},
+        {"bboxes": np.array([[1, 2, 4, 5]], dtype=np.float32), "label": [137]},
+        {"bboxes": np.array([[1, 2, 4, 5]], dtype=np.float32), "label": np.array(["cat"])},
     ]
     compose = A.Compose(
         [A.HorizontalFlip(p=1)],
@@ -162,8 +163,8 @@ def test_frame_labels_keep_their_own_encoding_and_container_type() -> None:
 
 def test_keypoint_label_mapping_preserves_frame_labels() -> None:
     annotations = [
-        {"keypoints": [[1, 2]], "label": ["left"]},
-        {"keypoints": [[2, 3], [4, 3]], "label": ["a", "left"]},
+        {"keypoints": np.array([[1, 2]], dtype=np.float32), "label": ["left"]},
+        {"keypoints": np.array([[2, 3], [4, 3]], dtype=np.float32), "label": ["a", "left"]},
     ]
     compose = A.Compose(
         [A.HorizontalFlip(p=1)],
@@ -213,7 +214,7 @@ def test_frame_binding_combines_with_instance_binding_and_empty_frames() -> None
             "instances": [
                 {
                     "mask": np.ones((16, 20), dtype=np.uint8),
-                    "bbox": [2, 3, 10, 12],
+                    "bbox": np.array([2, 3, 10, 12], dtype=np.float32),
                     "keypoints": np.array([[4, 5]], dtype=np.float32),
                 },
             ],
@@ -246,8 +247,8 @@ def test_frame_instance_filtering_does_not_change_other_frames(nested: bool) -> 
     inside_mask = np.zeros((16, 20), dtype=np.uint8)
     inside_mask[6:10, 10:14] = 1
     annotations = [
-        {"instances": [{"mask": outside_mask, "bbox": [0, 0, 2, 2]}]},
-        {"instances": [{"mask": inside_mask, "bbox": [10, 6, 14, 10]}]},
+        {"instances": [{"mask": outside_mask, "bbox": np.array([0, 0, 2, 2], dtype=np.float32)}]},
+        {"instances": [{"mask": inside_mask, "bbox": np.array([10, 6, 14, 10], dtype=np.float32)}]},
     ]
     transform = A.CenterCrop(height=8, width=10, p=1)
     compose = A.Compose(
@@ -272,11 +273,19 @@ def test_frame_instance_visibility_filter_is_frame_local(check_each_transform: b
     mask = np.zeros((16, 20), dtype=np.uint8)
     mask[6:10, 10:14] = 1
     annotations = [
-        {"instances": [{"mask": mask, "bbox": [10, 6, 14, 10], "bbox_labels": {"label": "keep"}}]},
         {
             "instances": [
-                {"mask": mask, "bbox": [0, 0, 14, 10], "bbox_labels": {"label": "drop"}},
-                {"mask": mask, "bbox": [10, 6, 14, 10], "bbox_labels": {"label": "keep too"}},
+                {"mask": mask, "bbox": np.array([10, 6, 14, 10], dtype=np.float32), "bbox_labels": {"label": "keep"}}
+            ]
+        },
+        {
+            "instances": [
+                {"mask": mask, "bbox": np.array([0, 0, 14, 10], dtype=np.float32), "bbox_labels": {"label": "drop"}},
+                {
+                    "mask": mask,
+                    "bbox": np.array([10, 6, 14, 10], dtype=np.float32),
+                    "bbox_labels": {"label": "keep too"},
+                },
             ]
         },
     ]
@@ -437,7 +446,10 @@ def test_frame_tensor_restoration_follows_selection_and_replay(monkeypatch: pyte
 
 def test_bbox_safe_crop_samples_from_annotations_across_frames() -> None:
     images = _clip(frame_count=2, height=16, width=20)
-    annotations = [{"bboxes": [[1, 2, 4, 5]]}, {"bboxes": [[16, 11, 19, 15]]}]
+    annotations = [
+        {"bboxes": np.array([[1, 2, 4, 5]], dtype=np.float32)},
+        {"bboxes": np.array([[16, 11, 19, 15]], dtype=np.float32)},
+    ]
     compose = A.Compose(
         [A.BBoxSafeRandomCrop(erosion_rate=0, p=1)],
         bbox_params=A.BboxParams(coord_format="pascal_voc", min_visibility=1),
@@ -522,7 +534,7 @@ def test_frame_indices_require_binding_for_annotation_aliases() -> None:
     )
 
     with pytest.raises(ValueError, match=r"requires Compose\(frame_binding"):
-        compose(images=_clip(), boxes=[[1, 2, 4, 5]])
+        compose(images=_clip(), boxes=np.array([[1, 2, 4, 5]], dtype=np.float32))
 
 
 def test_sampled_frame_indices_copy_repeated_frame_annotations(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -575,9 +587,9 @@ def test_replay_compose_replays_frame_annotations() -> None:
     annotations = [
         {
             "mask": np.arange(16 * 20, dtype=np.uint8).reshape(16, 20),
-            "bboxes": [[2, 3, 10, 12]],
+            "bboxes": np.array([[2, 3, 10, 12]], dtype=np.float32),
             "class_id": ["cat"],
-            "keypoints": [[4, 5]],
+            "keypoints": np.array([[4, 5]], dtype=np.float32),
             "point_id": ["left"],
         },
         {},
@@ -604,12 +616,19 @@ def test_temporal_handlers_receive_flat_masks_and_rebased_ids(monkeypatch: pytes
     annotations = [
         {
             "instances": [
-                {"mask": np.full((8, 12), 1, dtype=np.uint8), "keypoints": [[1, 2], [3, 4]]},
-                {"mask": np.full((8, 12), 2, dtype=np.uint8), "keypoints": []},
+                {
+                    "mask": np.full((8, 12), 1, dtype=np.uint8),
+                    "keypoints": np.array([[1, 2], [3, 4]], dtype=np.float32),
+                },
+                {"mask": np.full((8, 12), 2, dtype=np.uint8), "keypoints": np.empty((0, 2), dtype=np.float32)},
             ]
         },
         {"instances": []},
-        {"instances": [{"mask": np.full((8, 12), 3, dtype=np.uint8), "keypoints": [[5, 6]]}]},
+        {
+            "instances": [
+                {"mask": np.full((8, 12), 3, dtype=np.uint8), "keypoints": np.array([[5, 6]], dtype=np.float32)}
+            ]
+        },
     ]
     incoming = []
     original = A.UniformTemporalSubsample.apply_to_masks
@@ -665,8 +684,8 @@ def test_frame_keypoint_mapping_does_not_swap_rows_between_frames() -> None:
     result = compose(
         images=_clip(frame_count=2),
         frame_annotations=[
-            {"keypoints": [[1, 2]], "label": ["left"]},
-            {"keypoints": [[5, 6]], "label": ["right"]},
+            {"keypoints": np.array([[1, 2]], dtype=np.float32), "label": ["left"]},
+            {"keypoints": np.array([[5, 6]], dtype=np.float32), "label": ["right"]},
         ],
     )
     first, second = result["frame_annotations"]
@@ -688,9 +707,15 @@ def test_frame_annotation_aliases_preserve_extra_columns() -> None:
     result = compose(
         images=_clip(),
         frame_annotations=[
-            {"boxes": [[1, 2, 4, 5, 137]], "points": [[1, 2, 137]]},
+            {
+                "boxes": np.array([[1, 2, 4, 5, 137]], dtype=np.float32),
+                "points": np.array([[1, 2, 137]], dtype=np.float32),
+            },
             {},
-            {"boxes": [[2, 3, 5, 6, 138]], "points": [[5, 6, 138]]},
+            {
+                "boxes": np.array([[2, 3, 5, 6, 138]], dtype=np.float32),
+                "points": np.array([[5, 6, 138]], dtype=np.float32),
+            },
         ],
     )
     frames = result["frame_annotations"]
@@ -737,8 +762,8 @@ def test_frame_instance_binding_rejects_targets_outside_instances(binding, targe
     values = {
         "mask": np.zeros((8, 12), dtype=np.uint8),
         "masks": np.zeros((1, 8, 12), dtype=np.uint8),
-        "bboxes": [[1, 2, 4, 5]],
-        "keypoints": [[1, 2]],
+        "bboxes": np.array([[1, 2, 4, 5]], dtype=np.float32),
+        "keypoints": np.array([[1, 2]], dtype=np.float32),
     }
     annotations = {"instances": [], name: values[target]}
 
@@ -758,7 +783,11 @@ def test_frame_annotation_aliases_share_configured_labels(labels) -> None:
     result = compose(
         images=_clip(frame_count=2),
         frame_annotations=[
-            {"bboxes": [[1, 2, 4, 5]], "boxes": [[2, 3, 5, 6]], "label": labels},
+            {
+                "bboxes": np.array([[1, 2, 4, 5]], dtype=np.float32),
+                "boxes": np.array([[2, 3, 5, 6]], dtype=np.float32),
+                "label": labels,
+            },
             {},
         ],
     )
@@ -812,7 +841,7 @@ def test_frame_alias_labels_stay_with_their_target(target, alias_count, tensor) 
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
 def test_frame_shared_labels_reject_different_survivors(target) -> None:
     alias = "boxes" if target == "bboxes" else "points"
-    rows = [[1, 1, 3, 3], [8, 1, 10, 3]] if target == "bboxes" else [[1, 1], [8, 1]]
+    rows = np.array([[1, 1, 3, 3], [8, 1, 10, 3]] if target == "bboxes" else [[1, 1], [8, 1]], dtype=np.float32)
     compose = A.Compose(
         [A.Crop(x_min=0, y_min=0, x_max=6, y_max=8, p=1)],
         additional_targets={alias: target},
@@ -831,7 +860,10 @@ def test_frame_shared_labels_reject_different_survivors(target) -> None:
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
 def test_frame_alias_labels_follow_filtering_to_empty(target) -> None:
     alias = "boxes" if target == "bboxes" else "points"
-    rows = [[1, 1, 3, 3, 137], [8, 1, 10, 3, 138]] if target == "bboxes" else [[1, 1, 137], [8, 1, 138]]
+    rows = np.array(
+        [[1, 1, 3, 3, 137], [8, 1, 10, 3, 138]] if target == "bboxes" else [[1, 1, 137], [8, 1, 138]],
+        dtype=np.float32,
+    )
     compose = A.Compose(
         [A.UniformTemporalSubsample(num_frames=3), A.Crop(x_min=0, y_min=0, x_max=6, y_max=8, p=1)],
         additional_targets={alias: target},
@@ -858,7 +890,7 @@ def test_frame_alias_labels_follow_filtering_to_empty(target) -> None:
 
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
 def test_frame_labels_validate_lengths_per_frame(target) -> None:
-    rows = [[1, 2, 4, 5], [2, 3, 5, 6]] if target == "bboxes" else [[1, 2], [5, 6]]
+    rows = np.array([[1, 2, 4, 5], [2, 3, 5, 6]] if target == "bboxes" else [[1, 2], [5, 6]], dtype=np.float32)
     compose = A.Compose(
         [A.NoOp(p=1)],
         frame_binding=["images", "frame_annotations"],
@@ -874,10 +906,9 @@ def test_frame_labels_validate_lengths_per_frame(target) -> None:
 
 
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
-@pytest.mark.parametrize("representation", ["list", "array", "extra_columns"])
-def test_empty_frame_coordinates_preserve_public_width(target, representation) -> None:
-    width = (4 if target == "bboxes" else 2) + (representation == "extra_columns")
-    values = [] if representation == "list" else np.empty((0, width) if representation == "extra_columns" else (0,))
+@pytest.mark.parametrize("extra_columns", [False, True])
+def test_empty_frame_coordinates_preserve_public_width(target, extra_columns) -> None:
+    width = (4 if target == "bboxes" else 2) + extra_columns
     compose = A.Compose(
         [A.NoOp(p=1)],
         frame_binding=["images", "frame_annotations"],
@@ -885,11 +916,28 @@ def test_empty_frame_coordinates_preserve_public_width(target, representation) -
         **_labeled_coordinate_params(target),
     )
 
-    result = compose(images=_clip(frame_count=1), frame_annotations=[{target: values, "label": []}])
+    result = compose(
+        images=_clip(frame_count=1),
+        frame_annotations=[{target: np.empty((0, width), dtype=np.float32), "label": []}],
+    )
 
     frame = result["frame_annotations"][0]
     assert frame[target].shape == (0, width)
     assert frame["label"] == []
+
+
+@pytest.mark.parametrize("target", ["bboxes", "keypoints"])
+@pytest.mark.parametrize("values", [[], np.empty((0,), dtype=np.float32)], ids=["list", "flat_array"])
+def test_empty_frame_coordinates_require_two_dimensional_arrays(target, values) -> None:
+    compose = A.Compose(
+        [A.NoOp(p=1)],
+        frame_binding=["images", "frame_annotations"],
+        telemetry=False,
+        **_labeled_coordinate_params(target),
+    )
+
+    with pytest.raises(TypeError, match=target):
+        compose(images=_clip(frame_count=1), frame_annotations=[{target: values, "label": []}])
 
 
 def test_frame_binding_sampler_sees_only_declared_targets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -912,3 +960,27 @@ def test_frame_binding_sampler_sees_only_declared_targets(monkeypatch: pytest.Mo
     assert seen == [("images", "images")]
     for frame, mask in zip(result["frame_annotations"], masks, strict=True):
         np.testing.assert_array_equal(frame["mask"], mask)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("bbox", [2, 3, 10, 12]), ("keypoints", [[4, 5]]), ("keypoints", np.empty((0,), dtype=np.float32))],
+)
+def test_frame_bound_instances_require_numpy_annotations(key: str, value: Any) -> None:
+    instance = {
+        "mask": np.ones((16, 20), dtype=np.uint8),
+        "bbox": np.array([2, 3, 10, 12], dtype=np.float32),
+        "keypoints": np.array([[4, 5]], dtype=np.float32),
+        key: value,
+    }
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        frame_binding=["images", "frame_annotations"],
+        telemetry=False,
+    )
+
+    with pytest.raises(TypeError, match=rf"instances\[0\]\['{key}'\]"):
+        compose(images=_clip(frame_count=1, height=16, width=20), frame_annotations=[{"instances": [instance]}])

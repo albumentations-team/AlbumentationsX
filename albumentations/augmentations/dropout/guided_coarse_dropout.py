@@ -69,7 +69,7 @@ class GuidedCoarseDropout(BaseDropout):
         >>> result = transform(
         ...     image=image,
         ...     dropout_region=dropout_region,
-        ...     bboxes=[[40, 40, 60, 60]],
+        ...     bboxes=np.array([[40, 40, 60, 60]], dtype=np.float32),
         ...     labels=["person"],
         ... )
 

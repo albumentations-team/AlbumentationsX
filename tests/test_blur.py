@@ -131,6 +131,39 @@ def test_glass_blur_compose_preserves_singleton_channel(dtype: np.dtype, mode: s
     np.testing.assert_array_equal(image, original)
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("mode", ["fast", "exact"])
+@pytest.mark.parametrize(
+    ("shape", "max_delta"),
+    [
+        ((7, 5, 3), 4),
+        ((10, 3, 3), 4),
+        ((3, 10, 1), 4),
+        ((8, 8, 3), 4),
+        ((40, 4, 3), 2),
+        ((1, 1, 1), 1),
+    ],
+)
+def test_glass_blur_without_swappable_pixels_returns_double_blur(
+    shape: tuple[int, int, int],
+    max_delta: int,
+    mode: str,
+    dtype: np.dtype,
+) -> None:
+    rng = np.random.default_rng(716)
+    image = rng.integers(0, 256, shape, dtype=np.uint8)
+    if dtype is np.float32:
+        image = image.astype(np.float32) / 255
+    sigma = 0.7
+    transform = A.Compose([A.GlassBlur(sigma=sigma, max_delta=max_delta, iterations=2, mode=mode, p=1.0)], seed=716)
+
+    result = transform(image=image)["image"]
+
+    once = cv2.GaussianBlur(image, ksize=(0, 0), sigmaX=sigma).reshape(shape)
+    expected = cv2.GaussianBlur(once, ksize=(0, 0), sigmaX=sigma).reshape(shape)
+    np.testing.assert_array_equal(result, expected)
+
+
 @pytest.mark.parametrize("val_uint8", [0, 1, 128, 255])
 def test_advanced_blur_float_uint8_diff_less_than_two(val_uint8: list[int]) -> None:
     x_uint8 = np.zeros((5, 5, 1)).astype(np.uint8)

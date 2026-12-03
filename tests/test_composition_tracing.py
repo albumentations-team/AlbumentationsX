@@ -447,8 +447,8 @@ def test_trace_snapshots_include_all_synchronized_public_targets() -> None:
         image=image,
         image2=image.copy(),
         mask=mask,
-        bboxes=[[1.0, 0.0, 3.0, 2.0]],
-        keypoints=[[1.0, 1.0]],
+        bboxes=np.array([[1.0, 0.0, 3.0, 2.0]], dtype=np.float32),
+        keypoints=np.array([[1.0, 1.0]], dtype=np.float32),
         volume=volume,
         mask3d=mask3d,
         options=A.TraceOptions(snapshot_targets=snapshot_targets),
@@ -589,7 +589,7 @@ def test_trace_snapshot_observes_bbox_filtering_at_the_leaf_boundary() -> None:
 
     traced = pipeline.run_with_trace(
         image=np.zeros((5, 5, 3), dtype=np.uint8),
-        bboxes=[[3.0, 3.0, 4.0, 4.0]],
+        bboxes=np.array([[3.0, 3.0, 4.0, 4.0]], dtype=np.float32),
         options=A.TraceOptions(snapshot_targets=("bboxes",)),
     )
 

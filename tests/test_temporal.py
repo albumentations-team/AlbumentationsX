@@ -66,9 +66,9 @@ def test_uniform_temporal_subsample_selects_bound_masks_and_aliases(tensor, dtyp
 def test_uniform_temporal_subsample_selects_instances_before_spatial_transform() -> None:
     video = make_indexed_video(3)
     instance = {
-        "bbox": [1, 1, 4, 4],
+        "bbox": np.array([1, 1, 4, 4], dtype=np.float32),
         "mask": np.arange(35, dtype=np.uint8).reshape(5, 7),
-        "keypoints": [[2, 3]],
+        "keypoints": np.array([[2, 3]], dtype=np.float32),
         "bbox_labels": {"label": "cat"},
         "keypoint_labels": {"point": ["nose"]},
     }

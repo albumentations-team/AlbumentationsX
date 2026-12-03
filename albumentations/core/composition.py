@@ -317,6 +317,12 @@ _KP_INSTANCE_ID = "_kp_instance_id"
 _INSTANCE_ID_FERRY_KEYS = frozenset({_BBOX_INSTANCE_ID, _KP_INSTANCE_ID})
 
 
+def _describe_annotation(value: Any) -> str:
+    if isinstance(value, np.ndarray):
+        return f"array of shape {value.shape}"
+    return type(value).__name__
+
+
 def _make_stacked_masks(rows: list[np.ndarray]) -> StackedMasks4D:
     """Sole construction site for stacked instance masks; only place the canonical 4-D
     `(N, H, W, C)` shape brand is minted from raw per-instance arrays.
@@ -3553,9 +3559,9 @@ class Compose(BaseCompose, HubMixin):
         all_ids: list[int] = []
         for idx, inst in enumerate(instance_dicts):
             kps = inst["keypoints"]
-            count = kps.shape[0] if isinstance(kps, np.ndarray) else len(kps)
+            count = kps.shape[0]
             if count > 0:
-                all_kps.append(np.asarray(kps, dtype=np.float32))
+                all_kps.append(kps.astype(np.float32, copy=False))
                 all_ids.extend([idx] * count)
         data["keypoints"] = np.concatenate(all_kps) if all_kps else kp_params.make_empty_keypoints_array()
         data[_KP_INSTANCE_ID] = all_ids
@@ -3607,6 +3613,12 @@ class Compose(BaseCompose, HubMixin):
             return
         if "bbox" not in inst:
             raise ValueError(f"instances[{idx}] missing required key 'bbox'")
+        bbox = inst["bbox"]
+        if not isinstance(bbox, np.ndarray) or bbox.ndim != 1:
+            raise TypeError(
+                f"instances[{idx}]['bbox'] must be a one-dimensional np.ndarray of coordinates, "
+                f"got {_describe_annotation(bbox)}.",
+            )
         if not bbox_label_fields:
             return
         inst_labels = inst.get("bbox_labels")
@@ -3630,7 +3642,12 @@ class Compose(BaseCompose, HubMixin):
         if "keypoints" not in inst:
             raise ValueError(f"instances[{idx}] missing required key 'keypoints'")
         kps = inst["keypoints"]
-        num_kps = kps.shape[0] if isinstance(kps, np.ndarray) else len(kps)
+        if not isinstance(kps, np.ndarray) or kps.ndim != 2:
+            raise TypeError(
+                f"instances[{idx}]['keypoints'] must be a np.ndarray of shape (rows, columns), "
+                f"got {_describe_annotation(kps)}. Use shape (0, columns) for an instance without keypoints.",
+            )
+        num_kps = kps.shape[0]
         if not (kp_label_fields and num_kps > 0):
             return
         kp_labels = inst.get("keypoint_labels")

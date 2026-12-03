@@ -174,19 +174,34 @@ def test_validation_error_preserves_next_seeded_augmentation(trace: bool) -> Non
     np.testing.assert_array_equal(failed(image=image)["image"], pipeline()(image=image)["image"])
 
 
+def _boxes(rows: list[list[float]]) -> np.ndarray:
+    return np.array(rows, dtype=np.float32)
+
+
 @pytest.mark.parametrize(
     ("annotations", "error", "message"),
     [
-        ({"bboxes": [[0, 0, 2, 2]]}, ValueError, r"bboxes requires label_fields.*class_ids.*Pass these fields"),
-        ({"bboxes": [[0, 0, 2, 2]], "class_ids": []}, ValueError, r"lengths of bboxes and class_ids.*"),
-        ({"bboxes": [], "class_ids": [1]}, ValueError, r"lengths of bboxes and class_ids.*Got 0 and 1"),
+        ({"bboxes": _boxes([[0, 0, 2, 2]])}, ValueError, r"bboxes requires label_fields.*class_ids.*Pass these fields"),
+        ({"bboxes": _boxes([[0, 0, 2, 2]]), "class_ids": []}, ValueError, r"lengths of bboxes and class_ids.*"),
         (
-            {"bboxes": [[0, 0, np.nan, 2]], "class_ids": [1]},
+            {"bboxes": np.empty((0, 4), dtype=np.float32), "class_ids": [1]},
+            ValueError,
+            r"lengths of bboxes and class_ids.*Got 0 and 1",
+        ),
+        (
+            {"bboxes": _boxes([[0, 0, np.nan, 2]]), "class_ids": [1]},
             ValueError,
             r"bboxes must have finite coordinates.*nan at bboxes\[0, 2\].*Replace",
         ),
         ({"bboxes": np.zeros((4,)), "class_ids": [1]}, TypeError, r"bboxes must have shape.*got \(4,\)"),
-        ({"bboxes": [[0, 0, 2]], "class_ids": [1]}, ValueError, r"bboxes needs at least 4.*got shape \(1, 3\)"),
+        ({"bboxes": _boxes([[0, 0, 2]]), "class_ids": [1]}, ValueError, r"bboxes needs at least 4.*got shape \(1, 3\)"),
+        ({"bboxes": [[0, 0, 2, 2]], "class_ids": [1]}, TypeError, r"bboxes must be a np.ndarray.*got list"),
+        ({"bboxes": [], "class_ids": []}, TypeError, r"bboxes must be a np.ndarray.*got list"),
+        (
+            {"bboxes": np.empty((0,), dtype=np.float32), "class_ids": []},
+            TypeError,
+            r"bboxes must have shape.*got \(0,\)",
+        ),
     ],
 )
 def test_bbox_validation_runs_before_rng(
@@ -204,7 +219,7 @@ def test_bbox_validation_runs_before_rng(
     with pytest.raises(error, match=message):
         pipeline(image=image, **annotations)
 
-    result = pipeline(image=image, bboxes=[], class_ids=[])
+    result = pipeline(image=image, bboxes=np.empty((0, 4), dtype=np.float32), class_ids=[])
     np.testing.assert_array_equal(result["image"], image[:, ::-1])
     assert result["bboxes"].shape == (0, 4)
     assert result["class_ids"] == []
@@ -226,7 +241,7 @@ def test_skipped_bbox_pipeline_returns_unprocessed_targets() -> None:
         p=0,
         bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["class_ids"]),
     )
-    boxes = [[0, 0, 2, 2]]
+    boxes = _boxes([[0, 0, 2, 2]])
     class_ids = ["left"]
     image = np.zeros((5, 7, 3), dtype=np.uint8)
 
@@ -248,7 +263,7 @@ def test_skipped_bbox_pipeline_does_not_copy_strided_image(monkeypatch: pytest.M
 
     monkeypatch.setattr(np, "ascontiguousarray", check_copy)
 
-    assert pipeline(image=image, bboxes=[[0, 0, 2, 2]])["image"] is image
+    assert pipeline(image=image, bboxes=_boxes([[0, 0, 2, 2]]))["image"] is image
 
 
 def test_frame_ids_cannot_fill_missing_bbox_coordinates() -> None:
@@ -259,7 +274,7 @@ def test_frame_ids_cannot_fill_missing_bbox_coordinates() -> None:
         bbox_params=A.BboxParams(coord_format="pascal_voc"),
     )
     with pytest.raises(ValueError, match=r"frame_annotations\[1\]\.bboxes needs at least 4.*\(1, 3\)"):
-        pipeline(images=np.zeros((2, 5, 7, 3), dtype=np.uint8), frame_annotations=[{}, {"bboxes": [[0, 0, 2]]}])
+        pipeline(images=np.zeros((2, 5, 7, 3), dtype=np.uint8), frame_annotations=[{}, {"bboxes": _boxes([[0, 0, 2]])}])
 
 
 @pytest.mark.parametrize(

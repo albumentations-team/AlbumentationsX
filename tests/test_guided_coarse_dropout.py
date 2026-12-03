@@ -156,7 +156,7 @@ def test_protected_box_margin_is_clipped_at_image_border() -> None:
     result = transform(
         image=image,
         dropout_region=np.ones((12, 12), dtype=np.uint8),
-        bboxes=[[0, 0, 4, 4]],
+        bboxes=np.array([[0, 0, 4, 4]], dtype=np.float32),
         labels=["cat"],
     )
 
@@ -175,7 +175,7 @@ def test_fully_protected_region_is_a_no_op() -> None:
     result = transform(
         image=image,
         dropout_region=np.ones((12, 12), dtype=np.uint8),
-        bboxes=[[0, 0, 12, 12]],
+        bboxes=np.array([[0, 0, 12, 12]], dtype=np.float32),
         labels=[1],
     )
 
@@ -216,7 +216,7 @@ def test_mask_and_bboxes_follow_the_actual_dropout_mask() -> None:
         image=image,
         mask=mask,
         dropout_region=np.ones((12, 12), dtype=np.uint8),
-        bboxes=[[0, 0, 12, 12]],
+        bboxes=np.array([[0, 0, 12, 12]], dtype=np.float32),
         labels=[1],
     )
     changed = np.any(result["image"] != image, axis=-1)

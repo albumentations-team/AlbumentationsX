@@ -839,9 +839,9 @@ class TestTelemetryIntegration:
         # Test with all targets
         image = np.random.randint(0, 255, (512, 512, 3), dtype=np.uint8)
         mask = np.zeros((512, 512), dtype=np.uint8)
-        bboxes = [[10, 10, 50, 50]]
+        bboxes = np.array([[10, 10, 50, 50]], dtype=np.float32)
         labels = [1]
-        keypoints = [[25, 25]]
+        keypoints = np.array([[25, 25]], dtype=np.float32)
         keypoint_labels = [0]
 
         result = complex_transform(

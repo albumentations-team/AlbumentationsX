@@ -969,6 +969,8 @@ class GlassBlur(ImageOnlyTransform):
           balance between effect quality and computation speed.
         - Increasing 'iterations' will strengthen the effect but also increase the
           processing time linearly.
+        - An image with height or width at most `2 * max_delta` has no pixels to swap, so the result is
+          the two Gaussian blur passes without shuffling.
 
     Examples:
         >>> import numpy as np
@@ -1110,9 +1112,8 @@ class GlassBlur(ImageOnlyTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         height, width = targets.require_aligned_spatial_shape(2)
-        height_pixels = height - self.max_delta * 2
-        width_pixels = width - self.max_delta * 2
-        total_pixels = width_pixels * height_pixels
+        # A side of at most 2 * max_delta has no swappable pixels.
+        total_pixels = max(height - 2 * self.max_delta, 0) * max(width - 2 * self.max_delta, 0)
         dxy = sampling.random_generator.integers(
             -self.max_delta,
             self.max_delta,

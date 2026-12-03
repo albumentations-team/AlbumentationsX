@@ -514,7 +514,7 @@ def test_check_each_transform(targets, bbox_params, keypoint_params, expected):
         keypoint_params=keypoint_params,
         seed=137,
     )
-    res = augs(image=image, **targets)
+    res = augs(image=image, **{key: np.array(value, dtype=np.float32) for key, value in targets.items()})
 
     for key, item in expected.items():
         np.testing.assert_allclose(np.array(item), np.array(res[key]), rtol=1e-6, atol=1e-6)
@@ -604,7 +604,7 @@ def test_check_each_transform_compose(targets, bbox_params, keypoint_params, exp
         keypoint_params=keypoint_params,
         seed=137,
     )
-    res = augs(image=image, **targets)
+    res = augs(image=image, **{key: np.array(value, dtype=np.float32) for key, value in targets.items()})
 
     for key, item in expected.items():
         np.testing.assert_allclose(np.array(item), np.array(res[key]), rtol=1e-6, atol=1e-6)
@@ -707,7 +707,7 @@ def test_check_each_transform_sequential(targets, bbox_params, keypoint_params, 
         bbox_params=bbox_params,
         keypoint_params=keypoint_params,
     )
-    res = augs(image=image, **targets)
+    res = augs(image=image, **{key: np.array(value, dtype=np.float32) for key, value in targets.items()})
 
     for key, item in expected.items():
         np.testing.assert_allclose(np.array(item), np.array(res[key]), rtol=1e-6, atol=1e-6)
@@ -799,7 +799,7 @@ def test_check_each_transform_someof(targets, bbox_params, keypoint_params, expe
         bbox_params=bbox_params,
         keypoint_params=keypoint_params,
     )
-    res = augs(image=image, **targets)
+    res = augs(image=image, **{key: np.array(value, dtype=np.float32) for key, value in targets.items()})
 
     for key, item in expected.items():
         np.testing.assert_allclose(np.array(item), np.array(res[key]), rtol=1e-6, atol=1e-6)
@@ -1784,7 +1784,7 @@ def test_label_type_preservation(labels, expected_type, expected_dtype):
 
     transformed = transform(
         image=np.zeros((100, 100, 3), dtype=np.uint8),
-        bboxes=[(0, 0, 10, 10), (10, 10, 20, 20), (20, 20, 30, 30)],
+        bboxes=np.array([[0, 0, 10, 10], [10, 10, 20, 20], [20, 20, 30, 30]], dtype=np.float32),
         labels=labels,
     )
 
@@ -1799,7 +1799,7 @@ def test_label_type_preservation(labels, expected_type, expected_dtype):
 
 
 def test_string_labels():
-    bboxes = [(0, 0, 10, 10), (10, 10, 20, 20), (20, 20, 30, 30)]
+    bboxes = np.array([[0, 0, 10, 10], [10, 10, 20, 20], [20, 20, 30, 30]], dtype=np.float32)
     labels = ["cat", "dog", "bird"]
 
     transform = Compose(
@@ -1833,7 +1833,7 @@ def test_empty_labels():
 
     transformed = transform(
         image=np.zeros((100, 100, 3), dtype=np.uint8),
-        bboxes=[],
+        bboxes=np.empty((0, 4), dtype=np.float32),
         labels=[],
     )
 
@@ -2451,7 +2451,7 @@ def test_grayscale_shape_check_with_strict():
 def test_grayscale_with_bbox_params():
     """Test that grayscale images work correctly with bbox transformations."""
     grayscale_image = np.random.rand(100, 200).astype(np.float32)
-    bboxes = [(10, 10, 50, 50)]
+    bboxes = np.array([[10, 10, 50, 50]], dtype=np.float32)
 
     transform = A.Compose(
         [
@@ -2471,7 +2471,7 @@ def test_grayscale_with_bbox_params():
 def test_grayscale_with_keypoint_params():
     """Test that grayscale images work correctly with keypoint transformations."""
     grayscale_image = np.random.rand(100, 200).astype(np.float32)
-    keypoints = [(30, 40), (150, 80)]
+    keypoints = np.array([[30, 40], [150, 80]], dtype=np.float32)
 
     transform = A.Compose(
         [

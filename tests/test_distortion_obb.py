@@ -145,7 +145,7 @@ def test_distortion_transforms_obb_format_consistency(transform_cls, params, bbo
     )
 
     np.random.seed(137)
-    result = transform(image=image, bboxes=[input_bbox])
+    result = transform(image=image, bboxes=np.array([input_bbox], dtype=np.float32))
 
     if len(result["bboxes"]) > 0:
         output_bbox = result["bboxes"][0]

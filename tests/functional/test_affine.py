@@ -571,7 +571,7 @@ def test_rotate_by_90_bboxes_symmetric_bbox(transform_class, transform_params, f
 
     img = np.ones((100, 100, 3)) * 255
 
-    bbox_out1 = transform(image=img, bboxes=[bbox], cl=[0])["bboxes"][0]
+    bbox_out1 = transform(image=img, bboxes=np.array([bbox], dtype=np.float32), cl=[0])["bboxes"][0]
 
     np.testing.assert_allclose(bbox_out1, bbox, atol=1e-6)
 

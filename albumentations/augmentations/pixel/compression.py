@@ -131,8 +131,8 @@ class ImageCompression(ImageOnlyTransform):
 
 
 class Downscale(ImageOnlyTransform):
-    """Reduce quality by downscale then upscale. scale_min and scale_max control factor.
-    Simulates resolution or compression loss.
+    """Downscale the image, then upscale it back. scale_range sets the factor; lower values
+    lose more detail. Simulates low resolution or compression loss.
 
     This transform simulates the effect of a low-resolution image by first downscaling
     the image to a lower resolution and then upscaling it back to its original size.

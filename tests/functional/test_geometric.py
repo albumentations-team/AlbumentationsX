@@ -2,6 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
+import albumentations as A
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.geometric.functional import from_distance_maps, to_distance_maps
 from tests.utils import set_seed
@@ -1039,3 +1040,23 @@ def test_distort_image_matches_full_frame_warps(dtype, interpolation):
         assert (result != expected).mean() < 1e-3
     else:
         np.testing.assert_allclose(result, expected, rtol=0, atol=1 if dtype == np.uint8 else 1e-4)
+
+
+@pytest.mark.parametrize("mask_shape", [(3, 300, 320), (2, 300, 320, 1)])
+@pytest.mark.parametrize("keep_size", [True, False])
+def test_perspective_large_mask_stack_matches_single_masks(mask_shape, keep_size):
+    """Stacks above the 256x256 single-warp limit warp each frame exactly like a lone mask."""
+    rng = np.random.default_rng(137)
+    masks = rng.integers(0, 3, mask_shape, dtype=np.uint8)
+    image = np.zeros((*mask_shape[1:3], 3), dtype=np.uint8)
+
+    def make_transform():
+        return A.Compose([A.Perspective(scale=(0.05, 0.1), keep_size=keep_size, p=1)], seed=137, strict=True)
+
+    stacked = make_transform()(image=image, masks=masks)["masks"]
+
+    assert stacked.shape[0] == mask_shape[0]
+    assert stacked.ndim == len(mask_shape)
+    for index, mask in enumerate(masks):
+        single = make_transform()(image=image, mask=mask)["mask"]
+        np.testing.assert_array_equal(stacked[index], single)

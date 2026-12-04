@@ -88,6 +88,11 @@ returns as `H,W,3`.
 Empty `Compose`, root `p=0`, skipped transforms, and `NoOp` return the original target object when no transform changes
 it. Applied transforms do not guarantee storage identity, contiguity, strides, or aliasing.
 
+For example, flips and crops return views of the input rather than copies. A flip view has negative strides, so
+`torch.from_numpy(result)` raises `ValueError`, and OpenCV calls that write into the result with `dst=result` fail. A
+crop view shares memory with the input, so writing into it changes the input. Call `np.ascontiguousarray(result)` before
+such code. `ToTensorV2` and `ToTensor3D` already return contiguous Tensors that own their storage.
+
 ### Independent target containers
 
 Container choice is per target:

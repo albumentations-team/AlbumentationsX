@@ -433,15 +433,16 @@ class TestKeypointLabelSwapping:
 
 
 def test_label_fields_without_label_mapping_keep_labels_without_warning() -> None:
-    """label_mapping is optional: label_fields alone carry keypoint labels."""
-    keypoints = np.array([[10, 20], [30, 40]], dtype=np.float32)
+    """label_mapping is optional: label_fields alone keep labels aligned with keypoints."""
+    keypoints = np.array([[10, 20], [80, 40]], dtype=np.float32)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         transform = A.Compose(
-            [A.HorizontalFlip(p=1.0)],
+            [A.Crop(x_min=0, y_min=0, x_max=50, y_max=50, p=1.0)],
             keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["kp_kind"]),
             seed=137,
         )
         result = transform(image=np.zeros((100, 100, 3), dtype=np.uint8), keypoints=keypoints, kp_kind=["center", "tl"])
 
-    assert result["kp_kind"] == ["center", "tl"]
+    np.testing.assert_allclose(result["keypoints"], [[10, 20]])
+    assert result["kp_kind"] == ["center"]

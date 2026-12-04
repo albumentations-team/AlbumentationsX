@@ -138,7 +138,7 @@ class KeypointParams(Params):
             label_mapping=label_mapping,
         )
 
-        # Use validated values (warning already issued in InitSchema)
+        # Use validated values
         super().__init__(validated.coord_format, validated.label_fields)
         self.coord_format = validated.coord_format
         self.remove_invisible = validated.remove_invisible

@@ -8,10 +8,10 @@ xy, yx, and those with additional angle or size information.
 
 import math
 from collections.abc import Sequence
-from typing import Any, Literal, Self, cast
+from typing import Any, Literal, cast
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict
 
 from albumentations.core.label_manager import LabelMetadata
 from albumentations.core.type_definitions import NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS
@@ -119,22 +119,6 @@ class KeypointParams(Params):
         check_each_transform: bool
         label_mapping: dict[str, dict[str, dict[Any, Any]]] | None
 
-        @model_validator(mode="after")
-        def _validate_label_configuration(self) -> Self:
-            """Warn when label_fields set but label_mapping None. Suggest adding
-            label_mapping for swap or removing label_fields. Private.
-            """
-            if self.label_fields and self.label_mapping is None:
-                import warnings
-
-                msg = (
-                    "label_fields are set but label_mapping is not provided. "
-                    "If you don't need label swapping, remove label_fields. "
-                    "If you need label swapping, provide label_mapping."
-                )
-                warnings.warn(msg, UserWarning, stacklevel=4)
-            return self
-
     def __init__(
         self,
         coord_format: Literal["xy", "yx", "xya", "xys", "xyas", "xysa", "xyz"],
@@ -154,7 +138,7 @@ class KeypointParams(Params):
             label_mapping=label_mapping,
         )
 
-        # Use validated values (warning already issued in InitSchema)
+        # Use validated values
         super().__init__(validated.coord_format, validated.label_fields)
         self.coord_format = validated.coord_format
         self.remove_invisible = validated.remove_invisible

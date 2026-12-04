@@ -60,10 +60,11 @@ def test_compose():
 
 @pytest.mark.parametrize("with_mask", [False, True], ids=["image", "image-and-mask"])
 def test_empty_compose_returns_original_arrays(with_mask: bool) -> None:
-    image = np.zeros((4, 8, 3), dtype=np.uint8)[:, 1:-1]
+    image = np.arange(4 * 8 * 3, dtype=np.uint8).reshape(4, 8, 3)[:, 1:-1]
     targets = {"image": image}
     if with_mask:
-        targets["mask"] = np.zeros(image.shape[:2], dtype=np.uint8, order="F")
+        targets["mask"] = np.eye(*image.shape[:2], dtype=np.uint8, order="F")
+    expected = {name: array.copy() for name, array in targets.items()}
 
     pipeline = Compose([])
     with patch.object(pipeline, "_new_invocation_context") as new_invocation:
@@ -72,6 +73,7 @@ def test_empty_compose_returns_original_arrays(with_mask: bool) -> None:
     new_invocation.assert_not_called()
     for name, original in targets.items():
         assert result[name] is original
+        np.testing.assert_array_equal(result[name], expected[name])
 
 
 @pytest.mark.parametrize("probability", [1.0, 0.5])
@@ -79,15 +81,22 @@ def test_direct_call_to_nested_empty_compose_preserves_optional_channels(probabi
     inner = Compose([], p=probability)
     Compose([inner])  # Register it as a child before calling it directly.
     image = np.arange(24, dtype=np.uint8).reshape(4, 6)
-    mask = np.zeros(image.shape, dtype=np.uint8, order="F")
+    mask = np.eye(*image.shape, dtype=np.uint8, order="F")
+    expected_image = image.copy()
+    expected_mask = mask.copy()
 
     ordinary = inner(image=image, mask=mask, invocation_seed=137)
-    traced = inner.run_with_trace(image=image, mask=mask, invocation_seed=137)
+    assert ordinary["image"] is image
+    assert ordinary["mask"] is mask
+    np.testing.assert_array_equal(ordinary["image"], expected_image)
+    np.testing.assert_array_equal(ordinary["mask"], expected_mask)
 
+    traced = inner.run_with_trace(image=image, mask=mask, invocation_seed=137)
     assert [(record.node_path, record.status) for record in traced.records] == [((), "applied")]
-    for result in (traced.data, ordinary):
-        assert result["image"] is image
-        assert result["mask"] is mask
+    assert traced.data["image"] is image
+    assert traced.data["mask"] is mask
+    np.testing.assert_array_equal(traced.data["image"], expected_image)
+    np.testing.assert_array_equal(traced.data["mask"], expected_mask)
 
 
 @pytest.mark.parametrize(
@@ -116,7 +125,7 @@ def test_empty_compose_preserves_root_processing(
         "image": image,
         "mask": mask,
         "other_mask": other_mask,
-        "bboxes": [[0, 0, 1, 1], [0, 0, 3, 3]],
+        "bboxes": np.array([[0, 0, 1, 1], [0, 0, 3, 3]], dtype=np.float32),
         "labels": [1, 2],
     }
     traced = pipeline.run_with_trace(**targets, force_apply=force_apply)

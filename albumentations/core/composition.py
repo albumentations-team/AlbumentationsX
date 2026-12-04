@@ -2237,6 +2237,16 @@ class Compose(BaseCompose, HubMixin):
                 self._emit_skipped_trace_subtree(trace, self, (), _TRACE_STATUS_SKIPPED_PROBABILITY)
             return data
         if (
+            not self.transforms
+            and not may_skip
+            and trace is None
+            and type(self) is Compose
+            and not self._configured_processors
+            and self._instance_binding is None
+            and self._frame_binding is None
+        ):
+            return data
+        if (
             trace is None
             and type(self) is Compose
             and self._unactivated_compiled_graph
@@ -2300,6 +2310,9 @@ class Compose(BaseCompose, HubMixin):
             self.preprocess(prepared_data, tensor_boundary_state)
         self._ensure_contiguous(prepared_data)
         result = self.postprocess(self._apply_children(prepared_data, invocation))
+        if not self.main_compose and not self.transforms:
+            # postprocess skips channel restoration on a Compose previously registered as a child.
+            self._remove_grayscale_channels(result)
         if tensor_boundary_state.annotation_targets:
             self._restore_tensor_annotations(result, tensor_boundary_state)
         self._emit_trace_composition(invocation.trace_session)
@@ -3008,6 +3021,8 @@ class Compose(BaseCompose, HubMixin):
             self._resync_instance_ids(data)
 
     def _ensure_contiguous(self, data: dict[str, Any]) -> None:
+        if not self.transforms:
+            return
         for key, value in data.items():
             if isinstance(value, np.ndarray) and not value.flags["C_CONTIGUOUS"]:
                 data[key] = np.ascontiguousarray(value)

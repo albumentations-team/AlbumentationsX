@@ -1807,6 +1807,48 @@ def test_label_type_preservation(labels, expected_type, expected_dtype):
         np.testing.assert_array_equal(result_labels, labels)
 
 
+LARGE_IDS = [16777216, 16777217, 900100012345]
+
+
+@pytest.mark.parametrize("ids", [LARGE_IDS, np.array(LARGE_IDS, dtype=np.int64)], ids=["list", "int64"])
+def test_bbox_integer_labels_above_float32_range_are_exact(ids):
+    """Integer ids above 2**24 must survive the label round trip unchanged."""
+    transform = Compose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=BboxParams(coord_format="pascal_voc", label_fields=["ids"]),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        bboxes=np.array([[0, 0, 5, 5], [1, 1, 6, 6], [2, 2, 7, 7]], dtype=np.float32),
+        ids=ids,
+    )
+
+    assert type(result["ids"]) is type(ids)
+    if isinstance(ids, np.ndarray):
+        assert result["ids"].dtype == ids.dtype
+    assert list(result["ids"]) == LARGE_IDS
+    assert all(isinstance(value, int) for value in np.asarray(result["ids"]).tolist())
+
+
+def test_keypoint_integer_labels_above_float32_range_are_exact():
+    track_ids = [123456789, 123456790]
+    transform = Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=KeypointParams(coord_format="xy", label_fields=["track_ids"]),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        keypoints=np.array([[1, 1], [2, 2]], dtype=np.float32),
+        track_ids=track_ids,
+    )
+
+    assert result["track_ids"] == track_ids
+
+
 def test_string_labels():
     bboxes = np.array([[0, 0, 10, 10], [10, 10, 20, 20], [20, 20, 30, 30]], dtype=np.float32)
     labels = ["cat", "dog", "bird"]

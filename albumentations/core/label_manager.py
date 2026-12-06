@@ -15,6 +15,22 @@ from typing import Any, TypedDict
 
 import numpy as np
 
+# float32 represents every integer up to 2**24 exactly; larger ids need an index table.
+MAX_FLOAT32_EXACT_INT = 2**24
+
+
+def _has_integers_beyond_float32(field_data: Any) -> bool:
+    """Return True when integer labels include a value that float32 cannot hold exactly."""
+    if isinstance(field_data, np.ndarray):
+        if field_data.dtype.kind not in "iu" or not field_data.size:
+            return False
+        return int(field_data.max()) > MAX_FLOAT32_EXACT_INT or int(field_data.min()) < -MAX_FLOAT32_EXACT_INT
+    if isinstance(field_data, int):
+        return abs(field_data) > MAX_FLOAT32_EXACT_INT
+    if isinstance(field_data, Sequence) and not isinstance(field_data, str):
+        return any(isinstance(label, int) and abs(label) > MAX_FLOAT32_EXACT_INT for label in field_data)
+    return False
+
 
 def custom_sort(item: Any) -> tuple[int, Real | str]:
     """Return a sort key (priority, value) so labels sort consistently: numbers first (priority 0),
@@ -305,6 +321,10 @@ class LabelManager:
             # Default to non-numerical for empty sequences, single strings, or other types
             is_numerical = False
 
+        # Annotation columns are float32, so large integer ids travel as indices into an encoder table.
+        if is_numerical and _has_integers_beyond_float32(field_data):
+            is_numerical = False
+
         metadata = LabelMetadata(
             input_type=input_type,
             is_numerical=is_numerical,
@@ -319,10 +339,15 @@ class LabelManager:
         return metadata
 
     def _encode_data(self, field_data: Any, metadata: LabelMetadata) -> np.ndarray:
-        """Encode field data for processing: numeric to float32, categorical via LabelEncoder.
+        """Encode field data for processing: numeric to float32, categorical and large integer ids via LabelEncoder.
         Returns ndarray. Used before applying transforms.
         """
         if metadata.is_numerical:
+            if _has_integers_beyond_float32(field_data):
+                raise ValueError(
+                    f"Integer labels above {MAX_FLOAT32_EXACT_INT} cannot be added to a label field that was "
+                    "first seen with smaller integers, because float32 would change them.",
+                )
             # For numerical values, convert to float32 for processing
             if isinstance(field_data, np.ndarray):
                 return field_data.reshape(-1, 1).astype(np.float32)

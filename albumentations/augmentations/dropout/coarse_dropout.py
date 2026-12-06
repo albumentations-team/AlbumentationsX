@@ -533,8 +533,18 @@ class ConstrainedCoarseDropout(BaseDropout):
         if bbox_processor is None:
             return None
 
-        if not all(isinstance(label, (int, float)) for label in self.bbox_labels):
-            label_fields = bbox_processor.params.label_fields
+        label_fields = bbox_processor.params.label_fields
+        encoder = None
+        if label_fields is not None:
+            first_metadata = bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
+            encoder = None if first_metadata is None else first_metadata.encoder
+        is_numeric_request = all(isinstance(label, (int, float)) for label in self.bbox_labels)
+
+        if is_numeric_request and encoder is not None:
+            # Integer ids beyond float32 range are stored as encoder indices.
+            known = [label for label in self.bbox_labels if label in encoder.classes_]
+            target_labels = encoder.transform(known)
+        elif not is_numeric_request:
             if label_fields is None:
                 raise ValueError("BboxParams.label_fields must be specified when using string labels")
 

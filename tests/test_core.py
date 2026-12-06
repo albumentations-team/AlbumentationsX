@@ -1883,6 +1883,26 @@ def test_constrained_coarse_dropout_accepts_empty_label_fields():
     assert len(result["bboxes"]) == 1
 
 
+def test_empty_numeric_label_mapping_is_accepted():
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["ids"],
+            label_mapping={"HorizontalFlip": {"ids": {}}},
+        ),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        keypoints=np.array([[1, 1]], dtype=np.float32),
+        ids=[1],
+    )
+
+    assert result["ids"] == [1]
+
+
 def test_string_labels():
     bboxes = np.array([[0, 0, 10, 10], [10, 10, 20, 20], [20, 20, 30, 30]], dtype=np.float32)
     labels = ["cat", "dog", "bird"]

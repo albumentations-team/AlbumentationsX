@@ -20,6 +20,17 @@ import numpy as np
 MAX_FLOAT32_EXACT_INT = 2**24
 
 
+def _sequence_has_integers_beyond_float32(labels: Sequence[Any]) -> bool:
+    if not labels:
+        return False
+    try:
+        if min(labels) >= -MAX_FLOAT32_EXACT_INT and max(labels) <= MAX_FLOAT32_EXACT_INT:
+            return False
+    except TypeError:
+        pass  # Mixed or non-numeric items: fall through to the exact per-item check.
+    return any(isinstance(label, (int, np.integer)) and abs(int(label)) > MAX_FLOAT32_EXACT_INT for label in labels)
+
+
 def has_integers_beyond_float32(field_data: Any) -> bool:
     """Return True when integer labels include a value that float32 cannot hold exactly."""
     if isinstance(field_data, np.ndarray):
@@ -29,14 +40,7 @@ def has_integers_beyond_float32(field_data: Any) -> bool:
     if isinstance(field_data, (int, np.integer)):
         return abs(int(field_data)) > MAX_FLOAT32_EXACT_INT
     if isinstance(field_data, Sequence) and not isinstance(field_data, str):
-        try:
-            if min(field_data) >= -MAX_FLOAT32_EXACT_INT and max(field_data) <= MAX_FLOAT32_EXACT_INT:
-                return False
-        except TypeError:
-            pass  # Mixed or non-numeric items: fall through to the exact per-item check.
-        return any(
-            isinstance(label, (int, np.integer)) and abs(int(label)) > MAX_FLOAT32_EXACT_INT for label in field_data
-        )
+        return _sequence_has_integers_beyond_float32(field_data)
     return False
 
 

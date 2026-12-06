@@ -535,7 +535,7 @@ class ConstrainedCoarseDropout(BaseDropout):
 
         label_fields = bbox_processor.params.label_fields
         encoder = None
-        if label_fields is not None:
+        if label_fields:
             first_metadata = bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
             encoder = None if first_metadata is None else first_metadata.encoder
         is_numeric_request = all(isinstance(label, (int, float)) for label in self.bbox_labels)

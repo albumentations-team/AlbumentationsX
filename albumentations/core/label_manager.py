@@ -7,6 +7,7 @@ mixed label types. The module supports automatic encoding of string labels to nu
 values and restoration of original data types after processing.
 """
 
+import warnings
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,16 +20,23 @@ import numpy as np
 MAX_FLOAT32_EXACT_INT = 2**24
 
 
-def _has_integers_beyond_float32(field_data: Any) -> bool:
+def has_integers_beyond_float32(field_data: Any) -> bool:
     """Return True when integer labels include a value that float32 cannot hold exactly."""
     if isinstance(field_data, np.ndarray):
         if field_data.dtype.kind not in "iu" or not field_data.size:
             return False
         return int(field_data.max()) > MAX_FLOAT32_EXACT_INT or int(field_data.min()) < -MAX_FLOAT32_EXACT_INT
-    if isinstance(field_data, int):
-        return abs(field_data) > MAX_FLOAT32_EXACT_INT
+    if isinstance(field_data, (int, np.integer)):
+        return abs(int(field_data)) > MAX_FLOAT32_EXACT_INT
     if isinstance(field_data, Sequence) and not isinstance(field_data, str):
-        return any(isinstance(label, int) and abs(label) > MAX_FLOAT32_EXACT_INT for label in field_data)
+        try:
+            if min(field_data) >= -MAX_FLOAT32_EXACT_INT and max(field_data) <= MAX_FLOAT32_EXACT_INT:
+                return False
+        except TypeError:
+            pass  # Mixed or non-numeric items: fall through to the exact per-item check.
+        return any(
+            isinstance(label, (int, np.integer)) and abs(int(label)) > MAX_FLOAT32_EXACT_INT for label in field_data
+        )
     return False
 
 
@@ -282,6 +290,7 @@ class LabelManager:
             np.ndarray: The encoded label data as a numpy array.
 
         """
+        first_seen = False
         if data_name in self.metadata and label_field in self.metadata[data_name]:
             # Metadata exists, potentially update encoder
             metadata = self.metadata[data_name][label_field]
@@ -291,9 +300,10 @@ class LabelManager:
             # First time seeing this field, analyze and create metadata
             metadata = self._analyze_input(field_data)
             self.metadata[data_name][label_field] = metadata
+            first_seen = True
 
         # Encode data using the (potentially updated) metadata/encoder
-        return self._encode_data(field_data, metadata)
+        return self._encode_data(field_data, metadata, check_float32_range=not first_seen)
 
     def restore_field(self, data_name: str, label_field: str, encoded_data: np.ndarray) -> Any:
         """Restore a label field from encoded array to its original format and type using stored
@@ -322,7 +332,7 @@ class LabelManager:
             is_numerical = False
 
         # Annotation columns are float32, so large integer ids travel as indices into an encoder table.
-        if is_numerical and _has_integers_beyond_float32(field_data):
+        if is_numerical and has_integers_beyond_float32(field_data):
             is_numerical = False
 
         metadata = LabelMetadata(
@@ -338,15 +348,24 @@ class LabelManager:
 
         return metadata
 
-    def _encode_data(self, field_data: Any, metadata: LabelMetadata) -> np.ndarray:
+    def _encode_data(
+        self,
+        field_data: Any,
+        metadata: LabelMetadata,
+        *,
+        check_float32_range: bool = True,
+    ) -> np.ndarray:
         """Encode field data for processing: numeric to float32, categorical and large integer ids via LabelEncoder.
         Returns ndarray. Used before applying transforms.
         """
         if metadata.is_numerical:
-            if _has_integers_beyond_float32(field_data):
-                raise ValueError(
-                    f"Integer labels above {MAX_FLOAT32_EXACT_INT} cannot be added to a label field that was "
-                    "first seen with smaller integers, because float32 would change them.",
+            if check_float32_range and has_integers_beyond_float32(field_data):
+                warnings.warn(
+                    f"Integer labels above {MAX_FLOAT32_EXACT_INT} were added to a label field that started with "
+                    "smaller integers. They are stored as float32 and may change. Put the large ids in the "
+                    "first annotation source to keep them exact.",
+                    UserWarning,
+                    stacklevel=2,
                 )
             # For numerical values, convert to float32 for processing
             if isinstance(field_data, np.ndarray):
@@ -386,10 +405,19 @@ class LabelManager:
                         return decoded_data
                     restored = np.asarray(decoded_data.tolist())
                     return restored.astype(np.result_type(metadata.dtype, restored.dtype), copy=False)
-                return decoded_data.astype(metadata.dtype)
+                return self._cast_to_original_dtype(decoded_data, metadata.dtype)
             return decoded_data
 
         return decoded_data.tolist()
+
+    @staticmethod
+    def _cast_to_original_dtype(decoded_data: np.ndarray, dtype: np.dtype) -> np.ndarray:
+        """Cast decoded labels to the input dtype unless a donor id does not fit it."""
+        if dtype.kind in "iu" and decoded_data.dtype == object and decoded_data.size:
+            limits = np.iinfo(dtype)
+            if min(decoded_data) < limits.min or max(decoded_data) > limits.max:
+                return decoded_data
+        return decoded_data.astype(dtype)
 
     def handle_empty_data(self) -> list[Any]:
         """Handle the case when label data is empty or missing by returning an empty

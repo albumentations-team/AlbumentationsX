@@ -7,13 +7,14 @@ xy, yx, and those with additional angle or size information.
 """
 
 import math
+import warnings
 from collections.abc import Sequence
 from typing import Any, Literal, cast
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
-from albumentations.core.label_manager import LabelMetadata
+from albumentations.core.label_manager import LabelMetadata, has_integers_beyond_float32
 from albumentations.core.type_definitions import NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS
 
 from .utils import DataProcessor, Params
@@ -342,8 +343,6 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
 
             # Warn about missing labels
             if missing_labels:
-                import warnings
-
                 unique_missing = list(set(missing_labels))
                 warnings.warn(
                     f"Labels {unique_missing} in label_mapping are not found in the dataset. "
@@ -353,6 +352,13 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
                 )
         else:
             # Numerical labels, use mapping as-is
+            if has_integers_beyond_float32([*mapping.keys(), *mapping.values()]):
+                warnings.warn(
+                    "label_mapping contains integer ids that float32 cannot hold exactly. "
+                    "Mapped labels may change; include such ids in the input labels to keep them exact.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             encoded_mapping.update(cast("dict[int, int]", mapping))
 
         return encoded_mapping

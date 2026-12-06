@@ -170,7 +170,7 @@ class GuidedCoarseDropout(BaseDropout):
             return None
         label_fields = bbox_processor.params.label_fields
         first_metadata = (
-            None if label_fields is None else bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
+            None if not label_fields else bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
         )
         if all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
             if first_metadata is not None and first_metadata.encoder is not None:

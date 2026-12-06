@@ -22,6 +22,7 @@ from albumentations.core.composition import (
     SomeOf,
 )
 from albumentations.core.invocation import SamplingContext
+from albumentations.core.label_manager import LabelManager
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import DualTransform, ImageOnlyTransform, NoOp
 from tests.conftest import (
@@ -1847,6 +1848,39 @@ def test_keypoint_integer_labels_above_float32_range_are_exact():
     )
 
     assert result["track_ids"] == track_ids
+
+
+def test_integer_labels_added_late_beyond_float32_warn_for_numpy_scalars():
+    manager = LabelManager()
+    manager.process_field("bboxes", "ids", [1, 2])
+
+    with pytest.warns(UserWarning, match="float32"):
+        manager.process_field("bboxes", "ids", [np.int64(16777217)])
+
+
+def test_donor_ids_beyond_original_dtype_are_not_wrapped():
+    manager = LabelManager()
+    encoded = manager.process_field("bboxes", "ids", np.array([16777217], dtype=np.int32))
+    donor = manager.process_field("bboxes", "ids", [3_000_000_000])
+
+    restored = manager.restore_field("bboxes", "ids", np.concatenate([encoded, donor]).ravel())
+
+    assert restored.tolist() == [16777217, 3_000_000_000]
+
+
+def test_constrained_coarse_dropout_accepts_empty_label_fields():
+    transform = A.Compose(
+        [A.ConstrainedCoarseDropout(bbox_labels=[1], p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=[]),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        bboxes=np.array([[10, 10, 30, 30, 1]], dtype=np.float32),
+    )
+
+    assert len(result["bboxes"]) == 1
 
 
 def test_string_labels():

@@ -24,7 +24,14 @@ def _sequence_has_integers_beyond_float32(labels: Sequence[Any]) -> bool:
     if not labels:
         return False
     try:
-        if min(labels) >= -MAX_FLOAT32_EXACT_INT and max(labels) <= MAX_FLOAT32_EXACT_INT:
+        lowest, highest = min(labels), max(labels)
+        # NumPy scalars compare against Python ints at their own precision, so only trust plain Python extrema.
+        if (
+            type(lowest) in {int, float}
+            and type(highest) in {int, float}
+            and lowest >= -MAX_FLOAT32_EXACT_INT
+            and highest <= MAX_FLOAT32_EXACT_INT
+        ):
             return False
     except TypeError:
         pass  # Mixed or non-numeric items: fall through to the exact per-item check.

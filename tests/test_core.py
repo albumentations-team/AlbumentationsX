@@ -22,7 +22,7 @@ from albumentations.core.composition import (
     SomeOf,
 )
 from albumentations.core.invocation import SamplingContext
-from albumentations.core.label_manager import LabelManager
+from albumentations.core.label_manager import LabelManager, has_integers_beyond_float32
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import DualTransform, ImageOnlyTransform, NoOp
 from tests.conftest import (
@@ -1901,6 +1901,10 @@ def test_empty_numeric_label_mapping_is_accepted():
     )
 
     assert result["ids"] == [1]
+
+
+def test_float32_key_does_not_hide_large_integer_mapping_value():
+    assert has_integers_beyond_float32([np.float32(16777216), 16777217])
 
 
 def test_string_labels():

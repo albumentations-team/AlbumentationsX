@@ -22,6 +22,7 @@ from albumentations.core.composition import (
     SomeOf,
 )
 from albumentations.core.invocation import SamplingContext
+from albumentations.core.label_manager import LabelManager, has_integers_beyond_float32
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import DualTransform, ImageOnlyTransform, NoOp
 from tests.conftest import (
@@ -1805,6 +1806,105 @@ def test_label_type_preservation(labels, expected_type, expected_dtype):
         assert result_labels == labels
     else:
         np.testing.assert_array_equal(result_labels, labels)
+
+
+LARGE_IDS = [16777216, 16777217, 900100012345]
+
+
+@pytest.mark.parametrize("ids", [LARGE_IDS, np.array(LARGE_IDS, dtype=np.int64)], ids=["list", "int64"])
+def test_bbox_integer_labels_above_float32_range_are_exact(ids):
+    """Integer ids above 2**24 must survive the label round trip unchanged."""
+    transform = Compose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=BboxParams(coord_format="pascal_voc", label_fields=["ids"]),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        bboxes=np.array([[0, 0, 5, 5], [1, 1, 6, 6], [2, 2, 7, 7]], dtype=np.float32),
+        ids=ids,
+    )
+
+    assert type(result["ids"]) is type(ids)
+    if isinstance(ids, np.ndarray):
+        assert result["ids"].dtype == ids.dtype
+    assert list(result["ids"]) == LARGE_IDS
+    assert all(isinstance(value, int) for value in np.asarray(result["ids"]).tolist())
+
+
+def test_keypoint_integer_labels_above_float32_range_are_exact():
+    track_ids = [123456789, 123456790]
+    transform = Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=KeypointParams(coord_format="xy", label_fields=["track_ids"]),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        keypoints=np.array([[1, 1], [2, 2]], dtype=np.float32),
+        track_ids=track_ids,
+    )
+
+    assert result["track_ids"] == track_ids
+
+
+def test_integer_labels_added_late_beyond_float32_warn_for_numpy_scalars():
+    manager = LabelManager()
+    manager.process_field("bboxes", "ids", [1, 2])
+
+    with pytest.warns(UserWarning, match="float32"):
+        manager.process_field("bboxes", "ids", [np.int64(16777217)])
+
+
+def test_donor_ids_beyond_original_dtype_are_not_wrapped():
+    manager = LabelManager()
+    encoded = manager.process_field("bboxes", "ids", np.array([16777217], dtype=np.int32))
+    donor = manager.process_field("bboxes", "ids", [3_000_000_000])
+
+    restored = manager.restore_field("bboxes", "ids", np.concatenate([encoded, donor]).ravel())
+
+    assert restored.tolist() == [16777217, 3_000_000_000]
+
+
+def test_constrained_coarse_dropout_accepts_empty_label_fields():
+    transform = A.Compose(
+        [A.ConstrainedCoarseDropout(bbox_labels=[1], p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=[]),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        bboxes=np.array([[10, 10, 30, 30, 1]], dtype=np.float32),
+    )
+
+    assert len(result["bboxes"]) == 1
+
+
+def test_empty_numeric_label_mapping_is_accepted():
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["ids"],
+            label_mapping={"HorizontalFlip": {"ids": {}}},
+        ),
+        strict=True,
+    )
+
+    result = transform(
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+        keypoints=np.array([[1, 1]], dtype=np.float32),
+        ids=[1],
+    )
+
+    assert result["ids"] == [1]
+
+
+def test_float32_key_does_not_hide_large_integer_mapping_value():
+    assert has_integers_beyond_float32([np.float32(16777216), 16777217])
 
 
 def test_string_labels():

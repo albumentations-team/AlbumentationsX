@@ -168,10 +168,20 @@ class GuidedCoarseDropout(BaseDropout):
         bbox_processor = cast("BboxProcessor | None", self.get_processor("bboxes"))
         if bbox_processor is None:
             return None
+        label_fields = bbox_processor.params.label_fields
+        first_metadata = (
+            None if not label_fields else bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
+        )
         if all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
-            protected_labels = np.asarray(self.protected_bbox_labels)
+            if first_metadata is not None and first_metadata.encoder is not None:
+                # Integer ids beyond float32 range are stored as encoder indices.
+                encoder = first_metadata.encoder
+                protected_labels = encoder.transform(
+                    [label for label in self.protected_bbox_labels if label in encoder.classes_]
+                )
+            else:
+                protected_labels = np.asarray(self.protected_bbox_labels)
         else:
-            label_fields = bbox_processor.params.label_fields
             if label_fields is None:
                 raise ValueError("BboxParams.label_fields is required for string protected_bbox_labels")
             metadata = bbox_processor.label_manager.metadata["bboxes"][label_fields[0]]

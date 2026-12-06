@@ -1129,6 +1129,16 @@ def test_constrained_coarse_dropout_with_mask():
             ],
             2,  # 2 objects: class 1 and class 2
         ),
+        # Case 3: Integer ids above the float32 exact range
+        (
+            [16777217, 900100012345],
+            [
+                [10, 10, 20, 20, 16777217],
+                [30, 30, 40, 40, 900100012345],
+                [50, 50, 60, 60, 16777216],  # Neighbouring id must stay distinct
+            ],
+            2,
+        ),
     ],
 )
 def test_constrained_coarse_dropout_with_bboxes(bbox_labels, bboxes, expected_num_objects):

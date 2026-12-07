@@ -1174,6 +1174,17 @@ def test_auto_contrast_counts_255_in_histogram(method: str, ignore: int | None, 
     np.testing.assert_array_equal(result, np.where(image == 255, 255, 0))
 
 
+@pytest.mark.parametrize("method", ["cdf", "pil"])
+@pytest.mark.parametrize("ignore", [0, 1, 2])
+def test_auto_contrast_ignore_is_an_intensity_not_a_channel_index(method: str, ignore: int) -> None:
+    image = np.random.default_rng(137).integers(20, 200, (8, 8, 3), dtype=np.uint8)
+    with_ignore = A.Compose([A.AutoContrast(method=method, ignore=ignore, p=1.0)], seed=137, strict=True)
+    without_ignore = A.Compose([A.AutoContrast(method=method, p=1.0)], seed=137, strict=True)
+
+    # The ignored value is absent from the image, so ignoring it must not change the result.
+    np.testing.assert_array_equal(with_ignore(image=image)["image"], without_ignore(image=image)["image"])
+
+
 @pytest.mark.parametrize("target", ["images", "volume"])
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])
 def test_auto_contrast_preserves_empty_batch(target: str, dtype: type[np.generic]) -> None:

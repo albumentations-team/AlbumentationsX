@@ -917,25 +917,10 @@ def _auto_contrast_multichannel_hist(
     max_value: int,
 ) -> ImageUInt8:
     result = img.copy()
-    channels = cv2.split(img)
-    hists: list[np.ndarray | None] = []
-    for channel_idx, channel in enumerate(channels):
-        if ignore is not None and channel_idx == ignore:
-            hists.append(None)
-            continue
+    for channel_idx, channel in enumerate(cv2.split(img)):
         mask = None if ignore is None else (channel != ignore)
-        hist = cv2.calcHist([channel], [0], mask, [256], [0, max_value + 1])
-        hists.append(hist.ravel())
-
-    for channel_idx, channel in enumerate(channels):
-        if ignore is not None and channel_idx == ignore:
-            continue
-
-        channel_hist = hists[channel_idx]
-        if channel_hist is None:
-            continue
-
-        lut = _create_auto_contrast_lut(channel_hist, cutoff, ignore, method, max_value)
+        hist = cv2.calcHist([channel], [0], mask, [256], [0, max_value + 1]).ravel()
+        lut = _create_auto_contrast_lut(hist, cutoff, ignore, method, max_value)
         if lut is None:
             continue
         result[..., channel_idx] = apply_uint8_lut(cast("ImageUInt8", channel), lut, out=cast("ImageUInt8", channel))

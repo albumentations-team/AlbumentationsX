@@ -1318,8 +1318,8 @@ class RandomGamma(ImageOnlyTransform):
 
 
 class AutoContrast(ImageOnlyTransform):
-    """Stretch each channel linearly so its darkest value maps to 0 and its brightest to 255
-    (autocontrast). Use to normalize flat or badly exposed images.
+    """Stretch each channel so its darkest value becomes black and its brightest white, linearly by
+    default (autocontrast). Use on flat or badly exposed images.
 
     Args:
         cutoff (float): Percentage of pixels to exclude from both ends of the histogram.
@@ -1345,6 +1345,8 @@ class AutoContrast(ImageOnlyTransform):
         - The transform processes each color channel independently
         - For grayscale images, only one channel is processed
         - The output maintains the same dtype as input
+        - Black and white are 0 and 255 for uint8 images, 0 and 1 for float images
+        - Float images are processed at 256 intensity levels
         - Empty or single-color channels remain unchanged
 
     Examples:

@@ -8,7 +8,7 @@ Available transforms:
 - ElasticTransform: Creates random elastic deformations by displacing pixels along random vectors
 - GridDistortion: Distorts the image by moving the nodes of a grid placed on the image
 - OpticalDistortion: Simulates lens distortion effects (barrel/pincushion) using camera or fisheye models
-- PiecewiseAffine: Divides the image into a grid and applies random affine transformations to each cell
+- PiecewiseAffine: Jitters a grid of control points and blends their displacements with inverse-distance weights
 - ThinPlateSpline: Applies smooth deformations based on the thin plate spline interpolation technique
 
 Remap transforms share a common interface for applying distortion maps to various target types
@@ -479,14 +479,14 @@ class PiecewiseAffine(BaseDistortion):
     """Apply piecewise affine transformations via a regular grid of control points. Params:
     scale_range, nb_rows_range, nb_cols_range, interpolation.
 
-    This augmentation places a regular grid of points on an image and randomly moves the neighborhood of these points
-    around via affine transformations. This leads to local distortions in the image.
+    This augmentation places a regular grid of control points on an image, moves each point randomly, and blends the
+    point displacements across the image with inverse-distance weights. This leads to local distortions in the image.
 
     Args:
-        scale_range (tuple[float, float]): Standard deviation of the normal distributions used
-            to sample random corner offsets, sampled per image. Recommended values are in
-            (0.01, 0.05) for small distortions and (0.05, 0.1) for larger distortions.
-            Default: (0.03, 0.05).
+        scale_range (tuple[float, float]): Range for the distortion scale, sampled per image. Control point
+            offsets are drawn from a normal distribution with standard deviation of one third of the scale.
+            Recommended values are in (0.01, 0.05) for small distortions and (0.05, 0.1) for larger
+            distortions. Default: (0.03, 0.05).
         nb_rows_range (tuple[int, int]): Range for the number of rows in the regular grid;
             a value from the discrete interval [a..b] is uniformly sampled per image. Both ends
             must be >= 2. Default: (4, 4).
@@ -500,7 +500,7 @@ class PiecewiseAffine(BaseDistortion):
             Should be one of: cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.INTER_AREA, cv2.INTER_LANCZOS4.
             Default: cv2.INTER_NEAREST.
         absolute_scale (bool): If set to True, the value of the scale parameter will be treated as an absolute
-            pixel value. If set to False, it will be treated as a fraction of the image height and width.
+            pixel value. If set to False, it will be treated as a fraction of the shorter image side.
             Default: False.
         keypoint_remapping_method (Literal['direct', 'mask']): Method to use for keypoint remapping.
             - "mask": Uses mask-based remapping. Faster, especially for many keypoints, but may be

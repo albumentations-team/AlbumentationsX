@@ -441,11 +441,8 @@ def create_piecewise_affine_maps(
     absolute_scale: bool,
     random_generator: np.random.Generator,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Create map_x and map_y for PiecewiseAffine: jittered grid and IDW yield full-resolution
-    remap maps. Used by the transform; result is passed to OpenCV remap.
-
-    It generates the control points for the transformation, then uses the remap function to create
-    the transformation maps.
+    """Create map_x and map_y for PiecewiseAffine by blending the jitter of grid control points with
+    inverse-distance weights and adding it to the identity map. The result is passed to OpenCV remap.
 
     Args:
         image_shape (tuple[int, int]): The shape of the image as (height, width).
@@ -478,46 +475,35 @@ def create_piecewise_affine_maps(
         np.float32,
     )
 
-    # Control points: source (x,y) and jittered destination (x,y)
-    control_points = np.zeros((nb_rows * nb_cols, 4), dtype=np.float32)
-    control_points[:, 0] = xx_src.ravel()
-    control_points[:, 1] = yy_src.ravel()
-    np.clip(
-        xx_src.ravel() + jitter[:, :, 1].ravel(),
-        0,
-        width - 1,
-        out=control_points[:, 2],
-    )
-    np.clip(
-        yy_src.ravel() + jitter[:, :, 0].ravel(),
-        0,
-        height - 1,
-        out=control_points[:, 3],
-    )
+    # Interpolate displacements, not destinations: zero jitter must give the identity map.
+    control_x = xx_src.ravel()
+    control_y = yy_src.ravel()
+    control_dx = np.clip(control_x + jitter[:, :, 1].ravel(), 0, width - 1) - control_x
+    control_dy = np.clip(control_y + jitter[:, :, 0].ravel(), 0, height - 1) - control_y
 
-    # IDW: loop over control points, accumulate weights and weighted dest on full grid.
-    # O(H*W*K) memory would be large; we keep O(H*W) by accumulating per control point.
-    yy, xx = np.mgrid[:height, :width]
-    xx_f = xx.astype(np.float32)
-    yy_f = yy.astype(np.float32)
+    columns = np.arange(width, dtype=np.float32)
+    rows = np.arange(height, dtype=np.float32)[:, None]
 
-    numerator_x = np.zeros((height, width), dtype=np.float32)
-    numerator_y = np.zeros((height, width), dtype=np.float32)
+    # IDW: O(H*W*K) memory would be large; we keep O(H*W) by accumulating per control point.
+    map_x = np.zeros((height, width), dtype=np.float32)
+    map_y = np.zeros((height, width), dtype=np.float32)
     weight_sum = np.zeros((height, width), dtype=np.float32)
 
-    for cp in control_points:
-        dx = xx_f - cp[0]
-        dy = yy_f - cp[1]
+    for x_point, y_point, x_shift, y_shift in zip(control_x, control_y, control_dx, control_dy, strict=True):
+        dx = columns - x_point
+        dy = rows - y_point
         w = np.float32(1.0) / (dx * dx + dy * dy + np.float32(1e-8))
         weight_sum += w
-        numerator_x += w * cp[2]
-        numerator_y += w * cp[3]
+        map_x += w * x_shift
+        map_y += w * y_shift
 
-    map_x = numerator_x / weight_sum
-    map_y = numerator_y / weight_sum
+    map_x /= weight_sum
+    map_y /= weight_sum
+    map_x += columns
+    map_y += rows
 
-    map_x = np.clip(map_x, 0, width - 1, out=map_x)
-    map_y = np.clip(map_y, 0, height - 1, out=map_y)
+    np.clip(map_x, 0, width - 1, out=map_x)
+    np.clip(map_y, 0, height - 1, out=map_y)
 
     return map_x, map_y
 

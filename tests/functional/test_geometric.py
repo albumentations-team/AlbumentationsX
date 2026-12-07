@@ -470,17 +470,67 @@ def test_create_piecewise_affine_maps_reproducibility():
     np.testing.assert_array_almost_equal(result1[1], result2[1])
 
 
+@pytest.mark.parametrize(
+    ["image_shape", "grid", "absolute_scale"],
+    [
+        ((224, 224), (4, 4), False),
+        ((48, 80), (3, 5), False),
+        ((64, 33), (2, 2), True),
+    ],
+)
+def test_create_piecewise_affine_maps_vanishing_jitter_is_identity(image_shape, grid, absolute_scale):
+    map_x, map_y = fgeometric.create_piecewise_affine_maps(
+        image_shape,
+        grid,
+        1e-9,
+        absolute_scale,
+        np.random.default_rng(137),
+    )
+
+    yy, xx = np.mgrid[: image_shape[0], : image_shape[1]]
+    np.testing.assert_allclose(map_x, xx, rtol=0, atol=1e-4)
+    np.testing.assert_allclose(map_y, yy, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("map_resolution_range", [None, (1.0, 1.0)])
+def test_piecewise_affine_vanishing_scale_keeps_targets(map_resolution_range):
+    image = np.random.default_rng(137).integers(0, 256, (224, 160, 3), dtype=np.uint8)
+    mask = image[..., 0]
+    bboxes = np.array([[20, 30, 90, 120]], dtype=np.float32)
+    keypoints = np.array([[20, 30], [100, 150]], dtype=np.float32)
+    transform = A.Compose(
+        [
+            A.PiecewiseAffine(
+                scale_range=(1e-9, 1e-9),
+                map_resolution_range=map_resolution_range,
+                keypoint_remapping_method="direct",
+                p=1.0,
+            ),
+        ],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        seed=137,
+    )
+
+    result = transform(image=image, mask=mask, bboxes=bboxes, keypoints=keypoints)
+
+    np.testing.assert_array_equal(result["image"], image)
+    np.testing.assert_array_equal(result["mask"], mask)
+    np.testing.assert_allclose(result["bboxes"], bboxes, rtol=0, atol=1e-3)
+    np.testing.assert_allclose(result["keypoints"], keypoints, rtol=0, atol=1e-3)
+
+
 # Golden fingerprint for create_piecewise_affine_maps (seed=137, (64,64), (4,4), 0.05, False).
 # Any optimization (e.g. vectorized IDW) must reproduce these to preserve qualitative behavior.
 _PIECEWISE_AFFINE_GOLDEN = {
-    "map_x_at_0_0": 1.988969e-09,
-    "map_x_at_32_32": 31.595943,
+    "map_x_at_0_0": 2.0104252e-11,
+    "map_x_at_32_32": 31.595203,
     "map_x_at_63_63": 61.986984,
-    "map_y_at_0_0": 1.9218556e-09,
-    "map_y_at_32_32": 31.684547,
+    "map_y_at_0_0": 0.0,
+    "map_y_at_32_32": 31.683805,
     "map_y_at_63_63": 63.0,
     "mean_map_x": 31.224098,
-    "mean_map_y": 31.166132,
+    "mean_map_y": 31.166443,
 }
 
 
@@ -645,70 +695,25 @@ def test_create_piecewise_affine_maps_zero_dimensions(
         )
 
 
-@pytest.mark.parametrize(
-    ["image_shape", "grid", "scale", "absolute_scale"],
-    [
-        ((100, 100), (4, 4), 0.05, False),
-        ((200, 100), (3, 5), 0.03, True),
-    ],
-)
-def test_create_piecewise_affine_maps_grid_points(
-    image_shape: tuple[int, int],
-    grid: tuple[int, int],
-    scale: float,
-    absolute_scale: bool,
-):
-    """Test that grid points are properly distributed."""
-    generator = np.random.default_rng(42)
+@pytest.mark.parametrize(["scale", "absolute_scale"], [(0.05, False), (6.0, True)])
+def test_create_piecewise_affine_maps_grid_points(scale: float, absolute_scale: bool):
+    """The map at each control point is its jittered position."""
+    height, width = 101, 61
+    nb_rows, nb_cols = 5, 4
     map_x, map_y = fgeometric.create_piecewise_affine_maps(
-        image_shape,
-        grid,
+        (height, width),
+        (nb_rows, nb_cols),
         scale,
         absolute_scale,
-        generator,
+        np.random.default_rng(137),
     )
 
-    assert map_x is not None and map_y is not None
+    sigma = scale / 3 if absolute_scale else scale * min(height, width) / 3
+    jitter = np.random.default_rng(137).normal(0, sigma, (nb_rows, nb_cols, 2))
+    rows, columns = np.meshgrid(np.arange(0, height, 25), np.arange(0, width, 20), indexing="ij")
 
-    height, width = image_shape
-    nb_rows, nb_cols = grid
-
-    # Sample points should roughly correspond to grid intersections
-    y_steps = np.linspace(0, height - 1, nb_rows)
-    x_steps = np.linspace(0, width - 1, nb_cols)
-
-    # Check that grid points are present in the maps
-    for y in y_steps:
-        for x in x_steps:
-            y_idx = int(y)
-            x_idx = int(x)
-
-            # Calculate neighborhood size based on scale
-            if absolute_scale:
-                radius = int(scale * 3)  # 3 sigma radius
-            else:
-                radius = int(min(width, height) * scale * 3)
-            radius = max(1, min(radius, 5))  # Keep radius reasonable
-
-            # Get valid slice bounds
-            y_start = max(0, y_idx - radius)
-            y_end = min(height, y_idx + radius + 1)
-            x_start = max(0, x_idx - radius)
-            x_end = min(width, x_idx + radius + 1)
-
-            # Extract neighborhood
-            neighborhood = map_x[y_start:y_end, x_start:x_end]
-
-            # Calculate maximum allowed deviation
-            if absolute_scale:
-                max_deviation = scale * 3
-            else:
-                max_deviation = min(width, height) * scale * 3
-
-            # Check if any point in neighborhood is close to expected x coordinate
-            assert np.any(
-                np.abs(neighborhood - x) < max_deviation,
-            ), f"No points near grid intersection ({x}, {y}) within allowed deviation"
+    np.testing.assert_allclose(map_x[rows, columns], np.clip(columns + jitter[..., 1], 0, width - 1), rtol=0, atol=1e-4)
+    np.testing.assert_allclose(map_y[rows, columns], np.clip(rows + jitter[..., 0], 0, height - 1), rtol=0, atol=1e-4)
 
 
 def test_pad_with_params_zero_channels():
@@ -804,8 +809,8 @@ class TestPiecewiseAffineNumericalAccuracy:
                 dist = dx * dx + dy * dy
                 weights = 1 / (dist + 1e-8)
                 weights = weights / np.sum(weights)
-                map_x[i, j] = np.sum(weights * control_points[:, 2])
-                map_y[i, j] = np.sum(weights * control_points[:, 3])
+                map_x[i, j] = j + np.sum(weights * (control_points[:, 2] - control_points[:, 0]))
+                map_y[i, j] = i + np.sum(weights * (control_points[:, 3] - control_points[:, 1]))
 
         np.clip(map_x, 0, width - 1, out=map_x)
         np.clip(map_y, 0, height - 1, out=map_y)

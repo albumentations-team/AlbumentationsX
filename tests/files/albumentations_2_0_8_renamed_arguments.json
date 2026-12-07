@@ -1,0 +1,543 @@
+{
+  "__version__": "2.0.8",
+  "transform": {
+    "__class_fullname__": "Compose",
+    "p": 1.0,
+    "transforms": [
+      {
+        "__class_fullname__": "AdvancedBlur",
+        "p": 1.0,
+        "beta_limit": [
+          0.5,
+          8.0
+        ],
+        "blur_limit": [
+          3,
+          7
+        ],
+        "noise_limit": [
+          0.9,
+          1.1
+        ],
+        "rotate_limit": [
+          -90.0,
+          90.0
+        ],
+        "sigma_x_limit": [
+          0.2,
+          1.0
+        ],
+        "sigma_y_limit": [
+          0.2,
+          1.0
+        ]
+      },
+      {
+        "__class_fullname__": "Blur",
+        "p": 1.0,
+        "blur_limit": [
+          3,
+          7
+        ]
+      },
+      {
+        "__class_fullname__": "CLAHE",
+        "p": 1.0,
+        "clip_limit": [
+          1.0,
+          4.0
+        ],
+        "tile_grid_size": [
+          8,
+          8
+        ]
+      },
+      {
+        "__class_fullname__": "ChromaticAberration",
+        "p": 1.0,
+        "interpolation": 1,
+        "mode": "green_purple",
+        "primary_distortion_limit": [
+          -0.02,
+          0.02
+        ],
+        "secondary_distortion_limit": [
+          -0.05,
+          0.05
+        ]
+      },
+      {
+        "__class_fullname__": "ColorJitter",
+        "p": 1.0,
+        "brightness": [
+          0.8,
+          1.2
+        ],
+        "contrast": [
+          0.8,
+          1.2
+        ],
+        "hue": [
+          -0.5,
+          0.5
+        ],
+        "saturation": [
+          0.8,
+          1.2
+        ]
+      },
+      {
+        "__class_fullname__": "Defocus",
+        "p": 1.0,
+        "alias_blur": [
+          0.1,
+          0.5
+        ],
+        "radius": [
+          3,
+          10
+        ]
+      },
+      {
+        "__class_fullname__": "Emboss",
+        "p": 1.0,
+        "alpha": [
+          0.2,
+          0.5
+        ],
+        "strength": [
+          0.2,
+          0.7
+        ]
+      },
+      {
+        "__class_fullname__": "GaussianBlur",
+        "p": 1.0,
+        "blur_limit": [
+          0,
+          0
+        ],
+        "sigma_limit": [
+          0.5,
+          3.0
+        ]
+      },
+      {
+        "__class_fullname__": "GridDistortion",
+        "p": 1.0,
+        "border_mode": 0,
+        "distort_limit": [
+          -0.3,
+          0.3
+        ],
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "interpolation": 1,
+        "keypoint_remapping_method": "mask",
+        "mask_interpolation": 0,
+        "normalized": true,
+        "num_steps": 5
+      },
+      {
+        "__class_fullname__": "HueSaturationValue",
+        "p": 1.0,
+        "hue_shift_limit": [
+          -20.0,
+          20.0
+        ],
+        "sat_shift_limit": [
+          -30.0,
+          30.0
+        ],
+        "val_shift_limit": [
+          -20.0,
+          20.0
+        ]
+      },
+      {
+        "__class_fullname__": "ISONoise",
+        "p": 1.0,
+        "color_shift": [
+          0.01,
+          0.05
+        ],
+        "intensity": [
+          0.1,
+          0.5
+        ]
+      },
+      {
+        "__class_fullname__": "MaskDropout",
+        "p": 1.0,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "max_objects": [
+          1,
+          1
+        ]
+      },
+      {
+        "__class_fullname__": "MotionBlur",
+        "p": 1.0,
+        "allow_shifted": true,
+        "angle_range": [
+          0.0,
+          360.0
+        ],
+        "blur_limit": [
+          3,
+          7
+        ],
+        "direction_range": [
+          -1.0,
+          1.0
+        ]
+      },
+      {
+        "__class_fullname__": "OpticalDistortion",
+        "p": 1.0,
+        "border_mode": 0,
+        "distort_limit": [
+          -0.05,
+          0.05
+        ],
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "interpolation": 1,
+        "keypoint_remapping_method": "mask",
+        "mask_interpolation": 0,
+        "mode": "camera"
+      },
+      {
+        "__class_fullname__": "PiecewiseAffine",
+        "p": 1.0,
+        "absolute_scale": false,
+        "border_mode": 0,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "interpolation": 1,
+        "keypoint_remapping_method": "mask",
+        "mask_interpolation": 0,
+        "nb_cols": [
+          4,
+          4
+        ],
+        "nb_rows": [
+          4,
+          4
+        ],
+        "scale": [
+          0.03,
+          0.05
+        ]
+      },
+      {
+        "__class_fullname__": "PlanckianJitter",
+        "p": 1.0,
+        "mode": "blackbody",
+        "sampling_method": "uniform",
+        "temperature_limit": [
+          3000,
+          15000
+        ]
+      },
+      {
+        "__class_fullname__": "RGBShift",
+        "p": 1.0,
+        "approximation": 1.0,
+        "b_shift_limit": [
+          -20.0,
+          20.0
+        ],
+        "g_shift_limit": [
+          -20.0,
+          20.0
+        ],
+        "noise_params": {
+          "noise_type": "uniform",
+          "ranges": [
+            [
+              -0.0784313725490196,
+              0.0784313725490196
+            ],
+            [
+              -0.0784313725490196,
+              0.0784313725490196
+            ],
+            [
+              -0.0784313725490196,
+              0.0784313725490196
+            ]
+          ]
+        },
+        "noise_type": "uniform",
+        "r_shift_limit": [
+          -20.0,
+          20.0
+        ],
+        "spatial_mode": "constant"
+      },
+      {
+        "__class_fullname__": "RandomBrightnessContrast",
+        "p": 1.0,
+        "brightness_by_max": true,
+        "brightness_limit": [
+          -0.2,
+          0.2
+        ],
+        "contrast_limit": [
+          -0.2,
+          0.2
+        ],
+        "ensure_safe_range": false
+      },
+      {
+        "__class_fullname__": "RandomGamma",
+        "p": 1.0,
+        "gamma_limit": [
+          80.0,
+          120.0
+        ]
+      },
+      {
+        "__class_fullname__": "RandomScale",
+        "p": 1.0,
+        "area_for_downscale": null,
+        "interpolation": 1,
+        "mask_interpolation": 0,
+        "scale_limit": [
+          -0.1,
+          0.1
+        ]
+      },
+      {
+        "__class_fullname__": "RandomShadow",
+        "p": 1.0,
+        "num_shadows_limit": [
+          1,
+          2
+        ],
+        "shadow_dimension": 5,
+        "shadow_intensity_range": [
+          0.5,
+          0.5
+        ],
+        "shadow_roi": [
+          0.0,
+          0.5,
+          1.0,
+          1.0
+        ]
+      },
+      {
+        "__class_fullname__": "RingingOvershoot",
+        "p": 1.0,
+        "blur_limit": [
+          7,
+          15
+        ],
+        "cutoff": [
+          0.7853981633974483,
+          1.5707963267948966
+        ]
+      },
+      {
+        "__class_fullname__": "Rotate",
+        "p": 1.0,
+        "border_mode": 0,
+        "crop_border": false,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "interpolation": 1,
+        "limit": [
+          -90.0,
+          90.0
+        ],
+        "mask_interpolation": 0,
+        "rotate_method": "largest_box"
+      },
+      {
+        "__class_fullname__": "SafeRotate",
+        "p": 1.0,
+        "balanced_scale": false,
+        "border_mode": 0,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "fit_output": true,
+        "interpolation": 1,
+        "keep_ratio": false,
+        "limit": [
+          -90.0,
+          90.0
+        ],
+        "mask_interpolation": 0,
+        "rotate": [
+          -90.0,
+          90.0
+        ],
+        "rotate_method": "largest_box",
+        "scale": {
+          "x": [
+            1.0,
+            1.0
+          ],
+          "y": [
+            1.0,
+            1.0
+          ]
+        },
+        "shear": {
+          "x": [
+            0.0,
+            0.0
+          ],
+          "y": [
+            0.0,
+            0.0
+          ]
+        },
+        "translate_percent": null,
+        "translate_px": {
+          "x": [
+            0,
+            0
+          ],
+          "y": [
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "__class_fullname__": "SaltAndPepper",
+        "p": 1.0,
+        "amount": [
+          0.01,
+          0.06
+        ],
+        "salt_vs_pepper": [
+          0.4,
+          0.6
+        ]
+      },
+      {
+        "__class_fullname__": "Sharpen",
+        "p": 1.0,
+        "alpha": [
+          0.2,
+          0.5
+        ],
+        "kernel_size": 5,
+        "lightness": [
+          0.5,
+          1.0
+        ],
+        "method": "kernel",
+        "sigma": 1.0
+      },
+      {
+        "__class_fullname__": "ShiftScaleRotate",
+        "p": 1.0,
+        "shift_limit_x": [
+          -0.0625,
+          0.0625
+        ],
+        "shift_limit_y": [
+          -0.0625,
+          0.0625
+        ],
+        "scale_limit": [
+          -0.09999999999999998,
+          0.10000000000000009
+        ],
+        "rotate_limit": [
+          -45.0,
+          45.0
+        ],
+        "interpolation": 1,
+        "border_mode": 0,
+        "fill": 0.0,
+        "fill_mask": 0.0,
+        "rotate_method": "largest_box",
+        "mask_interpolation": 0
+      },
+      {
+        "__class_fullname__": "Spatter",
+        "p": 1.0,
+        "color": [
+          238,
+          238,
+          175
+        ],
+        "cutout_threshold": [
+          0.68,
+          0.68
+        ],
+        "gauss_sigma": [
+          2.0,
+          2.0
+        ],
+        "intensity": [
+          0.6,
+          0.6
+        ],
+        "mean": [
+          0.65,
+          0.65
+        ],
+        "mode": "rain",
+        "std": [
+          0.3,
+          0.3
+        ]
+      },
+      {
+        "__class_fullname__": "Superpixels",
+        "p": 1.0,
+        "interpolation": 1,
+        "max_size": 128,
+        "n_segments": [
+          100,
+          100
+        ],
+        "p_replace": [
+          0.0,
+          0.1
+        ]
+      },
+      {
+        "__class_fullname__": "UnsharpMask",
+        "p": 1.0,
+        "alpha": [
+          0.2,
+          0.5
+        ],
+        "blur_limit": [
+          3,
+          7
+        ],
+        "sigma_limit": [
+          0.0,
+          0.0
+        ],
+        "threshold": 10
+      },
+      {
+        "__class_fullname__": "ZoomBlur",
+        "p": 1.0,
+        "max_factor": [
+          1.0,
+          1.31
+        ],
+        "step_factor": [
+          0.01,
+          0.03
+        ]
+      }
+    ],
+    "bbox_params": null,
+    "keypoint_params": null,
+    "additional_targets": {},
+    "is_check_shapes": true
+  }
+}

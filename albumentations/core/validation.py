@@ -7,6 +7,8 @@ from warnings import warn
 
 from pydantic import BaseModel, ValidationError
 
+from albumentations.core.renamed_arguments import RENAMED_ARGUMENTS
+
 
 class ValidatedTransformMeta(type):
     """Validate constructor arguments with the transform's InitSchema before calling __init__."""
@@ -58,9 +60,13 @@ class ValidatedTransformMeta(type):
                 validated_kwargs = cls._validate_parameters(dct["InitSchema"], full_kwargs, strict)
                 invalid_args = [key for key in kwargs if key not in param_names and key != "strict"]
                 if invalid_args:
+                    renames = RENAMED_ARGUMENTS.get(name, {})
+                    hints = "".join(
+                        f"'{old}' was renamed to '{renames[old]}'. " for old in invalid_args if old in renames
+                    )
                     message = (
                         f"Argument(s) '{', '.join(invalid_args)}' are not valid for transform {name}. "
-                        "Remove them or use the documented parameter names."
+                        f"{hints}Remove them or use the documented parameter names."
                     )
                     if strict:
                         raise ValueError(message)

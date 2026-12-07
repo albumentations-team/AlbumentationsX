@@ -438,12 +438,14 @@ class PlanckianJitter(ImageOnlyTransform):
         temperature_range (tuple[int, int] | None): The range of color temperatures (in Kelvin) to sample from.
             - For "blackbody" mode: Should be within [3000K, 15000K]. Default: (3000, 15000)
             - For "cied" mode: Should be within [4000K, 15000K]. Default: (4000, 15000)
+            The range must contain 6000K (white), unless both limits are equal. Set both limits equal
+            to apply one fixed temperature, for example in evaluation or test-time augmentation.
             If None, the default ranges will be used based on the selected mode.
             Higher temperatures produce cooler (bluish) images, lower temperatures produce warmer (reddish) images.
 
         sampling_method (Literal['uniform', 'gaussian']): Method to sample the temperature.
-            - "uniform": Samples uniformly across the specified range.
-            - "gaussian": Samples from a Gaussian distribution centered at 6500K (approximate daylight).
+            - "uniform": Samples uniformly below 6000K with probability 0.4, otherwise uniformly above it.
+            - "gaussian": Samples from a two-sided Gaussian distribution centered at 6000K.
             Default: "uniform"
 
         p (float): Probability of applying the transform. Default: 0.5
@@ -520,9 +522,11 @@ class PlanckianJitter(ImageOnlyTransform):
                         "Temperature limits for CIED should be in [4000, 15000] range",
                     )
 
-                if not self.temperature_range[0] <= PLANKIAN_JITTER_CONST["WHITE_TEMP"] <= self.temperature_range[1]:
+                low, high = self.temperature_range
+                # Sampling splits a range at the white temperature. Equal limits leave nothing to split.
+                if low != high and not low <= PLANKIAN_JITTER_CONST["WHITE_TEMP"] <= high:
                     raise ValueError(
-                        "White temperature should be within the temperature limits",
+                        "White temperature should be within the temperature limits unless both limits are equal",
                     )
 
             return self
@@ -603,16 +607,9 @@ class PlanckianJitter(ImageOnlyTransform):
             self.temperature_range[1],
         )
 
-        white_temperature = PLANKIAN_JITTER_CONST["WHITE_TEMP"]
-        sampling.applied_overrides.update(
-            {
-                "temperature_range": (
-                    min(int(temperature), white_temperature),
-                    max(int(temperature), white_temperature),
-                ),
-            },
-        )
-        return SampledParams(params={"temperature": int(temperature)})
+        temperature = int(temperature)
+        sampling.applied_overrides["temperature_range"] = (temperature, temperature)
+        return SampledParams(params={"temperature": temperature})
 
 
 class RGBShift(AdditiveNoise):

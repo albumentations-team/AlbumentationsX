@@ -997,6 +997,49 @@ def test_zoom_blur_float16_matches_float32_reference(channels, container):
     np.testing.assert_array_equal(float32_source, float32_image)
 
 
+@pytest.mark.parametrize("sampling_method", ["uniform", "gaussian"])
+@pytest.mark.parametrize(
+    ["mode", "temperature_range"],
+    [
+        ("blackbody", (3000, 3000)),
+        ("blackbody", (6000, 6000)),
+        ("blackbody", (3000, 15000)),
+        ("cied", (4000, 4000)),
+        ("cied", (15000, 15000)),
+        ("cied", (4000, 15000)),
+    ],
+)
+def test_planckian_jitter_applied_config_records_the_applied_temperature(mode, temperature_range, sampling_method):
+    image = np.random.default_rng(137).integers(0, 256, (16, 17, 3), dtype=np.uint8)
+    transform = A.Compose(
+        [
+            A.PlanckianJitter(
+                mode=mode,
+                temperature_range=temperature_range,
+                sampling_method=sampling_method,
+                p=1.0,
+            ),
+        ],
+        seed=137,
+        save_applied_params=True,
+    )
+
+    for _ in range(8):
+        result = transform(image=image)
+        low, high = result["applied_transforms"][0][1]["temperature_range"]
+        assert temperature_range[0] <= low == high <= temperature_range[1]
+        np.testing.assert_array_equal(result["image"], fpixel.planckian_jitter(image, low, mode=mode))
+
+        replay = A.Compose.from_applied_transforms(result["applied_transforms"])
+        np.testing.assert_array_equal(replay(image=image)["image"], result["image"])
+
+
+@pytest.mark.parametrize("temperature_range", [(3000, 5000), (7000, 9000)])
+def test_planckian_jitter_rejects_wide_range_without_white_temperature(temperature_range):
+    with pytest.raises(ValueError, match="White temperature"):
+        A.PlanckianJitter(temperature_range=temperature_range)
+
+
 @pytest.mark.parametrize("container", ["numpy", "tensor"])
 def test_planckian_jitter_float16_compose_clips_and_matches_float32(container):
     image = np.broadcast_to(np.array([0.05, 0.95, 0.5], dtype=np.float16), (16, 17, 3)).copy()

@@ -1438,10 +1438,10 @@ def test_image_compression_quality_with_patterns(image_type):
             np.array([[50, 100], [150, 200]], dtype=np.uint8)[..., np.newaxis],
             "non_constant",  # Grayscale images should have contrast adjusted
         ),
-        # Test with an image already using full intensity range
+        # Test with an evenly spaced image already using full intensity range
         (
             np.array([[0, 85], [170, 255]], dtype=np.uint8)[..., np.newaxis],
-            "non_constant",  # Even full range images may be remapped based on histogram
+            "constant",  # Its histogram is already equalized
         ),
         # Test with an all-zero image
         (
@@ -1471,19 +1471,20 @@ def test_auto_contrast_pil_zero_cutoff_single_channel_fast_path():
     np.testing.assert_array_equal(fpixel.auto_contrast(img, cutoff=0, ignore=None, method="pil"), expected)
 
 
-def test_auto_contrast_multichannel_cdf_matches_per_channel():
+@pytest.mark.parametrize("method", ["cdf", "pil"])
+def test_auto_contrast_multichannel_matches_per_channel(method):
     rng = np.random.default_rng(137)
     img = rng.integers(0, 256, (64, 64, 5), dtype=np.uint8)
 
     expected = np.concatenate(
         [
-            fpixel.auto_contrast(img[..., channel_idx : channel_idx + 1], cutoff=0, ignore=None, method="cdf")
+            fpixel.auto_contrast(img[..., channel_idx : channel_idx + 1], cutoff=0, ignore=None, method=method)
             for channel_idx in range(img.shape[2])
         ],
         axis=-1,
     )
 
-    np.testing.assert_array_equal(fpixel.auto_contrast(img, cutoff=0, ignore=None, method="cdf"), expected)
+    np.testing.assert_array_equal(fpixel.auto_contrast(img, cutoff=0, ignore=None, method=method), expected)
 
 
 def test_auto_contrast_multichannel_lut_preserves_channel_dimension():

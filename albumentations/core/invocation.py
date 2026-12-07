@@ -16,7 +16,6 @@ import numpy as np
 
 from albumentations.core.label_manager import LabelManager, LabelReplayState
 from albumentations.core.random_utils import (
-    _derive_effective_seed,
     _derive_invocation_seed,
     _get_runtime_rng_context,
     _restore_runtime_rng_state,
@@ -397,9 +396,10 @@ class InvocationRngOwner:
         if getattr(self, "_rng_process_id", None) == current_process_id:
             return
         self._rng_process_id = current_process_id
+        if self._manual_random_state:
+            return
         runtime_context = _get_runtime_rng_context(self._base_seed)
         if runtime_context is None or not _should_sync_runtime_rng(
-            manual=self._manual_random_state,
             current_context=self._rng_context,
             runtime_context=runtime_context,
         ):
@@ -410,13 +410,6 @@ class InvocationRngOwner:
             runtime_context=runtime_context,
             manual=False,
         )
-
-    def _get_effective_seed(self, base_seed: int | None) -> int | None:
-        """Returns a configured seed combined with an active worker seed, matching the effective source automatic
-        Compose execution uses inside that worker.
-        """
-        runtime_context = _get_runtime_rng_context(base_seed)
-        return _derive_effective_seed(base_seed, None) if runtime_context is None else runtime_context.effective_seed
 
     def _get_invocation_pickle_state(self) -> dict[str, Any]:
         """Returns serializable configured state without process-local locks or thread reservations, which cannot

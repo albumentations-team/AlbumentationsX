@@ -12,7 +12,8 @@ platform, and supported execution path. Custom transforms and callbacks must obe
 `Compose(seed=137)` owns its Python and NumPy random sources. Global `random.seed()` and `np.random.seed()` do not
 control them. With the same graph, seed, inputs, and ordered calls on the same execution thread, two fresh pipelines
 produce the same sampled decisions and outputs. Calling one pipeline repeatedly advances its stream.
-`set_random_seed(137)` resets that stream. An unseeded pipeline has no reproducibility guarantee.
+`set_random_seed(137)` resets that stream. Outside DataLoader workers, an unseeded pipeline has no reproducibility
+guarantee.
 
 ```python
 import numpy as np
@@ -83,6 +84,10 @@ For ordinary calls, each worker combines the pipeline seed with its PyTorch work
 stream. Seed the loader's `generator` as well as `Compose`. Reproducibility requires the same worker count,
 persistence setting, sampler order, batch assignment, and ordered calls. Global seeds alone do not establish this
 contract. Do not reset every worker's pipeline to an identical manual RNG state.
+
+Unseeded pipelines in the same worker, such as two views built with separate `Compose` objects, draw from separate
+streams. They are numbered in the order of their first use in that worker, so a seeded loader `generator` repeats them
+only if that order repeats. Pipelines given the same explicit `seed` share a sequence, as they do without workers.
 
 Persistent workers keep advancing their streams between epochs. Respawned workers receive new worker seeds from
 the loader generator. Recreating the same loader configuration with a freshly seeded generator reproduces its

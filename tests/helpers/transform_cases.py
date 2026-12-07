@@ -1394,6 +1394,7 @@ _EXACT_TRANSFORMS = {
     A.HorizontalFlip,
     A.NoOp,
     A.Pad,
+    A.PlanckianJitter,
     A.RandomRotate90,
     A.RandomRotate90_3D,
     A.Resize,

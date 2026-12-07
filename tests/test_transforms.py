@@ -1143,6 +1143,48 @@ def test_auto_contrast_batch_matches_per_image(
             assert not np.array_equal(actual, without_cutoff)
 
 
+@pytest.mark.parametrize("size", [8, 512])
+@pytest.mark.parametrize("num_channels", [1, 3, 5])
+def test_auto_contrast_default_is_per_channel_linear_stretch(size: int, num_channels: int) -> None:
+    # Each span divides 255, so the exact stretch is an integer multiple. Several channels reach 255.
+    lows = np.array([204, 10, 0, 100, 170])[:num_channels]
+    spans = np.array([51, 85, 255, 51, 85])[:num_channels]
+    rng = np.random.default_rng(137)
+    offsets = (rng.random((size, size, num_channels)) ** 3 * (spans + 1)).astype(int)
+    offsets[0, 0] = 0
+    offsets[-1, -1] = spans
+    image = (lows + offsets).astype(np.uint8)
+    transform = A.Compose([A.AutoContrast(p=1.0)], seed=137, strict=True)
+
+    result = transform(image=image)["image"]
+
+    np.testing.assert_array_equal(result, (offsets * (255 // spans)).astype(np.uint8))
+
+
+@pytest.mark.parametrize("method", ["cdf", "pil"])
+@pytest.mark.parametrize("ignore", [None, 7])
+@pytest.mark.parametrize("num_channels", [1, 3])
+def test_auto_contrast_counts_255_in_histogram(method: str, ignore: int | None, num_channels: int) -> None:
+    image = np.full((4, 4, num_channels), 100, dtype=np.uint8)
+    image[2:] = 255
+    transform = A.Compose([A.AutoContrast(method=method, ignore=ignore, p=1.0)], seed=137, strict=True)
+
+    result = transform(image=image)["image"]
+
+    np.testing.assert_array_equal(result, np.where(image == 255, 255, 0))
+
+
+@pytest.mark.parametrize("method", ["cdf", "pil"])
+@pytest.mark.parametrize("ignore", [0, 1, 2])
+def test_auto_contrast_ignore_is_an_intensity_not_a_channel_index(method: str, ignore: int) -> None:
+    image = np.random.default_rng(137).integers(20, 200, (8, 8, 3), dtype=np.uint8)
+    with_ignore = A.Compose([A.AutoContrast(method=method, ignore=ignore, p=1.0)], seed=137, strict=True)
+    without_ignore = A.Compose([A.AutoContrast(method=method, p=1.0)], seed=137, strict=True)
+
+    # The ignored value is absent from the image, so ignoring it must not change the result.
+    np.testing.assert_array_equal(with_ignore(image=image)["image"], without_ignore(image=image)["image"])
+
+
 @pytest.mark.parametrize("target", ["images", "volume"])
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])
 def test_auto_contrast_preserves_empty_batch(target: str, dtype: type[np.generic]) -> None:

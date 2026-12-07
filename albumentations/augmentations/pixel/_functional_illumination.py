@@ -866,7 +866,7 @@ def _auto_contrast_single_channel(
     max_value: int,
 ) -> ImageUInt8:
     mask = None if ignore is None else (img != ignore)
-    hist = cv2.calcHist([img], [0], mask, [256], [0, max_value]).ravel()
+    hist = cv2.calcHist([img], [0], mask, [256], [0, max_value + 1]).ravel()
     lut = _create_auto_contrast_lut(hist, cutoff, ignore, method, max_value)
     if lut is None:
         return img.copy()
@@ -902,7 +902,7 @@ def _auto_contrast_multichannel_lut(
     identity_lut = np.arange(256, dtype=np.uint8)
     for channel_idx in range(num_channels):
         channel = img[..., channel_idx]
-        hist = cv2.calcHist([channel], [0], None, [256], [0, max_value]).ravel()
+        hist = cv2.calcHist([channel], [0], None, [256], [0, max_value + 1]).ravel()
         channel_lut = _create_auto_contrast_lut(hist, cutoff, None, method, max_value)
         lut[:, 0, channel_idx] = identity_lut if channel_lut is None else channel_lut
 
@@ -917,25 +917,10 @@ def _auto_contrast_multichannel_hist(
     max_value: int,
 ) -> ImageUInt8:
     result = img.copy()
-    channels = cv2.split(img)
-    hists: list[np.ndarray | None] = []
-    for channel_idx, channel in enumerate(channels):
-        if ignore is not None and channel_idx == ignore:
-            hists.append(None)
-            continue
+    for channel_idx, channel in enumerate(cv2.split(img)):
         mask = None if ignore is None else (channel != ignore)
-        hist = cv2.calcHist([channel], [0], mask, [256], [0, max_value])
-        hists.append(hist.ravel())
-
-    for channel_idx, channel in enumerate(channels):
-        if ignore is not None and channel_idx == ignore:
-            continue
-
-        channel_hist = hists[channel_idx]
-        if channel_hist is None:
-            continue
-
-        lut = _create_auto_contrast_lut(channel_hist, cutoff, ignore, method, max_value)
+        hist = cv2.calcHist([channel], [0], mask, [256], [0, max_value + 1]).ravel()
+        lut = _create_auto_contrast_lut(hist, cutoff, ignore, method, max_value)
         if lut is None:
             continue
         result[..., channel_idx] = apply_uint8_lut(cast("ImageUInt8", channel), lut, out=cast("ImageUInt8", channel))
@@ -963,14 +948,9 @@ def _create_auto_contrast_lut(
 def _should_use_auto_contrast_multichannel_lut(
     img: ImageUInt8,
     ignore: int | None,
-    method: Literal["cdf", "pil"],
     num_channels: int,
 ) -> bool:
-    return (
-        method == "cdf"
-        and ignore is None
-        and (num_channels > 3 or img.shape[0] * img.shape[1] >= MULTICHANNEL_LUT_MEDIUM_IMAGE_PIXELS)
-    )
+    return ignore is None and (num_channels > 3 or img.shape[0] * img.shape[1] >= MULTICHANNEL_LUT_MEDIUM_IMAGE_PIXELS)
 
 
 def auto_contrast(
@@ -979,14 +959,14 @@ def auto_contrast(
     ignore: int | None,
     method: Literal["cdf", "pil"],
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    """Apply automatic contrast enhancement. Stretches histogram to full range. cutoff, ignore, method
-    (cdf or pil) limit clip. uint8 I/O.
+    """Apply automatic contrast enhancement per channel, either as a linear stretch to the full intensity
+    range ("pil") or as histogram equalization ("cdf"). Works on a uint8 representation of the input.
 
     Args:
         img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input image
         cutoff (float): Cutoff percentage for histogram
         ignore (int | None): Value to ignore in histogram
-        method (Literal['cdf', 'pil']): Method to use for contrast enhancement
+        method (Literal['cdf', 'pil']): "pil" for a linear stretch, "cdf" for histogram equalization
 
     Returns:
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Image with enhanced contrast
@@ -1004,7 +984,7 @@ def auto_contrast(
         result = _auto_contrast_single_channel(img, cutoff, ignore, method, max_value)
         return restore_uint8_working_image(result, input_dtype)
 
-    if _should_use_auto_contrast_multichannel_lut(img, ignore, method, num_channels):
+    if _should_use_auto_contrast_multichannel_lut(img, ignore, num_channels):
         result = _auto_contrast_multichannel_lut(img, cutoff, method, max_value)
         return restore_uint8_working_image(result, input_dtype)
 

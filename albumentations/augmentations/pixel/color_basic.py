@@ -1318,29 +1318,21 @@ class RandomGamma(ImageOnlyTransform):
 
 
 class AutoContrast(ImageOnlyTransform):
-    """Stretch intensity to full range (autocontrast). method: CDF or PIL-style. cutoff, ignore trim
-    extremes. Use for normalizing brightness/contrast across images.
-
-    This transform provides two methods for contrast enhancement:
-    1. CDF method (default): Uses cumulative distribution function for more gradual adjustment
-    2. PIL method: Uses linear scaling like PIL.ImageOps.autocontrast
-
-    The transform can optionally exclude extreme values from both ends of the
-    intensity range and preserve specific intensity values (e.g., alpha channel).
+    """Stretch each channel so its darkest value becomes black and its brightest white, linearly by
+    default (autocontrast). Use on flat or badly exposed images.
 
     Args:
         cutoff (float): Percentage of pixels to exclude from both ends of the histogram.
             Range: [0, 100]. Default: 0 (use full intensity range)
             - 0 means use the minimum and maximum intensity values found
             - 20 means exclude darkest and brightest 20% of pixels
-        ignore (int, optional): Intensity value to preserve (e.g., alpha channel).
-            Range: [0, 255]. Default: None
-            - If specified, this intensity value will not be modified
-            - Useful for images with alpha channel or special marker values
-        method (Literal['cdf', 'pil']): Algorithm to use for contrast enhancement.
-            Default: "cdf"
-            - "cdf": Uses cumulative distribution for smoother adjustment
-            - "pil": Uses linear scaling like PIL.ImageOps.autocontrast
+        ignore (int, optional): Intensity value to leave out of the histogram and keep
+            unchanged, such as a fill or marker value. Range: [0, 255]. Default: None
+        method (Literal['cdf', 'pil']): Intensity mapping applied to each channel.
+            Default: "pil"
+            - "pil": Linear stretch, as in PIL.ImageOps.autocontrast
+            - "cdf": Histogram equalization through the cumulative distribution. It reshapes
+              each channel's histogram and can shift colors strongly
         p (float): Probability of applying the transform. Default: 0.5
 
     Targets:
@@ -1353,21 +1345,31 @@ class AutoContrast(ImageOnlyTransform):
         - The transform processes each color channel independently
         - For grayscale images, only one channel is processed
         - The output maintains the same dtype as input
+        - Black and white are 0 and 255 for uint8 images, 0 and 1 for float images
+        - Float images are processed at 256 intensity levels
         - Empty or single-color channels remain unchanged
 
     Examples:
+        >>> import numpy as np
         >>> import albumentations as A
-        >>> # Basic usage
-        >>> transform = A.AutoContrast(p=1.0)
+        >>> image = np.random.randint(60, 180, (100, 100, 3), dtype=np.uint8)
+        >>>
+        >>> # Linear stretch of each channel to [0, 255]
+        >>> transform = A.Compose([A.AutoContrast(p=1.0)])
+        >>> stretched = transform(image=image)["image"]
         >>>
         >>> # Exclude extreme values
         >>> transform = A.AutoContrast(cutoff=20, p=1.0)
         >>>
-        >>> # Preserve alpha channel
+        >>> # Keep a fill value unchanged
         >>> transform = A.AutoContrast(ignore=255, p=1.0)
         >>>
-        >>> # Use PIL-like contrast enhancement
-        >>> transform = A.AutoContrast(method="pil", p=1.0)
+        >>> # Per-channel histogram equalization
+        >>> transform = A.AutoContrast(method="cdf", p=1.0)
+
+    See Also:
+        - Equalize: histogram equalization with luminance-only and mask options.
+        - CLAHE: local, contrast-limited equalization for uneven lighting.
 
     """
 
@@ -1380,7 +1382,7 @@ class AutoContrast(ImageOnlyTransform):
         self,
         cutoff: float = 0,
         ignore: int | None = None,
-        method: Literal["cdf", "pil"] = "cdf",
+        method: Literal["cdf", "pil"] = "pil",
         p: float = 0.5,
     ):
         super().__init__(p=p)

@@ -3,6 +3,8 @@
 import pickle
 import random
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -99,6 +101,36 @@ if _TORCH_AVAILABLE:
             y_min, x_min = coords.min(axis=0)
             y_max, x_max = coords.max(axis=0) + 1
             return torch.tensor([y_min, x_min, y_max, x_max], dtype=torch.int64)
+
+    class PipelinePairDataset(torch.utils.data.Dataset):
+        """Crop positions from two unseeded pipelines and a `seed=0` one, whose worker seed is the unoffset one.
+
+        The pipelines are built in the reverse of their use order, behind an unseeded one that is never used.
+        """
+
+        def __init__(self, *, use_compose: bool, build_in_worker: bool) -> None:
+            self.use_compose = use_compose
+            self.image = np.arange(64 * 64, dtype=np.float32).reshape(64, 64, 1)
+            self.pipelines = None if build_in_worker else self._build_pipelines()
+
+        def _build(self, seed: int | None) -> A.Compose | A.RandomCrop:
+            crop = A.RandomCrop(16, 16, p=1.0)
+            if self.use_compose:
+                return A.Compose([A.OneOf([crop], p=1.0)], seed=seed)
+            crop.set_random_seed(seed)
+            return crop
+
+        def _build_pipelines(self) -> list[A.Compose | A.RandomCrop]:
+            _unused, second, first = self._build(None), self._build(None), self._build(None)
+            return [first, second, self._build(0)]
+
+        def __len__(self) -> int:
+            return 8
+
+        def __getitem__(self, idx: int) -> torch.Tensor:
+            if self.pipelines is None:
+                self.pipelines = self._build_pipelines()
+            return torch.tensor([float(pipeline(image=self.image)["image"][0, 0, 0]) for pipeline in self.pipelines])
 
 
 def _fork_worker_context() -> str:
@@ -336,6 +368,51 @@ def test_persistent_workers_advance_rng_across_epochs():
     _assert_any_epoch_differs(first_batches)
 
 
+@pytest.mark.pytorch
+@pytest.mark.skipif(not _TORCH_AVAILABLE, reason="PyTorch not available")
+@pytest.mark.parametrize("build_in_worker", [False, True])
+@pytest.mark.parametrize("use_compose", [True, False])
+def test_unseeded_pipelines_are_independent_and_reproducible_in_dataloader_workers(
+    use_compose: bool,
+    build_in_worker: bool,
+) -> None:
+    """Unseeded pipelines in one worker must not share a stream, and a seeded loader generator must repeat them."""
+
+    def run() -> torch.Tensor:
+        loader = torch.utils.data.DataLoader(
+            PipelinePairDataset(use_compose=use_compose, build_in_worker=build_in_worker),
+            batch_size=None,
+            num_workers=2,
+            multiprocessing_context="spawn",
+            generator=torch.Generator().manual_seed(137),
+        )
+        return torch.stack(list(loader))
+
+    first_run = run()
+    first, second, seed_zero = first_run.unbind(dim=1)
+
+    assert not torch.equal(first, second)
+    assert torch.equal(first, seed_zero)
+    assert torch.equal(first_run, run())
+
+
+def test_concurrent_first_use_takes_one_worker_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline = A.Compose([A.HorizontalFlip(p=0.5)])
+    requests = []
+
+    def slow_runtime_context(base_seed: int | None) -> None:
+        requests.append(base_seed)
+        # Widens the race window only; the assertion does not depend on timing when synchronization is atomic.
+        time.sleep(0.05)
+
+    monkeypatch.setattr("albumentations.core.invocation._get_runtime_rng_context", slow_runtime_context)
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(lambda _: pipeline(image=image), range(2)))
+
+    assert requests == [None]
+
+
 def test_compose_serialization():
     """Test that Compose serialization works properly."""
     # Test with worker-aware seed (always enabled)
@@ -463,27 +540,6 @@ def test_manual_basic_transform_random_state_disables_worker_sync(monkeypatch):
     transform._sync_runtime_random_state()
 
     assert transform.random_generator is original_random_generator
-
-
-def test_effective_seed_calculation():
-    """Test the _get_effective_seed method directly."""
-    transform = A.Compose(
-        [
-            A.HorizontalFlip(p=0.5),
-        ],
-        seed=137,
-    )
-
-    # Test with None seed
-    assert transform._get_effective_seed(None) is None
-
-    # Test without worker context
-    assert transform._get_effective_seed(137) == 137
-
-    # Test seed overflow
-    large_seed = 2**32 - 1
-    result = transform._get_effective_seed(large_seed)
-    assert 0 <= result < 2**32
 
 
 def test_deterministic_behavior_single_process():

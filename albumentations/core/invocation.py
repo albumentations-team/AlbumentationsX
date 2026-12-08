@@ -16,7 +16,6 @@ import numpy as np
 
 from albumentations.core.label_manager import LabelManager, LabelReplayState
 from albumentations.core.random_utils import (
-    _derive_effective_seed,
     _derive_invocation_seed,
     _get_runtime_rng_context,
     _restore_runtime_rng_state,
@@ -148,7 +147,7 @@ class InvocationRngOwner:
         with self._seed_lock:
             if self._rng_initialized:
                 return
-            runtime_context = _get_runtime_rng_context(self._base_seed)
+            runtime_context = None if self._base_seed is None else _get_runtime_rng_context(self._base_seed)
             effective_seed = runtime_context.effective_seed if runtime_context else self._base_seed
             self._configured_random_generator = np.random.default_rng(effective_seed)
             self._configured_py_random = random.Random(effective_seed)
@@ -157,10 +156,16 @@ class InvocationRngOwner:
             self._rng_epoch = 0
             self._concurrent_random_generator = copy.deepcopy(self._configured_random_generator)
             self._concurrent_py_random = copy.copy(self._configured_py_random)
-            self._rng_process_id = os.getpid()
+            # None defers an unseeded owner's worker stream to its first use, so construction takes no stream number.
+            self._rng_process_id = None if self._base_seed is None else os.getpid()
             self._rng_source_thread_id = threading.get_ident()
             self._thread_rng_streams = threading.local()
             self._rng_initialized = True
+
+    def _use_configured_random_sources(self) -> None:
+        """Create configured sources and bind them to the current process before a caller draws from them."""
+        self._ensure_configured_random_sources()
+        self._sync_runtime_random_state()
 
     def _ensure_rng_lock(self) -> None:
         """Recreate a process-local seed lock after deserialization so future generator replacement and stream
@@ -177,12 +182,12 @@ class InvocationRngOwner:
         invocation = get_current_invocation()
         if invocation is not None:
             return invocation.random_generator
-        self._ensure_configured_random_sources()
+        self._use_configured_random_sources()
         return self._configured_random_generator
 
     @random_generator.setter
     def random_generator(self, value: np.random.Generator) -> None:
-        self._ensure_configured_random_sources()
+        self._use_configured_random_sources()
         with self._seed_lock:
             self._configured_random_generator = value
             self._invalidate_thread_random_sources()
@@ -195,12 +200,12 @@ class InvocationRngOwner:
         invocation = get_current_invocation()
         if invocation is not None:
             return invocation.py_random
-        self._ensure_configured_random_sources()
+        self._use_configured_random_sources()
         return self._configured_py_random
 
     @py_random.setter
     def py_random(self, value: random.Random) -> None:
-        self._ensure_configured_random_sources()
+        self._use_configured_random_sources()
         with self._seed_lock:
             self._configured_py_random = value
             self._invalidate_thread_random_sources()
@@ -274,8 +279,7 @@ class InvocationRngOwner:
         threads initialize a private derived stream once. Compose calls are synchronous, so one thread cannot overlap
         two root invocations; concurrent threads therefore never share a mutable generator.
         """
-        self._ensure_configured_random_sources()
-        self._sync_runtime_random_state()
+        self._use_configured_random_sources()
         local = self._thread_rng_streams
         streams = getattr(local, "streams", None)
         if streams is not None and streams.epoch == self._rng_epoch:
@@ -354,22 +358,33 @@ class InvocationRngOwner:
     ) -> None:
         self._ensure_rng_lock()
         with self._seed_lock:
-            if not self._rng_initialized:
-                self._invocation_index = 0
-                self._rng_epoch = 0
-            self._configured_random_generator = random_generator
-            self._configured_py_random = py_random
-            self._rng_context = runtime_context
-            self._manual_random_state = manual
-            # The configured thread owns stream zero; derived thread sources start at a distinct index.
-            self._invocation_index = 1
-            self._rng_epoch += 1
-            self._concurrent_random_generator = copy.deepcopy(random_generator)
-            self._concurrent_py_random = copy.copy(py_random)
-            self._rng_process_id = os.getpid()
-            self._rng_source_thread_id = threading.get_ident()
-            self._thread_rng_streams = threading.local()
-            self._rng_initialized = True
+            self._install_random_state(random_generator, py_random, runtime_context=runtime_context, manual=manual)
+
+    def _install_random_state(
+        self,
+        random_generator: np.random.Generator,
+        py_random: random.Random,
+        *,
+        runtime_context: _RuntimeRngContext | None,
+        manual: bool,
+    ) -> None:
+        """Replace the configured sources. The caller holds `_seed_lock`."""
+        if not self._rng_initialized:
+            self._rng_epoch = 0
+        self._configured_random_generator = random_generator
+        self._configured_py_random = py_random
+        self._rng_context = runtime_context
+        self._manual_random_state = manual
+        # The configured thread owns stream zero; derived thread sources start at a distinct index.
+        self._invocation_index = 1
+        self._rng_epoch += 1
+        self._concurrent_random_generator = copy.deepcopy(random_generator)
+        self._concurrent_py_random = copy.copy(py_random)
+        self._rng_source_thread_id = threading.get_ident()
+        self._thread_rng_streams = threading.local()
+        self._rng_initialized = True
+        # Written last: other threads read it without the lock to skip synchronization.
+        self._rng_process_id = os.getpid()
 
     def set_random_seed(self, seed: int | None) -> None:
         """Sets the configured seed for reproducible call-local streams. A DataLoader worker seed is combined when
@@ -377,7 +392,7 @@ class InvocationRngOwner:
         """
         self.seed = seed
         self._base_seed = seed
-        runtime_context = _get_runtime_rng_context(seed)
+        runtime_context = None if seed is None else _get_runtime_rng_context(seed)
         effective_seed = runtime_context.effective_seed if runtime_context else seed
         self._set_random_state(
             np.random.default_rng(effective_seed),
@@ -385,10 +400,12 @@ class InvocationRngOwner:
             runtime_context=runtime_context,
             manual=False,
         )
+        if seed is None:
+            self._rng_process_id = None
 
     def _sync_runtime_random_state(self) -> None:
-        """Refreshes automatic sources at a DataLoader process boundary while leaving manual generators unchanged for
-        caller control.
+        """Refreshes automatic sources at a DataLoader process boundary, or on an unseeded owner's first use, while
+        leaving manual generators unchanged for caller control.
         """
         if not self._rng_initialized:
             return
@@ -396,27 +413,21 @@ class InvocationRngOwner:
         current_process_id = os.getpid()
         if getattr(self, "_rng_process_id", None) == current_process_id:
             return
-        self._rng_process_id = current_process_id
-        runtime_context = _get_runtime_rng_context(self._base_seed)
-        if runtime_context is None or not _should_sync_runtime_rng(
-            manual=self._manual_random_state,
-            current_context=self._rng_context,
-            runtime_context=runtime_context,
-        ):
-            return
-        self._set_random_state(
-            np.random.default_rng(runtime_context.effective_seed),
-            random.Random(runtime_context.effective_seed),
-            runtime_context=runtime_context,
-            manual=False,
-        )
-
-    def _get_effective_seed(self, base_seed: int | None) -> int | None:
-        """Returns a configured seed combined with an active worker seed, matching the effective source automatic
-        Compose execution uses inside that worker.
-        """
-        runtime_context = _get_runtime_rng_context(base_seed)
-        return _derive_effective_seed(base_seed, None) if runtime_context is None else runtime_context.effective_seed
+        with self._seed_lock:
+            if getattr(self, "_rng_process_id", None) == current_process_id:
+                return
+            runtime_context = None if self._manual_random_state else _get_runtime_rng_context(self._base_seed)
+            if runtime_context is not None and _should_sync_runtime_rng(
+                current_context=self._rng_context,
+                runtime_context=runtime_context,
+            ):
+                self._install_random_state(
+                    np.random.default_rng(runtime_context.effective_seed),
+                    random.Random(runtime_context.effective_seed),
+                    runtime_context=runtime_context,
+                    manual=False,
+                )
+            self._rng_process_id = current_process_id
 
     def _get_invocation_pickle_state(self) -> dict[str, Any]:
         """Returns serializable configured state without process-local locks or thread reservations, which cannot

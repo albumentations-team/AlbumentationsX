@@ -35,6 +35,7 @@ Sources: [composition](../../albumentations/core/composition.py),
 | Concurrent execution isolates generators, observations, processors, and target restoration | `tests/test_compose_reentrancy.py` |
 | Worker-count-independent samples, including persistent workers and epoch keys | `tests/test_dataloader_determinism.py` with real `spawn` workers at counts 0, 1, and 2 |
 | Ordinary workers reproduce a fixed loader setup, advance across epochs, and differ when worker count changes | `tests/test_dataloader_determinism.py` |
+| Unseeded pipelines in one worker use separate streams that repeat with a seeded loader | `tests/test_per_worker_seed.py` with real `spawn` workers |
 | Pickle/unpickle rebuilds process-local RNG state | `tests/test_per_worker_seed.py` pickle contracts; spawned-worker tests |
 | Constructor persistence, ReplayCompose, applied configurations, and tracing | `tests/contracts/test_composition_serialization_contracts.py`, `tests/test_composition_tracing.py`, and `tests/property/test_applied_config_replay.py` |
 | Repeated/reordered child visits, per-visit parameters, nested selectors, channel scopes, annotations, and older replay records | `tests/test_composition_tracing.py` and the frozen record `tests/files/replay-someof-without-visits.json` |

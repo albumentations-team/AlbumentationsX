@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import random
 from dataclasses import dataclass
 from typing import Any, Final
@@ -12,6 +13,8 @@ import torch
 _UINT32_MODULUS: Final = 1 << 32
 _UINT64_MASK: Final = (1 << 64) - 1
 _SPLITMIX64_INCREMENT: Final = 0x9E3779B97F4A7C15
+# Advances only inside DataLoader workers, so every new worker starts at zero.
+_unseeded_worker_streams = itertools.count()
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,9 +47,19 @@ def _derive_effective_seed(base_seed: int | None, worker_seed: int | None) -> in
     return (base_seed + worker_seed) % _UINT32_MODULUS
 
 
+def _mix_seed(seed: int, index: int) -> int:
+    """Return the SplitMix64 seed number `index` derived from `seed`."""
+    value = (seed + _SPLITMIX64_INCREMENT * (index + 1)) & _UINT64_MASK
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK
+    return (value ^ (value >> 31)) & _UINT64_MASK
+
+
 def _get_runtime_rng_context(base_seed: int | None) -> _RuntimeRngContext | None:
     """Build a runtime RNG context for the current PyTorch DataLoader worker so copied pipeline
     RNG state can be replaced exactly once per worker seed.
+
+    Each unseeded request in a worker gets its own stream, numbered in request order. Stream zero is the worker seed.
     """
     worker_seed = _get_torch_worker_seed()
     if worker_seed is None:
@@ -55,21 +68,22 @@ def _get_runtime_rng_context(base_seed: int | None) -> _RuntimeRngContext | None
     effective_seed = _derive_effective_seed(base_seed, worker_seed)
     if effective_seed is None:
         return None
+    if base_seed is None:
+        stream_index = next(_unseeded_worker_streams)
+        if stream_index:
+            effective_seed = _mix_seed(worker_seed, stream_index)
 
     return _RuntimeRngContext(worker_seed=worker_seed, effective_seed=effective_seed)
 
 
 def _should_sync_runtime_rng(
     *,
-    manual: bool,
     current_context: _RuntimeRngContext | None,
-    runtime_context: _RuntimeRngContext | None,
+    runtime_context: _RuntimeRngContext,
 ) -> bool:
     """Return whether RNG state should be rebuilt for the active runtime context while preserving
     parent-propagated effective seeds for children in the same worker.
     """
-    if manual or runtime_context is None:
-        return False
     if current_context is None:
         return True
     return current_context.worker_seed != runtime_context.worker_seed
@@ -115,8 +129,4 @@ def _derive_invocation_seed(
         return py_random.getrandbits(64)
     if invocation_index == 0:
         return effective_seed
-
-    value = (effective_seed + _SPLITMIX64_INCREMENT * (invocation_index + 1)) & _UINT64_MASK
-    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
-    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK
-    return (value ^ (value >> 31)) & _UINT64_MASK
+    return _mix_seed(effective_seed, invocation_index)

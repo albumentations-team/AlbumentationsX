@@ -27,6 +27,7 @@ from ._functional_shared import (
     NUM_MULTI_CHANNEL_DIMENSIONS,
     TILED_BORDER_MODES,
     angle_2pi_range,
+    border_tile_period,
     cv2,
     handle_empty_array,
     mark_border_copy_ids,
@@ -239,14 +240,14 @@ def keypoints_affine(
             pad_bottom,
             pad_left,
             pad_right,
-            image_shape,
+            border_tile_period(image_shape, border_mode),
         )
         keypoints = generate_reflected_keypoints(
             keypoints,
             grid_dimensions,
             image_shape,
+            border_mode,
             center_in_origin=True,
-            wrap=border_mode == cv2.BORDER_WRAP,
             copy_id_stride=copy_id_stride,
         )
 
@@ -714,19 +715,20 @@ def pad_keypoints(
         shift_vector = np.array([pad_left, pad_top, 0])
         return shift_keypoints(keypoints, shift_vector)
 
+    period = border_tile_period(image_shape, border_mode)
     grid_dimensions = get_pad_grid_dimensions(
         pad_top,
         pad_bottom,
         pad_left,
         pad_right,
-        image_shape,
+        period,
     )
 
     keypoints = generate_reflected_keypoints(
         keypoints,
         grid_dimensions,
         image_shape,
-        wrap=border_mode == cv2.BORDER_WRAP,
+        border_mode,
         copy_id_stride=copy_id_stride,
     )
 
@@ -735,8 +737,8 @@ def pad_keypoints(
     original_row, original_col = grid_dimensions["original_position"]
 
     # Subtract the offset based on the number of added grid cells
-    keypoints[:, 0] -= original_col * cols - pad_left  # x
-    keypoints[:, 1] -= original_row * rows - pad_top  # y
+    keypoints[:, 0] -= original_col * period[1] - pad_left  # x
+    keypoints[:, 1] -= original_row * period[0] - pad_top  # y
 
     if copy_id_stride:
         return keypoints
@@ -798,8 +800,8 @@ def generate_reflected_keypoints(
     keypoints: np.ndarray,
     grid_dims: dict[str, tuple[int, int]],
     image_shape: tuple[int, int],
+    border_mode: int,
     center_in_origin: bool = False,
-    wrap: bool = False,
     copy_id_stride: int = 0,
 ) -> np.ndarray:
     """Generate reflected keypoints for the entire reflection grid. grid_dims,
@@ -816,9 +818,9 @@ def generate_reflected_keypoints(
             - "grid_shape": tuple[int, int] representing (grid_rows, grid_cols)
             - "original_position": tuple[int, int] representing (original_row, original_col)
         image_shape (tuple[int, int]): Shape of the original image as (height, width).
+        border_mode (int): One of the OpenCV tiled border modes. cv2.BORDER_WRAP tiles unflipped copies, the reflect
+            modes mirrored ones, and cv2.BORDER_REFLECT_101 places them one pixel closer than the image size.
         center_in_origin (bool, optional): If True, center the grid at the origin. Default is False.
-        wrap (bool, optional): If True, tile unflipped copies (cv2.BORDER_WRAP) instead of mirrored ones.
-            Default is False.
         copy_id_stride (int, optional): Number of bound instances. If non-zero, the last column holds instance IDs and
             every copy gets its own. Default is 0.
 
@@ -834,30 +836,32 @@ def generate_reflected_keypoints(
     """
     grid_rows, grid_cols = grid_dims["grid_shape"]
     original_row, original_col = grid_dims["original_position"]
+    period_y, period_x = border_tile_period(image_shape, border_mode)
+    wrap = border_mode == cv2.BORDER_WRAP
+    # Keypoints are pixel centers, so the mirrored pixel of column x is W - 1 - x, not the box edge rule W - x.
+    last_center = (image_shape[0] - 1, image_shape[1] - 1)
 
     # Prepare flipped versions of keypoints
     keypoints_hflipped = flip_keypoints(
         keypoints,
         flip_horizontal=True,
-        image_shape=image_shape,
+        image_shape=last_center,
     )
     keypoints_vflipped = flip_keypoints(
         keypoints,
         flip_vertical=True,
-        image_shape=image_shape,
+        image_shape=last_center,
     )
     keypoints_hvflipped = flip_keypoints(
         keypoints,
         flip_horizontal=True,
         flip_vertical=True,
-        image_shape=image_shape,
+        image_shape=last_center,
     )
-
-    rows, cols = image_shape[:2]
 
     # Shift all versions to the original position
     shift_vector = np.array(
-        [original_col * cols, original_row * rows, 0, 0, 0],
+        [original_col * period_x, original_row * period_y, 0, 0, 0],
     )  # Only shift x and y
     keypoints = shift_keypoints(keypoints, shift_vector)
     keypoints_hflipped = shift_keypoints(keypoints_hflipped, shift_vector)
@@ -881,8 +885,8 @@ def generate_reflected_keypoints(
             # Shift to the current grid cell
             cell_shift = np.array(
                 [
-                    (grid_col - original_col) * cols,
-                    (grid_row - original_row) * rows,
+                    (grid_col - original_col) * period_x,
+                    (grid_row - original_row) * period_y,
                     0,
                     0,
                     0,

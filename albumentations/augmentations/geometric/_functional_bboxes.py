@@ -31,6 +31,7 @@ from ._functional_shared import (
     TILED_BORDER_MODES,
     bboxes_from_masks,
     bboxes_to_mask,
+    border_tile_period,
     cv2,
     denormalize_bboxes,
     handle_empty_array,
@@ -505,14 +506,14 @@ def bboxes_affine(
             pad_bottom,
             pad_left,
             pad_right,
-            image_shape,
+            border_tile_period(image_shape, border_mode),
         )
         bboxes = generate_reflected_bboxes(
             bboxes,
             grid_dimensions,
             image_shape,
+            border_mode,
             center_in_origin=True,
-            wrap=border_mode == cv2.BORDER_WRAP,
             bbox_type=bbox_type,
             copy_id_stride=copy_id_stride,
         )
@@ -742,19 +743,20 @@ def pad_bboxes(
         shift_vector = np.array([pad_left, pad_top, pad_left, pad_top])
         return shift_bboxes(bboxes, shift_vector)
 
+    period = border_tile_period(image_shape, border_mode)
     grid_dimensions = get_pad_grid_dimensions(
         pad_top,
         pad_bottom,
         pad_left,
         pad_right,
-        image_shape,
+        period,
     )
 
     bboxes = generate_reflected_bboxes(
         bboxes,
         grid_dimensions,
         image_shape,
-        wrap=border_mode == cv2.BORDER_WRAP,
+        border_mode,
         bbox_type=bbox_type,
         copy_id_stride=copy_id_stride,
     )
@@ -764,8 +766,8 @@ def pad_bboxes(
     image_height, image_width = image_shape[:2]
 
     # Subtract the offset based on the number of added grid cells
-    left_shift = original_col * image_width - pad_left
-    top_shift = original_row * image_height - pad_top
+    left_shift = original_col * period[1] - pad_left
+    top_shift = original_row * period[0] - pad_top
 
     shift_vector = np.array([-left_shift, -top_shift, -left_shift, -top_shift])
 
@@ -852,8 +854,8 @@ def generate_reflected_bboxes(
     bboxes: np.ndarray,
     grid_dims: dict[str, tuple[int, int]],
     image_shape: tuple[int, int],
+    border_mode: int,
     center_in_origin: bool = False,
-    wrap: bool = False,
     bbox_type: Literal["hbb", "obb"] = "hbb",
     copy_id_stride: int = 0,
 ) -> np.ndarray:
@@ -865,7 +867,8 @@ def generate_reflected_bboxes(
         grid_dims (dict[str, tuple[int, int]]): Grid dimensions and original position.
         image_shape (tuple[int, int]): Shape of the original image as (height, width).
         center_in_origin (bool): If True, center the grid at the origin. Default is False.
-        wrap (bool): If True, tile unflipped copies (cv2.BORDER_WRAP) instead of mirrored ones. Default is False.
+        border_mode (int): One of the OpenCV tiled border modes. cv2.BORDER_WRAP tiles unflipped copies, the reflect
+            modes mirrored ones, and cv2.BORDER_REFLECT_101 places them one pixel closer than the image size.
         bbox_type (Literal["hbb", "obb"]): Oriented boxes mirrored once also get a negated angle. Default is "hbb".
         copy_id_stride (int): Number of bound instances. If non-zero, the last column holds instance IDs and every
             copy gets its own. Default is 0.
@@ -874,7 +877,8 @@ def generate_reflected_bboxes(
         np.ndarray: Array of reflected and shifted bounding boxes for the entire grid.
 
     """
-    rows, cols = image_shape[:2]
+    period_y, period_x = border_tile_period(image_shape, border_mode)
+    wrap = border_mode == cv2.BORDER_WRAP
     grid_rows, grid_cols = grid_dims["grid_shape"]
     original_row, original_col = grid_dims["original_position"]
 
@@ -895,10 +899,10 @@ def generate_reflected_bboxes(
     # Shift all versions to the original position
     shift_vector = np.array(
         [
-            original_col * cols,
-            original_row * rows,
-            original_col * cols,
-            original_row * rows,
+            original_col * period_x,
+            original_row * period_y,
+            original_col * period_x,
+            original_row * period_y,
         ],
     )
     bboxes = shift_bboxes(bboxes, shift_vector)
@@ -923,10 +927,10 @@ def generate_reflected_bboxes(
             # Shift to the current grid cell
             cell_shift = np.array(
                 [
-                    (grid_col - original_col) * cols,
-                    (grid_row - original_row) * rows,
-                    (grid_col - original_col) * cols,
-                    (grid_row - original_row) * rows,
+                    (grid_col - original_col) * period_x,
+                    (grid_row - original_row) * period_y,
+                    (grid_col - original_col) * period_x,
+                    (grid_row - original_row) * period_y,
                 ],
             )
             shifted_bboxes = shift_bboxes(current_bboxes, cell_shift)

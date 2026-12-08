@@ -573,6 +573,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         self._initialize_invocation_rng(None)
         self._strict = False  # Use private attribute
         self.invalid_args: list[str] = []  # Store invalid args found during init
+        self.invalid_args_hints: str = ""
 
     @property
     def strict(self) -> bool:

@@ -7,6 +7,8 @@ from warnings import warn
 
 from pydantic import BaseModel, ValidationError
 
+from albumentations.core.renamed_arguments import RENAMED_ARGUMENTS
+
 
 class ValidatedTransformMeta(type):
     """Validate constructor arguments with the transform's InitSchema before calling __init__."""
@@ -52,21 +54,26 @@ class ValidatedTransformMeta(type):
                 raise ValueError(msg)
 
             original_sig = signature(original_init)
+            # The table is keyed by class name, which a user-defined transform may reuse.
+            is_library_class = dct["__module__"].startswith("albumentations.")
+            renames = RENAMED_ARGUMENTS.get(name, {}) if is_library_class else {}
 
             def custom_init(self: Any, *args: Any, **kwargs: Any) -> None:
                 full_kwargs, param_names, strict = cls._process_init_parameters(original_sig, args, kwargs)
                 validated_kwargs = cls._validate_parameters(dct["InitSchema"], full_kwargs, strict)
                 invalid_args = [key for key in kwargs if key not in param_names and key != "strict"]
+                hints = "".join(f"'{old}' was renamed to '{renames[old]}'. " for old in invalid_args if old in renames)
                 if invalid_args:
                     message = (
                         f"Argument(s) '{', '.join(invalid_args)}' are not valid for transform {name}. "
-                        "Remove them or use the documented parameter names."
+                        f"{hints}Remove them or use the documented parameter names."
                     )
                     if strict:
                         raise ValueError(message)
                     warn(message, stacklevel=2)
                 original_init(self, **validated_kwargs)
                 self.invalid_args = invalid_args
+                self.invalid_args_hints = hints
 
             custom_init_with_signature: Any = custom_init
             custom_init_with_signature.__signature__ = original_sig

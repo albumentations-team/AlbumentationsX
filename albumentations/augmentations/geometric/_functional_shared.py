@@ -128,6 +128,16 @@ def clip_if_interpolation_can_overshoot(
     return clip(image, out=image)
 
 
+def border_tile_period(image_shape: tuple[int, int], border_mode: int) -> tuple[int, int]:
+    """Return the (vertical, horizontal) distance between neighboring border copies of an image. REFLECT_101 does not
+    repeat edge pixels, so neighbors share them. A one-pixel axis has nothing to share.
+    """
+    rows, cols = image_shape[:2]
+    if border_mode != cv2.BORDER_REFLECT_101:
+        return rows, cols
+    return max(rows - 1, 1), max(cols - 1, 1)
+
+
 def border_tile_code(row_offset: int, col_offset: int) -> int:
     """Number a border tile by its offset from the source image, giving the source image 0. The number does not depend
     on the grid size, so boxes, keypoints and masks of one copy agree.

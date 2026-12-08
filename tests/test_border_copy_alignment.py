@@ -71,3 +71,31 @@ def test_border_copies_of_a_one_pixel_axis(border_mode: int) -> None:
 
     np.testing.assert_allclose(sorted(result["bboxes"][:, 0].tolist()), range(7), atol=1e-4)
     np.testing.assert_allclose(sorted(result["keypoints"][:, 0].tolist()), range(7), atol=1e-4)
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT])
+@pytest.mark.parametrize(
+    ("transform_class", "kwargs"),
+    [(A.Pad, {"padding": (10, 10, 0, 0)}), (A.Affine, {"translate_px": {"x": (10, 10), "y": (10, 10)}})],
+)
+def test_reflected_keypoint_copies_mirror_angles_like_flips(
+    transform_class: type[A.DualTransform],
+    kwargs: dict[str, Any],
+    border_mode: int,
+) -> None:
+    def apply(*transforms: A.DualTransform) -> np.ndarray:
+        pipeline = A.Compose(list(transforms), keypoint_params=A.KeypointParams(coord_format="xya"))
+        image = np.zeros((20, 20, 1), dtype=np.uint8)
+        return pipeline(image=image, keypoints=np.array([[4, 5, 30]], dtype=np.float32))["keypoints"]
+
+    keypoints = apply(transform_class(**kwargs, border_mode=border_mode, p=1.0))
+
+    # Sorted by (y, x): mirrored in both axes, vertically, horizontally, then the source point.
+    angles = keypoints[np.lexsort((keypoints[:, 0], keypoints[:, 1])), 2]
+    expected = [
+        apply(A.HorizontalFlip(p=1.0), A.VerticalFlip(p=1.0))[0, 2],
+        apply(A.VerticalFlip(p=1.0))[0, 2],
+        apply(A.HorizontalFlip(p=1.0))[0, 2],
+        30,
+    ]
+    np.testing.assert_allclose(angles, expected, atol=1e-4)

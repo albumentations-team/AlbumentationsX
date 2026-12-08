@@ -38,6 +38,28 @@ def test_strict_error_names_the_replacement() -> None:
         A.Blur(blur_limit=15, strict=True)
 
 
+@pytest.mark.filterwarnings("ignore:Argument:UserWarning")
+def test_strict_compose_error_names_the_replacement() -> None:
+    transform = A.Blur(blur_limit=15)
+
+    with pytest.raises(ValueError, match=r"transform Blur\. 'blur_limit' was renamed to 'blur_range'\.$"):
+        A.Compose([transform], strict=True)
+
+
+def test_user_transform_reusing_a_renamed_name_gets_no_hint() -> None:
+    class Blur(A.NoOp):
+        class InitSchema(A.NoOp.InitSchema):
+            pass
+
+        def __init__(self, p: float = 0.5) -> None:
+            super().__init__(p=p)
+
+    with pytest.raises(ValueError, match="'blur_limit' are not valid") as error:
+        Blur(blur_limit=15, strict=True)
+
+    assert "renamed" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     ("transform_name", "old_name", "new_name"),
     [(name, old, new) for name, renames in RENAMED_ARGUMENTS.items() for old, new in renames.items()],

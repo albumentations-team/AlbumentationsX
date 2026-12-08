@@ -2067,11 +2067,13 @@ class Compose(BaseCompose, HubMixin):
         """
 
         def check_transform(transform: TransformType) -> None:
-            if hasattr(transform, "invalid_args") and transform.invalid_args:
+            if isinstance(transform, BasicTransform) and transform.invalid_args:
                 message = (
                     f"Argument(s) '{', '.join(transform.invalid_args)}' "
                     f"are not valid for transform {transform.__class__.__name__}"
                 )
+                if transform.invalid_args_hints:
+                    message += f". {transform.invalid_args_hints.rstrip()}"
                 raise ValueError(message)
             if isinstance(transform, BaseCompose):
                 for t in transform.transforms:

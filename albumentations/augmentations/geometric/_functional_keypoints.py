@@ -943,7 +943,7 @@ def flip_keypoints(
 
     """
     rows, cols = image_shape[:2]
-    flipped_keypoints = keypoints.copy()
+    flipped_keypoints = keypoints.astype(np.result_type(keypoints, np.float32))
     if flip_horizontal:
         flipped_keypoints[:, 0] = cols - flipped_keypoints[:, 0]
         flipped_keypoints[:, 3] = np.pi - flipped_keypoints[:, 3]

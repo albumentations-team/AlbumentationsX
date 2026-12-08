@@ -15,8 +15,9 @@ import numpy as np
 import torch
 
 import albumentations as A
+from albumentations.core.bbox_utils import check_bboxes
 from albumentations.core.tensor import tensor_to_numpy_spatial
-from albumentations.core.utils import get_volume_shape, get_volumes_shape
+from albumentations.core.utils import get_shape, get_volume_shape, get_volumes_shape
 from tests.helpers.contract_data import (
     TARGET_VOLUME_SHAPE,
     ContractDataFactory,
@@ -111,8 +112,8 @@ def _assert_obb(case: TransformContractCase, source: dict[str, Any], result: dic
     _assert_image_mask(case, source, result)
     _assert_bbox_fields(source, result, geometry_columns=5)
     bboxes = _as_numpy(result["bboxes"])
-    if len(bboxes) > 0:
-        assert ((bboxes[:, :4] >= 0) & (bboxes[:, :4] <= 1)).all()
+    # An OBB's stored rectangle is unrotated, so it may leave [0, 1] while the rotated box stays inside.
+    check_bboxes(bboxes, get_shape(result)[:2], "obb")
 
 
 def _assert_keypoints(case: TransformContractCase, source: dict[str, Any], result: dict[str, Any]) -> None:

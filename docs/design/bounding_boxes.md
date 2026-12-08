@@ -108,7 +108,7 @@ All bounding boxes are converted to **normalized Albumentations format** interna
 - Coordinates normalized to [0, 1] range
 - Additional columns (labels, etc.) preserved unchanged
 
-**Key Point**: The internal format uses the axis-aligned bounding rectangle even for OBB. The rotation angle is stored separately as the 5th column.
+**Key Point**: For OBB, the first four columns describe the box before rotation: center ± half side lengths. The rotation angle is stored separately as the 5th column.
 
 ---
 
@@ -229,6 +229,12 @@ BboxParams(
 
 #### `filter_invalid_bboxes: bool = False`
 If `True`, removes bboxes with invalid coordinates (e.g., x_min >= x_max) during preprocessing.
+
+### Which boxes pass the bounds check
+
+An HBB is valid when its four coordinates lie in [0, 1].
+
+An OBB is valid when those coordinates lie in [0, 1], or when all four rotated corners lie inside the image. The coordinates describe the box before rotation, so a thin box turned by about 90° next to an edge has a `y_max` beyond the image while every corner is inside. Such a box keeps its angle, and its `pascal_voc`, `albumentations`, and `yolo` output values can fall outside the image.
 
 ---
 

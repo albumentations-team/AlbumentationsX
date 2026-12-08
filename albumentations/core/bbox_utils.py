@@ -541,7 +541,7 @@ class BboxProcessor(DataProcessor[BboxParams]):
         """
         # Skip validation if clip_after_transform=False (boxes may be outside [0, 1])
         if self.params.clip_after_transform:
-            check_bboxes(data)
+            check_bboxes(data, shape[:2], self.params.bbox_type)
 
     def convert_from_albumentations(
         self,
@@ -605,7 +605,7 @@ class BboxProcessor(DataProcessor[BboxParams]):
                 min_height=0,
                 clip_after_transform=True,
             )
-            check_bboxes(data_np)
+            check_bboxes(data_np, shape_2d, self.params.bbox_type)
             return data_np
 
         return convert_bboxes_to_albumentations(
@@ -852,7 +852,8 @@ def convert_bboxes_to_albumentations(
         converted_bboxes[:, 2] = bboxes[:, 0] + bboxes[:, 2]  # x_max
         converted_bboxes[:, 3] = bboxes[:, 1] + bboxes[:, 3]  # y_max
     elif source_format == "yolo":
-        if check_validity and np.any((bboxes[:, :4] <= 0) | (bboxes[:, :4] > 1)):
+        # The unrotated width or height of an OBB inside the image can exceed the image side.
+        if check_validity and bbox_type == "hbb" and np.any((bboxes[:, :4] <= 0) | (bboxes[:, :4] > 1)):
             raise ValueError(f"In YOLO format all coordinates must be float and in range (0, 1], got {bboxes}")
         w_half, h_half = bboxes[:, 2] / 2, bboxes[:, 3] / 2
         converted_bboxes[:, 0] = bboxes[:, 0] - w_half
@@ -894,7 +895,7 @@ def convert_bboxes_to_albumentations(
         converted_bboxes[:, :4] = normalize_bboxes(converted_bboxes[:, :4], shape)
 
     if check_validity:
-        check_bboxes(converted_bboxes)
+        check_bboxes(converted_bboxes, shape, bbox_type)
 
     return converted_bboxes
 
@@ -931,7 +932,7 @@ def convert_bboxes_from_albumentations(
         )
 
     if check_validity:
-        check_bboxes(bboxes)
+        check_bboxes(bboxes, shape, bbox_type)
 
     converted_bboxes = np.zeros_like(bboxes)
     converted_bboxes[:, 4:] = bboxes[:, 4:]  # Preserve additional columns
@@ -960,13 +961,37 @@ def convert_bboxes_from_albumentations(
     return converted_bboxes
 
 
+def _obb_corner_extents(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Return normalized (x_min, y_min, x_max, y_max) of the rotated corners of normalized OBBs. Rotation does not
+    commute with the unequal x and y normalization, so the extents are taken in pixels.
+    """
+    height, width = shape[:2]
+    scale = (width, height, width, height)
+    pixels = bboxes[:, :4] * np.array(scale, dtype=float)
+    centers = (pixels[:, 2:] + pixels[:, :2]) * 0.5
+    halves = np.abs(pixels[:, 2:] - pixels[:, :2]) * 0.5
+    angles = np.deg2rad(bboxes[:, 4:5], dtype=float)
+    # Half extents of the four rotated corners, without materializing them.
+    radii = np.abs(np.cos(angles)) * halves + np.abs(np.sin(angles)) * halves[:, ::-1]
+    return np.concatenate((centers - radii, centers + radii), axis=1) / scale
+
+
 @handle_empty_array("bboxes")
-def check_bboxes(bboxes: np.ndarray) -> None:
+def check_bboxes(
+    bboxes: np.ndarray,
+    shape: tuple[int, int] | None = None,
+    bbox_type: Literal["hbb", "obb"] = "hbb",
+) -> None:
     """Validate normalized bboxes: coords in [0,1], x_max > x_min, y_max > y_min.
     Raises ValueError on first invalid; use when clip_after_transform is True.
 
+    The stored coordinates of an OBB describe it before rotation, so they may leave [0,1] while the box stays inside
+    the image. Such an OBB is valid when all of its rotated corners are inside.
+
     Args:
         bboxes (np.ndarray): A numpy array of bounding boxes with shape (num_bboxes, 4+).
+        shape (tuple[int, int] | None): Image shape (height, width), needed to rotate OBB corners. Default: None.
+        bbox_type (Literal['hbb', 'obb']): Bounding box type. Default: "hbb".
 
     Raises:
         ValueError: If any bounding box is invalid.
@@ -976,6 +1001,10 @@ def check_bboxes(bboxes: np.ndarray) -> None:
     valid_range = (coordinates >= 0) & (coordinates <= 1)
     if not np.all(valid_range):
         valid_range |= np.isclose(coordinates, 0) | np.isclose(coordinates, 1)
+        if bbox_type == "obb" and shape is not None and bboxes.shape[1] >= BBOX_OBB_MIN_COLUMNS:
+            extents = _obb_corner_extents(bboxes, shape)
+            inside = np.maximum(-extents, extents - 1).max(axis=1) <= _OBB_EDGE_TOLERANCE
+            valid_range |= inside[:, None]
         if not np.all(valid_range):
             row, column = np.unravel_index(valid_range.argmin(), valid_range.shape)
             invalid_bbox = bboxes[row]
@@ -1055,20 +1084,8 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
         # HBB fast path - just clip coordinates (current behavior)
         return clip_bboxes(bboxes, shape)
 
-    # Rotation does not commute with the unequal x and y normalization, so the corner extents are taken in pixels.
-    height, width = shape[:2]
-    scale = (width, height, width, height)
-    pixels = bboxes[:, :4] * np.array(scale, dtype=float)
-    centers = (pixels[:, 2:] + pixels[:, :2]) * 0.5
-    halves = np.abs(pixels[:, 2:] - pixels[:, :2]) * 0.5
-    angles = np.deg2rad(bboxes[:, 4:5], dtype=float)
-    # Half extents of the four rotated corners, without materializing them.
-    radii = np.abs(np.cos(angles)) * halves + np.abs(np.sin(angles)) * halves[:, ::-1]
-    extents = np.concatenate((centers - radii, centers + radii), axis=1) / scale
-    overshoot = np.maximum(-extents, extents - 1).max(axis=1)
-    # No slack when the stored coordinates are themselves out of range: check_bboxes would reject the unchanged box.
-    stored_out = ((bboxes[:, :4] < 0) | (bboxes[:, :4] > 1)).any(axis=1)
-    outside = overshoot > np.where(stored_out, 0.0, _OBB_EDGE_TOLERANCE)
+    extents = _obb_corner_extents(bboxes, shape)
+    outside = np.maximum(-extents, extents - 1).max(axis=1) > _OBB_EDGE_TOLERANCE
 
     if not outside.any():
         return bboxes

@@ -585,6 +585,7 @@ class Mosaic(DualTransform):
             py_random=sampling.py_random,
         )
 
+        bbox_proc = self.get_processor("bboxes")
         processed_cells = fmixing.process_all_mosaic_geometries(
             canvas_shape=self.target_size,
             cell_shape=self.cell_shape,
@@ -595,11 +596,11 @@ class Mosaic(DualTransform):
             fit_mode=self.fit_mode,
             interpolation=_as_full_interpolation_type(self.interpolation),
             mask_interpolation=_as_full_interpolation_type(self.mask_interpolation),
+            bbox_type=bbox_proc.params.bbox_type if isinstance(bbox_proc, BboxProcessor) else "hbb",
         )
 
         if "bboxes" in data or "keypoints" in data or "masks" in data:
             processed_cells = fmixing.shift_all_coordinates(processed_cells, canvas_shape=self.target_size)
-            bbox_proc = self.get_processor("bboxes")
             kp_proc = self.get_processor("keypoints")
             # Per-cell mask realignment MUST run BEFORE `remap_mosaic_instance_label_ids`:
             # at this point each cell's surviving bbox `_bbox_instance_id` column still holds

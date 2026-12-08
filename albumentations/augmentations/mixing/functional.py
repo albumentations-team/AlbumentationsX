@@ -838,7 +838,7 @@ def _mosaic_cell_geometry_compose(
     mask_interpolation: FullInterpolationType,
     cell_position: Literal["top_left", "top_right", "center", "bottom_left", "bottom_right"],
     *,
-    with_bbox_params: bool,
+    bbox_type: Literal["hbb", "obb"] | None,
     with_keypoint_params: bool,
     additional_targets: dict[str, str] | None = None,
 ) -> Compose:
@@ -858,7 +858,7 @@ def _mosaic_cell_geometry_compose(
         mask_interpolation (FullInterpolationType): Interpolation for masks and semantic mask aliases.
         cell_position (Literal['top_left', 'top_right', 'center', 'bottom_left', 'bottom_right']): Cell position used to
             choose the opposite crop corner.
-        with_bbox_params (bool): Whether to configure bbox processing.
+        bbox_type (Literal['hbb', 'obb'] | None): Type of the processed boxes, or None without bbox processing.
         with_keypoint_params (bool): Whether to configure keypoint processing.
         additional_targets (dict[str, str] | None): Alias names mapped to the `image` or `mask` target type, if any.
 
@@ -867,8 +867,8 @@ def _mosaic_cell_geometry_compose(
 
     """
     compose_kwargs: dict[str, Any] = {"p": 1.0, "additional_targets": additional_targets}
-    if with_bbox_params:
-        compose_kwargs["bbox_params"] = {"coord_format": "albumentations"}
+    if bbox_type is not None:
+        compose_kwargs["bbox_params"] = {"coord_format": "albumentations", "bbox_type": bbox_type}
     if with_keypoint_params:
         compose_kwargs["keypoint_params"] = {"coord_format": "xy"}
 
@@ -927,6 +927,7 @@ def process_cell_geometry(
     interpolation: FullInterpolationType,
     mask_interpolation: FullInterpolationType,
     cell_position: Literal["top_left", "top_right", "center", "bottom_left", "bottom_right"],
+    bbox_type: Literal["hbb", "obb"] = "hbb",
 ) -> ProcessedMosaicItem:
     """Resize and crop a Mosaic item to its placement, sharing geometry across image and semantic mask aliases.
 
@@ -943,6 +944,7 @@ def process_cell_geometry(
         mask_interpolation (FullInterpolationType): Interpolation for masks.
         cell_position (Literal['top_left', 'top_right', 'center', 'bottom_left', 'bottom_right']): Cell position used to
             choose the opposite crop corner.
+        bbox_type (Literal['hbb', 'obb']): Type of the item's bboxes. Default: "hbb".
 
     Returns:
         ProcessedMosaicItem: Processed image, masks, bboxes, and keypoints, plus a mapping of geometrically processed
@@ -960,7 +962,7 @@ def process_cell_geometry(
         interpolation,
         mask_interpolation,
         cell_position,
-        with_bbox_params=item.get("bboxes") is not None,
+        bbox_type=bbox_type if item.get("bboxes") is not None else None,
         with_keypoint_params=item.get("keypoints") is not None,
         additional_targets={**dict.fromkeys(additional_images, "image"), **dict.fromkeys(additional_masks, "mask")},
     )
@@ -1001,7 +1003,7 @@ def process_cell_geometry(
                 interpolation,
                 mask_interpolation,
                 cell_position,
-                with_bbox_params=False,
+                bbox_type=None,
                 with_keypoint_params=False,
             )
             ref_dtype = item["image"].dtype
@@ -1296,6 +1298,7 @@ def process_all_mosaic_geometries(
     fit_mode: Literal["cover", "contain"],
     interpolation: FullInterpolationType,
     mask_interpolation: FullInterpolationType,
+    bbox_type: Literal["hbb", "obb"] = "hbb",
 ) -> dict[tuple[int, int, int, int], ProcessedMosaicItem]:
     """Crop/pad every assigned cell via process_cell_geometry. Returns placement ->
     ProcessedMosaicItem (bbox/keypoint coords not yet shifted).
@@ -1315,6 +1318,7 @@ def process_all_mosaic_geometries(
         fit_mode (Literal['cover', 'contain']): Fit mode for the mosaic.
         interpolation (FullInterpolationType): Interpolation for image.
         mask_interpolation (FullInterpolationType): Interpolation for mask.
+        bbox_type (Literal['hbb', 'obb']): Type of the items' bboxes. Default: "hbb".
 
     Returns:
         dict[tuple[int, int, int, int], ProcessedMosaicItem]: Dictionary mapping final placement
@@ -1342,6 +1346,7 @@ def process_all_mosaic_geometries(
             interpolation=interpolation,
             mask_interpolation=mask_interpolation,
             cell_position=cell_position,
+            bbox_type=bbox_type,
         )
 
     return processed_cells_geom

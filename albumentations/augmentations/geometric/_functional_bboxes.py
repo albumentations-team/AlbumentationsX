@@ -525,7 +525,7 @@ def bboxes_affine(
         transformed_polygons = apply_affine_to_points(polygons.reshape(-1, 2), matrix).reshape(polygons.shape)
         transformed_bboxes_px = polygons_to_obb(transformed_polygons, extra_fields=extras)
         if border_mode in TILED_BORDER_MODES:
-            transformed_bboxes_px = _fit_border_obbs(transformed_bboxes_px, output_shape)
+            transformed_bboxes_px = _visible_border_obbs(transformed_bboxes_px, output_shape)
             transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
             return transformed_bboxes_px
         transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
@@ -777,28 +777,19 @@ def pad_bboxes(
     new_width = pad_left + pad_right + image_width
 
     if bbox_type == "obb":
-        return _fit_border_obbs(bboxes, (new_height, new_width))
+        return _visible_border_obbs(bboxes, (new_height, new_width))
     return validate_bboxes(bboxes, (new_height, new_width))
 
 
-def _fit_border_obbs(bboxes: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
-    """Keep pixel-space OBBs of a tiled border whose rotated corners reach into the image, as boxes that pass
-    validation: a box with every corner inside but its unrotated rectangle outside becomes its axis-aligned extent
-    with angle 0, the same form clipping gives boxes that cross the edge.
+def _visible_border_obbs(bboxes: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
+    """Keep pixel-space OBBs of a tiled border whose rotated corners reach into the image. Their unrotated
+    rectangles, which `validate_bboxes` looks at, may lie outside it.
     """
     if not len(bboxes):
         return bboxes
-    size = np.array(image_shape[1::-1])
     corners = obb_to_polygons(bboxes)
-    low, high = corners.min(axis=1), corners.max(axis=1)
-    visible = (high > 0).all(axis=1) & (low < size).all(axis=1)
-    bboxes, low, high = bboxes[visible], low[visible], high[visible]
-    inside = (low >= 0).all(axis=1) & (high <= size).all(axis=1)
-    rejected = inside & ((bboxes[:, :2] < 0).any(axis=1) | (bboxes[:, 2:4] > size).any(axis=1))
-    bboxes[rejected, :2] = low[rejected]
-    bboxes[rejected, 2:4] = high[rejected]
-    bboxes[rejected, 4] = 0
-    return bboxes
+    visible = (corners.max(axis=1) > 0).all(axis=1) & (corners.min(axis=1) < image_shape[1::-1]).all(axis=1)
+    return bboxes[visible]
 
 
 def validate_bboxes(bboxes: np.ndarray, image_shape: Sequence[int]) -> np.ndarray:

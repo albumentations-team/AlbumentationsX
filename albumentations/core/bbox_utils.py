@@ -852,7 +852,8 @@ def convert_bboxes_to_albumentations(
         converted_bboxes[:, 2] = bboxes[:, 0] + bboxes[:, 2]  # x_max
         converted_bboxes[:, 3] = bboxes[:, 1] + bboxes[:, 3]  # y_max
     elif source_format == "yolo":
-        if check_validity and np.any((bboxes[:, :4] <= 0) | (bboxes[:, :4] > 1)):
+        # The unrotated width or height of an OBB inside the image can exceed the image side.
+        if check_validity and bbox_type == "hbb" and np.any((bboxes[:, :4] <= 0) | (bboxes[:, :4] > 1)):
             raise ValueError(f"In YOLO format all coordinates must be float and in range (0, 1], got {bboxes}")
         w_half, h_half = bboxes[:, 2] / 2, bboxes[:, 3] / 2
         converted_bboxes[:, 0] = bboxes[:, 0] - w_half

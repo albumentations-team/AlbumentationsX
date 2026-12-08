@@ -3521,3 +3521,11 @@ def test_mosaic_cells_treat_obbs_as_rotated_boxes() -> None:
     result = transform(image=image, bboxes=bboxes, mosaic_metadata=[])
 
     np.testing.assert_allclose(result["bboxes"], bboxes, rtol=1e-5)
+
+
+def test_convert_bboxes_accepts_yolo_obb_wider_than_the_image():
+    bboxes = np.array([[0.5, 0.5, 3.0, 0.05, 90.0]], dtype=np.float32)
+
+    result = convert_bboxes_to_albumentations(bboxes, "yolo", (400, 100), "obb", check_validity=True)
+
+    np.testing.assert_allclose(result, [[-1.0, 0.475, 2.0, 0.525, 90.0]], rtol=0, atol=1e-6)

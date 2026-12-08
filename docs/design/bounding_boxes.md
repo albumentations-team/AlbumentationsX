@@ -108,7 +108,7 @@ All bounding boxes are converted to **normalized Albumentations format** interna
 - Coordinates normalized to [0, 1] range
 - Additional columns (labels, etc.) preserved unchanged
 
-**Key Point**: The internal format uses the axis-aligned bounding rectangle even for OBB. The rotation angle is stored separately as the 5th column.
+**Key Point**: For OBB, the first four columns describe the box before rotation: center ± half side lengths. The rotation angle is stored separately as the 5th column.
 
 ---
 

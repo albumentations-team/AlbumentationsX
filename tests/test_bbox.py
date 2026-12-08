@@ -3477,3 +3477,47 @@ def test_noop_clips_obb_corners_in_pixels_on_non_square_image(
     result = transform(image=np.zeros((*image_shape, 3), np.uint8), bboxes=np.array([bbox], np.float32))
 
     np.testing.assert_allclose(result["bboxes"], [expected], atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("coord_format", "image_shape", "bbox"),
+    [
+        ("cxcywh", (100, 100), [25, 50, 60, 3, 45]),
+        ("pascal_voc", (100, 100), [-5, 48.5, 55, 51.5, 45]),
+        ("pascal_voc", (100, 200), [145, 48.5, 205, 51.5, 60]),
+        ("yolo", (100, 200), [0.125, 0.5, 0.3, 0.03, 45]),
+        ("albumentations", (200, 100), [-0.05, 0.4925, 0.55, 0.5075, 60]),
+    ],
+)
+def test_obb_inside_image_passes_when_unrotated_rectangle_does_not(
+    coord_format: str,
+    image_shape: tuple[int, int],
+    bbox: list[float],
+) -> None:
+    transform = A.Compose([A.NoOp(p=1)], bbox_params=A.BboxParams(coord_format=coord_format, bbox_type="obb"))
+    bboxes = np.array([bbox], np.float32)
+
+    result = transform(image=np.zeros((*image_shape, 3), np.uint8), bboxes=bboxes)
+
+    np.testing.assert_allclose(result["bboxes"], bboxes, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("bbox", [[-30, 48.5, 30, 51.5, 10], [10, 10, 30, 130, 0]])
+def test_obb_with_corners_and_rectangle_outside_image_is_rejected(bbox: list[float]) -> None:
+    transform = A.Compose([A.NoOp(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"))
+
+    with pytest.raises(ValueError, match="to be in the range"):
+        transform(image=np.zeros((100, 100, 3), np.uint8), bboxes=np.array([bbox], np.float32))
+
+
+def test_mosaic_cells_treat_obbs_as_rotated_boxes() -> None:
+    image = np.zeros((100, 100, 3), np.uint8)
+    bboxes = np.array([[-5, 48.5, 55, 51.5, 45]], np.float32)
+    transform = A.Compose(
+        [A.Mosaic(grid_yx=(1, 1), target_size=(100, 100), cell_shape=(100, 100), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"),
+    )
+
+    result = transform(image=image, bboxes=bboxes, mosaic_metadata=[])
+
+    np.testing.assert_allclose(result["bboxes"], bboxes, rtol=1e-5)

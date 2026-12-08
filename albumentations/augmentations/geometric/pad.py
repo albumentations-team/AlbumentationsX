@@ -12,6 +12,7 @@ Padding transformations in this module support various border modes (constant, r
 and properly handle all target types including images, masks, bounding boxes, and keypoints.
 """
 
+from collections.abc import Mapping
 from numbers import Real
 from typing import Any, ClassVar, Literal, Self
 
@@ -36,6 +37,7 @@ from albumentations.core.transforms_interface import (
 from albumentations.core.type_definitions import ALL_GEOMETRIC_TARGETS, CV2_BORDER_CONSTANT, BorderModeType
 
 from . import functional as fgeometric
+from ._border_copies import BorderCopyInstances, translation
 from ._functional_vector_fields import translate_vector_field
 
 __all__ = [
@@ -54,7 +56,7 @@ class _PadInitSchema(BaseTransformInitSchema):
     border_mode: BorderModeType
 
 
-class Pad(DualTransform):
+class Pad(BorderCopyInstances, DualTransform):
     """Pad image sides by a number of pixels (all sides, x/y, or per-side). Params: padding, fill,
     fill_mask, border_mode. Supports image, mask, bboxes, keypoints.
 
@@ -260,6 +262,9 @@ class Pad(DualTransform):
             value=self.fill_mask,
         )
 
+    def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
+        return translation(params["pad_left"], params["pad_top"])
+
     def apply_to_bboxes(
         self,
         bboxes: np.ndarray,
@@ -268,6 +273,8 @@ class Pad(DualTransform):
         pad_left: int,
         pad_right: int,
         shape: tuple[int, int],
+        bbox_type: Literal["hbb", "obb"],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -281,6 +288,8 @@ class Pad(DualTransform):
             pad_right,
             self.border_mode,
             image_shape=image_shape,
+            bbox_type=bbox_type,
+            copy_id_stride=copy_id_stride,
         )
 
         rows, cols = shape[:2]
@@ -297,6 +306,7 @@ class Pad(DualTransform):
         pad_left: int,
         pad_right: int,
         shape: tuple[int, int],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fgeometric.pad_keypoints(
@@ -307,6 +317,7 @@ class Pad(DualTransform):
             pad_right,
             self.border_mode,
             image_shape=shape[:2],
+            copy_id_stride=copy_id_stride,
         )
 
     def apply_to_images(

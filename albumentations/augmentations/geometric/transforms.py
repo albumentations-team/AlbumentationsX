@@ -58,6 +58,7 @@ from albumentations.core.type_definitions import (
 )
 
 from . import functional as fgeometric
+from ._border_copies import BorderCopyInstances
 from ._functional_grid import GridElasticGeometry, compose_perspective_output_scale, prepare_grid_elastic_geometry
 from ._functional_vector_fields import (
     _project_points_2d,
@@ -597,7 +598,7 @@ class _AffineInitSchema(BaseTransformInitSchema):
         return {"x": val, "y": val}
 
 
-class Affine(DualTransform):
+class Affine(BorderCopyInstances, DualTransform):
     """Apply affine transformations: translation, rotation, scale, shear. Params: scale, translate,
     rotate, shear, interpolation, fill.
 
@@ -880,6 +881,9 @@ class Affine(DualTransform):
             )
         return StackedMasks4D(result)
 
+    def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
+        return params["matrix"]
+
     def apply_to_bboxes(
         self,
         bboxes: np.ndarray,
@@ -887,6 +891,7 @@ class Affine(DualTransform):
         output_shape: tuple[int, int],
         shape: tuple[int, int],
         bbox_type: Literal["hbb", "obb"],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fgeometric.bboxes_affine(
@@ -897,6 +902,7 @@ class Affine(DualTransform):
             self.border_mode,
             output_shape,
             bbox_type=bbox_type,
+            copy_id_stride=copy_id_stride,
         )
 
     def apply_to_keypoints(
@@ -905,6 +911,8 @@ class Affine(DualTransform):
         matrix: np.ndarray,
         scale: dict[str, float],
         shape: tuple[int, int],
+        output_shape: tuple[int, int],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fgeometric.keypoints_affine(
@@ -913,6 +921,8 @@ class Affine(DualTransform):
             shape,
             scale,
             self.border_mode,
+            copy_id_stride=copy_id_stride,
+            visible_window=(0, 0, output_shape[1], output_shape[0]),
         )
 
     @staticmethod

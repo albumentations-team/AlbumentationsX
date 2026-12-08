@@ -1,9 +1,11 @@
 """Base crop transform classes and shared crop schemas."""
 
+from collections.abc import Mapping
 from typing import Annotated, Any, ClassVar, Literal, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.geometric._border_copies import BorderCopyInstances, translation
 from albumentations.augmentations.geometric._functional_vector_fields import (
     crop_and_resize_vector_field_2d,
     translate_vector_field,
@@ -237,7 +239,7 @@ class BaseCrop(DualTransform):
         return x_min, y_min, x_max, y_max
 
 
-class BaseCropAndPad(BaseCrop):
+class BaseCropAndPad(BorderCopyInstances, BaseCrop):
     """Abstract base for crop+pad transforms (e.g. fixed size). Adds pad_if_needed,
     border_mode, fill, pad_position to BaseCrop. Subclasses define crop and pad logic.
 
@@ -560,12 +562,19 @@ class BaseCropAndPad(BaseCrop):
             mask3d = cast("VolumeType", self._pad_batched_targets(mask3d, pad_params, self.fill_mask))
         return BaseCrop.apply_to_images(self, mask3d, crop_coords, **params)
 
+    def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
+        pad_params = params["pad_params"]
+        x_min, y_min = params["crop_coords"][:2]
+        return translation(pad_params["pad_left"] - x_min, pad_params["pad_top"] - y_min)
+
     def apply_to_bboxes(  # type: ignore[override]  # pyrefly: ignore[bad-override]
         self,
         bboxes: np.ndarray,
         crop_coords: tuple[int, int, int, int],
         pad_params: dict[str, int] | None,
         shape: tuple[int, int],
+        bbox_type: Literal["hbb", "obb"],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -583,6 +592,8 @@ class BaseCropAndPad(BaseCrop):
                 pad_params["pad_right"],
                 self.border_mode,
                 image_shape=image_shape,
+                bbox_type=bbox_type,
+                copy_id_stride=copy_id_stride,
             )
 
             # Update shape to padded dimensions
@@ -603,6 +614,7 @@ class BaseCropAndPad(BaseCrop):
         crop_coords: tuple[int, int, int, int],
         pad_params: dict[str, int] | None,
         shape: tuple[int, int],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -620,6 +632,8 @@ class BaseCropAndPad(BaseCrop):
                 pad_params["pad_right"],
                 self.border_mode,
                 image_shape=image_shape,
+                copy_id_stride=copy_id_stride,
+                visible_window=crop_coords,
             )
 
             # Update image shape for subsequent crop operation

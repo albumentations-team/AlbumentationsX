@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 from hypothesis import HealthCheck, example, given, settings
@@ -3133,3 +3134,166 @@ def test_instance_without_keypoints_uses_two_dimensional_empty_array() -> None:
 
     assert result["instances"][0]["keypoints"].shape == (0, 2)
     np.testing.assert_allclose(result["instances"][0]["bbox"], [2, 2, 14, 14])
+
+
+_TILED_MODES = [cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT]
+_BORDER_COPY_TRANSFORMS = [
+    (A.Pad, {"padding": (150, 130)}),
+    (A.RandomCrop, {"height": 220, "width": 260, "pad_if_needed": True}),
+    (A.Affine, {"scale": (0.5, 0.5), "rotate": (25, 25)}),
+    (A.SafeRotate, {"angle_range": (30, 30)}),
+    (A.Rotate, {"angle_range": (25, 25), "crop_border": True}),
+]
+
+
+def _l_shaped_instances() -> list[dict[str, Any]]:
+    first = _make_mask(96, 128, (10, 50, 8, 20)) | _make_mask(96, 128, (40, 50, 8, 50))
+    second = _make_mask(96, 128, (60, 90, 90, 128))
+    rows = [(first, [8, 10, 50, 50], [[12, 14], [45, 45]], "l"), (second, [90, 60, 128, 90], [[100, 70]], "rect")]
+    return [
+        {
+            "mask": mask,
+            "bbox": np.array(bbox, dtype=np.float32),
+            "keypoints": np.array(keypoints, dtype=np.float32),
+            "bbox_labels": {"label": label},
+        }
+        for mask, bbox, keypoints, label in rows
+    ]
+
+
+@pytest.mark.parametrize("mask_target", ["mask", "masks"])
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+@pytest.mark.parametrize(("transform_class", "kwargs"), _BORDER_COPY_TRANSFORMS)
+def test_border_copies_become_separate_instances(
+    transform_class: type[A.DualTransform],
+    kwargs: dict[str, Any],
+    border_mode: int,
+    mask_target: str,
+) -> None:
+    image = np.zeros((96, 128, 3), dtype=np.uint8)
+    transform = transform_class(**kwargs, border_mode=border_mode, p=1.0)
+    bound = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=[mask_target, "bboxes", "keypoints"],
+        seed=137,
+    )
+    result = bound(image=image, instances=_l_shaped_instances())
+    # OpenCV can round one nearest-neighbor pixel differently for a packed mask, so compare the same layout.
+    source_masks = [i["mask"] for i in _l_shaped_instances()]
+    plain_input = (
+        {"mask": np.stack(source_masks, axis=-1)} if mask_target == "mask" else {"masks": np.stack(source_masks)}
+    )
+    plain = A.Compose([transform], seed=137)(image=image, **plain_input)
+
+    instances = result["instances"]
+    assert len(instances) >= 2
+    height, width = result["image"].shape[:2]
+    keypoint_counts = {"l": 2, "rect": 1}
+    for instance in instances:
+        mask = np.asarray(instance["mask"]).squeeze()
+        rows, cols = np.nonzero(mask)
+        x_min, y_min, x_max, y_max = instance["bbox"][:4]
+        # REFLECT_101 boxes drift from the image by one pixel per tile.
+        slack = 4 if border_mode == cv2.BORDER_REFLECT_101 else 2
+        assert x_min - slack <= cols.min() <= cols.max() + 1 <= x_max + slack
+        assert y_min - slack <= rows.min() <= rows.max() + 1 <= y_max + slack
+        keypoints = np.asarray(instance["keypoints"])
+        assert len(keypoints) == keypoint_counts[instance["bbox_labels"]["label"]]
+        for x, y in keypoints[:, :2]:
+            if 3 <= x < width - 3 and 3 <= y < height - 3:
+                assert mask[int(y) - 3 : int(y) + 4, int(x) - 3 : int(x) + 4].any()
+    union = np.any([np.asarray(i["mask"]).squeeze() > 0 for i in instances], axis=0)
+    expected = plain[mask_target].any(axis=-1 if mask_target == "mask" else 0)
+    assert not (union & ~expected).any()
+    assert (expected & ~union).sum() <= 60
+
+
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+def test_border_copies_in_bound_video_and_tensor_pipelines(border_mode: int) -> None:
+    pipeline = A.Compose(
+        [A.Pad(padding=100, border_mode=border_mode, p=1.0), A.ToTensorV2()],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        frame_binding=["images", "frame_annotations"],
+    )
+    instances = _l_shaped_instances()
+    result = pipeline(
+        images=np.zeros((2, 96, 128, 3), dtype=np.uint8),
+        frame_annotations=[{"instances": instances[:1]}, {"instances": instances[1:]}],
+    )
+
+    for frame, label in zip(result["frame_annotations"], ["l", "rect"], strict=True):
+        copies = frame["instances"]
+        assert len(copies) > 1
+        for instance in copies:
+            assert instance["bbox_labels"]["label"] == label
+            rows, cols = np.nonzero(np.asarray(instance["mask"]).squeeze())
+            x_min, y_min, x_max, y_max = instance["bbox"][:4]
+            assert x_min - 2 <= cols.min() <= cols.max() + 1 <= x_max + 2
+            assert y_min - 2 <= rows.min() <= rows.max() + 1 <= y_max + 2
+
+
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+@pytest.mark.parametrize(
+    "transform_class_and_kwargs",
+    [
+        (A.Pad, {"padding": 60}),
+        (A.Affine, {"scale": (0.5, 0.5)}),
+        (A.CenterCrop, {"height": 90, "width": 300, "pad_if_needed": True}),
+    ],
+)
+def test_border_modes_respect_remove_invisible(
+    border_mode: int,
+    transform_class_and_kwargs: tuple[type[A.DualTransform], dict[str, Any]],
+) -> None:
+    transform_class, kwargs = transform_class_and_kwargs
+    outside = [-100.0, 48.0]
+    results = {}
+    for mode in (border_mode, cv2.BORDER_CONSTANT):
+        pipeline = A.Compose(
+            [transform_class(**kwargs, border_mode=mode, p=1.0)],
+            keypoint_params=A.KeypointParams(coord_format="xy", remove_invisible=False),
+        )
+        results[mode] = pipeline(image=_make_image(96, 128), keypoints=np.array([outside], dtype=np.float32))
+
+    result = results[border_mode]
+    source = results[cv2.BORDER_CONSTANT]["keypoints"]
+    height, width = result["image"].shape[:2]
+    points = result["keypoints"][:, :2]
+    assert np.isclose(points, source[:, :2]).all(axis=1).any()
+    copies = points[~np.isclose(points, source[:, :2]).all(axis=1)]
+    assert ((copies >= -0.5) & (copies <= [width - 0.5, height - 0.5])).all()
+
+
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+def test_crop_padding_treats_mask_stacks_like_images(border_mode: int) -> None:
+    image = _make_image(32, 40)
+    result = A.Compose(
+        [A.CenterCrop(height=90, width=100, pad_if_needed=True, border_mode=border_mode, p=1.0)],
+    )(image=image, images=image[None], masks=np.moveaxis(image, -1, 0))
+
+    np.testing.assert_array_equal(result["images"][0], result["image"])
+    np.testing.assert_array_equal(np.moveaxis(result["masks"], 0, -1), result["image"])
+
+
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+def test_border_copies_with_aliased_bboxes(border_mode: int) -> None:
+    pipeline = A.Compose(
+        [A.Pad(padding=100, border_mode=border_mode, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        instance_binding=["masks", "bboxes"],
+        additional_targets={"other_boxes": "bboxes"},
+    )
+    instances = [{k: v for k, v in i.items() if k != "keypoints"} for i in _l_shaped_instances()]
+    result = pipeline(
+        image=np.zeros((96, 128, 3), dtype=np.uint8),
+        instances=instances,
+        other_boxes=np.array([[10, 10, 30, 30, 7], [40, 40, 60, 60, 8]], dtype=np.float32),
+    )
+
+    assert len(result["instances"]) > 2
+    assert {i["bbox_labels"]["label"] for i in result["instances"]} == {"l", "rect"}
+    assert set(result["other_boxes"][:, -1]) == {7.0, 8.0}

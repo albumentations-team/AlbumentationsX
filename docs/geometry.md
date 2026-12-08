@@ -128,10 +128,11 @@ default is constant zero. `BORDER_REPLICATE` extends the edge, `BORDER_WRAP` rep
 `BORDER_REFLECT` and `BORDER_REFLECT_101` mirror it with different treatment of the edge sample. PixelSpread and
 WaterRefraction default to `BORDER_REFLECT_101`. LetterBox and GridElasticDeform use fixed constant padding or fill.
 `Pad`, `PadIfNeeded`, pad-before-crop, `Affine`, and `Rotate` add boxes and keypoints for the copies that the reflect
-modes and `BORDER_WRAP` place in the border: mirrored for reflection, shifted without flipping for wrap. The exception
-is oriented boxes in `Affine` and `Rotate`, which get wrap copies but no reflected ones. Other
-annotation paths, including `CropAndPad`, follow the family's coordinate or mask policy, so a raster border mode alone
-gives no guarantee of copied annotations. [Pad and reflection tests](../tests/test_bbox.py) ·
+modes and `BORDER_WRAP` place in the border: mirrored for reflection, shifted without flipping for wrap. With
+`remove_invisible=False`, keypoints of the source image stay wherever they land, while copies outside the output are
+dropped. When `instance_binding` includes boxes, [every copy is a separate instance](design/instance_binding.md#border-copies).
+Other annotation paths, including `CropAndPad`, follow the family's coordinate or mask policy, so a raster border mode
+alone gives no guarantee of copied annotations. [Pad and reflection tests](../tests/test_bbox.py) ·
 [Fill tests](../tests/test_crop.py)
 
 With `inpaint_telea` or `inpaint_ns`, the dropout function `fill_masked_holes` inpaints every nonzero pixel in the

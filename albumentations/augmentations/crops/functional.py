@@ -447,8 +447,8 @@ def pad_along_axes(
     mode_map = {
         cv2.BORDER_CONSTANT: "constant",
         cv2.BORDER_REPLICATE: "edge",
-        cv2.BORDER_REFLECT: "reflect",
-        cv2.BORDER_REFLECT_101: "symmetric",
+        cv2.BORDER_REFLECT: "symmetric",
+        cv2.BORDER_REFLECT_101: "reflect",
         cv2.BORDER_WRAP: "wrap",
     }
     if border_mode not in mode_map:

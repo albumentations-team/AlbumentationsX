@@ -943,7 +943,8 @@ def flip_keypoints(
 
     """
     rows, cols = image_shape[:2]
-    flipped_keypoints = keypoints.copy()
+    # Integer arrays would truncate `np.pi - angle`; float64 input keeps its precision.
+    flipped_keypoints = keypoints.copy() if keypoints.dtype.kind == "f" else keypoints.astype(np.float32)
     if flip_horizontal:
         flipped_keypoints[:, 0] = cols - flipped_keypoints[:, 0]
         flipped_keypoints[:, 3] = np.pi - flipped_keypoints[:, 3]

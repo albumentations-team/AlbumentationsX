@@ -512,8 +512,8 @@ def bboxes_affine(
             bboxes,
             grid_dimensions,
             image_shape,
-            border_mode,
             center_in_origin=True,
+            border_mode=border_mode,
             bbox_type=bbox_type,
             copy_id_stride=copy_id_stride,
         )
@@ -756,7 +756,7 @@ def pad_bboxes(
         bboxes,
         grid_dimensions,
         image_shape,
-        border_mode,
+        border_mode=border_mode,
         bbox_type=bbox_type,
         copy_id_stride=copy_id_stride,
     )
@@ -854,8 +854,8 @@ def generate_reflected_bboxes(
     bboxes: np.ndarray,
     grid_dims: dict[str, tuple[int, int]],
     image_shape: tuple[int, int],
-    border_mode: int,
     center_in_origin: bool = False,
+    border_mode: int = cv2.BORDER_REFLECT,
     bbox_type: Literal["hbb", "obb"] = "hbb",
     copy_id_stride: int = 0,
 ) -> np.ndarray:
@@ -868,7 +868,8 @@ def generate_reflected_bboxes(
         image_shape (tuple[int, int]): Shape of the original image as (height, width).
         center_in_origin (bool): If True, center the grid at the origin. Default is False.
         border_mode (int): One of the OpenCV tiled border modes. cv2.BORDER_WRAP tiles unflipped copies, the reflect
-            modes mirrored ones, and cv2.BORDER_REFLECT_101 places them one pixel closer than the image size.
+            modes mirrored ones, and cv2.BORDER_REFLECT_101 places them one pixel closer than the image size. Default is
+            cv2.BORDER_REFLECT.
         bbox_type (Literal["hbb", "obb"]): Oriented boxes mirrored once also get a negated angle. Default is "hbb".
         copy_id_stride (int): Number of bound instances. If non-zero, the last column holds instance IDs and every
             copy gets its own. Default is 0.

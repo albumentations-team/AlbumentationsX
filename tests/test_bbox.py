@@ -3400,3 +3400,28 @@ def test_zero_scale_affine_with_tiled_border_drops_annotations(border_mode):
         labels=np.array(["a"]),
     )
     assert len(result["bboxes"]) == 0
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Affine(scale=(0.5, 0.5), border_mode=cv2.BORDER_WRAP, p=1.0),
+        A.Rotate(angle_range=(45, 45), border_mode=cv2.BORDER_WRAP, p=1.0),
+    ],
+)
+def test_wrap_affine_labels_obb_copies(transform):
+    image = np.zeros((200, 200, 3), dtype=np.uint8)
+    image[80:120, 20:60] = 255
+    pipeline = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb", label_fields=["labels"]),
+    )
+    result = pipeline(image=image, bboxes=np.array([[20, 80, 60, 120, 0]], dtype=np.float32), labels=np.array(["a"]))
+
+    boxes = result["bboxes"]
+    covered = np.zeros(image.shape[:2], dtype=np.uint8)
+    cv2.fillPoly(covered, obb_to_polygons(boxes).round().astype(np.int32), 1)
+    covered = cv2.dilate(covered, np.ones((5, 5), np.uint8))
+    assert len(boxes) > 1
+    assert list(result["labels"]) == ["a"] * len(boxes)
+    assert not np.any((result["image"][..., 0] > 127) & (covered == 0))

@@ -490,19 +490,11 @@ def bboxes_affine(
     if is_identity_matrix(matrix):
         return bboxes
 
-    if bbox_type == "obb":
-        # polygons → transform → polygons_to_obb (corner-based; pixel coords for accuracy)
-        denormalized_bboxes = denormalize_bboxes(bboxes, image_shape)
-        polygons, extras = _split_polygons_and_extras(denormalized_bboxes)
-        polygons = polygons.copy()
-        transformed_polygons = apply_affine_to_points(polygons.reshape(-1, 2), matrix).reshape(polygons.shape)
-        transformed_bboxes_px = polygons_to_obb(transformed_polygons, extra_fields=extras)
-        transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
-        return validate_bboxes(transformed_bboxes_px, (1, 1))
-
     bboxes = denormalize_bboxes(bboxes, image_shape)
 
-    if border_mode in TILED_BORDER_MODES:
+    # OBBs get wrap copies only; reflected OBB copies are not generated on this path.
+    tiled_modes = {cv2.BORDER_WRAP} if bbox_type == "obb" else TILED_BORDER_MODES
+    if border_mode in tiled_modes:
         pad_left, pad_right, pad_top, pad_bottom = calculate_affine_transform_padding(
             matrix,
             image_shape,
@@ -521,6 +513,15 @@ def bboxes_affine(
             center_in_origin=True,
             wrap=border_mode == cv2.BORDER_WRAP,
         )
+
+    if bbox_type == "obb":
+        # polygons → transform → polygons_to_obb (corner-based; pixel coords for accuracy)
+        polygons, extras = _split_polygons_and_extras(bboxes)
+        polygons = polygons.copy()
+        transformed_polygons = apply_affine_to_points(polygons.reshape(-1, 2), matrix).reshape(polygons.shape)
+        transformed_bboxes_px = polygons_to_obb(transformed_polygons, extra_fields=extras)
+        transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
+        return validate_bboxes(transformed_bboxes_px, (1, 1))
 
     if rotate_method == "largest_box":
         transformed_bboxes = bboxes_affine_largest_box(bboxes, matrix, bbox_type=bbox_type)

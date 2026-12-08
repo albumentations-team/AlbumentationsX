@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import albumentations as A
+from albumentations.augmentations.geometric import functional as fgeometric
 
 _MODES = [cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT, cv2.BORDER_WRAP]
 # Every case maps pixels onto pixels, so labels and pixels can be compared exactly. Pads and shifts span several tiles.
@@ -99,3 +100,11 @@ def test_reflected_keypoint_copies_mirror_angles_like_flips(
         30,
     ]
     np.testing.assert_allclose(angles, expected, atol=1e-4)
+
+
+def test_flip_keypoints_keeps_fractional_angles_for_integer_input() -> None:
+    keypoints = np.array([[10, 20, 0, 1, 1]], dtype=np.int64)
+
+    flipped = fgeometric.flip_keypoints(keypoints, flip_horizontal=True, image_shape=(100, 100))
+
+    np.testing.assert_allclose(flipped, [[90, 20, 0, np.pi - 1, 1]])

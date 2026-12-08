@@ -44,6 +44,7 @@ from albumentations.core.type_definitions import (
     NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
     REFLECT_BORDER_MODES,
+    TILED_BORDER_MODES,
     ArrayT,
 )
 
@@ -53,6 +54,7 @@ __all__ = [
     "NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS",
     "NUM_MULTI_CHANNEL_DIMENSIONS",
     "REFLECT_BORDER_MODES",
+    "TILED_BORDER_MODES",
     "Any",
     "Literal",
     "Mapping",

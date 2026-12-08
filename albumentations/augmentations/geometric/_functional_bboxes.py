@@ -28,7 +28,7 @@ from ._functional_shared import (
     BBOX_OBB_MIN_COLUMNS,
     NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
-    REFLECT_BORDER_MODES,
+    TILED_BORDER_MODES,
     bboxes_from_masks,
     bboxes_to_mask,
     cv2,
@@ -461,7 +461,8 @@ def bboxes_affine(
     """Apply affine transformation to bounding boxes. matrix, image_shape,
     border_mode. Dispatches to largest-box (hbb) or ellipse (obb).
 
-    For reflection border modes (cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT), this function:
+    For tiled border modes (mirrored cv2.BORDER_REFLECT_101 and cv2.BORDER_REFLECT, unflipped
+    cv2.BORDER_WRAP), this function:
     1. Calculates necessary padding to avoid information loss
     2. Applies padding to the bounding boxes
     3. Adjusts the transformation matrix to account for padding
@@ -501,7 +502,7 @@ def bboxes_affine(
 
     bboxes = denormalize_bboxes(bboxes, image_shape)
 
-    if border_mode in REFLECT_BORDER_MODES:
+    if border_mode in TILED_BORDER_MODES:
         pad_left, pad_right, pad_top, pad_bottom = calculate_affine_transform_padding(
             matrix,
             image_shape,
@@ -518,6 +519,7 @@ def bboxes_affine(
             grid_dimensions,
             image_shape,
             center_in_origin=True,
+            wrap=border_mode == cv2.BORDER_WRAP,
         )
 
     if rotate_method == "largest_box":
@@ -724,7 +726,7 @@ def pad_bboxes(
         np.ndarray: The padded bounding boxes.
 
     """
-    if border_mode not in REFLECT_BORDER_MODES:
+    if border_mode not in TILED_BORDER_MODES:
         shift_vector = np.array([pad_left, pad_top, pad_left, pad_top])
         return shift_bboxes(bboxes, shift_vector)
 
@@ -736,7 +738,12 @@ def pad_bboxes(
         image_shape,
     )
 
-    bboxes = generate_reflected_bboxes(bboxes, grid_dimensions, image_shape)
+    bboxes = generate_reflected_bboxes(
+        bboxes,
+        grid_dimensions,
+        image_shape,
+        wrap=border_mode == cv2.BORDER_WRAP,
+    )
 
     original_row, original_col = grid_dimensions["original_position"]
 
@@ -810,6 +817,7 @@ def generate_reflected_bboxes(
     grid_dims: dict[str, tuple[int, int]],
     image_shape: tuple[int, int],
     center_in_origin: bool = False,
+    wrap: bool = False,
 ) -> np.ndarray:
     """Generate reflected bounding boxes for the entire reflection grid. From
     base bboxes and grid layout; for Mosaic and reflection-based crops.
@@ -819,6 +827,7 @@ def generate_reflected_bboxes(
         grid_dims (dict[str, tuple[int, int]]): Grid dimensions and original position.
         image_shape (tuple[int, int]): Shape of the original image as (height, width).
         center_in_origin (bool): If True, center the grid at the origin. Default is False.
+        wrap (bool): If True, tile unflipped copies (cv2.BORDER_WRAP) instead of mirrored ones. Default is False.
 
     Returns:
         np.ndarray: Array of reflected and shifted bounding boxes for the entire grid.
@@ -857,7 +866,7 @@ def generate_reflected_bboxes(
     for grid_row in range(grid_rows):
         for grid_col in range(grid_cols):
             # Determine which version of bboxes to use based on grid position
-            if (grid_row - original_row) % 2 == 0 and (grid_col - original_col) % 2 == 0:
+            if wrap or ((grid_row - original_row) % 2 == 0 and (grid_col - original_col) % 2 == 0):
                 current_bboxes = bboxes
             elif (grid_row - original_row) % 2 == 0:
                 current_bboxes = bboxes_hflipped

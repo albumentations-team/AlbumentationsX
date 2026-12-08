@@ -25,7 +25,7 @@ from ._functional_images import (
 from ._functional_shared import (
     NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
-    REFLECT_BORDER_MODES,
+    TILED_BORDER_MODES,
     angle_2pi_range,
     cv2,
     handle_empty_array,
@@ -203,7 +203,7 @@ def keypoints_affine(
         np.ndarray: Transformed keypoints array with the same shape as input.
 
     Notes:
-        - The function applies reflection padding if the mode is in REFLECT_BORDER_MODES.
+        - The function applies reflection padding if the mode is in TILED_BORDER_MODES.
         - Coordinates (x, y) are transformed using the affine matrix.
         - Angles are adjusted based on the rotation component of the affine transformation.
         - Scales are multiplied by the maximum of x and y scale factors.
@@ -221,7 +221,7 @@ def keypoints_affine(
     if is_identity_matrix(matrix):
         return keypoints
 
-    if border_mode in REFLECT_BORDER_MODES:
+    if border_mode in TILED_BORDER_MODES:
         pad_left, pad_right, pad_top, pad_bottom = calculate_affine_transform_padding(
             matrix,
             image_shape,
@@ -238,6 +238,7 @@ def keypoints_affine(
             grid_dimensions,
             image_shape,
             center_in_origin=True,
+            wrap=border_mode == cv2.BORDER_WRAP,
         )
 
     xy = keypoints[:, :2]
@@ -690,7 +691,7 @@ def pad_keypoints(
         np.ndarray: The padded keypoints.
 
     """
-    if border_mode not in REFLECT_BORDER_MODES:
+    if border_mode not in TILED_BORDER_MODES:
         shift_vector = np.array([pad_left, pad_top, 0])
         return shift_keypoints(keypoints, shift_vector)
 
@@ -702,7 +703,12 @@ def pad_keypoints(
         image_shape,
     )
 
-    keypoints = generate_reflected_keypoints(keypoints, grid_dimensions, image_shape)
+    keypoints = generate_reflected_keypoints(
+        keypoints,
+        grid_dimensions,
+        image_shape,
+        wrap=border_mode == cv2.BORDER_WRAP,
+    )
 
     rows, cols = image_shape[:2]
 
@@ -772,6 +778,7 @@ def generate_reflected_keypoints(
     grid_dims: dict[str, tuple[int, int]],
     image_shape: tuple[int, int],
     center_in_origin: bool = False,
+    wrap: bool = False,
 ) -> np.ndarray:
     """Generate reflected keypoints for the entire reflection grid. grid_dims,
     image_shape, center_in_origin. For Mosaic/reflection padding with keypoints.
@@ -788,6 +795,8 @@ def generate_reflected_keypoints(
             - "original_position": tuple[int, int] representing (original_row, original_col)
         image_shape (tuple[int, int]): Shape of the original image as (height, width).
         center_in_origin (bool, optional): If True, center the grid at the origin. Default is False.
+        wrap (bool, optional): If True, tile unflipped copies (cv2.BORDER_WRAP) instead of mirrored ones.
+            Default is False.
 
     Returns:
         np.ndarray: Array of reflected and shifted keypoints for the entire grid. The shape is
@@ -836,7 +845,7 @@ def generate_reflected_keypoints(
     for grid_row in range(grid_rows):
         for grid_col in range(grid_cols):
             # Determine which version of keypoints to use based on grid position
-            if (grid_row - original_row) % 2 == 0 and (grid_col - original_col) % 2 == 0:
+            if wrap or ((grid_row - original_row) % 2 == 0 and (grid_col - original_col) % 2 == 0):
                 current_keypoints = keypoints
             elif (grid_row - original_row) % 2 == 0:
                 current_keypoints = keypoints_hflipped

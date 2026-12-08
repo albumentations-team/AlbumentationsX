@@ -1,0 +1,73 @@
+"""Boxes and keypoints of border copies must land on the pixels that the border mode copies."""
+
+from typing import Any
+
+import cv2
+import numpy as np
+import pytest
+
+import albumentations as A
+
+_MODES = [cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT, cv2.BORDER_WRAP]
+# Every case maps pixels onto pixels, so labels and pixels can be compared exactly. Pads and shifts span several tiles.
+_CASES = [
+    ((17, 23), A.Pad, {"padding": (70, 55)}),
+    ((17, 23), A.PadIfNeeded, {"min_height": 120, "min_width": 150}),
+    ((17, 23), A.RandomCrop, {"height": 110, "width": 140, "pad_if_needed": True}),
+    ((17, 23), A.Affine, {"translate_px": {"x": (61, 61), "y": (-47, -47)}, "interpolation": cv2.INTER_NEAREST}),
+    ((16, 80), A.Affine, {"rotate": (90, 90), "interpolation": cv2.INTER_NEAREST}),
+    ((16, 80), A.Rotate, {"angle_range": (90, 90), "interpolation": cv2.INTER_NEAREST}),
+]
+
+
+@pytest.mark.parametrize("border_mode", _MODES)
+@pytest.mark.parametrize(("shape", "transform_class", "kwargs"), _CASES)
+def test_border_copies_follow_the_pixels(
+    shape: tuple[int, int],
+    transform_class: type[A.DualTransform],
+    kwargs: dict[str, Any],
+    border_mode: int,
+) -> None:
+    image = np.zeros((*shape, 1), dtype=np.uint8)
+    # Quarter turns of a wide image sample only its middle columns, so the marked block sits there.
+    x = shape[1] // 2 - 3
+    image[3:8, x : x + 6] = 100
+    image[4, x + 1] = 255
+    pipeline = A.Compose(
+        [transform_class(**kwargs, border_mode=border_mode, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        seed=137,
+    )
+    result = pipeline(
+        image=image,
+        bboxes=np.array([[x, 3, x + 6, 8]], dtype=np.float32),
+        keypoints=np.array([[x + 1, 4]], dtype=np.float32),
+    )
+
+    output = result["image"][..., 0]
+    height, width = output.shape
+    _, _, stats, _ = cv2.connectedComponentsWithStats((output > 0).astype(np.uint8))
+    blobs = sorted([x, y, x + w, y + h] for x, y, w, h, _ in stats[1:].tolist())
+    boxes = np.clip(result["bboxes"], 0, [width, height, width, height])
+    assert blobs
+    np.testing.assert_allclose(sorted(boxes.tolist()), blobs, atol=1e-3)
+
+    markers = sorted(np.argwhere(output == 255)[:, ::-1].tolist())
+    np.testing.assert_allclose(sorted(result["keypoints"].tolist()), markers, atol=1e-3)
+
+
+@pytest.mark.parametrize("border_mode", _MODES)
+def test_border_copies_of_a_one_pixel_axis(border_mode: int) -> None:
+    result = A.Compose(
+        [A.Pad(padding=(3, 0), border_mode=border_mode, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )(
+        image=np.full((5, 1, 1), 255, dtype=np.uint8),
+        bboxes=np.array([[0, 1, 1, 3]], dtype=np.float32),
+        keypoints=np.array([[0, 2]], dtype=np.float32),
+    )
+
+    np.testing.assert_allclose(sorted(result["bboxes"][:, 0].tolist()), range(7), atol=1e-4)
+    np.testing.assert_allclose(sorted(result["keypoints"][:, 0].tolist()), range(7), atol=1e-4)

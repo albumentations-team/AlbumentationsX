@@ -3195,10 +3195,8 @@ def test_border_copies_become_separate_instances(
         mask = np.asarray(instance["mask"]).squeeze()
         rows, cols = np.nonzero(mask)
         x_min, y_min, x_max, y_max = instance["bbox"][:4]
-        # REFLECT_101 boxes drift from the image by one pixel per tile.
-        slack = 4 if border_mode == cv2.BORDER_REFLECT_101 else 2
-        assert x_min - slack <= cols.min() <= cols.max() + 1 <= x_max + slack
-        assert y_min - slack <= rows.min() <= rows.max() + 1 <= y_max + slack
+        assert x_min - 2 <= cols.min() <= cols.max() + 1 <= x_max + 2
+        assert y_min - 2 <= rows.min() <= rows.max() + 1 <= y_max + 2
         keypoints = np.asarray(instance["keypoints"])
         assert len(keypoints) == keypoint_counts[instance["bbox_labels"]["label"]]
         for x, y in keypoints[:, :2]:

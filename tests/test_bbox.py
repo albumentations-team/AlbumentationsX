@@ -3356,6 +3356,16 @@ def test_noop_keeps_obb_inside_non_square_image(image_shape: tuple[int, int], bb
     np.testing.assert_allclose(result["bboxes"], [bbox], rtol=1e-6)
 
 
+@pytest.mark.parametrize("image_shape", [(100, 100), (100, 400)])
+@pytest.mark.parametrize("bbox", [[1, 44, 11, 56, 90], [2.330127, 44, 12.330127, 56, 30]])
+def test_noop_keeps_obb_touching_image_edge(image_shape: tuple[int, int], bbox: list[float]) -> None:
+    transform = A.Compose([A.NoOp(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"))
+
+    result = transform(image=np.zeros((*image_shape, 3), np.uint8), bboxes=np.array([bbox], np.float32))
+
+    np.testing.assert_allclose(result["bboxes"], [bbox], rtol=1e-6)
+
+
 @pytest.mark.parametrize(
     ("image_shape", "bbox", "expected"),
     [

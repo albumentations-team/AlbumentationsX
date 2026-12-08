@@ -3366,6 +3366,7 @@ def test_border_copies_are_labeled_for_wrap_and_reflect(border_mode, transform_f
     )
     assert len(result["bboxes"]) > 1
     assert len(result["keypoints"]) > 1
+    assert list(result["labels"]) == ["a"] * len(result["bboxes"])
 
 
 @pytest.mark.parametrize(("bbox_type", "angle"), [("hbb", []), ("obb", [30])])
@@ -3382,3 +3383,20 @@ def test_wrap_copies_are_unflipped_tiles(bbox_type, angle):
     )
     boxes = result["bboxes"][np.argsort(result["bboxes"][:, 0])]
     np.testing.assert_allclose(boxes, [[60, 30, 100, 70, *angle], [260, 30, 300, 70, *angle]], rtol=1e-5)
+    assert list(result["labels"]) == ["a", "a"]
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101])
+def test_zero_scale_affine_with_tiled_border_drops_annotations(border_mode):
+    transform = A.Compose(
+        [A.Affine(scale=(0.0, 0.0), border_mode=border_mode, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+    result = transform(
+        image=np.zeros((100, 100, 3), dtype=np.uint8),
+        bboxes=np.array([[10, 10, 50, 50]], dtype=np.float32),
+        keypoints=np.array([[20, 20]], dtype=np.float32),
+        labels=np.array(["a"]),
+    )
+    assert len(result["bboxes"]) == 0

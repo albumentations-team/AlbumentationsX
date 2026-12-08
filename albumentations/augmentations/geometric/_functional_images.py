@@ -391,7 +391,8 @@ def calculate_affine_transform_padding(
     """
     height, width = image_shape[:2]
 
-    if is_identity_matrix(matrix):
+    # A singular matrix (zero scale) collapses the image and has no inverse, so there is nothing to pad.
+    if is_identity_matrix(matrix) or np.linalg.det(matrix) == 0:
         return (0, 0, 0, 0)
 
     # Original corners

@@ -203,7 +203,7 @@ def keypoints_affine(
         np.ndarray: Transformed keypoints array with the same shape as input.
 
     Notes:
-        - The function applies reflection padding if the mode is in TILED_BORDER_MODES.
+        - Modes in TILED_BORDER_MODES add copies of the keypoints: mirrored for reflect modes, unflipped for wrap.
         - Coordinates (x, y) are transformed using the affine matrix.
         - Angles are adjusted based on the rotation component of the affine transformation.
         - Scales are multiplied by the maximum of x and y scale factors.

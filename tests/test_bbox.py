@@ -3339,3 +3339,50 @@ def test_clip_bboxes_geometry_obb_empty():
 
     assert result.shape == (0, 5)
     assert result.dtype == np.float32
+
+
+@pytest.mark.parametrize(
+    ("image_shape", "bbox"),
+    [
+        ((100, 400), [40, 30, 60, 90, 45]),
+        ((400, 100), [30, 40, 90, 60, 45]),
+    ],
+)
+def test_noop_keeps_obb_inside_non_square_image(image_shape: tuple[int, int], bbox: list[int]) -> None:
+    transform = A.Compose([A.NoOp(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"))
+
+    result = transform(image=np.zeros((*image_shape, 3), np.uint8), bboxes=np.array([bbox], np.float32))
+
+    np.testing.assert_allclose(result["bboxes"], [bbox], rtol=1e-6)
+
+
+@pytest.mark.parametrize("image_shape", [(100, 100), (100, 400)])
+@pytest.mark.parametrize("bbox", [[1, 44, 11, 56, 90], [2.330127, 44, 12.330127, 56, 30]])
+def test_noop_keeps_obb_touching_image_edge(image_shape: tuple[int, int], bbox: list[float]) -> None:
+    transform = A.Compose([A.NoOp(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"))
+
+    result = transform(image=np.zeros((*image_shape, 3), np.uint8), bboxes=np.array([bbox], np.float32))
+
+    np.testing.assert_allclose(result["bboxes"], [bbox], rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("image_shape", "bbox", "expected"),
+    [
+        ((100, 400), [100, 30, 300, 70, 30], [103.397, 0, 296.603, 100, 0]),
+        ((400, 100), [30, 100, 70, 300, 30], [0, 103.397, 100, 296.603, 0]),
+    ],
+)
+def test_noop_clips_obb_corners_in_pixels_on_non_square_image(
+    image_shape: tuple[int, int],
+    bbox: list[int],
+    expected: list[float],
+) -> None:
+    transform = A.Compose(
+        [A.NoOp(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"),
+    )
+
+    result = transform(image=np.zeros((*image_shape, 3), np.uint8), bboxes=np.array([bbox], np.float32))
+
+    np.testing.assert_allclose(result["bboxes"], [expected], atol=1e-3)

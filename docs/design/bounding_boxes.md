@@ -199,7 +199,8 @@ Controls how bboxes are clipped after a transform that can change bboxes, and du
 
 - `True` (default): Clip based on actual geometry.
   - **For HBB**: Clips `(x_min, y_min, x_max, y_max)` to [0, 1]. Fast, current behavior.
-  - **For OBB**: Clips all 4 rotated corners to [0, 1] and returns axis-aligned wrapping box.
+  - **For OBB**: Clips all 4 rotated corners to the image and returns axis-aligned wrapping box.
+    - Corners are taken in pixel coordinates: on a non-square image, rotating normalized coordinates gives wrong corners
     - Ensures all corners are inside bounds
     - Sets angle to 0 (result is axis-aligned after clipping)
     - Does NOT use `cv2.minAreaRect` - that's only for rotations

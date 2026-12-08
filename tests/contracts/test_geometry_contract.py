@@ -303,7 +303,7 @@ def test_fixed_resize_replay_preserves_output_geometry_and_maps_current_annotati
 
 def test_identity_remap_preserves_fractional_obb():
     image = np.arange(72 * 128, dtype=np.uint8).reshape(72, 128)
-    bboxes = np.array([[0.23, 0.27, 0.62, 0.43, 111.75, 23]], dtype=np.float32)
+    bboxes = np.array([[0.23, 0.28, 0.62, 0.44, 111.75, 23]], dtype=np.float32)
     pipeline = A.Compose(
         [A.OpticalDistortion(distort_range=(0, 0), p=1)],
         bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb", label_fields=["labels"]),

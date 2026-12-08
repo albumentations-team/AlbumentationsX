@@ -1015,12 +1015,13 @@ def clip_bboxes(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
 
 @handle_empty_array("bboxes")
 def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: Literal["hbb", "obb"]) -> np.ndarray:
-    """Clip bboxes to image bounds: HBB by coords, OBB by clipping corners and returning
+    """Clip bboxes to image bounds: HBB by coords, OBB by clipping pixel corners and returning
     axis-aligned wrap (angle=0). shape (H, W).
 
     This function provides geometry-aware clipping that works correctly for both HBB and OBB:
     - For HBB: clips (x_min, y_min, x_max, y_max) coordinates to [0, 1] (fast path)
-    - For OBB: clips all 4 rotated corners and returns axis-aligned wrapping box with angle=0
+    - For OBB: clips all 4 rotated corners in pixel coordinates and returns axis-aligned wrapping box
+      with angle=0. A box whose corners are all inside the image is returned unchanged.
 
     Args:
         bboxes (np.ndarray): Array of bounding boxes in albumentations format (normalized).
@@ -1053,34 +1054,24 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
         # HBB fast path - just clip coordinates (current behavior)
         return clip_bboxes(bboxes, shape)
 
-    # OBB path - clip corners and return wrapping HBB with angle=0
-    polygons = obb_to_polygons(bboxes)  # Shape: (N, 4, 2) in normalized coords
+    # Rotation does not commute with the unequal x and y normalization, so the corner extents are taken in pixels.
+    height, width = shape[:2]
+    scale = (width, height, width, height)
+    pixels = bboxes[:, :4] * np.array(scale, dtype=float)
+    centers = (pixels[:, 2:] + pixels[:, :2]) * 0.5
+    halves = np.abs(pixels[:, 2:] - pixels[:, :2]) * 0.5
+    angles = np.deg2rad(bboxes[:, 4:5], dtype=float)
+    # Half extents of the four rotated corners, without materializing them.
+    radii = np.abs(np.cos(angles)) * halves + np.abs(np.sin(angles)) * halves[:, ::-1]
+    extents = np.concatenate((centers - radii, centers + radii), axis=1) / scale
+    outside = ((extents < 0) | (extents > 1)).any(axis=1)
 
-    needs_clipping = (polygons < 0) | (polygons > 1)
-    needs_clipping_per_bbox = needs_clipping.any(axis=(1, 2))  # Shape: (N,)
-
-    # If no bboxes need clipping, return original
-    if not needs_clipping_per_bbox.any():
+    if not outside.any():
         return bboxes
 
-    # Clip corners
-    polygons_clipped = np.clip(polygons, 0, 1)
-
-    # Build result array
     result = bboxes.copy()
-
-    # Only process bboxes that needed clipping
-    for i in np.where(needs_clipping_per_bbox)[0]:
-        # Find axis-aligned bounding box for clipped polygon
-        x_min = polygons_clipped[i, :, 0].min()
-        y_min = polygons_clipped[i, :, 1].min()
-        x_max = polygons_clipped[i, :, 0].max()
-        y_max = polygons_clipped[i, :, 1].max()
-
-        # Update with angle=0 (now axis-aligned after clipping)
-        result[i, :4] = [x_min, y_min, x_max, y_max]
-        result[i, 4] = 0.0
-
+    result[outside, :4] = extents[outside].clip(0, 1)
+    result[outside, 4] = 0.0
     return result
 
 

@@ -929,30 +929,27 @@ def flip_keypoints(
     flip_vertical: bool = False,
     image_shape: tuple[int, int] = (0, 0),
 ) -> np.ndarray:
-    """Flip keypoints horizontally or vertically. direction: 'horizontal' or
-    'vertical'; image_shape for pixel coords. For HorizontalFlip/VerticalFlip.
-
-    This function flips keypoints horizontally or vertically based on the provided parameters.
-    It also flips the angle of the keypoints when flipping horizontally.
+    """Mirror keypoints for reflected border copies: x -> cols - x, y -> rows - y.
+    Angles are mirrored like in HorizontalFlip and VerticalFlip.
 
     Args:
         keypoints (np.ndarray): The keypoints to flip.
         flip_horizontal (bool): Whether to flip horizontally.
         flip_vertical (bool): Whether to flip vertically.
-        image_shape (tuple[int, int]): The shape of the image as (height, width).
+        image_shape (tuple[int, int]): The mirror extent as (rows, cols).
 
     Returns:
-        np.ndarray: The flipped keypoints.
+        np.ndarray: The flipped keypoints. Angles are not wrapped to [0, 2π); `Compose` wraps them on output.
 
     """
     rows, cols = image_shape[:2]
     flipped_keypoints = keypoints.copy()
     if flip_horizontal:
         flipped_keypoints[:, 0] = cols - flipped_keypoints[:, 0]
-        flipped_keypoints[:, 3] = -flipped_keypoints[:, 3]  # Flip angle
+        flipped_keypoints[:, 3] = np.pi - flipped_keypoints[:, 3]
     if flip_vertical:
         flipped_keypoints[:, 1] = rows - flipped_keypoints[:, 1]
-        flipped_keypoints[:, 3] = -flipped_keypoints[:, 3]  # Flip angle
+        flipped_keypoints[:, 3] = -flipped_keypoints[:, 3]
     return flipped_keypoints
 
 

@@ -3529,3 +3529,20 @@ def test_convert_bboxes_accepts_yolo_obb_wider_than_the_image():
     result = convert_bboxes_to_albumentations(bboxes, "yolo", (400, 100), "obb", check_validity=True)
 
     np.testing.assert_allclose(result, [[-1.0, 0.475, 2.0, 0.525, 90.0]], rtol=0, atol=1e-6)
+
+
+def test_mosaic_clips_rotated_corners_at_cell_edge():
+    transform = A.Compose(
+        [A.Mosaic(grid_yx=(1, 2), cell_shape=(100, 100), target_size=(100, 200), center_range=(0.5, 0.5), p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"),
+        seed=0,
+    )
+    wide = np.zeros((100, 300, 3), np.uint8)
+    crossing = np.array([[90.0, 45.0, 110.0, 55.0, 45.0]], np.float32)
+
+    result = transform(image=wide, bboxes=crossing, mosaic_metadata=[{"image": wide, "bboxes": crossing}])
+
+    half_extent = 15 / np.sqrt(2)
+    clipped = [100 - half_extent, 50 - half_extent, 100, 50 + half_extent, 0.0]
+    shifted = np.add(clipped, [100, 0, 100, 0, 0])
+    np.testing.assert_allclose(result["bboxes"], [clipped, shifted], atol=1e-3)

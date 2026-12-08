@@ -3341,6 +3341,97 @@ def test_clip_bboxes_geometry_obb_empty():
     assert result.dtype == np.float32
 
 
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101])
+@pytest.mark.parametrize(
+    "transform_factory",
+    [
+        lambda mode: A.Affine(scale=(0.5, 0.5), border_mode=mode, p=1.0),
+        lambda mode: A.Pad(padding=100, border_mode=mode, p=1.0),
+    ],
+)
+def test_border_copies_are_labeled_for_wrap_and_reflect(border_mode, transform_factory):
+    """Copies tiled into the border by wrap and reflect modes get a box and a keypoint each."""
+    image = np.zeros((200, 200, 3), dtype=np.uint8)
+    transform = A.Compose(
+        [transform_factory(border_mode)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        seed=137,
+    )
+    result = transform(
+        image=image,
+        bboxes=np.array([[50, 50, 150, 150]], dtype=np.float32),
+        keypoints=np.array([[100, 100]], dtype=np.float32),
+        labels=np.array(["a"]),
+    )
+    assert len(result["bboxes"]) > 1
+    assert len(result["keypoints"]) > 1
+    assert list(result["labels"]) == ["a"] * len(result["bboxes"])
+
+
+@pytest.mark.parametrize(("bbox_type", "angle"), [("hbb", []), ("obb", [30])])
+def test_wrap_copies_are_unflipped_tiles(bbox_type, angle):
+    """Wrapped Pad copies are plain translations of the original box, unlike mirrored reflect copies."""
+    transform = A.Compose(
+        [A.Pad(padding=(200, 0, 0, 0), border_mode=cv2.BORDER_WRAP, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type=bbox_type, label_fields=["labels"]),
+    )
+    result = transform(
+        image=np.zeros((100, 200, 3), dtype=np.uint8),
+        bboxes=np.array([[60, 30, 100, 70, *angle]], dtype=np.float32),
+        labels=np.array(["a"]),
+    )
+    boxes = result["bboxes"][np.argsort(result["bboxes"][:, 0])]
+    np.testing.assert_allclose(boxes, [[60, 30, 100, 70, *angle], [260, 30, 300, 70, *angle]], rtol=1e-5)
+    assert list(result["labels"]) == ["a", "a"]
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101])
+def test_zero_scale_affine_with_tiled_border_drops_annotations(border_mode):
+    transform = A.Compose(
+        [A.Affine(scale=(0.0, 0.0), border_mode=border_mode, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+    result = transform(
+        image=np.zeros((100, 100, 3), dtype=np.uint8),
+        bboxes=np.array([[10, 10, 50, 50]], dtype=np.float32),
+        keypoints=np.array([[20, 20]], dtype=np.float32),
+        labels=np.array(["a"]),
+    )
+    assert len(result["bboxes"]) == 0
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT])
+@pytest.mark.parametrize(
+    ("transform_class", "kwargs"),
+    [
+        (A.Affine, {"scale": (0.5, 0.5)}),
+        (A.Rotate, {"angle_range": (45, 45)}),
+        (A.Pad, {"padding": 200}),
+        (A.CenterCrop, {"height": 500, "width": 500, "pad_if_needed": True}),
+    ],
+)
+def test_border_modes_label_rotated_obb_copies(transform_class, kwargs, border_mode):
+    image = np.zeros((200, 200, 3), dtype=np.uint8)
+    cv2.fillPoly(
+        image, obb_to_polygons(np.array([[10, 20, 70, 40, 30]], np.float32)).round().astype(np.int32), (255,) * 3
+    )
+    transform = transform_class(**kwargs, border_mode=border_mode, p=1.0)
+    pipeline = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb", label_fields=["labels"]),
+    )
+    result = pipeline(image=image, bboxes=np.array([[10, 20, 70, 40, 30]], dtype=np.float32), labels=np.array(["a"]))
+
+    boxes = result["bboxes"]
+    covered = np.zeros(result["image"].shape[:2], dtype=np.uint8)
+    cv2.fillPoly(covered, obb_to_polygons(boxes).round().astype(np.int32), 1)
+    covered = cv2.dilate(covered, np.ones((5, 5), np.uint8))
+    assert list(result["labels"]) == ["a"] * len(boxes)
+    assert not np.any((result["image"][..., 0] > 127) & (covered == 0))
+
+
 @pytest.mark.parametrize(
     ("image_shape", "bbox"),
     [

@@ -214,6 +214,10 @@ REFLECT_BORDER_MODES = {
     cv2.BORDER_REFLECT,
 }
 
+# Modes that fill the border with copies of the image; objects in the copies are labeled too.
+# Reflect modes mirror the copies, BORDER_WRAP tiles them unflipped.
+TILED_BORDER_MODES = REFLECT_BORDER_MODES | {cv2.BORDER_WRAP}
+
 NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS = 5
 NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS = 4
 

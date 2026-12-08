@@ -307,6 +307,22 @@ When keypoints are bound, `remove_invisible` and `check_each_transform` on `Keyp
 are forced to `False`. Keypoints may land outside image bounds; the only removal is via
 instance survival (driven by their parent bbox).
 
+## Border copies
+
+Reflect modes and `cv2.BORDER_WRAP` in `Pad`, `PadIfNeeded`, pad-before-crop, `Affine`, and `Rotate` repeat objects in
+the border. With `"bboxes"` bound, each copy that reaches the output is a separate instance:
+
+- its box and labels come from the source instance, mirrored where the image is mirrored;
+- its mask holds only the pixels of its own tile, so the source mask no longer covers the copies;
+- its keypoints are the copies from the same tile, kept even outside the image like other bound keypoints.
+
+Bbox filtering then treats copies like any instance. Without `"bboxes"` in the binding, copies stay part of their
+source instance.
+
+`BorderCopyInstances` in `albumentations/augmentations/geometric/_border_copies.py` implements this. The annotation
+kernels mark copied rows with negative instance IDs, the transform cuts one mask per box row before the processor
+filters, and `_resync_instance_ids` rebases the IDs as usual.
+
 ## Authoring custom DualTransforms
 
 If you write a `DualTransform` whose `apply_to_bboxes` drops rows (min-area culling,

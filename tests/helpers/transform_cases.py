@@ -1092,6 +1092,7 @@ _PARAMETER_MODE_SPECS: list[tuple[str, type[A.BasicTransform], dict[str, Any]]] 
     ),
     ("custom-metadata-key", A.OverlayElements, {"metadata_key": "overlays"}),
     ("reflect-fixed-fill", A.Pad, {"fill": 7, "fill_mask": 3, "border_mode": cv2.BORDER_REFLECT}),
+    ("wrap-border", A.Pad, {"padding": 10, "border_mode": cv2.BORDER_WRAP}),
     ("fixed-fill", A.Pad3D, {"fill": 7, "fill_mask": 3}),
     (
         "divisor-mode",

@@ -28,12 +28,13 @@ from ._functional_shared import (
     BBOX_OBB_MIN_COLUMNS,
     NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
-    REFLECT_BORDER_MODES,
+    TILED_BORDER_MODES,
     bboxes_from_masks,
     bboxes_to_mask,
     cv2,
     denormalize_bboxes,
     handle_empty_array,
+    mark_border_copy_ids,
     mask_to_bboxes,
     masks_from_bboxes,
     normalize_bboxes,
@@ -457,11 +458,13 @@ def bboxes_affine(
     border_mode: int,
     output_shape: tuple[int, int],
     bbox_type: Literal["hbb", "obb"],
+    copy_id_stride: int = 0,
 ) -> np.ndarray:
     """Apply affine transformation to bounding boxes. matrix, image_shape,
     border_mode. Dispatches to largest-box (hbb) or ellipse (obb).
 
-    For reflection border modes (cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT), this function:
+    For tiled border modes (mirrored cv2.BORDER_REFLECT_101 and cv2.BORDER_REFLECT, unflipped
+    cv2.BORDER_WRAP), this function:
     1. Calculates necessary padding to avoid information loss
     2. Applies padding to the bounding boxes
     3. Adjusts the transformation matrix to account for padding
@@ -481,6 +484,7 @@ def bboxes_affine(
         output_shape (tuple[int, int]): Shape of the output image
         bbox_type (Literal['hbb', 'obb']): Bounding box type. OBB uses polygon transformation
             regardless of rotate_method.
+        copy_id_stride (int): Number of bound instances, used to give border copies their own IDs. Default is 0.
 
     Returns:
         np.ndarray: Transformed and normalized bounding boxes
@@ -489,19 +493,9 @@ def bboxes_affine(
     if is_identity_matrix(matrix):
         return bboxes
 
-    if bbox_type == "obb":
-        # polygons → transform → polygons_to_obb (corner-based; pixel coords for accuracy)
-        denormalized_bboxes = denormalize_bboxes(bboxes, image_shape)
-        polygons, extras = _split_polygons_and_extras(denormalized_bboxes)
-        polygons = polygons.copy()
-        transformed_polygons = apply_affine_to_points(polygons.reshape(-1, 2), matrix).reshape(polygons.shape)
-        transformed_bboxes_px = polygons_to_obb(transformed_polygons, extra_fields=extras)
-        transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
-        return validate_bboxes(transformed_bboxes_px, (1, 1))
-
     bboxes = denormalize_bboxes(bboxes, image_shape)
 
-    if border_mode in REFLECT_BORDER_MODES:
+    if border_mode in TILED_BORDER_MODES:
         pad_left, pad_right, pad_top, pad_bottom = calculate_affine_transform_padding(
             matrix,
             image_shape,
@@ -518,7 +512,23 @@ def bboxes_affine(
             grid_dimensions,
             image_shape,
             center_in_origin=True,
+            wrap=border_mode == cv2.BORDER_WRAP,
+            bbox_type=bbox_type,
+            copy_id_stride=copy_id_stride,
         )
+
+    if bbox_type == "obb":
+        # polygons → transform → polygons_to_obb (corner-based; pixel coords for accuracy)
+        polygons, extras = _split_polygons_and_extras(bboxes)
+        polygons = polygons.copy()
+        transformed_polygons = apply_affine_to_points(polygons.reshape(-1, 2), matrix).reshape(polygons.shape)
+        transformed_bboxes_px = polygons_to_obb(transformed_polygons, extra_fields=extras)
+        if border_mode in TILED_BORDER_MODES:
+            transformed_bboxes_px = _fit_border_obbs(transformed_bboxes_px, output_shape)
+            transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
+            return transformed_bboxes_px
+        transformed_bboxes_px[:, :4] = normalize_bboxes(transformed_bboxes_px[:, :4], output_shape)
+        return validate_bboxes(transformed_bboxes_px, (1, 1))
 
     if rotate_method == "largest_box":
         transformed_bboxes = bboxes_affine_largest_box(bboxes, matrix, bbox_type=bbox_type)
@@ -704,6 +714,8 @@ def pad_bboxes(
     pad_right: int,
     border_mode: int,
     image_shape: tuple[int, int],
+    bbox_type: Literal["hbb", "obb"] = "hbb",
+    copy_id_stride: int = 0,
 ) -> np.ndarray:
     """Pad bounding boxes by a given amount (in normalized or pixel units). Params:
     pad_x, pad_y or pad_amount. Keeps boxes in [0,1] or image bounds.
@@ -719,12 +731,14 @@ def pad_bboxes(
         pad_right (int): The amount to pad the right of the bounding boxes.
         border_mode (int): The border mode to use.
         image_shape (tuple[int, int]): The shape of the image as (height, width).
+        bbox_type (Literal["hbb", "obb"]): Oriented boxes need it to mirror their angles. Default is "hbb".
+        copy_id_stride (int): Number of bound instances, used to give border copies their own IDs. Default is 0.
 
     Returns:
         np.ndarray: The padded bounding boxes.
 
     """
-    if border_mode not in REFLECT_BORDER_MODES:
+    if border_mode not in TILED_BORDER_MODES:
         shift_vector = np.array([pad_left, pad_top, pad_left, pad_top])
         return shift_bboxes(bboxes, shift_vector)
 
@@ -736,7 +750,14 @@ def pad_bboxes(
         image_shape,
     )
 
-    bboxes = generate_reflected_bboxes(bboxes, grid_dimensions, image_shape)
+    bboxes = generate_reflected_bboxes(
+        bboxes,
+        grid_dimensions,
+        image_shape,
+        wrap=border_mode == cv2.BORDER_WRAP,
+        bbox_type=bbox_type,
+        copy_id_stride=copy_id_stride,
+    )
 
     original_row, original_col = grid_dimensions["original_position"]
 
@@ -753,7 +774,29 @@ def pad_bboxes(
     new_height = pad_top + pad_bottom + image_height
     new_width = pad_left + pad_right + image_width
 
+    if bbox_type == "obb":
+        return _fit_border_obbs(bboxes, (new_height, new_width))
     return validate_bboxes(bboxes, (new_height, new_width))
+
+
+def _fit_border_obbs(bboxes: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
+    """Keep pixel-space OBBs of a tiled border whose rotated corners reach into the image, as boxes that pass
+    validation: a box with every corner inside but its unrotated rectangle outside becomes its axis-aligned extent
+    with angle 0, the same form clipping gives boxes that cross the edge.
+    """
+    if not len(bboxes):
+        return bboxes
+    size = np.array(image_shape[1::-1])
+    corners = obb_to_polygons(bboxes)
+    low, high = corners.min(axis=1), corners.max(axis=1)
+    visible = (high > 0).all(axis=1) & (low < size).all(axis=1)
+    bboxes, low, high = bboxes[visible], low[visible], high[visible]
+    inside = (low >= 0).all(axis=1) & (high <= size).all(axis=1)
+    rejected = inside & ((bboxes[:, :2] < 0).any(axis=1) | (bboxes[:, 2:4] > size).any(axis=1))
+    bboxes[rejected, :2] = low[rejected]
+    bboxes[rejected, 2:4] = high[rejected]
+    bboxes[rejected, 4] = 0
+    return bboxes
 
 
 def validate_bboxes(bboxes: np.ndarray, image_shape: Sequence[int]) -> np.ndarray:
@@ -810,6 +853,9 @@ def generate_reflected_bboxes(
     grid_dims: dict[str, tuple[int, int]],
     image_shape: tuple[int, int],
     center_in_origin: bool = False,
+    wrap: bool = False,
+    bbox_type: Literal["hbb", "obb"] = "hbb",
+    copy_id_stride: int = 0,
 ) -> np.ndarray:
     """Generate reflected bounding boxes for the entire reflection grid. From
     base bboxes and grid layout; for Mosaic and reflection-based crops.
@@ -819,6 +865,10 @@ def generate_reflected_bboxes(
         grid_dims (dict[str, tuple[int, int]]): Grid dimensions and original position.
         image_shape (tuple[int, int]): Shape of the original image as (height, width).
         center_in_origin (bool): If True, center the grid at the origin. Default is False.
+        wrap (bool): If True, tile unflipped copies (cv2.BORDER_WRAP) instead of mirrored ones. Default is False.
+        bbox_type (Literal["hbb", "obb"]): Oriented boxes mirrored once also get a negated angle. Default is "hbb".
+        copy_id_stride (int): Number of bound instances. If non-zero, the last column holds instance IDs and every
+            copy gets its own. Default is 0.
 
     Returns:
         np.ndarray: Array of reflected and shifted bounding boxes for the entire grid.
@@ -837,6 +887,10 @@ def generate_reflected_bboxes(
         flip_vertical=True,
         image_shape=image_shape,
     )
+
+    if bbox_type == "obb" and len(bboxes):
+        for mirrored in (bboxes_hflipped, bboxes_vflipped):
+            mirrored[:, 4] = _canonicalize_obb_angles(-mirrored[:, 4])
 
     # Shift all versions to the original position
     shift_vector = np.array(
@@ -857,7 +911,7 @@ def generate_reflected_bboxes(
     for grid_row in range(grid_rows):
         for grid_col in range(grid_cols):
             # Determine which version of bboxes to use based on grid position
-            if (grid_row - original_row) % 2 == 0 and (grid_col - original_col) % 2 == 0:
+            if wrap or ((grid_row - original_row) % 2 == 0 and (grid_col - original_col) % 2 == 0):
                 current_bboxes = bboxes
             elif (grid_row - original_row) % 2 == 0:
                 current_bboxes = bboxes_hflipped
@@ -876,6 +930,7 @@ def generate_reflected_bboxes(
                 ],
             )
             shifted_bboxes = shift_bboxes(current_bboxes, cell_shift)
+            mark_border_copy_ids(shifted_bboxes, grid_row - original_row, grid_col - original_col, copy_id_stride)
 
             new_bboxes.append(shifted_bboxes)
 

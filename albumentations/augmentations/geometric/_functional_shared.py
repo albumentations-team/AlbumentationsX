@@ -44,6 +44,7 @@ from albumentations.core.type_definitions import (
     NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
     REFLECT_BORDER_MODES,
+    TILED_BORDER_MODES,
     ArrayT,
 )
 
@@ -53,6 +54,7 @@ __all__ = [
     "NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS",
     "NUM_MULTI_CHANNEL_DIMENSIONS",
     "REFLECT_BORDER_MODES",
+    "TILED_BORDER_MODES",
     "Any",
     "Literal",
     "Mapping",
@@ -124,3 +126,26 @@ def clip_if_interpolation_can_overshoot(
     if is_half and not image.dtype.isnative:
         return np.clip(image, 0.0, 1.0, out=image, dtype=np.float32, casting="unsafe")
     return clip(image, out=image)
+
+
+def border_tile_code(row_offset: int, col_offset: int) -> int:
+    """Number a border tile by its offset from the source image, giving the source image 0. The number does not depend
+    on the grid size, so boxes, keypoints and masks of one copy agree.
+    """
+    row = 2 * row_offset if row_offset >= 0 else -2 * row_offset - 1
+    col = 2 * col_offset if col_offset >= 0 else -2 * col_offset - 1
+    return row * row + row + col if row >= col else col * col + row
+
+
+def border_tile_offsets(code: int) -> tuple[int, int]:
+    """Return the (row, column) offset of a tile numbered by `border_tile_code`."""
+    side = math.isqrt(code)
+    rest = code - side * side
+    row, col = (rest, side) if rest < side else (side, rest - side)
+    return (-(row + 1) // 2 if row % 2 else row // 2), (-(col + 1) // 2 if col % 2 else col // 2)
+
+
+def mark_border_copy_ids(copies: np.ndarray, row_offset: int, col_offset: int, id_stride: int) -> None:
+    """Give the rows of one border copy their own negative instance IDs in the last column, in place."""
+    if id_stride and (row_offset or col_offset):
+        copies[:, -1] = -(border_tile_code(row_offset, col_offset) * id_stride + copies[:, -1] + 1)

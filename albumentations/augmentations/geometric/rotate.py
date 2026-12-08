@@ -6,6 +6,7 @@ border handling options.
 """
 
 import math
+from collections.abc import Mapping
 from typing import Any, Literal, Self
 
 import cv2
@@ -36,6 +37,7 @@ from albumentations.core.type_definitions import (
 )
 
 from . import functional as fgeometric
+from ._border_copies import BorderCopyInstances
 from ._functional_vector_fields import transform_vector_field_symmetry
 
 __all__ = ["RandomRotate90", "Rotate", "SafeRotate"]
@@ -300,7 +302,7 @@ class RotateInitSchema(BaseTransformInitSchema):
     fill_mask: tuple[float, ...] | float | None
 
 
-class Rotate(DualTransform):
+class Rotate(BorderCopyInstances, DualTransform):
     """Rotate by a random angle from angle_range (degrees). Optional crop_border removes black
     corners. Same rotation for image, mask, bboxes, keypoints.
 
@@ -468,6 +470,12 @@ class Rotate(DualTransform):
             return fcrops.crop(img_out, x_min, y_min, x_max, y_max)
         return img_out
 
+    def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
+        matrix = np.array(params["matrix"], dtype=np.float64)
+        if self.crop_border:
+            matrix[:2, 2] -= (params["x_min"], params["y_min"])
+        return matrix
+
     def apply_to_bboxes(
         self,
         bboxes: np.ndarray,
@@ -478,6 +486,7 @@ class Rotate(DualTransform):
         y_max: int,
         shape: tuple[int, int],
         bbox_type: Literal["hbb", "obb"],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -489,6 +498,7 @@ class Rotate(DualTransform):
             self.border_mode,
             image_shape,
             bbox_type=bbox_type,
+            copy_id_stride=copy_id_stride,
         )
         if self.crop_border:
             return fcrops.crop_bboxes_by_coords(
@@ -507,6 +517,7 @@ class Rotate(DualTransform):
         y_min: int,
         y_max: int,
         shape: tuple[int, int],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         keypoints_out = fgeometric.keypoints_affine(
@@ -515,6 +526,8 @@ class Rotate(DualTransform):
             shape[:2],
             scale={"x": 1, "y": 1},
             border_mode=self.border_mode,
+            copy_id_stride=copy_id_stride,
+            visible_window=(x_min, y_min, x_max, y_max) if self.crop_border else None,
         )
         if self.crop_border:
             return fcrops.crop_keypoints_by_coords(

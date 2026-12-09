@@ -124,6 +124,6 @@ def test_params_keep_their_signature() -> None:
 
 def test_validation_error_skips_hint_when_replacement_is_supplied() -> None:
     with pytest.raises(ValueError, match="blur_range") as error:
-        A.Blur(blur_limit=15, blur_range=(7, 3))
+        A.Blur(blur_limit=15, blur_range=(3, 4, 5))
 
     assert "renamed" not in str(error.value)

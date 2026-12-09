@@ -241,9 +241,9 @@ def _bayer_ranks(size: int) -> np.ndarray:
 
 def generate_bayer_matrix(size: int) -> np.ndarray:
     """Generate Bayer threshold matrix for ordered dithering. size in {2,4,8,16}.
-    Thresholds sit at the centre of each of the size**2 equal bins of [0, 1], so a flat
-    tone of intensity t turns on a fraction t of the pixels. Tiled to image size in
-    ordered-dither paths.
+    Thresholds sit at the centre of each of the size**2 equal bins of [0, 1], so in
+    two-level dithering a flat tone of intensity t turns on a fraction t of the pixels.
+    Tiled to image size in ordered-dither paths.
 
     Args:
         size (int): Size of the matrix (2, 4, 8, or 16).
@@ -529,6 +529,10 @@ def ordered_dither(
         ImageFloat32: Dithered image in [0, 1] range.
 
     """
+    if n_colors < 2:
+        msg = f"n_colors must be at least 2, got {n_colors}"
+        raise ValueError(msg)
+
     # Generate Bayer matrix
     bayer = generate_bayer_matrix(matrix_size)
 

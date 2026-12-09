@@ -690,13 +690,18 @@ def remap_bboxes(
         else bboxes_to_mask(pixel_boxes, image_shape)
     )
 
-    map_x = map_x.astype(np.float32, copy=False)
-    map_y = map_y.astype(np.float32, copy=False)
+    # With float maps, OpenCV rounds nearest-neighbor ties by channel count, which is the number of boxes here.
+    fixed_maps = cv2.convertMaps(
+        map_x.astype(np.float32, copy=False),
+        map_y.astype(np.float32, copy=False),
+        cv2.CV_16SC2,
+        nninterpolation=True,
+    )[0]
 
     transformed_masks = remap(
         bbox_masks,
-        map_x,
-        map_y,
+        fixed_maps,
+        cast("np.ndarray", None),  # fixed-point maps carry both axes
         interpolation=cv2.INTER_NEAREST,
         border_mode=cv2.BORDER_CONSTANT,
         border_value=0,

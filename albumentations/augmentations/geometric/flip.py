@@ -484,7 +484,7 @@ class Transpose(DualTransform):
         if isinstance(mask, torch.Tensor):
             return fgeometric.transpose_tensor(mask)
         if mask.size == 0:
-            return np.empty((mask.shape[1], mask.shape[0], mask.shape[2]), dtype=mask.dtype)
+            return np.empty((mask.shape[1], mask.shape[0], mask.shape[-1]), dtype=mask.dtype)
         return self.apply(mask, **params)
 
     @overload
@@ -497,7 +497,9 @@ class Transpose(DualTransform):
         if isinstance(masks, torch.Tensor):
             return fgeometric.transpose_tensor(masks)
         if masks.size == 0:
-            return StackedMasks4D(np.empty((0, masks.shape[2], masks.shape[1], masks.shape[3]), dtype=masks.dtype))
+            return StackedMasks4D(
+                np.empty((len(masks), masks.shape[2], masks.shape[1], masks.shape[-1]), dtype=masks.dtype)
+            )
         return StackedMasks4D(self.apply_to_images(masks, **params))
 
     @overload
@@ -532,7 +534,7 @@ class Transpose(DualTransform):
         if isinstance(mask3d, torch.Tensor):
             return fgeometric.transpose_tensor(mask3d)
         if mask3d.size == 0:
-            return np.empty((mask3d.shape[0], mask3d.shape[2], mask3d.shape[1], mask3d.shape[3]), dtype=mask3d.dtype)
+            return np.empty((mask3d.shape[0], mask3d.shape[2], mask3d.shape[1], mask3d.shape[-1]), dtype=mask3d.dtype)
         return self.apply_to_images(mask3d, **params)
 
     def inverse(self) -> Transpose:
@@ -670,7 +672,7 @@ class D4(DualTransform):
                 # These swap H and W: (H, W, C) -> (W, H, C)
                 return cast(
                     "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
-                    np.empty((mask.shape[1], mask.shape[0], mask.shape[2]), dtype=mask.dtype),
+                    np.empty((mask.shape[1], mask.shape[0], mask.shape[-1]), dtype=mask.dtype),
                 )
             # Other elements preserve dimensions: "e", "r180", "v", "h"
             return mask
@@ -685,7 +687,7 @@ class D4(DualTransform):
         if masks.size == 0:
             if group_element in {"r90", "r270", "t", "hvt"}:
                 return StackedMasks4D(
-                    np.empty((0, masks.shape[2], masks.shape[1], masks.shape[3]), dtype=masks.dtype),
+                    np.empty((len(masks), masks.shape[2], masks.shape[1], masks.shape[-1]), dtype=masks.dtype),
                 )
             return masks
         return StackedMasks4D(self.apply_to_images(masks, group_element))
@@ -780,7 +782,7 @@ class D4(DualTransform):
         if mask3d.size == 0:
             if group_element in {"r90", "r270", "t", "hvt"}:
                 return np.empty(
-                    (mask3d.shape[0], mask3d.shape[2], mask3d.shape[1], mask3d.shape[3]), dtype=mask3d.dtype
+                    (mask3d.shape[0], mask3d.shape[2], mask3d.shape[1], mask3d.shape[-1]), dtype=mask3d.dtype
                 )
             return mask3d
         return self.apply_to_images(mask3d, group_element)

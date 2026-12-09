@@ -184,7 +184,7 @@ def perspective_images(
     """
     height, width = images.shape[1], images.shape[2]
     n = images.shape[0]
-    num_channels = 1 if images.ndim == 3 else images.shape[3]
+    num_channels = images.shape[-1] if images.ndim == 4 else 1
 
     if keep_size:
         adjusted_matrix = compose_perspective_output_scale(matrix, (max_height, max_width), (height, width))
@@ -197,7 +197,7 @@ def perspective_images(
         # Small images: stack N frames → (H,W,N), one warp call (albucore C++ chunks avoid N crossings).
         # Large images: per-frame warp (transpose copy cost > per-call savings).
         _stack_px = 256 * 256
-        flat = images if images.ndim == 3 else images[:, :, :, 0]  # (N,H,W)
+        flat = images if images.ndim == 3 else images[..., 0]  # (N,H,W)
         if height * width <= _stack_px:
             stacked = np.ascontiguousarray(flat.transpose(1, 2, 0))  # (H,W,N)
             border_scalar = border_val[0] if isinstance(border_val, (tuple, np.ndarray)) else border_val
@@ -223,10 +223,10 @@ def perspective_images(
                     border_value=border_val,
                     dst=framed[i],
                 )
-            return framed if images.ndim == 4 else framed[:, :, :, 0]
-        return out[:, :, :, np.newaxis] if images.ndim == 4 else out
+            return framed if images.ndim == 4 else framed[..., 0]
+        return out[..., np.newaxis] if images.ndim == 4 else out
 
-    result = np.empty((n, dsize[1], dsize[0], *images.shape[3:]), dtype=images.dtype)
+    result = np.empty((n, dsize[1], dsize[0], num_channels), dtype=images.dtype)
     for i in range(n):
         warp_perspective(
             images[i],
@@ -285,7 +285,7 @@ def perspective_keypoints(
         np.ndarray: Transformed keypoints array with same shape as input
 
     """
-    keypoints = keypoints.copy().astype(np.float32)
+    keypoints = keypoints.astype(np.float32, order="C")
 
     height, width = image_shape[:2]
 
@@ -337,6 +337,10 @@ def perspective_keypoints(
     return transformed_keypoints
 
 
+_IDENTITY_3X3 = np.eye(3)
+_IDENTITY_TOLERANCE = 1e-8 + 1e-5 * _IDENTITY_3X3  # np.allclose defaults
+
+
 def is_identity_matrix(matrix: np.ndarray) -> bool:
     """Check if the given matrix is an identity matrix (3x3). For skipping no-op
     affine. Returns True if np.allclose(matrix, eye(3)).
@@ -348,7 +352,7 @@ def is_identity_matrix(matrix: np.ndarray) -> bool:
         bool: True if the matrix is an identity matrix, False otherwise.
 
     """
-    return np.allclose(matrix, np.eye(3, dtype=matrix.dtype))
+    return bool((np.abs(matrix - _IDENTITY_3X3) <= _IDENTITY_TOLERANCE).all())
 
 
 @handle_empty_array("points")
@@ -361,13 +365,16 @@ def apply_affine_to_points(points: np.ndarray, matrix: np.ndarray) -> np.ndarray
 
     Args:
         points (np.ndarray): Array of points with shape (N, 2).
-        matrix (np.ndarray): 3x3 affine transformation matrix.
+        matrix (np.ndarray): 2x3 affine or 3x3 transformation matrix.
 
     Returns:
         np.ndarray: Transformed points with shape (N, 2).
 
     """
     homogeneous_points = np.column_stack([points, np.ones(points.shape[0])])
+    if len(matrix) == 2 or (matrix[2, 0] == 0 and matrix[2, 1] == 0 and matrix[2, 2] == 1):
+        # Affine: the homogeneous coordinate is 1, so there is nothing to divide by.
+        return np.dot(homogeneous_points, matrix[:2].T)
     transformed_points = np.dot(homogeneous_points, matrix.T)
 
     # Handle potential division by zero
@@ -688,9 +695,12 @@ def pad_with_params(
         value (tuple[float, ...] | float | None): Value(s) to fill the border pixels.
 
     Returns:
-        np.ndarray: Padded image.
+        np.ndarray: Padded image. With no padding, a contiguous input is returned as is.
 
     """
+    if not (h_pad_top or h_pad_bottom or w_pad_left or w_pad_right):
+        return np.ascontiguousarray(img)
+
     # For 0-channel images, return empty array of correct padded size
     if img.size == 0:
         height, width = img.shape[:2]
@@ -1010,7 +1020,7 @@ def compute_affine_warp_output_shape(
     out_width = maxc - minc + 1
 
     output_shape_tuple: tuple[int, ...] = (
-        (index(out_height), index(out_width), input_shape[2])
+        (index(out_height), index(out_width), input_shape[-1])
         if len(input_shape) == NUM_MULTI_CHANNEL_DIMENSIONS
         else (index(out_height), index(out_width))
     )

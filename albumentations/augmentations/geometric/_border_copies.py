@@ -44,7 +44,7 @@ class BorderCopyInstances:
         """Return the (height, width) of the image whose border the mode copies; a crop before padding overrides it."""
         return cast("tuple[int, int]", tuple(params["shape"][:2]))
 
-    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any], Mapping[str, Any]], None] | None:
+    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any] | None, Mapping[str, Any]], None] | None:
         if bboxes is None or self.border_mode not in TILED_BORDER_MODES:
             return None
         invocation = get_current_invocation()
@@ -57,9 +57,10 @@ class BorderCopyInstances:
         outer = context.copy_id_strides  # a transform called from another's handler must not clear its strides
         context.copy_id_strides = stride, stride if "keypoints" in binding else 0
 
-        def split(result: dict[str, Any], params: Mapping[str, Any]) -> None:
+        def split(result: dict[str, Any] | None, params: Mapping[str, Any]) -> None:
             context.copy_id_strides = outer
-            self._split_border_copies(result, binding, params, stride)
+            if result is not None:
+                self._split_border_copies(result, binding, params, stride)
 
         return split
 

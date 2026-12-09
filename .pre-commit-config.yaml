@@ -14,23 +14,23 @@ repos:
         files: ^(pyproject\.toml|\.github/workflows/|docs/maintaining/|tools/ci_matrix\.py)
       - id: check-ax-rules
         name: Check AlbumentationsX rules
-        entry: uv run python -m tools.ax_rules
+        entry: python -m tools.ax_rules
         language: system
       - id: verify-regression-vectors
         name: Verify regression vector contracts
-        entry: uv run python -m tools.verify_regression_vectors --all
+        entry: python -m tools.verify_regression_vectors --all
         language: system
         pass_filenames: false
         files: ^(tests/regression/|tests/files/regression/|tools/(generate|verify)_regression_vectors\.py)
       - id: check-benchmark-coverage
         name: Check benchmark catalog coverage
-        entry: uv run python -m tools.benchmark_coverage check
+        entry: python -m tools.benchmark_coverage check
         language: system
         pass_filenames: false
         files: ^(albumentations/|benchmark/|tools/(benchmark_coverage|performance_budget)\.py)
       - id: check-compose-policy-and-tracing-contracts
         name: Check Compose policy and tracing contracts
-        entry: uv run pytest -q tests/contracts/test_composition_serialization_contracts.py tests/test_composition_tracing.py
+        entry: python -m pytest -q tests/contracts/test_composition_serialization_contracts.py tests/test_composition_tracing.py
         language: system
         pass_filenames: false
         files: ^(albumentations/core/(bbox_utils|composition|keypoints_utils|serialization|tracing)\.py|tests/(contracts/test_composition_serialization_contracts|test_composition_tracing)\.py)$

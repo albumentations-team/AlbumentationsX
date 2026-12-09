@@ -184,7 +184,7 @@ def perspective_images(
     """
     height, width = images.shape[1], images.shape[2]
     n = images.shape[0]
-    num_channels = 1 if images.ndim == 3 else images.shape[3]
+    num_channels = images.shape[-1] if images.ndim == 4 else 1
 
     if keep_size:
         adjusted_matrix = compose_perspective_output_scale(matrix, (max_height, max_width), (height, width))
@@ -197,7 +197,7 @@ def perspective_images(
         # Small images: stack N frames → (H,W,N), one warp call (albucore C++ chunks avoid N crossings).
         # Large images: per-frame warp (transpose copy cost > per-call savings).
         _stack_px = 256 * 256
-        flat = images if images.ndim == 3 else images[:, :, :, 0]  # (N,H,W)
+        flat = images if images.ndim == 3 else images[..., 0]  # (N,H,W)
         if height * width <= _stack_px:
             stacked = np.ascontiguousarray(flat.transpose(1, 2, 0))  # (H,W,N)
             border_scalar = border_val[0] if isinstance(border_val, (tuple, np.ndarray)) else border_val
@@ -223,10 +223,10 @@ def perspective_images(
                     border_value=border_val,
                     dst=framed[i],
                 )
-            return framed if images.ndim == 4 else framed[:, :, :, 0]
-        return out[:, :, :, np.newaxis] if images.ndim == 4 else out
+            return framed if images.ndim == 4 else framed[..., 0]
+        return out[..., np.newaxis] if images.ndim == 4 else out
 
-    result = np.empty((n, dsize[1], dsize[0], *images.shape[3:]), dtype=images.dtype)
+    result = np.empty((n, dsize[1], dsize[0], num_channels), dtype=images.dtype)
     for i in range(n):
         warp_perspective(
             images[i],
@@ -1020,7 +1020,7 @@ def compute_affine_warp_output_shape(
     out_width = maxc - minc + 1
 
     output_shape_tuple: tuple[int, ...] = (
-        (index(out_height), index(out_width), input_shape[2])
+        (index(out_height), index(out_width), input_shape[-1])
         if len(input_shape) == NUM_MULTI_CHANNEL_DIMENSIONS
         else (index(out_height), index(out_width))
     )

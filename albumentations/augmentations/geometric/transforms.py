@@ -826,7 +826,7 @@ class Affine(BorderCopyInstances, DualTransform):
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         height, width = output_shape
-        result = np.empty((len(images), height, width, images.shape[3]), dtype=images.dtype)
+        result = np.empty((len(images), height, width, images.shape[-1]), dtype=images.dtype)
         for i, image in enumerate(images):
             result[i] = warp_affine(
                 image,
@@ -869,7 +869,7 @@ class Affine(BorderCopyInstances, DualTransform):
         if masks.shape == (0,):
             return masks
         height, width = output_shape
-        result = np.empty((len(masks), height, width, masks.shape[3]), dtype=masks.dtype)
+        result = np.empty((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
         for i, mask in enumerate(masks):
             result[i] = warp_affine(
                 mask,

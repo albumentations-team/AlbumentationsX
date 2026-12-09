@@ -376,3 +376,24 @@ def test_remap_bboxes_with_maps_smaller_than_the_image(height: int, width: int) 
     result = fgeometric.remap_bboxes(bboxes, map_x, map_y, shape, "hbb")
 
     np.testing.assert_array_equal(result, _reference_remapped_boxes(bboxes, map_x, map_y, shape, "hbb"))
+
+
+@pytest.mark.parametrize(
+    ("transform", "spatial_shape"),
+    [
+        (A.Transpose(p=1), (12, 10)),
+        (A.D4(p=1), None),
+        (A.CenterCrop(height=4, width=6, p=1), (4, 6)),
+        (A.CenterCrop(height=16, width=18, pad_if_needed=True, p=1), (16, 18)),
+    ],
+)
+def test_zero_channel_mask_batches_keep_their_length(
+    transform: A.BasicTransform,
+    spatial_shape: tuple[int, int] | None,
+) -> None:
+    image = np.zeros((10, 12, 3), dtype=np.uint8)
+    masks = np.zeros((2, 10, 12, 0), dtype=np.uint8)
+
+    result = A.Compose([transform], seed=0)(image=image, masks=masks)
+
+    assert result["masks"].shape == (2, *(spatial_shape or result["image"].shape[:2]), 0)

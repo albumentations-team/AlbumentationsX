@@ -179,7 +179,7 @@ class BaseCrop(DualTransform):
             crop_width = crop_coords[2] - crop_coords[0]
             return cast(
                 "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
-                np.empty((crop_height, crop_width, mask.shape[2]), dtype=mask.dtype),
+                np.empty((crop_height, crop_width, mask.shape[-1]), dtype=mask.dtype),
             )
         return self.apply(mask, crop_coords, **params)
 
@@ -192,7 +192,7 @@ class BaseCrop(DualTransform):
         if masks.size == 0:
             crop_height = crop_coords[3] - crop_coords[1]
             crop_width = crop_coords[2] - crop_coords[0]
-            return StackedMasks4D(np.empty((0, crop_height, crop_width, masks.shape[3]), dtype=masks.dtype))
+            return StackedMasks4D(np.empty((len(masks), crop_height, crop_width, masks.shape[-1]), dtype=masks.dtype))
         return StackedMasks4D(self.apply_to_images(masks, crop_coords, **params))
 
     def apply_to_images(
@@ -223,7 +223,7 @@ class BaseCrop(DualTransform):
             crop_width = crop_coords[2] - crop_coords[0]
             return cast(
                 "VolumeType",
-                np.empty((mask3d.shape[0], crop_height, crop_width, mask3d.shape[3]), dtype=mask3d.dtype),
+                np.empty((mask3d.shape[0], crop_height, crop_width, mask3d.shape[-1]), dtype=mask3d.dtype),
             )
         return self.apply_to_images(mask3d, crop_coords, **params)
 
@@ -486,7 +486,7 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         if masks.size == 0:
             crop_height = crop_coords[3] - crop_coords[1]
             crop_width = crop_coords[2] - crop_coords[0]
-            return StackedMasks4D(np.empty((0, crop_height, crop_width, masks.shape[3]), dtype=masks.dtype))
+            return StackedMasks4D(np.empty((len(masks), crop_height, crop_width, masks.shape[-1]), dtype=masks.dtype))
         if pad_params is not None:
             masks = StackedMasks4D(self._pad_batched_targets(masks, pad_params, self.fill_mask))
         return StackedMasks4D(BaseCrop.apply_to_images(self, masks, crop_coords, **params))

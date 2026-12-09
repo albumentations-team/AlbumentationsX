@@ -233,9 +233,12 @@ def fill_masked_pixels(
         and num_channels <= CV2_MAX_CHANNELS
         and img.dtype in (np.uint8, np.float16, np.float32)
     ):
-        values = np.empty(img.shape, img.dtype)
-        values[...] = fill_array
-        cv2.copyTo(values, dropout_mask.view(np.uint8), result)
+        mask = dropout_mask.view(np.uint8)
+        # An empty mask must not pay for the value buffer.
+        if cv2.hasNonZero(mask):
+            values = np.empty(img.shape, img.dtype)
+            values[...] = fill_array
+            cv2.copyTo(values, mask, result)
     elif img.ndim == 2:
         result[dropout_mask] = fill_array
     else:

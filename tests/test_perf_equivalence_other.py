@@ -7,7 +7,6 @@ import pytest
 import albumentations as A
 from albumentations.augmentations.dropout import functional as fdropout
 from albumentations.augmentations.mixing import functional as fmixing
-from albumentations.augmentations.mixing.copy_paste import CopyAndPaste
 
 IMAGE_DTYPES = (np.uint8, np.float16, np.float32)
 CHANNELS = (1, 3, 5, 128, 130)
@@ -38,7 +37,13 @@ def test_copy_and_paste_blend(dtype: type, channels: int) -> None:
 
     assert_same(fmixing.copy_and_paste_blend(base, overlay, mask, (4, 5)), expected)
     np.testing.assert_array_equal(base, original)
-    assert fmixing.copy_and_paste_blend(base, overlay[::-1], mask[::-1], (4, 5), inplace=True) is base
+
+    rows, columns = np.nonzero(mask[::-1] > 0)
+    expected = base.copy()
+    expected[rows + 4, columns + 5] = overlay[::-1][rows, columns]
+    result = fmixing.copy_and_paste_blend(base, overlay[::-1], mask[::-1], (4, 5), inplace=True)
+    assert result is base
+    assert_same(base, expected)
 
 
 def test_copy_and_paste_blend_casts_a_different_overlay_dtype() -> None:
@@ -77,6 +82,21 @@ def test_fill_masked_pixels(dtype: type, channels: int, fill: int) -> None:
     result = fdropout.fill_masked_pixels(image[::-1], mask[::-1], fill)
     assert result.flags.c_contiguous
     assert_same(result, expected[::-1])
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize(
+    "rows, columns",
+    [(slice(0), slice(0)), (7, 11), (slice(None), 29), (19, slice(None)), (slice(3, 9), slice(4, 8))],
+)
+def test_fill_masked_pixels_in_a_small_region(channels: int, rows: int | slice, columns: int | slice) -> None:
+    image = random_image(np.random.default_rng(137), (20, 30, channels), np.uint8)
+    mask = np.zeros((20, 30), bool)
+    mask[rows, columns] = True
+    expected = image.copy()
+    expected[mask] = 3
+
+    assert_same(fdropout.fill_masked_pixels(image, mask, 3), expected)
 
 
 @pytest.mark.parametrize("shape", [(0, 5, 3), (5, 0, 1)])
@@ -169,27 +189,29 @@ def test_mosaic_instance_mask_canvas(fill: int) -> None:
 
 
 @pytest.mark.parametrize("mask_dtype", [np.uint8, np.float32, np.bool_])
-@pytest.mark.parametrize("indices", [None, np.array([2, 0])])
-def test_copy_and_paste_erases_existing_masks_without_mutating_them(
-    mask_dtype: type, indices: np.ndarray | None
-) -> None:
+@pytest.mark.parametrize("min_visibility", [0.0, 0.9])
+def test_copy_and_paste_erases_existing_masks_without_mutating_them(mask_dtype: type, min_visibility: float) -> None:
     rng = np.random.default_rng(137)
-    masks = rng.integers(0, 2, (3, 10, 12, 1)).astype(mask_dtype)
+    masks = rng.integers(0, 2, (3, 40, 50)).astype(mask_dtype)
+    masks[1] = 0
     original = masks.copy()
-    pasted = rng.integers(0, 2, (2, 10, 12), np.uint8)
-    region = pasted.max(0).astype(bool)
-    expected = masks.copy() if indices is None else masks[indices]
-    expected[:, region] = 0
+    donor_mask = np.zeros((40, 50), np.uint8)
+    donor_mask[5:35, 5:45] = 1
+    donor = {"image": np.full((40, 50, 3), 200, np.uint8), "mask": donor_mask}
+    transform = A.Compose([A.CopyAndPaste(min_visibility_after_paste=min_visibility, p=1)], seed=137)
 
-    result = CopyAndPaste(p=1).apply_to_masks(
-        masks,
-        paste_instance_masks=pasted,
-        paste_region=region,
-        paste_surviving_indices=indices,
-        paste_surviving_ids_ordered=None,
-    )
+    result = transform(image=np.zeros((40, 50, 3), np.uint8), masks=masks, copy_paste_metadata=[donor, donor])
 
-    assert_same(np.asarray(result), np.concatenate([expected, pasted[..., None]]))
+    region = (result["image"] == 200).all(axis=-1)
+    visibility = [(m & ~region).sum() / m.sum() if m.any() else 1.0 for m in masks > 0]
+    survivors = masks[[value >= min_visibility for value in visibility]]
+    survivors[:, region] = 0
+    # Appending the uint8 pasted masks promotes bool inputs.
+    assert result["masks"].dtype == np.result_type(masks.dtype, np.uint8)
+    np.testing.assert_array_equal(result["masks"][: len(survivors)], survivors)
+    pasted = result["masks"][len(survivors) :]
+    assert len(pasted) == 2
+    np.testing.assert_array_equal(pasted.max(axis=0) > 0, region)
     np.testing.assert_array_equal(masks, original)
 
 
@@ -252,8 +274,8 @@ def test_pixel_dropout_filters_bboxes_of_many_channel_images(channels: int, min_
         seed=137,
     )
 
-    # About half of every box stays visible.
-    assert len(transform(image=image, bboxes=bboxes)["bboxes"]) == kept
+    # About half of every box stays visible, and filtering does not change the boxes it keeps.
+    np.testing.assert_allclose(transform(image=image, bboxes=bboxes)["bboxes"], bboxes[:kept])
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])

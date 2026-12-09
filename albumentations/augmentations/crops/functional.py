@@ -17,7 +17,9 @@ from albumentations.augmentations.utils import handle_empty_array
 from albumentations.core.bbox_utils import (
     denormalize_bboxes,
     normalize_bboxes,
+    obb_to_polygons,
 )
+from albumentations.core.type_definitions import TILED_BORDER_MODES
 from albumentations.core.utils import get_volume_shape
 
 __all__ = [
@@ -268,6 +270,33 @@ def crop_and_pad(
     return img
 
 
+def _shift_by_pad(rows: np.ndarray, pad_params: tuple[int, int, int, int], x_columns: tuple[int, ...]) -> np.ndarray:
+    """Shift rows by the pad offsets; `x_columns` are the columns that hold x, each followed by its y column."""
+    top, _, left, _ = pad_params
+    shifted = rows.copy()
+    for column in x_columns:
+        shifted[:, column] += left
+        shifted[:, column + 1] += top
+    return shifted
+
+
+def _reaches_image(bboxes: np.ndarray, image_shape: tuple[int, int], bbox_type: Literal["hbb", "obb"]) -> np.ndarray:
+    """Return which pixel-space boxes overlap an image of this shape; a rotated box counts by its corners."""
+    if bbox_type == "obb":
+        corners = obb_to_polygons(bboxes)
+        low, high = corners.min(axis=1), corners.max(axis=1)
+    else:
+        low, high = bboxes[:, :2], bboxes[:, 2:4]
+    return ((high > 0) & (low < image_shape[1::-1])).all(axis=1)
+
+
+def _inside_image(keypoints: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
+    """Return which keypoints lie in the closed pixel-center range of an image of this shape."""
+    rows, cols = image_shape[:2]
+    x, y = keypoints[:, 0], keypoints[:, 1]
+    return (x >= -0.5) & (x <= cols - 0.5) & (y >= -0.5) & (y <= rows - 0.5)
+
+
 def crop_and_pad_bboxes(
     bboxes: np.ndarray,
     crop_params: tuple[int, int, int, int] | None,
@@ -315,14 +344,25 @@ def crop_and_pad_bboxes(
         cropped_shape = (crop_y_max - crop_y, crop_x_max - crop_x)
 
     if pad_params is not None:
-        denormalized_bboxes = fgeometric.pad_bboxes(
-            denormalized_bboxes,
-            *pad_params,
-            border_mode,
-            image_shape=cropped_shape,
-            bbox_type=bbox_type,
-            copy_id_stride=copy_id_stride,
-        )
+
+        def pad(rows: np.ndarray) -> np.ndarray:
+            return fgeometric.pad_bboxes(
+                rows,
+                *pad_params,
+                border_mode,
+                image_shape=cropped_shape,
+                bbox_type=bbox_type,
+                copy_id_stride=copy_id_stride,
+            )
+
+        if crop_params is not None and border_mode in TILED_BORDER_MODES:
+            # A box that does not reach the cropped image has no pixels to copy; only its source row moves.
+            copied = _reaches_image(denormalized_bboxes, cropped_shape, bbox_type)
+            denormalized_bboxes = np.concatenate(
+                (pad(denormalized_bboxes[copied]), _shift_by_pad(denormalized_bboxes[~copied], pad_params, (0, 2))),
+            )
+        else:
+            denormalized_bboxes = pad(denormalized_bboxes)
 
     # Normalize bboxes to the result shape (only first 4 columns)
     return normalize_bboxes(denormalized_bboxes, result_shape)
@@ -367,13 +407,24 @@ def crop_and_pad_keypoints(
         cropped_shape = (crop_y2 - crop_y1, crop_x2 - crop_x1)
 
     if pad_params is not None:
-        transformed_keypoints = fgeometric.pad_keypoints(
-            transformed_keypoints,
-            *pad_params,
-            border_mode,
-            image_shape=cropped_shape,
-            copy_id_stride=copy_id_stride,
-        )
+
+        def pad(rows: np.ndarray) -> np.ndarray:
+            return fgeometric.pad_keypoints(
+                rows,
+                *pad_params,
+                border_mode,
+                image_shape=cropped_shape,
+                copy_id_stride=copy_id_stride,
+            )
+
+        if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride:
+            # Without a bound box to decide, a keypoint that the crop removed has no pixels to copy.
+            copied = _inside_image(transformed_keypoints, cropped_shape)
+            transformed_keypoints = np.concatenate(
+                (pad(transformed_keypoints[copied]), _shift_by_pad(transformed_keypoints[~copied], pad_params, (0,))),
+            )
+        else:
+            transformed_keypoints = pad(transformed_keypoints)
 
     rows, cols = image_shape[:2]
     result_rows, result_cols = result_shape[:2]

@@ -3297,3 +3297,29 @@ def test_border_copies_with_aliased_bboxes(border_mode: int) -> None:
     assert len(result["instances"]) > 2
     assert {i["bbox_labels"]["label"] for i in result["instances"]} == {"l", "rect"}
     assert set(result["other_boxes"][:, -1]) == {7.0, 8.0}
+
+
+def test_resized_border_copies_keep_the_masks_that_nearest_resizing_samples() -> None:
+    def column_instance(column: int, label: str) -> dict[str, Any]:
+        mask = np.zeros((10, 10), dtype=np.uint8)
+        mask[3:7, column] = 1
+        return {
+            "mask": mask,
+            "bbox": np.array([column, 3, column + 1, 7], dtype=np.float32),
+            "bbox_labels": {"label": label},
+        }
+
+    transform = A.CropAndPad(px=(0, 1, 0, 0), border_mode=cv2.BORDER_WRAP, keep_size=True, p=1.0)
+    result = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        instance_binding=["mask", "bboxes"],
+        seed=0,
+    )(image=np.zeros((10, 10, 3), dtype=np.uint8), instances=[column_instance(0, "a"), column_instance(9, "b")])
+    plain = A.Compose([transform], seed=0)(
+        image=np.zeros((10, 10, 3), dtype=np.uint8),
+        mask=np.stack([column_instance(0, "a")["mask"], column_instance(9, "b")["mask"]], axis=-1),
+    )["mask"]
+
+    union = np.any([np.asarray(i["mask"]).squeeze() > 0 for i in result["instances"]], axis=0)
+    np.testing.assert_array_equal(union, plain.any(axis=-1))

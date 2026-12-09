@@ -111,3 +111,22 @@ def test_flip_keypoints_keeps_fractional_angles_for_integer_input() -> None:
     flipped = fgeometric.flip_keypoints(keypoints, flip_horizontal=True, image_shape=(100, 100))
 
     np.testing.assert_allclose(flipped, [[90, 20, 0, np.pi - 1, 1]])
+
+
+def test_crop_and_pad_does_not_copy_annotations_that_the_crop_removed() -> None:
+    pipeline = A.Compose(
+        [A.CropAndPad(px=(0, 50, 0, -50), border_mode=cv2.BORDER_WRAP, keep_size=False, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+    image = np.zeros((100, 100, 1), dtype=np.uint8)
+
+    # The first box and keypoint lie in the left half, which the crop removes; the others stay in the right half.
+    result = pipeline(
+        image=image,
+        bboxes=np.array([[10, 10, 20, 20], [60, 10, 70, 20]], dtype=np.float32),
+        keypoints=np.array([[15, 15], [70, 15]], dtype=np.float32),
+    )
+
+    np.testing.assert_allclose(sorted(result["bboxes"][:, 0]), [10, 60], atol=1e-3)
+    np.testing.assert_allclose(sorted(result["keypoints"][:, 0]), [20, 70], atol=1e-3)

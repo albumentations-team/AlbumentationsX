@@ -2229,8 +2229,10 @@ class DualTransform(BasicTransform):
         keypoints[relabelled_rows, col_idx] = new_labels
         return keypoints
 
-    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any], Mapping[str, Any]], None] | None:
-        """Return the step that splits the copies of bound instances; only borders that copy annotations have one."""
+    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any] | None, Mapping[str, Any]], None] | None:
+        """Return the step that splits the copies of bound instances; only borders that copy annotations have one.
+        It must be called once, with None when applying the targets failed.
+        """
         return None
 
     def _apply_with_params(
@@ -2244,16 +2246,21 @@ class DualTransform(BasicTransform):
         semantic-mask label mappings.
         """
         split_copies = self._start_border_copies(kwargs["bboxes"]) if "bboxes" in kwargs else None
-        res = super()._apply_with_params(sampled_params, targets, **kwargs)
+        try:
+            res = super()._apply_with_params(sampled_params, targets, **kwargs)
 
-        if "keypoints" in res and res["keypoints"] is not None:
-            res["keypoints"] = self._apply_label_mapping_to_keypoints(
-                res["keypoints"],
-                **sampled_params.params_for("keypoints"),
-            )
+            if "keypoints" in res and res["keypoints"] is not None:
+                res["keypoints"] = self._apply_label_mapping_to_keypoints(
+                    res["keypoints"],
+                    **sampled_params.params_for("keypoints"),
+                )
 
-        if self._semantic_mask_label_mappings:
-            res = self._apply_label_mapping_to_semantic_masks(res, **sampled_params.params)
+            if self._semantic_mask_label_mappings:
+                res = self._apply_label_mapping_to_semantic_masks(res, **sampled_params.params)
+        except BaseException:
+            if split_copies is not None:
+                split_copies(None, sampled_params.params)
+            raise
 
         if split_copies is not None:
             split_copies(res, sampled_params.params)

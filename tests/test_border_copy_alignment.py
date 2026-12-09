@@ -1,5 +1,6 @@
 """Boxes and keypoints of border copies must land on the pixels that the border mode copies."""
 
+import contextlib
 from typing import Any
 
 import cv2
@@ -287,10 +288,19 @@ def test_bound_box_copies_leave_unbound_keypoint_labels(transform: A.DualTransfo
     assert set(np.asarray(transformed["keypoint_labels"]).tolist()) == {7, 9}
 
 
-def test_nested_pad_call_keeps_the_outer_copy_ids() -> None:
+@pytest.mark.parametrize("inner_fails", [False, True])
+def test_nested_pad_call_keeps_the_outer_copy_ids(inner_fails: bool) -> None:
+    class InnerPad(A.Pad):
+        def apply_to_bboxes(self, *args: object, **params: object) -> np.ndarray:
+            if inner_fails:
+                raise RuntimeError
+            return super().apply_to_bboxes(*args, **params)
+
     class PadCallingPad(A.Pad):
         def apply(self, img: np.ndarray, *args: object, **params: object) -> np.ndarray:
-            A.Pad(2, border_mode=cv2.BORDER_REFLECT_101, p=1)(image=img, bboxes=np.array([[0.1, 0.1, 0.4, 0.4, 0.0]]))
+            boxes = np.array([[0.1, 0.1, 0.4, 0.4, 0.0], [0.5, 0.5, 0.9, 0.9, 0.0]])
+            with contextlib.suppress(RuntimeError):
+                InnerPad(2, border_mode=cv2.BORDER_REFLECT_101, p=1)(image=img, bboxes=boxes)
             return super().apply(img, *args, **params)
 
     mask = np.zeros((20, 20), np.uint8)

@@ -39,6 +39,8 @@ always_apply: true
   that are public for direct calls keep their documented `(H, W)` support in their owning functional layer.
   Direct calls to a leaf transform bypass `Compose` normalization and must pass the canonical layout with an explicit
   channel axis; transforms do not add `(H, W)` support for them.
+- In NumPy code read the channel count as `shape[-1]` and pass `axis=-1`; never `shape[2]` or `axis=2`. The channel
+  axis is always last, in `image`, `images`, `volume`, and `volumes`.
 - Every channel is image data. Do not treat a fourth channel as alpha or a mask, and do not exempt it from a
   transform. Masks and labels go through `mask`, `masks`, and the other targets, which image transforms do not touch.
 - A transform that handles channels differently (for example RGB-only color math) declares that restriction on the

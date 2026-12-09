@@ -2,7 +2,6 @@
 
 import base64
 import json
-import urllib.error
 import urllib.request
 from datetime import datetime
 from typing import Any
@@ -108,6 +107,6 @@ class MixpanelBackend:
                 # We silently ignore failures
                 response.read()
 
-        except (OSError, urllib.error.URLError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             # Never let telemetry errors affect user code
             pass

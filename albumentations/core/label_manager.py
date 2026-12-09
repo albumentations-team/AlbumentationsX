@@ -18,6 +18,7 @@ import numpy as np
 
 # float32 represents every integer up to 2**24 exactly; larger ids need an index table.
 MAX_FLOAT32_EXACT_INT = 2**24
+_PLAIN_NUMBER_TYPES = frozenset((int, float))
 
 
 def _sequence_has_integers_beyond_float32(labels: Sequence[Any]) -> bool:
@@ -335,7 +336,10 @@ class LabelManager:
         if isinstance(field_data, np.ndarray) and field_data.size > 0:
             is_numerical = np.issubdtype(field_data.dtype, np.number)
         elif isinstance(field_data, Sequence) and not isinstance(field_data, str) and field_data:
-            is_numerical = all(isinstance(label, (int, float)) for label in field_data)
+            # The type set settles plain Python numbers without a per-item generator.
+            is_numerical = _PLAIN_NUMBER_TYPES.issuperset(map(type, field_data)) or all(
+                isinstance(label, (int, float)) for label in field_data
+            )
         elif isinstance(field_data, (int, float)):
             is_numerical = True  # Handle single numeric item
         else:

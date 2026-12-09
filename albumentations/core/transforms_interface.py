@@ -2198,39 +2198,35 @@ class DualTransform(BasicTransform):
             np.ndarray: Keypoints array with rows swapped
 
         """
-        if instance_id_col_idx is not None:
-            for instance_id in np.unique(keypoints[:, instance_id_col_idx]):
-                instance_indices = np.where(keypoints[:, instance_id_col_idx] == instance_id)[0]
-                keypoints[instance_indices] = self._apply_single_field_mapping(
-                    keypoints[instance_indices].copy(),
-                    col_idx,
-                    mapping,
-                )
-            return keypoints
+        labels = keypoints[:, col_idx].astype(int).tolist()
+        owners = [0] * len(labels) if instance_id_col_idx is None else keypoints[:, instance_id_col_idx].tolist()
+        groups: dict[float, dict[int, list[int]]] = {}
+        for row, (owner, label) in enumerate(zip(owners, labels, strict=True)):
+            groups.setdefault(owner, {}).setdefault(label, []).append(row)
 
-        col_data = keypoints[:, col_idx].astype(int)
-        processed_labels = set()
-
-        for from_label, to_label in mapping.items():
-            if from_label in processed_labels or to_label in processed_labels:
-                continue
-
-            from_indices = np.where(col_data == from_label)[0]
-            to_indices = np.where(col_data == to_label)[0]
-
-            # If both labels exist in data, swap entire rows
-            if len(from_indices) > 0 and len(to_indices) > 0:
-                # Swap entire rows (coordinates + all labels)
-                temp_rows = keypoints[from_indices].copy()
-                keypoints[from_indices] = keypoints[to_indices]
-                keypoints[to_indices] = temp_rows
-                processed_labels.add(from_label)
-                processed_labels.add(to_label)
-            # If only from_label exists (unpaired), just update its label
-            elif len(from_indices) > 0:
-                keypoints[from_indices, col_idx] = to_label
+        # Plan every swap on row indices, then move the rows once.
+        order = list(range(len(labels)))
+        relabelled_rows: list[int] = []
+        new_labels: list[int] = []
+        for rows_by_label in groups.values():
+            processed_labels: set[int] = set()
+            for from_label, to_label in mapping.items():
+                from_rows = rows_by_label.get(from_label)
+                if from_rows is None or from_label in processed_labels or to_label in processed_labels:
+                    continue
+                to_rows = rows_by_label.get(to_label)
+                if to_rows is None:
+                    # Unpaired: only the label changes.
+                    relabelled_rows += from_rows
+                    new_labels += [to_label] * len(from_rows)
+                else:
+                    for first, second in zip(from_rows, to_rows, strict=True):
+                        order[first], order[second] = second, first
+                    processed_labels.add(to_label)
                 processed_labels.add(from_label)
 
+        keypoints[:] = keypoints[order]
+        keypoints[relabelled_rows, col_idx] = new_labels
         return keypoints
 
     def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any] | None, Mapping[str, Any]], None] | None:

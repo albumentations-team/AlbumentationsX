@@ -403,3 +403,19 @@ def test_zero_channel_mask_batches_keep_their_length(
 @pytest.mark.parametrize("name", ["bboxes_from_masks", "bboxes_to_mask", "mask_to_bboxes", "masks_from_bboxes"])
 def test_geometric_functional_keeps_bbox_mask_helpers(name: str) -> None:
     assert getattr(fgeometric, name) is getattr(bbox_utils, name)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [A.CenterCrop(height=4, width=6, p=1), A.CenterCrop(height=16, width=18, pad_if_needed=True, p=1)],
+)
+def test_crop_of_masks_without_pixels_returns_background(transform: A.BasicTransform) -> None:
+    image = np.zeros((10, 12, 3), dtype=np.uint8)
+    # NumPy reuses small freed blocks, so an uninitialized output would show these ones.
+    for shape in ((2, 4, 6, 1), (2, 16, 18, 1)):
+        np.ones(shape, dtype=np.uint8)
+
+    result = A.Compose([transform])(image=image, masks=np.zeros((2, 0, 12, 1), dtype=np.uint8))["masks"]
+
+    assert result.shape == (2, transform.height, transform.width, 1)
+    assert not result.any()

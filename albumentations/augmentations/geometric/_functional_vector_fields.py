@@ -570,7 +570,7 @@ def _invert_displacement_block_3d(
             (output_depth, output_height, output_width),
         )
         sampled_map, pull_supported = _resample_packed_field_3d(packed_pull_grid, endpoint_grid)
-        endpoint_x = (sampled_map[..., 0] + 1) * (source_shape[2] / 2) - 0.5
+        endpoint_x = (sampled_map[..., 0] + 1) * (source_shape[-1] / 2) - 0.5
         endpoint_y = (sampled_map[..., 1] + 1) * (source_shape[1] / 2) - 0.5
         endpoint_z = (sampled_map[..., 2] + 1) * (source_shape[0] / 2) - 0.5
         residual_x, residual_y, residual_z = target_x - endpoint_x, target_y - endpoint_y, target_z - endpoint_z

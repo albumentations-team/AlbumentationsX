@@ -317,7 +317,7 @@ def create_elastic_grid_3d(
     _add_elastic_plane(
         sampling_grid,
         control_coefficients["xz"],
-        (sampling_grid.shape[0], sampling_grid.shape[2]),
+        (sampling_grid.shape[0], sampling_grid.shape[-2]),
         1,
         (0, 2),
         (width_scale, depth_scale),
@@ -488,7 +488,7 @@ def _elastic_plane_displacement(
 
     for plane, point_axes, control_shape, displacement_axes in (
         ("xy", slice(0, 2), volume_shape[1:], slice(0, 2)),
-        ("xz", (0, 2), (volume_shape[0], volume_shape[2]), (0, 2)),
+        ("xz", (0, 2), (volume_shape[0], volume_shape[-1]), (0, 2)),
         ("yz", slice(1, 3), volume_shape[:2], slice(1, 3)),
     ):
         displacement[:, displacement_axes] += fgeometric.evaluate_control_grid(
@@ -994,11 +994,11 @@ def transform_cube_keypoints(
     xyz = xyz[:, [2, 1, 0]]  # XYZ -> HWD
     working_points[:, :3] = xyz  # Put back transformed coordinates
 
-    current_shape = volume_shape
+    current_shape = volume_shape[:3]  # the runtime shape also carries the channel count
 
     # Handle reflection first (indices 24-47)
     if index >= 24:
-        working_points[:, 2] = current_shape[2] - 1 - working_points[:, 2]  # Reflect W axis
+        working_points[:, 2] = current_shape[-1] - 1 - working_points[:, 2]  # Reflect W axis
 
     rotation_index = index % 24
 
@@ -1013,19 +1013,19 @@ def transform_cube_keypoints(
     elif rotation_index < 16:
         if rotation_index < 12:
             temp = keypoints_rot90(working_points, k=1, axes=(0, 2), volume_shape=current_shape)
-            temp_shape = (current_shape[2], current_shape[1], current_shape[0])
+            temp_shape = (current_shape[-1], current_shape[1], current_shape[0])
             result = keypoints_rot90(temp, k=rotation_index - 8, axes=(0, 1), volume_shape=temp_shape)
         else:
             temp = keypoints_rot90(working_points, k=3, axes=(0, 2), volume_shape=current_shape)
-            temp_shape = (current_shape[2], current_shape[1], current_shape[0])
+            temp_shape = (current_shape[-1], current_shape[1], current_shape[0])
             result = keypoints_rot90(temp, k=rotation_index - 12, axes=(0, 1), volume_shape=temp_shape)
     elif rotation_index < 20:
         temp = keypoints_rot90(working_points, k=1, axes=(0, 1), volume_shape=current_shape)
-        temp_shape = (current_shape[1], current_shape[0], current_shape[2])
+        temp_shape = (current_shape[1], current_shape[0], current_shape[-1])
         result = keypoints_rot90(temp, k=rotation_index - 16, axes=(0, 2), volume_shape=temp_shape)
     else:
         temp = keypoints_rot90(working_points, k=3, axes=(0, 1), volume_shape=current_shape)
-        temp_shape = (current_shape[1], current_shape[0], current_shape[2])
+        temp_shape = (current_shape[1], current_shape[0], current_shape[-1])
         result = keypoints_rot90(temp, k=rotation_index - 20, axes=(0, 2), volume_shape=temp_shape)
 
     # Convert back from HWD to XYZ coordinates for first 3 columns only
@@ -1069,7 +1069,7 @@ def split_uniform_grid_3d(
         random_generator=random_generator,
     )
     width_splits = generate_shuffled_splits(
-        volume_shape[2],
+        volume_shape[-1],
         grid[2],
         random_generator=random_generator,
     )

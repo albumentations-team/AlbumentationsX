@@ -1537,9 +1537,9 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if not isinstance(value, torch.Tensor):
             return value.shape if key in {"image", "mask"} else value.shape[1:]
         if key in {"image", "mask"}:
-            return value.shape[1], value.shape[2], value.shape[0]
+            return value.shape[-2], value.shape[-1], value.shape[0]
         if key in {"images", "masks"}:
-            return value.shape[2], value.shape[3], value.shape[1]
+            return value.shape[-2], value.shape[-1], value.shape[1]
         return value.shape[1:]
 
     def _extract_shared_shape_from_data(self, data: dict[str, Any]) -> tuple[int, ...] | None:

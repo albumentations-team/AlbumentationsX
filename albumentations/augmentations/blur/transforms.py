@@ -1448,7 +1448,7 @@ class AdvancedBlur(ImageOnlyTransform):
         inverse_sigma = np.linalg.inv(sigma_matrix)
         # Described in "Parameter Estimation For Multivariate Generalized Gaussian Distributions"
         kernel = np.exp(
-            -0.5 * np.power(reduce_sum(np.dot(grid, inverse_sigma) * grid, axis=2), beta),
+            -0.5 * np.power(reduce_sum(np.dot(grid, inverse_sigma) * grid, axis=-1), beta),
         )
         # Add noise
         kernel *= noise_matrix

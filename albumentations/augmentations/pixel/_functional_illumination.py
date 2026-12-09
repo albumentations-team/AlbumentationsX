@@ -1076,27 +1076,26 @@ def get_histogram_bounds(hist: np.ndarray, cutoff: float) -> tuple[int, int]:
         max_intensity = len(hist) - min_intensity - 1
         return min_intensity, max_intensity
 
-    # Find minimum intensity
+    # Find minimum intensity: first bin the cut does not fully remove
     cumsum = 0.0
-    min_intensity = 0
+    min_intensity = -1
     for i in range(len(hist)):
         cumsum += hist[i]
-        if cumsum >= pixels_to_cut:  # Use >= for left bound
-            min_intensity = i + 1
+        if cumsum > pixels_to_cut:
+            min_intensity = i
             break
-    min_intensity = min(min_intensity, len(hist) - 1)
 
     # Find maximum intensity
     cumsum = 0.0
-    max_intensity = len(hist) - 1
+    max_intensity = -1
     for i in range(len(hist) - 1, -1, -1):
         cumsum += hist[i]
-        if cumsum >= pixels_to_cut:  # Use >= for right bound
+        if cumsum > pixels_to_cut:
             max_intensity = i
             break
 
     # Handle edge cases
-    if min_intensity > max_intensity:
+    if min_intensity < 0 or max_intensity < 0 or min_intensity > max_intensity:
         mid_point = (len(hist) - 1) // 2
         return mid_point, mid_point
 

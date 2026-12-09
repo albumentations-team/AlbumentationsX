@@ -274,12 +274,16 @@ def crop_and_pad_bboxes(
     pad_params: tuple[int, int, int, int] | None,
     image_shape: tuple[int, int],
     result_shape: tuple[int, int],
+    border_mode: int = cv2.BORDER_CONSTANT,
+    bbox_type: Literal["hbb", "obb"] = "hbb",
+    copy_id_stride: int = 0,
 ) -> np.ndarray:
     """Shift bboxes by crop then pad offset; renormalize to result_shape. Supports HBB and
     OBB; clipping/filtering in Compose via clamping_mode.
 
     This function crops and pads bounding boxes. Supports both HBB and OBB.
-    Simply shifts coordinates - clipping/filtering happens in Compose via clamping_mode.
+    Shifts coordinates, and adds a copy of every box that a reflect or wrap border copies into the padding, taking
+    the cropped image as the one that is padded. Clipping/filtering happens in Compose via clamping_mode.
 
     Args:
         bboxes (np.ndarray): Array of bounding boxes (HBB or OBB) with any number of columns.
@@ -288,6 +292,9 @@ def crop_and_pad_bboxes(
         pad_params (tuple[int, int, int, int] | None): Pad parameters.
         image_shape (tuple[int, int]): Original image shape.
         result_shape (tuple[int, int]): Result image shape.
+        border_mode (int): OpenCV border mode of the padding. Default: cv2.BORDER_CONSTANT.
+        bbox_type (Literal["hbb", "obb"]): Oriented boxes need it to mirror their angles. Default: "hbb".
+        copy_id_stride (int): Number of bound instances, used to give border copies their own IDs. Default: 0.
 
     Returns:
         np.ndarray: Array of cropped and padded bounding boxes.
@@ -299,17 +306,23 @@ def crop_and_pad_bboxes(
     # Denormalize bboxes to pixel coordinates (only first 4 columns)
     denormalized_bboxes = denormalize_bboxes(bboxes, image_shape)
 
+    cropped_shape = image_shape
     if crop_params is not None:
-        crop_x, crop_y = crop_params[:2]
+        crop_x, crop_y, crop_x_max, crop_y_max = crop_params
         # Subtract crop values from x and y coordinates
         denormalized_bboxes[:, [0, 2]] -= crop_x
         denormalized_bboxes[:, [1, 3]] -= crop_y
+        cropped_shape = (crop_y_max - crop_y, crop_x_max - crop_x)
 
     if pad_params is not None:
-        top, _, left, _ = pad_params
-        # Add pad values to x and y coordinates
-        denormalized_bboxes[:, [0, 2]] += left
-        denormalized_bboxes[:, [1, 3]] += top
+        denormalized_bboxes = fgeometric.pad_bboxes(
+            denormalized_bboxes,
+            *pad_params,
+            border_mode,
+            image_shape=cropped_shape,
+            bbox_type=bbox_type,
+            copy_id_stride=copy_id_stride,
+        )
 
     # Normalize bboxes to the result shape (only first 4 columns)
     return normalize_bboxes(denormalized_bboxes, result_shape)
@@ -323,9 +336,12 @@ def crop_and_pad_keypoints(
     image_shape: tuple[int, int] = (0, 0),
     result_shape: tuple[int, int] = (0, 0),
     keep_size: bool = False,
+    border_mode: int = cv2.BORDER_CONSTANT,
+    copy_id_stride: int = 0,
 ) -> np.ndarray:
     """Shift keypoint (x,y) by crop then pad; optional keep_size scaling. crop_params,
-    pad_params, image_shape, result_shape define the geometry.
+    pad_params, image_shape, result_shape define the geometry. A reflect or wrap border adds a copy of every
+    keypoint, taking the cropped image as the one that is padded.
 
     Args:
         keypoints (np.ndarray): Array of keypoints with shape (N, 4+) where each row is (x, y, angle, scale, ...).
@@ -334,22 +350,30 @@ def crop_and_pad_keypoints(
         image_shape (tuple[int, int]): Original image shape (rows, cols).
         result_shape (tuple[int, int]): Result image shape (rows, cols).
         keep_size (bool): Whether to keep the original size.
+        border_mode (int): OpenCV border mode of the padding. Default: cv2.BORDER_CONSTANT.
+        copy_id_stride (int): Number of bound instances, used to give border copies their own IDs. Default: 0.
 
     Returns:
-        np.ndarray: Array of transformed keypoints with the same shape as input.
+        np.ndarray: Array of transformed keypoints; border copies add rows.
 
     """
     transformed_keypoints = keypoints.copy()
 
+    cropped_shape = image_shape
     if crop_params is not None:
-        crop_x1, crop_y1 = crop_params[:2]
+        crop_x1, crop_y1, crop_x2, crop_y2 = crop_params
         transformed_keypoints[:, 0] -= crop_x1
         transformed_keypoints[:, 1] -= crop_y1
+        cropped_shape = (crop_y2 - crop_y1, crop_x2 - crop_x1)
 
     if pad_params is not None:
-        top, _, left, _ = pad_params
-        transformed_keypoints[:, 0] += left
-        transformed_keypoints[:, 1] += top
+        transformed_keypoints = fgeometric.pad_keypoints(
+            transformed_keypoints,
+            *pad_params,
+            border_mode,
+            image_shape=cropped_shape,
+            copy_id_stride=copy_id_stride,
+        )
 
     rows, cols = image_shape[:2]
     result_rows, result_cols = result_shape[:2]

@@ -32,6 +32,10 @@ class BorderCopyInstances:
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         raise NotImplementedError
 
+    def _border_source_shape(self, params: Mapping[str, Any]) -> tuple[int, int]:
+        """Return the (height, width) of the image whose border the mode copies; a crop before padding overrides it."""
+        return cast("tuple[int, int]", tuple(params["shape"][:2]))
+
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         apply = super().apply_with_uniform_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]
         return apply({**params, "copy_id_stride": 0}, *args, **kwargs)
@@ -103,7 +107,7 @@ class BorderCopyInstances:
         codes: np.ndarray,
     ) -> dict[int, np.ndarray]:
         """Mask the output pixels of each requested border tile by mapping them back into the source image."""
-        height, width = params["shape"][:2]
+        height, width = self._border_source_shape(params)
         matrix = np.eye(3)
         matrix[:2] = self._source_to_output(params)[:2]
         inverse = np.linalg.inv(matrix)

@@ -1,10 +1,11 @@
 """Basic crop and crop-pad transforms."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Literal, Self, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.geometric._border_copies import BorderCopyInstances, translation
 from albumentations.augmentations.geometric._functional_vector_fields import (
     crop_vector_field_2d,
     translate_vector_field,
@@ -611,7 +612,7 @@ class Crop(BaseCropAndPad):
         )
 
 
-class CropAndPad(DualTransform):
+class CropAndPad(BorderCopyInstances, DualTransform):
     """Crop or pad each side by pixels (px) or fractions (percent). Positive pad, negative crop.
     Per-side control via tuples. Good for letterboxing or trimming.
 
@@ -933,10 +934,20 @@ class CropAndPad(DualTransform):
         result_shape: tuple[int, int],
         shape: tuple[int, int],
         bbox_type: Literal["hbb", "obb"],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
-        cropped = fcrops.crop_and_pad_bboxes(bboxes, crop_params, pad_params, image_shape, result_shape)
+        cropped = fcrops.crop_and_pad_bboxes(
+            bboxes,
+            crop_params,
+            pad_params,
+            image_shape,
+            result_shape,
+            self.border_mode,
+            bbox_type,
+            copy_id_stride,
+        )
         if self.keep_size and bbox_type == "obb":
             return fgeometric.resize_bboxes(cropped, result_shape, image_shape, bbox_type)
         return cropped
@@ -948,6 +959,7 @@ class CropAndPad(DualTransform):
         pad_params: tuple[int, int, int, int] | None,
         result_shape: tuple[int, int],
         shape: tuple[int, int],
+        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fcrops.crop_and_pad_keypoints(
@@ -957,6 +969,26 @@ class CropAndPad(DualTransform):
             shape[:2],
             result_shape,
             self.keep_size,
+            self.border_mode,
+            copy_id_stride,
+        )
+
+    def _border_source_shape(self, params: Mapping[str, Any]) -> tuple[int, int]:
+        crop_params = params["crop_params"]
+        if crop_params is None:
+            return super()._border_source_shape(params)
+        return crop_params[3] - crop_params[1], crop_params[2] - crop_params[0]
+
+    def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
+        """Map the cropped image to the output, so border tiles follow the image that is padded."""
+        pad_params = params["pad_params"]
+        top, _, left, _ = (0, 0, 0, 0) if pad_params is None else pad_params
+        if not self.keep_size:
+            return translation(left, top)
+        scale_x = params["shape"][1] / params["result_shape"][1]
+        scale_y = params["shape"][0] / params["result_shape"][0]
+        return np.array(
+            [[scale_x, 0.0, scale_x * (left + 0.5) - 0.5], [0.0, scale_y, scale_y * (top + 0.5) - 0.5]],
         )
 
     @staticmethod

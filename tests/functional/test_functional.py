@@ -2393,7 +2393,7 @@ def test_create_contrast_lut_properties():
         (
             np.array([50, 10, 10, 10, 20]),  # More weight on edges
             20,
-            (1, 4),  # Should adjust for weight distribution
+            (0, 3),  # Bin 4 is removed by the cut, bin 0 keeps pixels
         ),
         # Test with all pixels in one bin
         (
@@ -2420,6 +2420,12 @@ def test_get_histogram_bounds_keeps_bin_with_pixels_above_cut():
     hist = np.zeros(256)
     hist[[10, 20, 30]] = 100
     assert fpixel.get_histogram_bounds(hist, 1) == (10, 30)
+
+
+def test_get_histogram_bounds_full_cutoff_collapses():
+    """A cutoff that consumes every pixel collapses the bounds instead of keeping the full range."""
+    hist = np.array([50, 10, 10, 10, 20])
+    assert fpixel.get_histogram_bounds(hist, 100) == (2, 2)
 
 
 def test_get_histogram_bounds_properties():

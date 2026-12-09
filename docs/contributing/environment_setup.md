@@ -64,7 +64,7 @@ reports `missing-import` for `torch`:
 
 ```bash
 uv sync --locked --group dev --group ci-torch-cpu --inexact
-source .venv/bin/activate
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pre-commit run --all-files
 ```
 

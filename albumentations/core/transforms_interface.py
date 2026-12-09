@@ -958,13 +958,10 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             self._validate_uniform_params(sampled_params, data)
             return
 
+        required = self._get_required_parameters_by_target()
         sampled_params.validate(
             targets,
-            {
-                name: required.difference(self._runtime_generated_params)
-                for name, required in self._get_required_parameters_by_target().items()
-                if name in targets.names
-            },
+            {view.name: required[view.name] for view in targets.ordered if view.name in required},
             self.__class__.__name__,
         )
 
@@ -975,7 +972,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             return
 
         missing_by_target = {
-            name: required.difference(self._runtime_generated_params).difference(sampled_params.params)
+            name: required.difference(sampled_params.params)
             for name, required in required_by_target.items()
             if name in data and data[name] is not None
         }
@@ -984,13 +981,14 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             raise ValueError(f"{self.__class__.__name__} missing required parameters: {missing_by_target}")
 
     def _get_required_parameters_by_target(self) -> dict[str, frozenset[str]]:
+        """Return the parameters sampling must supply to each handler, excluding runtime-generated ones."""
         transform_cls = type(self)
         target_names = tuple(self._key2func)
         cached = transform_cls.__dict__.get("_required_parameters_by_target_cache")
         if cached is None or cached[0] != target_names:
             required_by_target: dict[str, frozenset[str]] = {}
             for name, function in self._key2func.items():
-                required = required_parameter_names(function)
+                required = required_parameter_names(function) - self._runtime_generated_params
                 if required:
                     required_by_target[name] = required
             cached = (target_names, required_by_target)
@@ -1514,7 +1512,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         invocation = get_current_invocation()
         if invocation is not None and invocation.frame_state is not None:
             aliases = {**aliases, **invocation.frame_state.routes}
-        return TargetSet.from_data(data, {name: aliases.get(name, name) for name in functions})
+        return TargetSet.from_data(data, {name: aliases.get(name, name) for name in data if name in functions})
 
     def _validate_spatial_targets(self, targets: TargetSet) -> None:
         if self._sampling_spatial_rank is not None:
@@ -2235,6 +2233,12 @@ class DualTransform(BasicTransform):
 
         return keypoints
 
+    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any] | None, Mapping[str, Any]], None] | None:
+        """Return the step that splits the copies of bound instances; only borders that copy annotations have one.
+        It must be called once, with None when applying the targets failed.
+        """
+        return None
+
     def _apply_with_params(
         self,
         sampled_params: SampledParams,
@@ -2245,17 +2249,25 @@ class DualTransform(BasicTransform):
         """Apply a dual transform with its parameters, including configured keypoint and transform-aware
         semantic-mask label mappings.
         """
-        res = super()._apply_with_params(sampled_params, targets, **kwargs)
+        split_copies = self._start_border_copies(kwargs["bboxes"]) if "bboxes" in kwargs else None
+        try:
+            res = super()._apply_with_params(sampled_params, targets, **kwargs)
 
-        if "keypoints" in res and res["keypoints"] is not None:
-            res["keypoints"] = self._apply_label_mapping_to_keypoints(
-                res["keypoints"],
-                **sampled_params.params_for("keypoints"),
-            )
+            if "keypoints" in res and res["keypoints"] is not None:
+                res["keypoints"] = self._apply_label_mapping_to_keypoints(
+                    res["keypoints"],
+                    **sampled_params.params_for("keypoints"),
+                )
 
-        if self._semantic_mask_label_mappings:
-            res = self._apply_label_mapping_to_semantic_masks(res, **sampled_params.params)
+            if self._semantic_mask_label_mappings:
+                res = self._apply_label_mapping_to_semantic_masks(res, **sampled_params.params)
+        except BaseException:
+            if split_copies is not None:
+                split_copies(None, sampled_params.params)
+            raise
 
+        if split_copies is not None:
+            split_copies(res, sampled_params.params)
         return res
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:

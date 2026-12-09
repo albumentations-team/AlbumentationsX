@@ -532,6 +532,7 @@ class InvocationContext:
     has_tensor_inputs: bool | None = None
     vector_fields_validated: bool = False
     frame_state: FrameBinding | None = None
+    copy_id_strides: tuple[int, int] = (0, 0)  # (boxes, keypoints) while a border copies bound instances
     _py_random: random.Random | None = None
     _random_generator: np.random.Generator | None = None
     _reserved_random_streams: _ReservedRandomStreams | None = None

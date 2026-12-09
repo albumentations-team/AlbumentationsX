@@ -5,7 +5,12 @@ from typing import Annotated, Any, ClassVar, Literal, cast
 
 from numpy.typing import NDArray
 
-from albumentations.augmentations.geometric._border_copies import BorderCopyInstances, translation
+from albumentations.augmentations.geometric._border_copies import (
+    BorderCopyInstances,
+    bbox_copy_id_stride,
+    keypoint_copy_id_stride,
+    translation,
+)
 from albumentations.augmentations.geometric._functional_vector_fields import (
     crop_and_resize_vector_field_2d,
     translate_vector_field,
@@ -574,7 +579,6 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         pad_params: dict[str, int] | None,
         shape: tuple[int, int],
         bbox_type: Literal["hbb", "obb"],
-        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -593,7 +597,7 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
                 self.border_mode,
                 image_shape=image_shape,
                 bbox_type=bbox_type,
-                copy_id_stride=copy_id_stride,
+                copy_id_stride=bbox_copy_id_stride(),
             )
 
             # Update shape to padded dimensions
@@ -614,7 +618,6 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         crop_coords: tuple[int, int, int, int],
         pad_params: dict[str, int] | None,
         shape: tuple[int, int],
-        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -632,7 +635,7 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
                 pad_params["pad_right"],
                 self.border_mode,
                 image_shape=image_shape,
-                copy_id_stride=copy_id_stride,
+                copy_id_stride=keypoint_copy_id_stride(),
                 visible_window=crop_coords,
             )
 

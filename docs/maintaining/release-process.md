@@ -96,7 +96,9 @@ GitHub blocks `pull_request_target` in public repositories
 ([#722](https://github.com/albumentations-team/AlbumentationsX/issues/722)), so the
 **Pin release tag** workflow runs only on PR workflow completion. If the PR
 workflow finishes before the merge, no tag appears: re-run that tagging run after
-the merge, or publish the GitHub Release with the merge commit as its target.
+the merge. Publishing the GitHub Release with the merge commit as its target also
+creates the tag, but only do that after confirming that the PR workflow succeeded
+and uploaded the release bundle; otherwise the release gets no assets.
 The workflow reads
 the version and source digest from the merged PR commit and resolves the exact
 successful bundle before creating the tag. Automation runs from the default

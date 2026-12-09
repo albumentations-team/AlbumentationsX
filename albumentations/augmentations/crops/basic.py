@@ -5,7 +5,12 @@ from typing import Annotated, Any, Literal, Self, cast
 
 from numpy.typing import NDArray
 
-from albumentations.augmentations.geometric._border_copies import BorderCopyInstances, translation
+from albumentations.augmentations.geometric._border_copies import (
+    BorderCopyInstances,
+    bbox_copy_id_stride,
+    keypoint_copy_id_stride,
+    translation,
+)
 from albumentations.augmentations.geometric._functional_vector_fields import (
     crop_vector_field_2d,
     translate_vector_field,
@@ -934,7 +939,6 @@ class CropAndPad(BorderCopyInstances, DualTransform):
         result_shape: tuple[int, int],
         shape: tuple[int, int],
         bbox_type: Literal["hbb", "obb"],
-        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -946,7 +950,7 @@ class CropAndPad(BorderCopyInstances, DualTransform):
             result_shape,
             self.border_mode,
             bbox_type,
-            copy_id_stride,
+            bbox_copy_id_stride(),
         )
         if self.keep_size and bbox_type == "obb":
             return fgeometric.resize_bboxes(cropped, result_shape, image_shape, bbox_type)
@@ -959,7 +963,6 @@ class CropAndPad(BorderCopyInstances, DualTransform):
         pad_params: tuple[int, int, int, int] | None,
         result_shape: tuple[int, int],
         shape: tuple[int, int],
-        keypoint_copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fcrops.crop_and_pad_keypoints(
@@ -970,7 +973,7 @@ class CropAndPad(BorderCopyInstances, DualTransform):
             result_shape,
             self.keep_size,
             self.border_mode,
-            keypoint_copy_id_stride,
+            keypoint_copy_id_stride(),
         )
 
     def _border_source_shape(self, params: Mapping[str, Any]) -> tuple[int, int]:

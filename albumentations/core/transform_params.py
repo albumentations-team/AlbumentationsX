@@ -37,6 +37,8 @@ _VECTOR_FIELD_TARGETS = VECTOR_FIELD_TARGET_NAMES
 _VECTOR_FIELD_3D_TARGETS = frozenset(
     name for name, (spatial_rank, _) in VECTOR_FIELD_TARGET_INFO_BY_NAME.items() if spatial_rank == 3
 )
+_SINGLE_VOLUME_TARGETS = _VECTOR_FIELD_3D_TARGETS | {"volume", "mask3d"}
+_VOLUMETRIC_TARGETS = _SINGLE_VOLUME_TARGETS | {"volumes", "masks3d"}
 _PARAMETER_SCHEMA = 3
 _PARAMETER_PAYLOAD_KEYS = frozenset({"parameter_schema", "target_schema", "params", "target_params"})
 _TARGET_PARAMETER_PAYLOAD_KEYS = frozenset({"targets", "params", "requirements"})
@@ -265,6 +267,10 @@ class TargetSet:
             raise ValueError(f"spatial rank must be 2 or 3, got {rank}")
         if rank in self._aligned_spatial_shapes:
             return self._aligned_spatial_shapes[rank]
+        if len(self.ordered) == 1:
+            # One target is aligned with itself.
+            shape = self._aligned_spatial_shapes[rank] = _spatial_shape_for_rank(self.ordered[0], rank)
+            return shape
 
         shapes = {
             shape
@@ -324,9 +330,11 @@ class SampledParams:
         required_params: Mapping[str, frozenset[str]],
         transform_name: str,
     ) -> None:
-        active_names = targets.names
-        self._validate_target_schema(targets, active_names, transform_name)
-        seen = self._validate_target_params(targets, active_names, transform_name)
+        seen: dict[str, set[str]] = {}
+        if self.target_schema is not None or self.target_params:
+            active_names = targets.names
+            self._validate_target_schema(targets, active_names, transform_name)
+            seen = self._validate_target_params(targets, active_names, transform_name)
         self._validate_required(required_params, seen, transform_name)
 
     def _validate_target_schema(
@@ -379,8 +387,9 @@ class SampledParams:
         transform_name: str,
     ) -> None:
         for name, required in required_params.items():
-            available = set(self.params).union(seen.get(name, set()))
-            missing = required - available
+            if self.params.keys() >= required:
+                continue
+            missing = required.difference(self.params, seen.get(name, ()))
             if missing:
                 raise SampledParamsError(
                     f"{transform_name} sampled parameters are missing {sorted(missing)} for target {name!r}",
@@ -451,12 +460,7 @@ def _spatial_shape_for_rank(view: TargetView, rank: int) -> tuple[int, ...] | No
     if spatial_shape is None:
         return None
     if rank == 3:
-        return (
-            tuple(spatial_shape)
-            if (view.canonical_type in {"volume", "volumes", "mask3d", "masks3d"} | _VECTOR_FIELD_3D_TARGETS)
-            and len(spatial_shape) == 3
-            else None
-        )
+        return tuple(spatial_shape) if view.canonical_type in _VOLUMETRIC_TARGETS and len(spatial_shape) == 3 else None
     return tuple(spatial_shape[-2:]) if len(spatial_shape) >= 2 else None
 
 
@@ -467,16 +471,14 @@ def _target_sort_key(descriptor: TargetDescriptor) -> tuple[int, int, str]:
 
 
 def _describe_target(name: str, canonical_type: str, value: Any) -> TargetDescriptor:
-    shape = tuple(int(dim) for dim in value.shape) if hasattr(value, "shape") else None
+    if isinstance(value, np.ndarray):
+        shape = value.shape
+    else:
+        shape = tuple(int(dim) for dim in value.shape) if hasattr(value, "shape") else None
     dtype = getattr(value, "dtype", None)
     volume_shape = (
-        (
-            get_volume_shape(value)
-            if canonical_type in {"volume", "mask3d"} | _VECTOR_FIELD_3D_TARGETS
-            else get_volumes_shape(value)
-        )
-        if canonical_type in {"volume", "volumes", "mask3d", "masks3d"} | _VECTOR_FIELD_3D_TARGETS
-        and isinstance(value, np.ndarray | torch.Tensor)
+        (get_volume_shape(value) if canonical_type in _SINGLE_VOLUME_TARGETS else get_volumes_shape(value))
+        if canonical_type in _VOLUMETRIC_TARGETS and isinstance(value, np.ndarray | torch.Tensor)
         else None
     )
     return _describe_target_cached(name, canonical_type, shape, dtype, isinstance(value, torch.Tensor), volume_shape)

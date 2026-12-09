@@ -214,8 +214,8 @@ requirement and define a safe no-op for inputs that cannot produce the effect, f
   a channel axis is.
 - In NumPy code the channel axis is the last one: take the channel count from `shape[-1]`, the leading dimensions from
   `shape[:-1]`, and pass `axis=-1`. Never use `shape[2]` or `axis=2` for channels. They are correct only for one
-  `(H, W, C)` image; on `images` and `volume` they address the width, and on `volumes` too. One expression relative to
-  the end works for all of them.
+  `(H, W, C)` image; on `images` and `volume` they address the width, and on `volumes` the height. One expression
+  relative to the end works for all of them. Native Tensor handlers are channel-first: see the table above.
 
 ### CPU NumPy–Tensor conversion
 

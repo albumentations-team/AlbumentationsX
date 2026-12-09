@@ -1,5 +1,6 @@
 """Deterministic medical acquisition and intensity operations."""
 
+import math
 from typing import Any, cast
 
 import cv2
@@ -122,10 +123,10 @@ def bias_field(
         and img.dtype == np.float32
         and coarse_field.shape[-1] == img.shape[-1]
         and coarse_field.shape[1] < img.shape[1]
-        and coarse_field.shape[2] < img.shape[2]
+        and coarse_field.shape[-2] < img.shape[-2]
         and img.shape[0] > 1
-        and img.shape[0] * img.shape[1] * img.shape[2] >= _BIAS_FIELD_MIN_STREAMING_VOXELS
-        and img.shape[1] * img.shape[2] >= _BIAS_FIELD_MIN_STREAMING_PLANE_PIXELS
+        and math.prod(img.shape[:3]) >= _BIAS_FIELD_MIN_STREAMING_VOXELS
+        and math.prod(img.shape[1:3]) >= _BIAS_FIELD_MIN_STREAMING_PLANE_PIXELS
     ):
         return _bias_field_volume(img, coarse_field)
     field = generate_bias_field(coarse_field, spatial_shape)
@@ -141,7 +142,8 @@ def _bias_field_volume(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], coarse_field: np.ndarray
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
     """Interpolate depth on the coarse grid and apply each XY gain without a full-volume field."""
-    depth_field = resize3d(coarse_field, (img.shape[0], coarse_field.shape[1], coarse_field.shape[2]), cv2.INTER_LINEAR)
+    coarse_shape = (img.shape[0], coarse_field.shape[1], coarse_field.shape[-2])
+    depth_field = resize3d(coarse_field, coarse_shape, cv2.INTER_LINEAR)
     result = np.empty_like(img)
     for depth, coefficients in enumerate(depth_field):
         field = fgeometric.resize(coefficients, img.shape[1:3], interpolation=cv2.INTER_LINEAR)
@@ -170,7 +172,7 @@ def generate_bias_field(coarse_field: np.ndarray, spatial_shape: tuple[int, ...]
     if coarse_field.shape[:-1] == spatial_shape:
         field = coarse_field.copy()
     elif len(spatial_shape) == 3:
-        field = resize3d(coarse_field, (spatial_shape[0], spatial_shape[1], spatial_shape[2]), cv2.INTER_LINEAR)
+        field = resize3d(coarse_field, (spatial_shape[0], spatial_shape[1], spatial_shape[-1]), cv2.INTER_LINEAR)
     else:
         field = fgeometric.resize(coarse_field, (spatial_shape[0], spatial_shape[1]), interpolation=cv2.INTER_LINEAR)
     if field.ndim == 4 and field.size >= _BIAS_FIELD_MIN_CONTIGUOUS_ELEMENTS:
@@ -232,7 +234,7 @@ def k_space_spike(
         and img.ndim == 4
         and img.shape[0] >= _K_SPACE_MIN_ANALYTIC_DEPTH
         and img.shape[1] >= _K_SPACE_MIN_ANALYTIC_PLANE_SIZE
-        and img.shape[2] >= _K_SPACE_MIN_ANALYTIC_PLANE_SIZE
+        and img.shape[-2] >= _K_SPACE_MIN_ANALYTIC_PLANE_SIZE
         and spikes.ndim == 2
         and spikes.shape[-1] == 3
         and len(injections) <= 5
@@ -258,7 +260,7 @@ def _k_space_spike_volume(
     # The spectral maximum of nonnegative magnitude data is its DC coefficient.
     max_channel_mean = float(np.max(albucore_mean(volume, axis="per_channel")))
     depth_factors = np.empty((spatial_shape[0], 2 * len(injections)), dtype=np.float32)
-    plane_factors = np.empty((2 * len(injections), spatial_shape[1] * spatial_shape[2]), dtype=np.float32)
+    plane_factors = np.empty((2 * len(injections), spatial_shape[1] * spatial_shape[-1]), dtype=np.float32)
     for index, (coords, _) in enumerate(injections):
         factors = [
             np.exp(2j * np.pi * coord * np.arange(size) / size).astype(np.complex64)

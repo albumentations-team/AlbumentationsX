@@ -182,7 +182,7 @@ def perspective_images(
         when keep_size is True, or (N, max_height, max_width, C) when False.
 
     """
-    height, width = images.shape[1], images.shape[2]
+    height, width = images.shape[1:3]
     n = images.shape[0]
     num_channels = images.shape[-1] if images.ndim == 4 else 1
 
@@ -1066,7 +1066,7 @@ def hflip_images(volume: np.ndarray) -> np.ndarray:
     """Perform horizontal flip on a single volume (D, H, W) or (D, H, W, C). Flips
     along width axis. For Transforms3D HorizontalFlip.
 
-    Flips the volume along the width axis (axis=2). Handles inputs with
+    Flips the volume along the width axis. Handles inputs with
     shapes (D, H, W) or (D, H, W, C).
 
     Args:
@@ -1076,7 +1076,7 @@ def hflip_images(volume: np.ndarray) -> np.ndarray:
         np.ndarray: Horizontally flipped volume.
 
     """
-    return np.flip(volume, axis=2)
+    return volume[:, :, ::-1]
 
 
 # Tensor spatial primitives are aliases rather than wrappers so transform dispatch does not add a Python frame.

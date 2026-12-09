@@ -51,6 +51,34 @@ example = "tensor.numpy()"
     )
 
 
+@pytest.mark.parametrize(
+    ("source", "symbol"),
+    [
+        ("channels = img.shape[2]", "shape[2]"),
+        ("channels = shape[2]", "shape[2]"),
+        ("width = volume_shape[2]", "shape[2]"),
+        ("result = np.repeat(mask[..., None], channels, axis=2)", "axis=2"),
+    ],
+)
+def test_channel_axis_rejects_indexing_from_the_start(source: str, symbol: str) -> None:
+    (diagnostic,) = run_sources({"albumentations/augmentations/example.py": source})
+
+    assert diagnostic.rule == "AXG029"
+    assert diagnostic.symbol == symbol
+
+
+def test_channel_axis_allows_indexing_from_the_end_and_other_axes() -> None:
+    source = """
+channels = img.shape[-1]
+height, width = img.shape[:2]
+spatial = value.shape[2:]
+total = values.sum(axis=1)
+third = matrix[2]
+"""
+    assert "AXG029" not in rule_ids({"albumentations/augmentations/example.py": source})
+    assert "AXG029" not in rule_ids({"tests/test_example.py": "channels = img.shape[2]"})
+
+
 def test_init_schema_defaults_are_checked_without_base_model_false_positives() -> None:
     assert rule_ids(
         {

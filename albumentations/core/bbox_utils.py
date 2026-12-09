@@ -1392,7 +1392,7 @@ def bboxes_from_masks(masks: np.ndarray) -> np.ndarray:
     if len(masks.shape) == MONO_CHANNEL_DIMENSIONS:
         masks = masks[np.newaxis, ...]
 
-    rows = np.any(masks, axis=2)
+    rows = np.any(masks, axis=-1)
     cols = np.any(masks, axis=1)
 
     bboxes = np.zeros((masks.shape[0], 4), dtype=np.int32)

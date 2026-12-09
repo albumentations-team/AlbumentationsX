@@ -997,6 +997,32 @@ def _is_torch_from_numpy(node: ast.AST, torch_names: set[str]) -> bool:
     )
 
 
+def rule_channel_axis(index: SourceIndex) -> list[Diagnostic]:
+    result: list[Diagnostic] = []
+    for unit in index.units:
+        if not unit.key.startswith("albumentations/"):
+            continue
+        for node in ast.walk(unit.tree):
+            if isinstance(node, ast.Subscript) and _is_shape(node.value) and _is_two(node.slice):
+                symbol, replacement = "shape[2]", "a negative index (NumPy channels are shape[-1], width is shape[-2])"
+            elif isinstance(node, ast.keyword) and node.arg == "axis" and _is_two(node.value):
+                symbol, replacement = "axis=2", "a negative axis (NumPy channels are axis=-1)"
+            else:
+                continue
+            message = f"Index from the end so batches and volumes work too: use {replacement}."
+            result.append(_unit_d("AXG029", unit, node, message, symbol))
+    return result
+
+
+def _is_shape(node: ast.expr) -> bool:
+    name = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else ""
+    return name == "shape" or name.endswith("_shape")
+
+
+def _is_two(node: ast.expr) -> bool:
+    return isinstance(node, ast.Constant) and node.value == 2
+
+
 def rule_bbox_defaults(index: SourceIndex) -> list[Diagnostic]:
     result: list[Diagnostic] = []
     for info in index.classes.values():
@@ -1546,6 +1572,7 @@ def run_all(index: SourceIndex) -> list[Diagnostic]:
         rule_serialization_override,
         rule_cv2,
         rule_tensor_bridge,
+        rule_channel_axis,
         rule_bbox_defaults,
         rule_integrity,
         rule_scalar_numpy_math,

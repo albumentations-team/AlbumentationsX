@@ -71,10 +71,10 @@ def get_image_data(data: dict[str, Any]) -> dict[str, Any]:
         shape = array.shape
         if isinstance(array, torch.Tensor):
             if target == "image":
-                height, width = shape[1], shape[2]
+                height, width = shape[-2:]
                 num_channels = int(shape[0])
             elif target == "images":
-                height, width = shape[2], shape[3]
+                height, width = shape[-2:]
                 num_channels = int(shape[1])
             elif target == "volume":
                 _, height, width = get_volume_shape(array)
@@ -86,7 +86,7 @@ def get_image_data(data: dict[str, Any]) -> dict[str, Any]:
             height, width = shape[0], shape[1]
             num_channels = shape[-1]
         elif target == "images":
-            height, width = shape[1], shape[2]
+            height, width = shape[1:3]
             num_channels = shape[-1]
         elif target == "volume":
             _, height, width = get_volume_shape(array)
@@ -135,7 +135,7 @@ def _get_shape_from_image(img: np.ndarray | torch.Tensor) -> tuple[int, int]:
     helper for get_shape when data has 'image' key.
     """
     if isinstance(img, torch.Tensor):
-        return img.shape[1], img.shape[2]
+        return img.shape[-2], img.shape[-1]
     # Regular numpy array in HWC format
     return img.shape[0], img.shape[1]
 
@@ -144,7 +144,8 @@ def _get_shape_from_images(imgs: np.ndarray | torch.Tensor) -> tuple[int, int]:
     """Extract height and width from a NumPy NHWC batch or CPU Tensor NCHW sequence."""
     if isinstance(imgs, torch.Tensor):
         return imgs.shape[-2], imgs.shape[-1]
-    return imgs.shape[1], imgs.shape[2]
+    height, width = imgs.shape[1:3]
+    return height, width
 
 
 def _get_shape_from_volume(vol: np.ndarray | torch.Tensor) -> tuple[int, int]:

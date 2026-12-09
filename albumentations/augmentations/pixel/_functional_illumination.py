@@ -367,7 +367,7 @@ def apply_plasma_brightness_contrast_batch(
         and contrast_factor == 0
         and images.ndim > NUM_MULTI_CHANNEL_DIMENSIONS
         and images.shape[0] <= _PLASMA_UINT8_BRIGHTNESS_ONLY_PER_IMAGE_MAX_BATCH_SIZE
-        and images.shape[1] * images.shape[2] >= _PLASMA_UINT8_BRIGHTNESS_ONLY_PER_IMAGE_MIN_PIXELS
+        and images.shape[1] * images.shape[-2] >= _PLASMA_UINT8_BRIGHTNESS_ONLY_PER_IMAGE_MIN_PIXELS
         and images.shape[-1] >= _PLASMA_UINT8_BRIGHTNESS_ONLY_PER_IMAGE_MIN_CHANNELS
     ):
         return _apply_plasma_brightness_contrast_per_image(

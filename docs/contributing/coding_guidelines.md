@@ -41,7 +41,7 @@ We use pre-commit hooks to maintain consistent code quality. These hooks automat
 AX repository checks run through one configurable hook: `pre-commit run check-ax-rules --all-files`. Its enabled
 rules are listed in `[tool.ax-rules.rules]` in `pyproject.toml`; set an entry to `false` to disable it. On commit,
 each enabled rule runs only for the files in its own scope; `python -m tools.ax_rules` without filenames runs
-every enabled rule. The `coding-guidance` rule emits `AXG001`–`AXG028` diagnostics for transform API, sampling, schema, naming,
+every enabled rule. The `coding-guidance` rule emits `AXG001`–`AXG029` diagnostics for transform API, sampling, schema, naming,
 performance-shape, documentation, bbox propagation, and target-specific sampling contracts. The public
 `BboxParams.__init__(bbox_type="hbb")` compatibility default is intentional. At the call boundary, `BasicTransform`
 treats box targets as normalized HBBs when no bounding-box processor is configured. Internal transform, processor,
@@ -216,6 +216,7 @@ requirement and define a safe no-op for inputs that cannot produce the effect, f
   `shape[:-1]`, and pass `axis=-1`. Never use `shape[2]` or `axis=2` for channels. They are correct only for one
   `(H, W, C)` image; on `images` and `volume` they address the width, and on `volumes` the height. One expression
   relative to the end works for all of them. Native Tensor handlers are channel-first: see the table above.
+  `AXG029` rejects `shape[2]` and `axis=2` in `albumentations/`.
 
 ### CPU NumPy–Tensor conversion
 

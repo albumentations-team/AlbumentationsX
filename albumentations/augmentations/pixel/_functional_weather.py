@@ -749,7 +749,7 @@ def add_shadow_batch(
         poly_mask.fill(0)
         cv2.fillPoly(poly_mask, [vertices], (max_value,))
         x, y, width, height = cv2.boundingRect(vertices)
-        x_min, x_max = max(x, 0), min(x + width, images.shape[2])
+        x_min, x_max = max(x, 0), min(x + width, images.shape[-2])
         y_min, y_max = max(y, 0), min(y + height, images.shape[1])
         if x_min >= x_max or y_min >= y_max:
             continue

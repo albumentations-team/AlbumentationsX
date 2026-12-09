@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, cast
 
 from numpy.typing import NDArray
@@ -27,7 +27,6 @@ from ._functional_images import (
 from ._functional_shared import (
     BBOX_OBB_MIN_COLUMNS,
     NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS,
-    NUM_MULTI_CHANNEL_DIMENSIONS,
     TILED_BORDER_MODES,
     bboxes_from_masks,
     bboxes_to_mask,
@@ -970,6 +969,35 @@ def flip_bboxes(
     return flipped_bboxes
 
 
+def _bounds_of_transformed_boxes(
+    bboxes: np.ndarray,
+    image_shape: tuple[int, int],
+    reach: tuple[int, int],
+    transform: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray:
+    """Replace each box with the pixel bounds of its transformed binary mask, or -1 when nothing is left.
+
+    `transform` gets the part of the mask within `reach` (x, y) pixels of the box. All boxes share one mask plane.
+    """
+    height, width = image_shape[:2]
+    reach_x, reach_y = reach
+    result = bboxes.copy()
+    plane = np.zeros((height, width), dtype=np.uint8)
+    rects = np.clip(bboxes[:, :4].astype(int), 0, (width, height, width, height)).tolist()
+    for index, (x_min, y_min, x_max, y_max) in enumerate(rects):
+        bounds = (-1, -1, -1, -1)
+        if x_min < x_max and y_min < y_max:
+            left, top = max(x_min - reach_x, 0), max(y_min - reach_y, 0)
+            plane[y_min:y_max, x_min:x_max] = 1
+            region = plane[top : min(y_max + reach_y, height), left : min(x_max + reach_x, width)]
+            x, y, box_width, box_height = cv2.boundingRect(transform(region))
+            plane[y_min:y_max, x_min:x_max] = 0
+            if box_width:
+                bounds = (left + x, top + y, left + x + box_width, top + y + box_height)
+        result[index, :4] = bounds
+    return result
+
+
 @handle_empty_array("bboxes")
 def bbox_distort_image(
     bboxes: np.ndarray,
@@ -988,20 +1016,13 @@ def bbox_distort_image(
 
     """
     geometry = prepare_grid_elastic_geometry(generated_mesh)
-    bboxes = bboxes.copy()
-    masks = masks_from_bboxes(bboxes, image_shape)
-
-    transformed_masks = cv2.merge(
-        [distort_image(mask, geometry, cv2.INTER_NEAREST) for mask in masks],
+    height, width = image_shape[:2]
+    return _bounds_of_transformed_boxes(
+        bboxes,
+        image_shape,
+        (width, height),
+        lambda mask: distort_image(mask, geometry, cv2.INTER_NEAREST),
     )
-
-    if transformed_masks.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-        transformed_masks = transformed_masks.transpose(2, 0, 1)
-
-    # Normalize the returned bboxes
-    bboxes[:, :4] = bboxes_from_masks(transformed_masks)
-
-    return bboxes
 
 
 def is_valid_component(

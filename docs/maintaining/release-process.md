@@ -92,8 +92,12 @@ payload file. The artifact is uploaded only after the preflight succeeds.
 Failed preflights upload a separate diagnostic artifact that cannot be selected
 for publication.
 
-The **Pin release tag** workflow handles both PR merge and PR workflow
-completion, so it works whether CI finishes before or after the merge. It reads
+GitHub blocks `pull_request_target` in public repositories
+([#722](https://github.com/albumentations-team/AlbumentationsX/issues/722)), so the
+**Pin release tag** workflow runs only on PR workflow completion. If the PR
+workflow finishes before the merge, no tag appears: re-run that tagging run after
+the merge, or publish the GitHub Release with the merge commit as its target.
+The workflow reads
 the version and source digest from the merged PR commit and resolves the exact
 successful bundle before creating the tag. Automation runs from the default
 branch; the separate source checkout is read only for version and digest

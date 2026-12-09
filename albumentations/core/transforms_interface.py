@@ -588,7 +588,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
     @strict.setter
     def strict(self, value: bool) -> None:
-        """Set strict mode. Invalid `__init__` arguments are rejected at construction, not here."""
+        """Store the strict flag without revalidating constructor arguments, which are checked only at construction."""
         self._strict = value
 
     @property

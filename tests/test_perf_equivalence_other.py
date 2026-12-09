@@ -365,3 +365,33 @@ def test_copy_and_paste_direct_call_keeps_an_hw_semantic_mask() -> None:
 
     assert result.shape == (40, 60)
     assert (result == 7).sum() == 100
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("transform_class", [A.MaskDropout, A.CoarseDropout])
+def test_inpainting_leaves_float_pixels_outside_the_dropout_untouched(
+    transform_class: type, channels: int, dtype: type
+) -> None:
+    image = np.random.default_rng(137).random((40, 40, channels)).astype(dtype)
+    mask = np.zeros((40, 40), np.uint8)
+    mask[5:15, 5:15] = 1
+    transform = A.Compose([transform_class(fill="inpaint_telea", p=1)], seed=137)
+
+    result = transform(image=image, mask=mask)
+
+    changed = (result["image"] != image).any(axis=-1)
+    assert result["image"].dtype == dtype
+    assert 0 < changed.sum() < 800
+    if transform_class is A.MaskDropout:
+        assert not changed[mask == 0].any()
+
+
+def test_mask_dropout_inpaints_one_float32_channel_without_rounding() -> None:
+    image = np.random.default_rng(137).random((40, 40, 1)).astype(np.float32)
+    mask = np.zeros((40, 40), np.uint8)
+    mask[5:15, 5:15] = 1
+
+    result = A.Compose([A.MaskDropout(fill="inpaint_ns", p=1)], seed=137)(image=image, mask=mask)["image"]
+
+    np.testing.assert_array_equal(result[..., 0], cv2.inpaint(image, mask, 3, cv2.INPAINT_NS))

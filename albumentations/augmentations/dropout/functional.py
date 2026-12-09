@@ -156,6 +156,20 @@ def generate_random_fill(
     raise ValueError(f"Unsupported dtype: {dtype}")
 
 
+def restore_inpainted(
+    result: ImageUInt8,
+    original: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    mask: np.ndarray,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Return the uint8 inpainting `result` in the dtype of `original`, keeping unmasked pixels exact."""
+    if original.dtype == np.uint8:
+        return result
+    output = original.copy()
+    inside = mask != 0
+    output[inside] = restore_uint8_working_image(result, original.dtype)[inside]
+    return output
+
+
 def apply_inpainting(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     holes: np.ndarray,
@@ -176,9 +190,9 @@ def apply_inpainting(
         NotImplementedError: If image has more than 3 channels
 
     """
-    img, input_dtype = to_uint8_working_image(img)
-    num_channels = get_num_channels(img)
-    mask = np.zeros(img.shape[:2], dtype=np.uint8)
+    working, _ = to_uint8_working_image(img)
+    num_channels = get_num_channels(working)
+    mask = np.zeros(working.shape[:2], dtype=np.uint8)
     for x_min, y_min, x_max, y_max in holes:
         mask[y_min:y_max, x_min:x_max] = 255
 
@@ -186,15 +200,15 @@ def apply_inpainting(
 
     # Handle grayscale images by converting to 3 channels and back
     if num_channels == 1:
-        img = img.squeeze()  # Remove channel dimension for OpenCV
-        img_3ch = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        # Remove channel dimension for OpenCV
+        img_3ch = cv2.cvtColor(working.squeeze(), cv2.COLOR_GRAY2BGR)
         result = cv2.inpaint(img_3ch, mask, 3, inpaint_method)
         # Always add channel dimension back since all images now have channel dimension
         result = cast("ImageUInt8", cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)[..., None])
-        return restore_uint8_working_image(result, input_dtype)
+        return restore_inpainted(result, img, mask)
 
-    result = cast("ImageUInt8", cv2.inpaint(img, mask, 3, inpaint_method))
-    return restore_uint8_working_image(result, input_dtype)
+    result = cast("ImageUInt8", cv2.inpaint(working, mask, 3, inpaint_method))
+    return restore_inpainted(result, img, mask)
 
 
 def apply_inpainting_to_mask(
@@ -203,16 +217,16 @@ def apply_inpainting_to_mask(
     method: Literal["inpaint_telea", "inpaint_ns"],
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
     """Inpaint image pixels wherever the corresponding dropout mask value is nonzero."""
-    img, input_dtype = to_uint8_working_image(img)
+    working, _ = to_uint8_working_image(img)
     mask = dropout_mask if dropout_mask.dtype in (np.bool_, np.uint8) else dropout_mask != 0
     inpaint_method = cv2.INPAINT_TELEA if method == "inpaint_telea" else cv2.INPAINT_NS
-    if get_num_channels(img) == 1:
-        gray = img[..., 0] if img.ndim == 3 else img
+    if get_num_channels(working) == 1:
+        gray = working[..., 0] if working.ndim == 3 else working
         result = cv2.inpaint(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), mask, 3, inpaint_method)
         result = cast("ImageUInt8", cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)[..., None])
-        return restore_uint8_working_image(result, input_dtype)
-    result = cast("ImageUInt8", cv2.inpaint(img, mask, 3, inpaint_method))
-    return restore_uint8_working_image(result, input_dtype)
+        return restore_inpainted(result, img, mask)
+    result = cast("ImageUInt8", cv2.inpaint(working, mask, 3, inpaint_method))
+    return restore_inpainted(result, img, mask)
 
 
 def fill_masked_pixels(

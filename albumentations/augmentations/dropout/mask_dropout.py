@@ -14,10 +14,7 @@ from numpy.typing import NDArray
 from pydantic.functional_validators import AfterValidator
 
 import albumentations.augmentations.dropout.functional as fdropout
-from albumentations.augmentations.pixel._functional_shared import (
-    restore_uint8_working_image,
-    to_uint8_working_image,
-)
+from albumentations.augmentations.pixel._functional_shared import to_uint8_working_image
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
@@ -204,10 +201,13 @@ class MaskDropout(DualTransform):
             _, _, width, height = cv2.boundingRect(dropout_mask)
             radius = max(1, min(3, max(width, height) // 2))
             inpaint_method = cv2.INPAINT_TELEA if self.fill == "inpaint_telea" else cv2.INPAINT_NS
-            # OpenCV inpaints uint8 data and drops a single channel axis.
-            working, input_dtype = to_uint8_working_image(img)
-            result = cast("ImageUInt8", cv2.inpaint(working, dropout_mask, radius, inpaint_method))
-            return restore_uint8_working_image(result.reshape(img.shape), input_dtype)
+            # OpenCV inpaints these inputs natively and drops a single channel axis.
+            if img.dtype == np.uint8 or (img.dtype == np.float32 and img.shape[-1] == 1):
+                result = cv2.inpaint(img, dropout_mask, radius, inpaint_method).reshape(img.shape)
+                return cast("NDArray[np.uint8] | NDArray[np.float32]", result)
+            working, _ = to_uint8_working_image(img)
+            result = cv2.inpaint(working, dropout_mask, radius, inpaint_method).reshape(img.shape)
+            return fdropout.restore_inpainted(cast("ImageUInt8", result), img, dropout_mask)
 
         return fdropout.fill_masked_pixels(img, dropout_mask, self.fill)
 

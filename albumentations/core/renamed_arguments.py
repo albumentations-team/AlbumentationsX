@@ -34,6 +34,7 @@ RENAMED_ARGUMENTS: dict[str, dict[str, str]] = {
     },
     "ISONoise": {"color_shift": "color_shift_range", "intensity": "intensity_range"},
     "MaskDropout": {"max_objects": "max_objects_range"},
+    "MedianBlur": {"blur_limit": "blur_range"},
     "MotionBlur": {"blur_limit": "blur_range"},
     "OpticalDistortion": {"distort_limit": "distort_range"},
     "PiecewiseAffine": {"scale": "scale_range", "nb_rows": "nb_rows_range", "nb_cols": "nb_cols_range"},

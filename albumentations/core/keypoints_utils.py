@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict
 from albumentations.core.label_manager import LabelMetadata, has_integers_beyond_float32
 from albumentations.core.type_definitions import NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS
 
-from .utils import DataProcessor, Params
+from .utils import DataProcessor, Params, name_renamed_parameter
 
 __all__ = [
     "KeypointParams",
@@ -120,6 +120,7 @@ class KeypointParams(Params):
         check_each_transform: bool
         label_mapping: dict[str, dict[str, dict[Any, Any]]] | None
 
+    @name_renamed_parameter({"format": "coord_format"})
     def __init__(
         self,
         coord_format: Literal["xy", "yx", "xya", "xys", "xyas", "xysa", "xyz"],

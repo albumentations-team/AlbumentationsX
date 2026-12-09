@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from albumentations.augmentations.utils import handle_empty_array
 from albumentations.core.type_definitions import MONO_CHANNEL_DIMENSIONS, NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS
 
-from .utils import DataProcessor, Params
+from .utils import DataProcessor, Params, name_renamed_parameter
 
 __all__ = [
     "BboxParams",
@@ -176,6 +176,7 @@ class BboxParams(Params):
         # Other
         check_each_transform: bool
 
+    @name_renamed_parameter({"format": "coord_format"})
     def __init__(
         self,
         coord_format: Literal["coco", "pascal_voc", "albumentations", "yolo", "cxcywh"],

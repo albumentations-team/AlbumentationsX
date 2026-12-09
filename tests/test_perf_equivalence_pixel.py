@@ -197,3 +197,19 @@ def test_scalar_parameters_stay_in_range(transform: A.ImageOnlyTransform) -> Non
         if "temperature_range" in params:
             low, high = transform.temperature_range
             assert low <= params["temperature_range"][0] <= high
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("channels", [128, 129, 200])
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_pixel_dropout_above_opencv_channel_limit(dtype: type, channels: int, per_channel: bool) -> None:
+    image = _image((16, 24, channels), dtype)
+    transform = A.Compose([A.PixelDropout(dropout_prob=0.5, per_channel=per_channel, drop_value=0, p=1)], seed=137)
+
+    result = transform(image=image)["image"]
+
+    assert result.dtype == image.dtype
+    assert result.shape == image.shape
+    dropped = result != image
+    assert dropped.any()
+    assert not result[dropped].any()

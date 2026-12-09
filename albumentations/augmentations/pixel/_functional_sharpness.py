@@ -9,6 +9,7 @@ from numpy.typing import NDArray
 
 from ._functional_shared import (
     NUM_MULTI_CHANNEL_DIMENSIONS,
+    OPENCV_MAX_CHANNELS,
     ImageFloat32,
     ImageUInt8,
     apply_uint8_lut,
@@ -103,7 +104,8 @@ def pixel_dropout(
             drop_mask = drop_mask[None, ...]
     elif drop_mask.ndim == image.ndim - 1:
         drop_mask = drop_mask[..., None]
-    if image.ndim <= NUM_MULTI_CHANNEL_DIMENSIONS:
+    # cv2.copyTo rejects more than OPENCV_MAX_CHANNELS channels; np.where takes those like the batch path.
+    if image.ndim <= NUM_MULTI_CHANNEL_DIMENSIONS and (image.ndim == 2 or image.shape[-1] <= OPENCV_MAX_CHANNELS):
         if drop_values.shape != image.shape:
             fill_values = np.empty_like(image)
             fill_values[...] = drop_values

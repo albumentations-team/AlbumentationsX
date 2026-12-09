@@ -170,7 +170,9 @@ BboxParams(coord_format="pascal_voc", min_visibility=0.3)  # Remove boxes with <
 The ratio is evaluated per filtering step against the box as it entered that step (already clipped by earlier
 steps). With `check_each_transform=True` and chained crops or affine transforms, per-step fractions multiply: two
 crops that each keep 60% and 67% leave 40% of the original box, which passes `min_visibility=0.5`. Setting
-`check_each_transform=False` filters once, against the box at input. Exact cumulative tracking would need a hidden
+`check_each_transform=False` filters once, at the end, against the transformed box before clipping. For chains of crops with
+`clip_after_transform=True` this equals the visible fraction of the original box; it is not a stored input-box
+reference, and transforms that apply their own bbox checks still do so. Exact cumulative tracking would need a hidden
 per-box column carried through label handling, Mosaic, CopyAndPaste and OBB, and is not implemented
 ([#736](https://github.com/albumentations-team/AlbumentationsX/issues/736)).
 
@@ -187,7 +189,7 @@ BboxParams(coord_format="pascal_voc", max_accept_ratio=3.0)  # Remove boxes with
 ```
 
 #### `check_each_transform: bool = True`
-If `True`, validates bbox compatibility with each transform at pipeline creation.
+If `True`, filters bboxes after each dual transform. If `False`, filtering runs once at the end of the pipeline.
 
 #### `clip_bboxes_on_input: bool = False`
 If `True`, clips bboxes to image boundaries **once at pipeline start** (before any transforms):

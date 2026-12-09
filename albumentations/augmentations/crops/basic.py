@@ -959,7 +959,7 @@ class CropAndPad(BorderCopyInstances, DualTransform):
         pad_params: tuple[int, int, int, int] | None,
         result_shape: tuple[int, int],
         shape: tuple[int, int],
-        copy_id_stride: int,
+        keypoint_copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fcrops.crop_and_pad_keypoints(
@@ -970,7 +970,7 @@ class CropAndPad(BorderCopyInstances, DualTransform):
             result_shape,
             self.keep_size,
             self.border_mode,
-            copy_id_stride,
+            keypoint_copy_id_stride,
         )
 
     def _border_source_shape(self, params: Mapping[str, Any]) -> tuple[int, int]:
@@ -987,8 +987,13 @@ class CropAndPad(BorderCopyInstances, DualTransform):
             return translation(left, top)
         scale_x = params["shape"][1] / params["result_shape"][1]
         scale_y = params["shape"][0] / params["result_shape"][0]
+        # Nearest-neighbor resizing reads the pixel at floor(output * ratio), without the half-pixel shift.
+        shift = 0.0 if self.mask_interpolation == CV2_INTER_NEAREST else 0.5
         return np.array(
-            [[scale_x, 0.0, scale_x * (left + 0.5) - 0.5], [0.0, scale_y, scale_y * (top + 0.5) - 0.5]],
+            [
+                [scale_x, 0.0, scale_x * (left + 0.5) - shift],
+                [0.0, scale_y, scale_y * (top + 0.5) - shift],
+            ],
         )
 
     @staticmethod

@@ -146,6 +146,24 @@ class TestDitheringFunctional:
             result = ordered_dither(img, n_colors=2, matrix_size=size)
             np.testing.assert_equal(result.shape, img.shape)
 
+    @pytest.mark.parametrize("n_colors", [2, 3, 4, 8])
+    def test_ordered_dither_float_levels_span_zero_to_one(self, n_colors):
+        for value in (0.0, 1.0):
+            img = np.full((16, 16, 3), value, dtype=np.float32)
+            result = ordered_dither(img, n_colors=n_colors, matrix_size=4)
+            np.testing.assert_array_equal(result, value)
+        ramp = np.tile(np.linspace(0, 1, 64, dtype=np.float32)[None, :, None], (16, 1, 3))
+        levels = np.unique(ordered_dither(ramp, n_colors=n_colors, matrix_size=4))
+        np.testing.assert_allclose(levels, np.linspace(0, 1, n_colors), atol=1e-6)
+
+    @pytest.mark.parametrize("matrix_size", [2, 4, 8, 16])
+    def test_binary_ordered_dither_preserves_flat_tone_fraction(self, matrix_size):
+        img = np.full((32, 32, 1), 0.5, dtype=np.float32)
+        assert (ordered_dither(img, 2, matrix_size) == 1).mean() == 0.5
+        img_u8 = np.full((32, 32, 1), 128, dtype=np.uint8)
+        white = (ordered_dither_uint8(img_u8, 2, matrix_size) == 255).mean()
+        assert abs(white - 128 / 255) <= 1 / matrix_size**2
+
     def test_ordered_dither_uint8_vectorized_path_matches_channel_loop(self, monkeypatch):
         rng = np.random.default_rng(137)
         img = rng.integers(0, 256, (17, 19, 5), dtype=np.uint8)

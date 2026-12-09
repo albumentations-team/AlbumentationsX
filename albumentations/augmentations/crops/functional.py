@@ -439,14 +439,12 @@ def crop_and_pad_keypoints(
                 copy_id_stride=copy_id_stride,
             )
 
-        if crop_params is not None and border_mode in TILED_BORDER_MODES:
-            # A keypoint that the crop removed has no pixels to copy, whether or not its box is bound.
+        if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride:
+            # An unbound keypoint that the crop removed has no pixels to copy; a bound one follows its box's copies.
             copied = _inside_image(transformed_keypoints, cropped_shape)
             transformed_keypoints = np.concatenate(
                 (pad(transformed_keypoints[copied]), _shift_by_pad(transformed_keypoints[~copied], pad_params, (0,))),
             )
-            if copy_id_stride:
-                transformed_keypoints = _restore_source_order(transformed_keypoints)
         else:
             transformed_keypoints = pad(transformed_keypoints)
 

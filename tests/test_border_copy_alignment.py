@@ -167,3 +167,36 @@ def test_crop_and_pad_does_not_copy_an_unbound_keypoint_that_the_crop_removed_wh
         keypoints=np.array([[15.0, 15.0], [70.0, 15.0]], dtype=np.float32),
     )
     np.testing.assert_allclose(sorted(result["keypoints"][:, 0]), [20, 70], atol=1e-3)
+
+
+def test_crop_and_pad_keeps_the_order_of_unbound_keypoints_when_boxes_are_bound() -> None:
+    result = A.Compose(
+        [A.CropAndPad(px=(0, 1, 0, -50), border_mode=cv2.BORDER_WRAP, keep_size=False, p=1.0)],
+        keypoint_params=A.KeypointParams(coord_format="xys"),
+        seed=0,
+    )(image=np.zeros((100, 100, 3), dtype=np.uint8), keypoints=np.array([[70, 15, 3], [80, 15, 1]], dtype=np.float32))
+    np.testing.assert_allclose(result["keypoints"], [[20, 15, 3], [30, 15, 1]], atol=1e-3)
+
+
+def test_crop_and_pad_leaves_no_keypoint_copies_for_an_instance_that_the_crop_removed() -> None:
+    def instance(x_min: int, label: str) -> dict[str, Any]:
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[10:20, x_min : x_min + 10] = 1
+        return {
+            "mask": mask,
+            "bbox": np.array([x_min, 10, x_min + 10, 20], dtype=np.float32),
+            "bbox_labels": {"label": label},
+            "keypoints": np.array([[x_min + 5, 15]], dtype=np.float32),
+            "keypoint_labels": {"point": [label]},
+        }
+
+    result = A.Compose(
+        [A.CropAndPad(px=(0, 50, 0, -50), border_mode=cv2.BORDER_WRAP, keep_size=False, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["point"]),
+        instance_binding=["mask", "bboxes", "keypoints"],
+        seed=0,
+    )(image=np.zeros((100, 100, 3), dtype=np.uint8), instances=[instance(10, "removed"), instance(60, "kept")])
+
+    assert {item["bbox_labels"]["label"] for item in result["instances"]} == {"kept"}
+    assert all(len(item["keypoints"]) == 1 for item in result["instances"])

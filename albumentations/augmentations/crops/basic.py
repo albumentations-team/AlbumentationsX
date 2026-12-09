@@ -959,7 +959,7 @@ class CropAndPad(BorderCopyInstances, DualTransform):
         pad_params: tuple[int, int, int, int] | None,
         result_shape: tuple[int, int],
         shape: tuple[int, int],
-        copy_id_stride: int,
+        keypoint_copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fcrops.crop_and_pad_keypoints(
@@ -970,7 +970,7 @@ class CropAndPad(BorderCopyInstances, DualTransform):
             result_shape,
             self.keep_size,
             self.border_mode,
-            copy_id_stride,
+            keypoint_copy_id_stride,
         )
 
     def _border_source_shape(self, params: Mapping[str, Any]) -> tuple[int, int]:

@@ -3322,6 +3322,7 @@ def test_resized_border_copies_keep_the_masks_that_nearest_resizing_samples() ->
     )["mask"]
 
     expected = {"a": plain[..., 0], "b": plain[..., 1]}
+    assert {instance["bbox_labels"]["label"] for instance in result["instances"]} == set(expected)
     for instance in result["instances"]:
         actual = np.asarray(instance["mask"]).squeeze() > 0
         np.testing.assert_array_equal(actual, expected[instance["bbox_labels"]["label"]] > 0)

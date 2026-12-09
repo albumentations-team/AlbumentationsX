@@ -593,6 +593,8 @@ class MedianBlur(Blur):
 
     """
 
+    InitSchema: ClassVar[type[BaseTransformInitSchema]] = _BlurTransformInitSchema
+
     def __init__(
         self,
         blur_range: tuple[int, int] = (3, 7),

@@ -177,6 +177,14 @@
         ]
       },
       {
+        "__class_fullname__": "MedianBlur",
+        "p": 1.0,
+        "blur_limit": [
+          3,
+          7
+        ]
+      },
+      {
         "__class_fullname__": "MotionBlur",
         "p": 1.0,
         "allow_shifted": true,

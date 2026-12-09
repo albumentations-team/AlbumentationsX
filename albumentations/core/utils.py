@@ -8,7 +8,8 @@ the transformation pipeline.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import wraps
 from typing import Any, Generic, Literal, TypeVar, cast
 
 import numpy as np
@@ -176,6 +177,23 @@ def format_args(args_dict: dict[str, Any]) -> str:
         v_formatted = f"'{v}'" if isinstance(v, str) else str(v)
         formatted_args.append(f"{k}={v_formatted}")
     return ", ".join(formatted_args)
+
+
+def name_renamed_parameter(renames: dict[str, str]) -> Callable[[Callable[..., None]], Callable[..., None]]:
+    """Wrap a constructor so an old 2.0.8 keyword raises a TypeError that names its replacement."""
+
+    def decorator(init: Callable[..., None]) -> Callable[..., None]:
+        @wraps(init)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> None:
+            for old, new in renames.items():
+                if old in kwargs:
+                    msg = f"{type(self).__name__}() got an unexpected keyword argument '{old}'. "
+                    raise TypeError(f"{msg}'{old}' was renamed to '{new}'.")
+            init(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 class Params(Serializable, ABC):

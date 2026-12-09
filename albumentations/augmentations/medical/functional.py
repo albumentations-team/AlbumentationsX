@@ -197,7 +197,9 @@ def rician_noise(
         working = numpy_to_tensor_storage(result)
         imaginary = numpy_to_tensor_storage(imaginary_noise)
         with torch.no_grad():
-            working.square_().addcmul_(imaginary, imaginary).sqrt_().clamp_(0, 1)
+            # addcmul_ is fused on some CPUs and rounds vector bodies and scalar tails differently, so the result
+            # would depend on how Torch splits the array across threads. Separate IEEE ops round identically.
+            working.square_().add_(imaginary.square()).sqrt_().clamp_(0, 1)
         return convert_dtype(result, input_dtype)
     np.multiply(result, result, out=result)
     np.add(result, np.square(imaginary_noise), out=result)

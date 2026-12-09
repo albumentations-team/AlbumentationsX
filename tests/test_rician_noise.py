@@ -135,3 +135,27 @@ def test_rician_backend_boundary_and_noise_layouts_match_reference(shape, layout
     for array, original in zip((image, real_noise, imaginary_noise), originals, strict=True):
         np.testing.assert_array_equal(array, original)
     assert not np.shares_memory(result, image)
+
+
+@pytest.mark.parametrize("threads", [2, 3, 0])
+def test_rician_torch_route_is_independent_of_thread_count(threads: int) -> None:
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(137)
+    shape = (7, 233, 239, 3)
+    image = rng.random(shape, dtype=np.float32)
+    real_noise = (rng.standard_normal(shape) * 0.1).astype(np.float32)
+    imaginary_noise = (rng.standard_normal(shape) * 0.1).astype(np.float32)
+    assert image.size >= fmedical._RICIAN_MIN_TORCH_ELEMENTS
+    numpy_reference = np.clip(np.sqrt(np.square(image + real_noise) + np.square(imaginary_noise)), 0, 1)
+
+    previous_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        single_thread = fmedical.rician_noise(image, real_noise, imaginary_noise)
+        torch.set_num_threads(threads or previous_threads)
+        result = fmedical.rician_noise(image, real_noise, imaginary_noise)
+    finally:
+        torch.set_num_threads(previous_threads)
+
+    np.testing.assert_array_equal(result, single_thread)
+    np.testing.assert_allclose(result, numpy_reference, rtol=0, atol=2e-7)

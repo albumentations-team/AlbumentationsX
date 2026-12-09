@@ -2233,6 +2233,10 @@ class DualTransform(BasicTransform):
 
         return keypoints
 
+    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any], Mapping[str, Any]], None] | None:
+        """Return the step that splits the copies of bound instances; only borders that copy annotations have one."""
+        return None
+
     def _apply_with_params(
         self,
         sampled_params: SampledParams,
@@ -2243,6 +2247,7 @@ class DualTransform(BasicTransform):
         """Apply a dual transform with its parameters, including configured keypoint and transform-aware
         semantic-mask label mappings.
         """
+        split_copies = self._start_border_copies(kwargs["bboxes"]) if "bboxes" in kwargs else None
         res = super()._apply_with_params(sampled_params, targets, **kwargs)
 
         if "keypoints" in res and res["keypoints"] is not None:
@@ -2254,6 +2259,8 @@ class DualTransform(BasicTransform):
         if self._semantic_mask_label_mappings:
             res = self._apply_label_mapping_to_semantic_masks(res, **sampled_params.params)
 
+        if split_copies is not None:
+            split_copies(res, sampled_params.params)
         return res
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:

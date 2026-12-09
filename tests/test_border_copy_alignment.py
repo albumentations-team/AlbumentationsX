@@ -253,3 +253,35 @@ def test_chained_alias_to_keypoints_still_transforms() -> None:
     padded = transform(image=np.zeros((10, 10, 3), np.uint8), extra=np.array([[3.0, 4.0, 0.0, 0.0, 0.0]], np.float32))
 
     np.testing.assert_array_equal(padded["extra"][0, :2], [5.0, 6.0])
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Pad(10, border_mode=cv2.BORDER_REFLECT_101, p=1),
+        A.Affine(scale=(0.4, 0.4), border_mode=cv2.BORDER_REFLECT_101, p=1),
+        A.PadIfNeeded(40, 40, border_mode=cv2.BORDER_REFLECT_101, p=1),
+        A.RandomCrop(40, 40, pad_if_needed=True, border_mode=cv2.BORDER_REFLECT_101, p=1),
+        A.Rotate(angle_range=(30, 30), border_mode=cv2.BORDER_REFLECT_101, p=1),
+    ],
+    ids=lambda transform: type(transform).__name__,
+)
+def test_bound_box_copies_leave_unbound_keypoint_labels(transform: A.DualTransform) -> None:
+    pipeline = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["keypoint_labels"]),
+        instance_binding=["bboxes", "masks"],
+        seed=0,
+    )
+    mask = np.zeros((20, 20), np.uint8)
+    mask[2:8, 2:8] = 1
+
+    transformed = pipeline(
+        image=np.zeros((20, 20, 3), np.uint8),
+        instances=[{"bbox": np.array([2, 2, 8, 8], np.float32), "mask": mask}],
+        keypoints=np.array([[3, 3], [12, 12]], np.float32),
+        keypoint_labels=np.array([7, 9]),
+    )
+
+    assert set(np.asarray(transformed["keypoint_labels"]).tolist()) == {7, 9}

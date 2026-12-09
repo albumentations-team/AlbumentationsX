@@ -37,7 +37,7 @@ from albumentations.core.transforms_interface import (
 from albumentations.core.type_definitions import ALL_GEOMETRIC_TARGETS, CV2_BORDER_CONSTANT, BorderModeType
 
 from . import functional as fgeometric
-from ._border_copies import BorderCopyInstances, translation
+from ._border_copies import BorderCopyInstances, bbox_copy_id_stride, keypoint_copy_id_stride, translation
 from ._functional_vector_fields import translate_vector_field
 
 __all__ = [
@@ -274,7 +274,6 @@ class Pad(BorderCopyInstances, DualTransform):
         pad_right: int,
         shape: tuple[int, int],
         bbox_type: Literal["hbb", "obb"],
-        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         image_shape = shape[:2]
@@ -289,7 +288,7 @@ class Pad(BorderCopyInstances, DualTransform):
             self.border_mode,
             image_shape=image_shape,
             bbox_type=bbox_type,
-            copy_id_stride=copy_id_stride,
+            copy_id_stride=bbox_copy_id_stride(),
         )
 
         rows, cols = shape[:2]
@@ -306,7 +305,6 @@ class Pad(BorderCopyInstances, DualTransform):
         pad_left: int,
         pad_right: int,
         shape: tuple[int, int],
-        copy_id_stride: int,
         **params: Any,
     ) -> np.ndarray:
         return fgeometric.pad_keypoints(
@@ -317,7 +315,7 @@ class Pad(BorderCopyInstances, DualTransform):
             pad_right,
             self.border_mode,
             image_shape=shape[:2],
-            copy_id_stride=copy_id_stride,
+            copy_id_stride=keypoint_copy_id_stride(),
         )
 
     def apply_to_images(

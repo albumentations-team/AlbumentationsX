@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from collections.abc import Callable, Mapping
+from typing import Any, cast
 
 import cv2
 import numpy as np
 
 from albumentations.core.invocation import get_current_invocation
-from albumentations.core.transform_params import SampledParams
 from albumentations.core.type_definitions import TILED_BORDER_MODES, StackedMasks4D
 
 from ._functional_shared import border_tile_offsets
 
-if TYPE_CHECKING:
-    from albumentations.core.transforms_interface import TargetSet
-
-
 _TILE_EDGE_TOLERANCE = 1e-6
-# Handlers of these targets take no copy stride, so calls with nothing else skip building the strides.
-_PIXEL_TARGETS = frozenset({"image", "images", "mask", "masks", "volume", "volumes", "mask3d", "masks3d"})
+
+
+def bbox_copy_id_stride() -> int:
+    """Return the number of bound instances while a transform copies their boxes at its border, otherwise 0."""
+    invocation = get_current_invocation()
+    return 0 if invocation is None else invocation.copy_id_strides[0]
+
+
+def keypoint_copy_id_stride() -> int:
+    """Return the stride of `bbox_copy_id_stride` when keypoints are bound too, otherwise 0."""
+    invocation = get_current_invocation()
+    return 0 if invocation is None else invocation.copy_id_strides[1]
 
 
 class BorderCopyInstances:
@@ -31,8 +36,6 @@ class BorderCopyInstances:
     """
 
     border_mode: int
-    # Filled in for each call; it never enters sampled or replayed parameters.
-    _runtime_generated_params: ClassVar[frozenset[str]] = frozenset({"copy_id_stride", "keypoint_copy_id_stride"})
 
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         raise NotImplementedError
@@ -41,47 +44,23 @@ class BorderCopyInstances:
         """Return the (height, width) of the image whose border the mode copies; a crop before padding overrides it."""
         return cast("tuple[int, int]", tuple(params["shape"][:2]))
 
-    def _takes_no_stride(self, data: Mapping[str, Any]) -> bool:
-        """Whether no input reaches an annotation handler; frame routes only rename inputs to images."""
-        if not self._additional_targets:  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
-            return data.keys() <= _PIXEL_TARGETS
-        # Additional targets can chain a name to any handler, so only the handlers themselves tell.
-        handlers = self._key2func  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
-        annotation_handlers = (self.apply_to_bboxes, self.apply_to_keypoints)  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
-        return not any(handlers.get(name) in annotation_handlers for name in data)
+    def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any], Mapping[str, Any]], None] | None:
+        if bboxes is None or self.border_mode not in TILED_BORDER_MODES:
+            return None
+        invocation = get_current_invocation()
+        policy = None if invocation is None else invocation.annotation_policy
+        binding = None if policy is None else policy._instance_binding  # noqa: SLF001 - root binding policy
+        if invocation is None or binding is None or "bboxes" not in binding or not len(bboxes):
+            return None
+        stride = len(bboxes)
+        context = invocation  # a non-optional name for the closure
+        context.copy_id_strides = stride, stride if "keypoints" in binding else 0
 
-    def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
-        apply = super().apply_with_uniform_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]
-        if self._takes_no_stride(kwargs):
-            return apply(params, *args, **kwargs)
-        return apply({**params, "copy_id_stride": 0, "keypoint_copy_id_stride": 0}, *args, **kwargs)
+        def split(result: dict[str, Any], params: Mapping[str, Any]) -> None:
+            context.copy_id_strides = 0, 0
+            self._split_border_copies(result, binding, params, stride)
 
-    def _apply_with_params(
-        self,
-        sampled_params: SampledParams,
-        targets: TargetSet | None,
-        /,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        apply = super()._apply_with_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]
-        if self._takes_no_stride(kwargs):
-            return apply(sampled_params, targets, **kwargs)
-        stride, binding = 0, None
-        bboxes = kwargs.get("bboxes")
-        if self.border_mode in TILED_BORDER_MODES and bboxes is not None:
-            invocation = get_current_invocation()
-            policy = None if invocation is None else invocation.annotation_policy
-            binding = None if policy is None else policy._instance_binding  # noqa: SLF001 - root binding policy
-            if binding is not None and "bboxes" in binding:
-                stride = len(bboxes)
-
-        keypoint_stride = stride if binding is not None and "keypoints" in binding else 0
-        params = {**sampled_params.params, "copy_id_stride": stride, "keypoint_copy_id_stride": keypoint_stride}
-        runtime_params = SampledParams(params, sampled_params.target_params, sampled_params.target_schema)
-        result = apply(runtime_params, targets, **kwargs)
-        if stride:
-            self._split_border_copies(result, cast("frozenset[str]", binding), sampled_params.params, stride)
-        return result
+        return split
 
     def _split_border_copies(
         self,

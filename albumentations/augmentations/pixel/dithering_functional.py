@@ -202,17 +202,8 @@ ERROR_DIFFUSION_KERNELS = {
 
 
 @functools.lru_cache(maxsize=16)
-def generate_bayer_matrix(size: int) -> np.ndarray:
-    """Generate Bayer threshold matrix for ordered dithering (cached). size in {2,4,8,16}.
-    Returns matrix in [0, 1]. Tiled to image size in ordered-dither paths.
-
-    Args:
-        size (int): Size of the matrix (2, 4, 8, or 16).
-
-    Returns:
-        np.ndarray: Bayer matrix normalized to [0, 1] range.
-
-    """
+def _bayer_ranks(size: int) -> np.ndarray:
+    """Return the integer Bayer ranks 0..size**2-1 (cached); size in {2,4,8,16}."""
     if size == 2:
         matrix = np.array([[0, 2], [3, 1]], dtype=np.float32)
     elif size == 4:
@@ -227,7 +218,7 @@ def generate_bayer_matrix(size: int) -> np.ndarray:
         )
     elif size == 8:
         # Generate 8x8 from 4x4
-        base = generate_bayer_matrix(4) * 4
+        base = _bayer_ranks(4) * 4
         matrix = np.zeros((8, 8), dtype=np.float32)
         matrix[:4, :4] = base
         matrix[:4, 4:] = base + 2
@@ -235,7 +226,7 @@ def generate_bayer_matrix(size: int) -> np.ndarray:
         matrix[4:, 4:] = base + 1
     elif size == 16:
         # Generate 16x16 from 8x8
-        base = generate_bayer_matrix(8) * 4
+        base = _bayer_ranks(8) * 4
         matrix = np.zeros((16, 16), dtype=np.float32)
         matrix[:8, :8] = base
         matrix[:8, 8:] = base + 2
@@ -245,10 +236,23 @@ def generate_bayer_matrix(size: int) -> np.ndarray:
         msg = f"Unsupported Bayer matrix size: {size}"
         raise ValueError(msg)
 
-    # Normalize to [0, 1]
-    result = matrix / (size * size)
-    # Return copy to prevent cache pollution since numpy arrays are mutable
-    return result.copy()
+    return matrix
+
+
+def generate_bayer_matrix(size: int) -> np.ndarray:
+    """Generate Bayer threshold matrix for ordered dithering. size in {2,4,8,16}.
+    Thresholds sit at the centre of each of the size**2 equal bins of [0, 1], so in
+    two-level dithering a flat tone of intensity t turns on a fraction t of the pixels.
+    Tiled to image size in ordered-dither paths.
+
+    Args:
+        size (int): Size of the matrix (2, 4, 8, or 16).
+
+    Returns:
+        np.ndarray: Bayer matrix of thresholds (k + 0.5) / size**2 in (0, 1).
+
+    """
+    return (_bayer_ranks(size) + 0.5) / (size * size)
 
 
 def quantize_value(value: float, n_levels: int) -> float:
@@ -525,6 +529,10 @@ def ordered_dither(
         ImageFloat32: Dithered image in [0, 1] range.
 
     """
+    if n_colors < 2:
+        msg = f"n_colors must be at least 2, got {n_colors}"
+        raise ValueError(msg)
+
     # Generate Bayer matrix
     bayer = generate_bayer_matrix(matrix_size)
 
@@ -550,8 +558,9 @@ def ordered_dither(
 
     # Quantize to n_colors levels using vectorized numpy operations
     # Float32 working input keeps quantization arithmetic in one dtype.
-    quantized = np.floor(dithered * n_colors) / n_colors
-    return np.clip(quantized, 0, (n_colors - 1) / n_colors).astype(np.float32)
+    # Levels span [0, 1] as multiples of 1 / (n_colors - 1), matching the uint8 path.
+    level_index = np.minimum(np.floor(dithered * n_colors), n_colors - 1)
+    return (level_index / (n_colors - 1)).astype(np.float32)
 
 
 def error_diffusion_dither(

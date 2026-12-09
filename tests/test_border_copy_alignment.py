@@ -235,3 +235,13 @@ def test_pad_keypoints_gives_no_copies_to_excluded_rows_when_copies_get_instance
     parents = np.where(result[:, -1] < 0, -result[:, -1] - 1, result[:, -1]) % 2
     assert 0 in parents[result[:, -1] >= 0]
     assert 0 not in parents[result[:, -1] < 0]
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_CONSTANT, cv2.BORDER_REFLECT_101])
+def test_pixel_target_name_remapped_to_keypoints_still_transforms(border_mode: int) -> None:
+    """The pixel-only shortcut follows additional targets, not input names."""
+    image = np.zeros((10, 10, 3), np.uint8)
+    pipeline = A.Compose([A.Pad(2, border_mode=border_mode, p=1)], additional_targets={"mask": "keypoints"}, seed=0)
+    pipeline_result = pipeline(image=image, mask=np.array([[3.0, 4.0, 0.0, 0.0, 0.0]], np.float32))
+
+    np.testing.assert_array_equal(pipeline_result["mask"][0, :2], [5.0, 6.0])

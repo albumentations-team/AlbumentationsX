@@ -41,9 +41,18 @@ class BorderCopyInstances:
         """Return the (height, width) of the image whose border the mode copies; a crop before padding overrides it."""
         return cast("tuple[int, int]", tuple(params["shape"][:2]))
 
+    def _takes_no_stride(self, data: Mapping[str, Any]) -> bool:
+        """Whether every input resolves to a pixel target, as frame routes and additional targets rename inputs."""
+        invocation = get_current_invocation()
+        routes = {} if invocation is None or invocation.frame_state is None else invocation.frame_state.routes
+        aliases: Mapping[str, str] = self._additional_targets  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
+        if not routes and not aliases:
+            return data.keys() <= _PIXEL_TARGETS
+        return all(routes.get(name, aliases.get(name, name)) in _PIXEL_TARGETS for name in data)
+
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         apply = super().apply_with_uniform_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]
-        if kwargs.keys() <= _PIXEL_TARGETS:
+        if self._takes_no_stride(kwargs):
             return apply(params, *args, **kwargs)
         return apply({**params, "copy_id_stride": 0, "keypoint_copy_id_stride": 0}, *args, **kwargs)
 
@@ -55,7 +64,7 @@ class BorderCopyInstances:
         **kwargs: Any,
     ) -> dict[str, Any]:
         apply = super()._apply_with_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]
-        if kwargs.keys() <= _PIXEL_TARGETS:
+        if self._takes_no_stride(kwargs):
             return apply(sampled_params, targets, **kwargs)
         stride, binding = 0, None
         bboxes = kwargs.get("bboxes")

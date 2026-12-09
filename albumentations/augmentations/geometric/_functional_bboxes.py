@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, cast
 
 from numpy.typing import NDArray
@@ -27,22 +27,16 @@ from ._functional_images import (
 from ._functional_shared import (
     BBOX_OBB_MIN_COLUMNS,
     NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS,
-    NUM_MULTI_CHANNEL_DIMENSIONS,
     TILED_BORDER_MODES,
-    bboxes_from_masks,
-    bboxes_to_mask,
     border_tile_period,
     cv2,
     denormalize_bboxes,
     handle_empty_array,
     mark_border_copy_ids,
-    mask_to_bboxes,
-    masks_from_bboxes,
     normalize_bboxes,
     np,
     obb_to_polygons,
     polygons_to_obb,
-    reduce_sum,
     remap,
 )
 
@@ -631,28 +625,6 @@ def _is_identity_remap(map_x: np.ndarray, map_y: np.ndarray, image_shape: tuple[
     )
 
 
-def _rasterize_obb_masks(bboxes: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
-    height, width = image_shape[:2]
-    masks = np.zeros((height, width, len(bboxes)), dtype=np.uint8)
-    polygons = np.rint(obb_to_polygons(bboxes)).astype(np.int32)
-    if len(bboxes) == 1:
-        cv2.fillConvexPoly(masks[..., 0], polygons[0], 1)
-        return masks
-
-    plane = np.empty((height, width), dtype=np.uint8)
-    for index, polygon in enumerate(polygons):
-        x, y, box_width, box_height = cv2.boundingRect(polygon)
-        x_min, y_min = max(0, x), max(0, y)
-        x_max, y_max = min(width, x + box_width), min(height, y + box_height)
-        if x_min >= x_max or y_min >= y_max:
-            continue
-        support = plane[: y_max - y_min, : x_max - x_min]
-        support.fill(0)
-        cv2.fillConvexPoly(support, polygon - np.array((x_min, y_min), dtype=np.int32), 1)
-        masks[y_min:y_max, x_min:x_max, index] = support
-    return masks
-
-
 @handle_empty_array("bboxes")
 def remap_bboxes(
     bboxes: np.ndarray,
@@ -684,26 +656,87 @@ def remap_bboxes(
         return bboxes.copy()
 
     pixel_boxes = denormalize_bboxes(bboxes, image_shape) if normalized else bboxes
-    bbox_masks = (
-        _rasterize_obb_masks(pixel_boxes, image_shape)
-        if bbox_type == "obb"
-        else bboxes_to_mask(pixel_boxes, image_shape)
-    )
+    result = _fit_remapped_boxes(pixel_boxes, map_x, map_y, image_shape, bbox_type)
+    return normalize_bboxes(result, image_shape) if normalized else result
 
+
+def _fit_remapped_boxes(
+    bboxes: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    image_shape: tuple[int, int],
+    bbox_type: Literal["hbb", "obb"],
+) -> np.ndarray:
+    """Remap pixel boxes one at a time, reading only the part of the maps that can sample each box."""
+    height, width = image_shape[:2]
+    map_height, map_width = map_x.shape[:2]
     map_x = map_x.astype(np.float32, copy=False)
     map_y = map_y.astype(np.float32, copy=False)
+    # With float maps, OpenCV rounds nearest-neighbor ties by channel count. Fixed-point maps hold the sampled
+    # source pixel itself.
+    sources = cv2.convertMaps(map_x, map_y, cv2.CV_16SC2, nninterpolation=True)[0]
 
-    transformed_masks = remap(
-        bbox_masks,
-        map_x,
-        map_y,
-        interpolation=cv2.INTER_NEAREST,
-        border_mode=cv2.BORDER_CONSTANT,
-        border_value=0,
-    )
+    # No output pixel farther than this from a source pixel samples it. A non-finite map gives the whole extent.
+    offset_x = np.abs(map_x - np.arange(map_width, dtype=np.float32))
+    offset_y = np.abs(map_y - np.arange(map_height, dtype=np.float32)[:, None])
+    reach_x = int(np.fmin(offset_x.max(), max(width, map_width))) + 1
+    reach_y = int(np.fmin(offset_y.max(), max(height, map_height))) + 1
 
-    result = mask_to_bboxes(transformed_masks, pixel_boxes, bbox_type=bbox_type)
-    return normalize_bboxes(result, image_shape) if normalized else result
+    if bbox_type == "obb":
+        num_coords = 5
+        polygons = np.rint(obb_to_polygons(bboxes)).astype(np.int32)
+        corners = np.array([cv2.boundingRect(polygon) for polygon in polygons])
+        corners[:, 2:] += corners[:, :2] - 1
+        rects = np.clip(corners, (0, 0, -1, -1), (width, height, width - 1, height - 1)).tolist()
+        plane = np.zeros((height, width, 1), dtype=np.uint8)
+
+        def warp_box(index: int, region: np.ndarray) -> np.ndarray:
+            x_min, y_min, x_max, y_max = rects[index]
+            cv2.fillConvexPoly(plane, polygons[index], 1)
+            # Fixed-point maps carry both axes, so there is no second map.
+            warped = remap(plane, region, cast("np.ndarray", None), interpolation=cv2.INTER_NEAREST)
+            plane[y_min : y_max + 1, x_min : x_max + 1] = 0
+            return warped
+
+    else:
+        num_coords = 4
+        limits = (width - 1, height - 1, width - 1, height - 1)
+        rects = np.clip(np.rint(bboxes[:, :4]), 0, limits).astype(int).tolist()
+
+        def warp_box(index: int, region: np.ndarray) -> np.ndarray:
+            # The box mask is its rectangle, so a pixel is set when its source lies inside.
+            x_min, y_min, x_max, y_max = rects[index]
+            return cv2.inRange(region, (x_min, y_min), (x_max, y_max))
+
+    fitted = []
+    for index, (x_min, y_min, x_max, y_max) in enumerate(rects):
+        box = None
+        left, top = max(x_min - reach_x, 0), max(y_min - reach_y, 0)
+        region = sources[top : y_max + reach_y + 1, left : x_max + reach_x + 1]
+        if x_min <= x_max and y_min <= y_max and region.size:
+            box = _fit_support(warp_box(index, region), (left, top), bbox_type)
+        fitted.append(bboxes[index, :num_coords].tolist() if box is None else box)
+
+    result = np.array(fitted)
+    return np.column_stack([result, bboxes[:, num_coords:]]) if bboxes.shape[1] > num_coords else result
+
+
+def _fit_support(
+    support: np.ndarray,
+    offset: tuple[int, int],
+    bbox_type: Literal["hbb", "obb"],
+) -> list[float] | None:
+    """Fit a box to the nonzero pixels of `support`, whose top-left corner is at `offset`. None when empty."""
+    x, y, box_width, box_height = cv2.boundingRect(support)
+    if not box_width:
+        return None
+    if bbox_type == "hbb":
+        left, top = offset
+        return [left + x, top + y, left + x + box_width - 1, top + y + box_height - 1]
+    points = (cv2.findNonZero(support).reshape(-1, 2) + np.array(offset, dtype=np.int32)).astype(np.float32)
+    # boxPoints + polygons_to_obb keeps the angle convention independent of the OpenCV version.
+    corners = cv2.boxPoints(cv2.minAreaRect(points)).astype(np.float64)
+    return polygons_to_obb(corners.reshape(1, 4, 2))[0].tolist()
 
 
 @handle_empty_array("bboxes")
@@ -965,6 +998,35 @@ def flip_bboxes(
     return flipped_bboxes
 
 
+def _bounds_of_transformed_boxes(
+    bboxes: np.ndarray,
+    image_shape: tuple[int, int],
+    reach: tuple[int, int],
+    transform: Callable[[np.ndarray], np.ndarray],
+) -> np.ndarray:
+    """Replace each box with the pixel bounds of its transformed binary mask, or -1 when nothing is left.
+
+    `transform` gets the part of the mask within `reach` (x, y) pixels of the box. All boxes share one mask plane.
+    """
+    height, width = image_shape[:2]
+    reach_x, reach_y = reach
+    result = bboxes.copy()
+    plane = np.zeros((height, width), dtype=np.uint8)
+    rects = np.clip(bboxes[:, :4].astype(int), 0, (width, height, width, height)).tolist()
+    for index, (x_min, y_min, x_max, y_max) in enumerate(rects):
+        bounds = (-1, -1, -1, -1)
+        if x_min < x_max and y_min < y_max:
+            left, top = max(x_min - reach_x, 0), max(y_min - reach_y, 0)
+            plane[y_min:y_max, x_min:x_max] = 1
+            region = plane[top : min(y_max + reach_y, height), left : min(x_max + reach_x, width)]
+            x, y, box_width, box_height = cv2.boundingRect(transform(region))
+            plane[y_min:y_max, x_min:x_max] = 0
+            if box_width:
+                bounds = (left + x, top + y, left + x + box_width, top + y + box_height)
+        result[index, :4] = bounds
+    return result
+
+
 @handle_empty_array("bboxes")
 def bbox_distort_image(
     bboxes: np.ndarray,
@@ -983,20 +1045,13 @@ def bbox_distort_image(
 
     """
     geometry = prepare_grid_elastic_geometry(generated_mesh)
-    bboxes = bboxes.copy()
-    masks = masks_from_bboxes(bboxes, image_shape)
-
-    transformed_masks = cv2.merge(
-        [distort_image(mask, geometry, cv2.INTER_NEAREST) for mask in masks],
+    height, width = image_shape[:2]
+    return _bounds_of_transformed_boxes(
+        bboxes,
+        image_shape,
+        (width, height),
+        lambda mask: distort_image(mask, geometry, cv2.INTER_NEAREST),
     )
-
-    if transformed_masks.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-        transformed_masks = transformed_masks.transpose(2, 0, 1)
-
-    # Normalize the returned bboxes
-    bboxes[:, :4] = bboxes_from_masks(transformed_masks)
-
-    return bboxes
 
 
 def is_valid_component(
@@ -1038,52 +1093,39 @@ def bboxes_grid_shuffle(
         np.ndarray: Shuffled bounding boxes
 
     """
-    masks = masks_from_bboxes(bboxes, image_shape)
+    height, width = image_shape[:2]
+    plane = np.zeros((height, width), dtype=np.uint8)
+    rects = np.clip(bboxes[:, :4].astype(int), 0, (width, height, width, height)).tolist()
+    components_bounds = []
+    sources = []  # index of the input box of each kept component
 
-    all_component_masks = []
-    extra_bbox_data = []  # Store additional bbox data for each component
+    for index, (x_min, y_min, x_max, y_max) in enumerate(rects):
+        if x_min >= x_max or y_min >= y_max:
+            continue
+        original_area = float((x_max - x_min) * (y_max - y_min))
+        plane[y_min:y_max, x_min:x_max] = 1
+        shuffled = swap_tiles_on_image(plane, tiles, mapping)
+        x, y, region_width, region_height = cv2.boundingRect(shuffled)
+        if region_width:
+            # An even origin keeps the 2x2 block scan of connectedComponents, hence the component order.
+            left, top = x & ~1, y & ~1
+            region = shuffled[top : y + region_height, left : x + region_width]
+            num_components, components = cv2.connectedComponents(region)
+            for label in range(1, num_components):  # Skip background (0)
+                component = (components == label).view(np.uint8)
+                if is_valid_component(float(cv2.countNonZero(component)), original_area, min_area, min_visibility):
+                    cx, cy, component_width, component_height = cv2.boundingRect(component)
+                    cx, cy = cx + left, cy + top
+                    components_bounds.append((cx, cy, cx + component_width, cy + component_height))
+                    sources.append(index)
+        plane[y_min:y_max, x_min:x_max] = 0
 
-    for idx, mask in enumerate(masks):
-        original_area = float(reduce_sum(mask))  # Get original mask area
-
-        # Shuffle the mask
-        shuffled_mask = swap_tiles_on_image(mask, tiles, mapping)
-
-        # Find connected components
-        num_components, components = cv2.connectedComponents(
-            shuffled_mask.astype(np.uint8),
-        )
-
-        # For each component, create a separate binary mask
-        for comp_idx in range(1, num_components):  # Skip background (0)
-            component_mask = (components == comp_idx).astype(np.uint8)
-
-            component_area = float(reduce_sum(component_mask))
-            if is_valid_component(
-                component_area,
-                original_area,
-                min_area,
-                min_visibility,
-            ):
-                all_component_masks.append(component_mask)
-                # Append additional bbox data for this component
-                if bboxes.shape[1] > NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS:
-                    extra_bbox_data.append(bboxes[idx, 4:])
-
-    if all_component_masks:
-        component_masks_array = np.array(all_component_masks)
-        del all_component_masks
-        shuffled_bboxes = bboxes_from_masks(component_masks_array)
-
-        # Add back additional bbox data if present
-        if extra_bbox_data:
-            bbox_data_array = np.array(extra_bbox_data)
-            del extra_bbox_data
-            return np.column_stack([shuffled_bboxes, bbox_data_array])
-    else:
-        # Handle case where no valid components were found
+    if not components_bounds:
         return np.zeros((0, bboxes.shape[1]), dtype=bboxes.dtype)
 
+    shuffled_bboxes = np.array(components_bounds, dtype=np.int32)
+    if bboxes.shape[1] > NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS:
+        return np.column_stack([shuffled_bboxes, bboxes[sources, NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS:]])
     return shuffled_bboxes
 
 
@@ -1112,15 +1154,13 @@ def bboxes_morphology(
         np.ndarray: The morphology applied to the bounding boxes.
 
     """
-    bboxes = bboxes.copy()
-    masks = masks_from_bboxes(bboxes, image_shape)
-    transformed_masks = np.empty_like(masks)
-
-    for index, mask in enumerate(masks):
-        transformed_masks[index] = morphology(mask, kernel, operation)
-
-    bboxes[:, :4] = bboxes_from_masks(transformed_masks)
-    return bboxes
+    kernel_height, kernel_width = kernel.shape[:2]
+    return _bounds_of_transformed_boxes(
+        bboxes,
+        image_shape,
+        (kernel_width, kernel_height),
+        lambda mask: morphology(mask, kernel, operation),
+    )
 
 
 __all__ = [

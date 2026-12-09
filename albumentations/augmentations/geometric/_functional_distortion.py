@@ -257,15 +257,12 @@ def evaluate_control_grid(
         width,
         control.shape[1],
     )
-    result = np.zeros((len(points64), 2), dtype=np.float64)
-    for row_tap in range(4):
-        for column_tap in range(4):
-            result += (
-                control[row_indices[:, row_tap], column_indices[:, column_tap]]
-                * row_weights[:, row_tap, None]
-                * column_weights[:, column_tap, None]
-            )
-    return result
+    taps = row_indices[:, :, None] * control.shape[1] + column_indices[:, None, :]
+    terms = control.reshape(-1, 2).take(taps.reshape(len(points64), 16), axis=0)
+    terms *= row_weights.repeat(4, axis=1)[:, :, None]
+    terms *= np.tile(column_weights, 4)[:, :, None]
+    # cumsum adds the taps strictly in order; a pairwise sum would round differently.
+    return np.cumsum(terms, axis=1, out=terms)[:, -1].copy()
 
 
 def create_elastic_maps(

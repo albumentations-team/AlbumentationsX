@@ -1,7 +1,7 @@
 """Runtime value objects for observing one composition execution."""
 
 import copy
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -190,7 +190,7 @@ class _ExecutionTrace:
         return (*self._node_path, index)
 
     @contextmanager
-    def node_scope(self, path: tuple[int, ...]) -> Iterator[None]:
+    def node_scope(self, path: tuple[int, ...]) -> Generator[None]:
         """Set `path` while one configured node dispatches so its leaf, composition, and skip records
         share the same structural graph identity.
         """
@@ -202,7 +202,7 @@ class _ExecutionTrace:
             self._node_path = previous_path
 
     @contextmanager
-    def snapshot_scope(self, factory: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> Iterator[None]:
+    def snapshot_scope(self, factory: Callable[[Mapping[str, Any]], Mapping[str, Any]]) -> Generator[None]:
         """Map nested working data to the public target view so trace snapshots describe values at
         the root boundary instead of internal aliases.
         """

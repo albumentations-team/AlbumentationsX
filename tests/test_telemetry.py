@@ -738,8 +738,11 @@ def test_environment_variables(monkeypatch, env_var, env_value, expected, tmp_pa
     assert test_settings.telemetry_enabled == expected
 
 
-def test_settings_manager():
+def test_settings_manager(monkeypatch):
     """Test the SettingsManager functionality."""
+    # The defaults asserted below are overridden by these variables.
+    monkeypatch.delenv("ALBUMENTATIONS_NO_TELEMETRY", raising=False)
+    monkeypatch.delenv("ALBUMENTATIONS_OFFLINE", raising=False)
     import tempfile
     from pathlib import Path
 

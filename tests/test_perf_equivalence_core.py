@@ -291,6 +291,8 @@ def test_instance_binding_groups_rows_per_instance(mask_target, mask_dtype, coun
         else:
             expected[:, 1] = 31 - expected[:, 1]
         np.testing.assert_allclose(actual["keypoints"], expected, rtol=0, atol=1e-5)
+        assert actual["mask"].dtype == mask_dtype
+        np.testing.assert_array_equal(actual["mask"], np.flip(source["mask"], axis=int(flip is A.HorizontalFlip)))
         assert actual["keypoint_labels"]["joint"] == source["keypoint_labels"]["joint"]
 
 
@@ -305,19 +307,16 @@ def test_label_numeric_detection_matches_per_item_check(labels):
 
 
 def test_opted_out_compose_collects_no_telemetry_data():
-    previous = settings.telemetry_enabled
-    settings._settings["telemetry"] = True
-    try:
-        with (
-            patch("albumentations.core.composition.get_telemetry_client"),
-            patch("albumentations.core.composition.get_environment_info") as environment,
-            patch("albumentations.core.composition.collect_pipeline_info") as pipeline,
-        ):
-            A.Compose([A.NoOp()], telemetry=False)
-        environment.assert_not_called()
-        pipeline.assert_not_called()
-    finally:
-        settings._settings["telemetry"] = previous
+    with (
+        patch.dict(settings._settings, {"telemetry": True}),
+        patch("albumentations.core.composition.get_telemetry_client"),
+        patch("albumentations.core.composition.get_environment_info") as environment,
+        patch("albumentations.core.composition.collect_pipeline_info") as pipeline,
+    ):
+        A.Compose([A.NoOp()], telemetry=False)
+
+    environment.assert_not_called()
+    pipeline.assert_not_called()
 
 
 @pytest.mark.parametrize("coord_format", ["xy", "xya"])
@@ -336,3 +335,11 @@ def test_scale_is_not_range_checked_as_an_angle_for_volumes():
     result = convert_keypoints_from_albumentations(keypoints, "xyz", (10, 10, 10), check_validity=True)
 
     np.testing.assert_array_equal(result, np.array([[1, 2, 3]], dtype=np.float32))
+
+
+@pytest.mark.parametrize("keypoint", [[20, 2, 3, 0, 7], [1, 2, 20, 0, 7]])
+def test_volume_keypoints_out_of_bounds_are_still_rejected(keypoint):
+    keypoints = np.array([keypoint], dtype=np.float32)
+
+    with pytest.raises(ValueError, match="to be in range"):
+        convert_keypoints_from_albumentations(keypoints, "xyz", (10, 10, 10), check_validity=True)

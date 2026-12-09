@@ -3617,3 +3617,30 @@ def test_at_least_one_crop_keeps_sampling_when_the_box_is_larger_than_the_crop()
 
 def _center_size_angle(boxes: np.ndarray) -> np.ndarray:
     return np.column_stack(((boxes[:, :2] + boxes[:, 2:4]) / 2, boxes[:, 2:4] - boxes[:, :2], boxes[:, 4]))
+
+
+def _obb_pipeline_with_clip_on_input() -> A.Compose:
+    return A.Compose(
+        [A.NoOp()],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb", clip_bboxes_on_input=True),
+    )
+
+
+def test_clip_bboxes_on_input_keeps_an_obb_whose_corners_are_inside() -> None:
+    # The stored x_min is -5, but the rotated corners span x 2.7..47.3.
+    box = np.array([[-5, 48.5, 55, 51.5, 45]], np.float32)
+
+    result = _obb_pipeline_with_clip_on_input()(image=np.zeros((100, 100, 3), np.uint8), bboxes=box)["bboxes"]
+
+    np.testing.assert_allclose(result, box, atol=1e-4)
+
+
+def test_clip_bboxes_on_input_wraps_the_clipped_corners_of_an_obb_crossing_the_edge() -> None:
+    box = np.array([[-30, 48.5, 80, 51.5, 45]], np.float32)
+    original = box.copy()
+    reach = np.sqrt(0.5) * (55 + 1.5)  # half extent of the rotated corners around the center (25, 50)
+
+    result = _obb_pipeline_with_clip_on_input()(image=np.zeros((100, 100, 3), np.uint8), bboxes=box)["bboxes"]
+
+    np.testing.assert_allclose(result, [[0, 50 - reach, 25 + reach, 50 + reach, 0]], atol=1e-3)
+    np.testing.assert_array_equal(box, original)

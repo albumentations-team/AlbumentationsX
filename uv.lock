@@ -86,6 +86,7 @@ ci-package = [
     { name = "twine" },
 ]
 ci-quality = [
+    { name = "albu-spec" },
     { name = "defusedxml" },
     { name = "google-docstring-parser" },
     { name = "hypothesis" },
@@ -217,6 +218,7 @@ ci-package = [
     { name = "twine", specifier = ">=7.0.0" },
 ]
 ci-quality = [
+    { name = "albu-spec", specifier = ">=0.0.8" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "google-docstring-parser", specifier = ">=0.0.11" },
     { name = "hypothesis", specifier = ">=6.165.5" },
@@ -486,7 +488,7 @@ name = "build"
 version = "1.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "os_name == 'nt' and sys_platform != 'darwin'" },
+    { name = "colorama", marker = "os_name == 'nt'" },
     { name = "packaging" },
     { name = "pyproject-hooks" },
 ]

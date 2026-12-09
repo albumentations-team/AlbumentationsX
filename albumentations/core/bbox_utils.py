@@ -649,9 +649,9 @@ def normalize_bboxes(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     """
     rows, cols = shape[:2]
 
-    normalized = bboxes.copy().astype(float)
-    normalized[:, [0, 2]] /= cols
-    normalized[:, [1, 3]] /= rows
+    normalized = bboxes.astype(float, order="C")
+    normalized[:, 0:4:2] /= cols  # basic slices: columns 0 and 2, then 1 and 3
+    normalized[:, 1:4:2] /= rows
     return normalized
 
 
@@ -858,58 +858,43 @@ def convert_bboxes_to_albumentations(
             f"Unknown source_format {source_format}. Supported formats are: 'coco', 'pascal_voc', 'yolo' and 'cxcywh'",
         )
 
-    bboxes = bboxes.copy().astype(np.float32)
-    converted_bboxes = np.zeros_like(bboxes)
-    converted_bboxes[:, 4:] = bboxes[:, 4:]  # Preserve additional columns
+    converted_bboxes = bboxes.astype(np.float32, order="C")  # Owned copy, converted in place
 
-    skip_normalize = False
-    if source_format == "coco":
-        converted_bboxes[:, 0] = bboxes[:, 0]  # x_min
-        converted_bboxes[:, 1] = bboxes[:, 1]  # y_min
-        converted_bboxes[:, 2] = bboxes[:, 0] + bboxes[:, 2]  # x_max
-        converted_bboxes[:, 3] = bboxes[:, 1] + bboxes[:, 3]  # y_max
-    elif source_format == "yolo":
-        # The unrotated width or height of an OBB inside the image can exceed the image side.
-        if check_validity and bbox_type == "hbb" and np.any((bboxes[:, :4] <= 0) | (bboxes[:, :4] > 1)):
-            raise ValueError(f"In YOLO format all coordinates must be float and in range (0, 1], got {bboxes}")
-        w_half, h_half = bboxes[:, 2] / 2, bboxes[:, 3] / 2
-        converted_bboxes[:, 0] = bboxes[:, 0] - w_half
-        converted_bboxes[:, 1] = bboxes[:, 1] - h_half
-        converted_bboxes[:, 2] = bboxes[:, 0] + w_half
-        converted_bboxes[:, 3] = bboxes[:, 1] + h_half
-    elif source_format == "cxcywh":
-        if bbox_type == "obb":
-            # OBB cxcywh is typically OpenCV minAreaRect format; convert via corners
-            bboxes32 = bboxes.astype(np.float32)
-            corners = np.array(
-                [
-                    cv2.boxPoints(
-                        (
-                            (float(bboxes32[index, 0]), float(bboxes32[index, 1])),
-                            (float(bboxes32[index, 2]), float(bboxes32[index, 3])),
-                            float(bboxes32[index, 4]),
-                        ),
-                    )
-                    for index in range(bboxes32.shape[0])
-                ],
-                dtype=np.float32,
-            )
-            internal_px = polygons_to_obb(corners)
-            converted_bboxes[:, :4] = normalize_bboxes(internal_px[:, :4], shape)
-            converted_bboxes[:, 4:5] = internal_px[:, 4:5]
-            skip_normalize = True
-        else:
-            # HBB: center ± half-dims
-            w_half, h_half = bboxes[:, 2] / 2, bboxes[:, 3] / 2
-            converted_bboxes[:, 0] = bboxes[:, 0] - w_half
-            converted_bboxes[:, 1] = bboxes[:, 1] - h_half
-            converted_bboxes[:, 2] = bboxes[:, 0] + w_half
-            converted_bboxes[:, 3] = bboxes[:, 1] + h_half
-    else:  # pascal_voc
-        converted_bboxes[:, :4] = bboxes[:, :4]
-
-    if source_format != "yolo" and not skip_normalize:
-        converted_bboxes[:, :4] = normalize_bboxes(converted_bboxes[:, :4], shape)
+    if source_format == "cxcywh" and bbox_type == "obb":
+        # OBB cxcywh is typically OpenCV minAreaRect format; convert via corners
+        corners = np.empty((len(converted_bboxes), 4, 2), dtype=np.float32)
+        for (x, y, box_width, box_height, angle), box_corners in zip(
+            converted_bboxes[:, :5].tolist(),
+            corners,
+            strict=True,
+        ):
+            cv2.boxPoints(((x, y), (box_width, box_height), angle), box_corners)
+        internal_px = polygons_to_obb(corners)
+        converted_bboxes[:, :4] = normalize_bboxes(internal_px[:, :4], shape)
+        converted_bboxes[:, 4:5] = internal_px[:, 4:5]
+    else:
+        if source_format == "coco":
+            converted_bboxes[:, 2] += converted_bboxes[:, 0]  # x_max
+            converted_bboxes[:, 3] += converted_bboxes[:, 1]  # y_max
+        elif source_format in {"yolo", "cxcywh"}:
+            # The unrotated width or height of an OBB inside the image can exceed the image side.
+            if (
+                check_validity
+                and source_format == "yolo"
+                and bbox_type == "hbb"
+                and np.any((converted_bboxes[:, :4] <= 0) | (converted_bboxes[:, :4] > 1))
+            ):
+                raise ValueError(
+                    f"In YOLO format all coordinates must be float and in range (0, 1], got {converted_bboxes}",
+                )
+            # Center and size to corners: the max corner is written while columns 0 and 1 still hold the center.
+            w_half, h_half = converted_bboxes[:, 2] / 2, converted_bboxes[:, 3] / 2
+            converted_bboxes[:, 2] = converted_bboxes[:, 0] + w_half
+            converted_bboxes[:, 3] = converted_bboxes[:, 1] + h_half
+            converted_bboxes[:, 0] -= w_half
+            converted_bboxes[:, 1] -= h_half
+        if source_format != "yolo":
+            converted_bboxes[:, :4] = normalize_bboxes(converted_bboxes[:, :4], shape)
 
     if check_validity:
         check_bboxes(converted_bboxes, shape, bbox_type)
@@ -951,8 +936,7 @@ def convert_bboxes_from_albumentations(
     if check_validity:
         check_bboxes(bboxes, shape, bbox_type)
 
-    converted_bboxes = np.zeros_like(bboxes)
-    converted_bboxes[:, 4:] = bboxes[:, 4:]  # Preserve additional columns
+    converted_bboxes = bboxes.copy(order="K")  # Keeps additional columns
 
     denormalized_bboxes = denormalize_bboxes(bboxes[:, :4], shape) if target_format != "yolo" else bboxes[:, :4]
 
@@ -1274,9 +1258,9 @@ def _filter_hbb_with_mask(
     clipped_widths = (clipped_bboxes[:, 2] - clipped_bboxes[:, 0]) * width
     clipped_heights = (clipped_bboxes[:, 3] - clipped_bboxes[:, 1]) * height
     clipped_areas = clipped_widths * clipped_heights
+    # Clipping never grows a side or flips its sign, so a positive clipped area implies a positive original area.
     keep_mask = (
-        (original_areas >= epsilon)
-        & (clipped_areas >= epsilon)
+        (clipped_areas >= epsilon)
         & (clipped_areas >= min_area - epsilon)
         & (clipped_areas >= min_visibility * original_areas)
         & (clipped_widths >= min_width - epsilon)
@@ -1289,6 +1273,8 @@ def _filter_hbb_with_mask(
         )
         keep_mask &= ratios <= max_accept_ratio
 
+    if clip_after_transform and keep_mask.all():
+        return clipped_bboxes, keep_mask
     filtered_bboxes = clipped_bboxes[keep_mask]
     if len(filtered_bboxes) == 0:
         return _empty_filter_result(bboxes, "hbb"), keep_mask
@@ -1437,10 +1423,10 @@ def masks_from_bboxes(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     height, width = shape[:2]
 
     masks = np.zeros((len(bboxes), height, width), dtype=np.uint8)
-    y, x = np.ogrid[:height, :width]
-
-    for i, (x_min, y_min, x_max, y_max) in enumerate(bboxes[:, :4].astype(int)):
-        masks[i] = (x_min <= x) & (x < x_max) & (y_min <= y) & (y < y_max)
+    # A negative slice bound would wrap around, so out-of-image coordinates are raised to 0.
+    corners = np.maximum(bboxes[:, :4].astype(int), 0).tolist()
+    for mask, (x_min, y_min, x_max, y_max) in zip(masks, corners, strict=True):
+        mask[y_min:y_max, x_min:x_max] = 1
 
     return masks
 

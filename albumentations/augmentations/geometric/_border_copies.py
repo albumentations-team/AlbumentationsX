@@ -27,7 +27,7 @@ class BorderCopyInstances:
 
     border_mode: int
     # Filled in for each call; it never enters sampled or replayed parameters.
-    _runtime_generated_params: ClassVar[frozenset[str]] = frozenset({"copy_id_stride"})
+    _runtime_generated_params: ClassVar[frozenset[str]] = frozenset({"copy_id_stride", "keypoint_copy_id_stride"})
 
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         raise NotImplementedError
@@ -38,7 +38,7 @@ class BorderCopyInstances:
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         apply = super().apply_with_uniform_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]
-        return apply({**params, "copy_id_stride": 0}, *args, **kwargs)
+        return apply({**params, "copy_id_stride": 0, "keypoint_copy_id_stride": 0}, *args, **kwargs)
 
     def _apply_with_params(
         self,
@@ -57,7 +57,8 @@ class BorderCopyInstances:
             if binding is not None and "bboxes" in binding:
                 stride = len(bboxes)
 
-        params = {**sampled_params.params, "copy_id_stride": stride}
+        keypoint_stride = stride if binding is not None and "keypoints" in binding else 0
+        params = {**sampled_params.params, "copy_id_stride": stride, "keypoint_copy_id_stride": keypoint_stride}
         result = apply(replace(sampled_params, params=params), targets, **kwargs)
         if stride:
             self._split_border_copies(result, cast("frozenset[str]", binding), sampled_params.params, stride)

@@ -55,7 +55,8 @@ def angle_to_2pi_range(angles: np.ndarray) -> np.ndarray:
     keypoint angles to or from user coord format.
 
     This function takes an array of angles and ensures they are all within
-    the range of 0 to 2π (exclusive) by applying modulo 2π.
+    the range of 0 to 2π (exclusive) by applying modulo 2π. A tiny negative angle,
+    whose modulo rounds up to 2π in its dtype, maps to 0.
 
     Args:
         angles (np.ndarray): Array of angle values in radians.
@@ -64,7 +65,8 @@ def angle_to_2pi_range(angles: np.ndarray) -> np.ndarray:
         np.ndarray: Array of the same shape as input with angles normalized to [0, 2π).
 
     """
-    return np.mod(angles, 2 * np.pi)
+    wrapped = np.mod(angles, 2 * np.pi)
+    return np.where(wrapped >= 2 * np.pi, 0, wrapped)
 
 
 class KeypointParams(Params):
@@ -440,11 +442,9 @@ def check_keypoints(keypoints: np.ndarray, shape: tuple[int, int] | tuple[int, i
     4. Angles are within the range [0, 2π)
 
     Args:
-        keypoints (np.ndarray): Array of keypoints with shape (N, 3+) for 3D or (N, 2+) for 2D.
-            - First 2 columns are always x, y
-            - Column 3 (if present) is z for 3D or angle for 2D
-            - Column 4 (if present) is angle for 3D or scale for 2D
-            - Column 5+ (if present) are additional attributes
+        keypoints (np.ndarray): Array of keypoints with shape (N, 2+) in [x, y, z, angle, scale, ...] order.
+            - z (column 2) is range-checked only for a 3D shape
+            - angle (column 3) is range-checked when present
         shape (tuple[int, int] | tuple[int, int, int]): The shape of the image/volume
             - (height, width) for 2D
             - (depth, height, width) for 3D
@@ -478,9 +478,8 @@ def check_keypoints(keypoints: np.ndarray, shape: tuple[int, int] | tuple[int, i
         z = keypoints[:, 2]
         invalid_z = (z < -0.5) | (z > depth - 0.5)
 
-    angle_col = 3 if depth is None else 4
-    if keypoints.shape[1] > angle_col:
-        angles = keypoints[:, angle_col]
+    if keypoints.shape[1] > 3:
+        angles = keypoints[:, 3]
         invalid_angles = (angles < 0) | (angles >= 2 * math.pi)
 
     if (
@@ -502,7 +501,6 @@ def check_keypoints(keypoints: np.ndarray, shape: tuple[int, int] | tuple[int, i
         width=width,
         height=height,
         depth=depth,
-        angle_col=angle_col,
     )
     if error_messages:
         raise ValueError("\n".join(error_messages))
@@ -520,7 +518,6 @@ def _keypoint_validation_errors(
     width: int,
     height: int,
     depth: int | None,
-    angle_col: int,
 ) -> list[str]:
     """Create detailed messages only after vectorized masks find an invalid keypoint, keeping the
     common valid-input path free from diagnostic allocations and scans.
@@ -545,7 +542,7 @@ def _keypoint_validation_errors(
 
     if invalid_angles is not None:
         error_messages.extend(
-            f"Expected angle for keypoint {keypoints[idx]} to be in range [0, 2π), got {keypoints[idx, angle_col]}"
+            f"Expected angle for keypoint {keypoints[idx]} to be in range [0, 2π), got {keypoints[idx, 3]}"
             for idx in np.flatnonzero(invalid_angles)
         )
 

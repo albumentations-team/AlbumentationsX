@@ -19,6 +19,7 @@ from ._functional_shared import (
     MAX_VALUES_BY_DTYPE,
     ImageUInt8,
     add_weighted,
+    apply_hsv_shift,
     apply_uint8_lut,
     clip,
     convert_dtype,
@@ -35,6 +36,8 @@ from ._functional_shared import (
     std,
     to_uint8_working_image,
 )
+
+_UINT8_RAMP = np.arange(256, dtype=np.float32)
 
 
 def _initialize_slic_centers(height: int, width: int, grid_step: int) -> np.ndarray:
@@ -252,11 +255,7 @@ def adjust_saturation_torchvision(
 def _adjust_hue_torchvision_uint8(img: ImageUInt8, factor: float) -> ImageUInt8:
     img = cast("ImageUInt8", cv2.cvtColor(img, cv2.COLOR_RGB2HSV))
 
-    lut = np.arange(0, 256, dtype=np.int16)
-    lut = np.mod(lut + 180 * factor, 180).astype(np.uint8)
-    hue = cast("ImageUInt8", cv2.extractChannel(img, 0))
-    apply_uint8_lut(hue, lut, out=hue)
-    cv2.insertChannel(hue, img, 0)
+    apply_hsv_shift(img, 180 * factor, 0, 0)
 
     return cast("ImageUInt8", cv2.cvtColor(img, cv2.COLOR_HSV2RGB))
 
@@ -332,15 +331,16 @@ def _apply_brightness_contrast_uint8(
     mean_at_contrast: float,
     brightness_first: bool,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    lut = np.arange(256, dtype=np.float32)
+    offset = mean_at_contrast * 255.0 * (1.0 - contrast_factor)
+    # ndarray.clip skips the np.clip dispatch overhead, which is visible on a 256-entry table.
     if brightness_first:
-        lut = np.clip(lut * brightness_factor, 0.0, 255.0)
-        lut = np.clip(lut * contrast_factor + mean_at_contrast * 255.0 * (1.0 - contrast_factor), 0.0, 255.0)
+        lut = (_UINT8_RAMP * brightness_factor).clip(0.0, 255.0)
+        lut = (lut * contrast_factor + offset).clip(0.0, 255.0)
     else:
-        lut = np.clip(lut * contrast_factor + mean_at_contrast * 255.0 * (1.0 - contrast_factor), 0.0, 255.0)
+        lut = (_UINT8_RAMP * contrast_factor + offset).clip(0.0, 255.0)
         # Values are non-negative after clipping, so floor matches the uint8 cast between torchvision operations.
         np.floor(lut, out=lut)
-        lut = np.clip(lut * brightness_factor, 0.0, 255.0)
+        lut = (lut * brightness_factor).clip(0.0, 255.0)
     return apply_uint8_lut(cast("ImageUInt8", img), lut.astype(np.uint8))
 
 
@@ -410,7 +410,7 @@ def apply_brightness_contrast_torchvision(
         img_mean /= 255.0
 
     # Propagate mean analytically: brightness scales the mean, clipped to [0, 1].
-    mean_at_contrast = float(np.clip(img_mean * brightness_factor, 0.0, 1.0)) if brightness_first else img_mean
+    mean_at_contrast = min(max(img_mean * brightness_factor, 0.0), 1.0) if brightness_first else img_mean
 
     if img.dtype == np.uint8:
         return _apply_brightness_contrast_uint8(

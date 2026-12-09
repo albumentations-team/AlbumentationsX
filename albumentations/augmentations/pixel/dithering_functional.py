@@ -392,7 +392,7 @@ def _floyd_steinberg_binary_uint8(img: ImageUInt8) -> ImageUInt8:
     row_stride = width + 2
     padded = np.zeros((height + 1, row_stride), dtype=np.float32)
     channel = padded[:-1, 1:-1]
-    np.multiply(img[:, :, 0], np.float32(1.0 / 255.0), out=channel)
+    np.multiply(img[..., 0], np.float32(1.0 / 255.0), out=channel)
     work = padded.ravel()
     errors = np.empty(min(height, (width + 1) // 2), dtype=np.float32)
     levels = np.empty_like(errors)
@@ -420,13 +420,13 @@ def _floyd_steinberg_binary_uint8(img: ImageUInt8) -> ImageUInt8:
         work[start + row_stride + 1 : stop + row_stride + 1 : width] += error * (1.0 / 16.0)
 
     result = np.empty_like(img)
-    np.multiply(channel, 255, out=result[:, :, 0], casting="unsafe")
+    np.multiply(channel, 255, out=result[..., 0], casting="unsafe")
     return result
 
 
 def _floyd_steinberg_binary_uint8_scalar(img: ImageUInt8) -> ImageUInt8:
     """Apply binary error diffusion when diagonals are too short to vectorize."""
-    channel = img[:, :, 0].astype(np.float32) * (1.0 / 255.0)
+    channel = img[..., 0].astype(np.float32) * (1.0 / 255.0)
     height, width = channel.shape
 
     for row_idx in range(height):
@@ -450,7 +450,7 @@ def _floyd_steinberg_binary_uint8_scalar(img: ImageUInt8) -> ImageUInt8:
                     channel[next_row_idx, next_col_idx] += error * (1.0 / 16.0)
 
     np.clip(channel, 0, 1, out=channel)
-    return (channel[:, :, np.newaxis] * 255).astype(np.uint8)
+    return (channel[..., None] * 255).astype(np.uint8)
 
 
 def _should_vectorize_ordered_dither(height: int, width: int, num_channels: int) -> bool:
@@ -487,27 +487,27 @@ def ordered_dither_uint8(
     tiled = np.tile(bayer, (tiles_height, tiles_width))[:height, :width]
 
     if n_colors == 2:
-        return np.multiply(img > tiled[:, :, np.newaxis], 255, dtype=np.uint8)
+        return np.multiply(img > tiled[..., None], 255, dtype=np.uint8)
     # Multi-level: Create LUT once outside channel loop
     levels = np.linspace(0, 255, n_colors).astype(np.uint8)
 
     lut = levels[np.minimum(np.arange(256) * n_colors // 256, n_colors - 1)]
 
-    if _should_vectorize_ordered_dither(height, width, img.shape[2]):
+    if _should_vectorize_ordered_dither(height, width, img.shape[-1]):
         dithered = img.astype(np.int16)
-        dithered += ((tiled.astype(np.int16) - 128) // n_colors)[:, :, np.newaxis]
+        dithered += ((tiled.astype(np.int16) - 128) // n_colors)[..., None]
         np.clip(dithered, 0, 255, out=dithered)
         return apply_uint8_lut(dithered.astype(np.uint8), lut)
 
     result = np.zeros_like(img)
-    for channel_idx in range(img.shape[2]):
-        channel = img[:, :, channel_idx]
+    for channel_idx in range(img.shape[-1]):
+        channel = img[..., channel_idx]
         # Add dither pattern and quantize
         dithered = channel.astype(np.int16) + (tiled.astype(np.int16) - 128) // n_colors
         np.clip(dithered, 0, 255, out=dithered)
 
         # Reuse the same LUT for all channels
-        result[:, :, channel_idx] = apply_uint8_lut(dithered.astype(np.uint8), lut)
+        result[..., channel_idx] = apply_uint8_lut(dithered.astype(np.uint8), lut)
 
     return result
 
@@ -543,7 +543,7 @@ def ordered_dither(
     tiled = np.tile(bayer, (tiles_height, tiles_width))[:height, :width]
 
     # Expand for color channels
-    tiled = np.expand_dims(tiled, axis=2)
+    tiled = tiled[..., None]
 
     if n_colors == 2:
         return (img > tiled).astype(np.float32)
@@ -597,13 +597,13 @@ def error_diffusion_dither(
     # Work on a copy
     result = img.copy()
     height, width = img.shape[:2]
-    num_channels = img.shape[2]
+    num_channels = img.shape[-1]
     is_binary = n_colors == 2
     max_level = n_colors - 1
 
     # Process each channel independently
     for channel_idx in range(num_channels):
-        channel = result[:, :, channel_idx].copy()
+        channel = result[..., channel_idx].copy()
 
         # Process pixels
         for row_idx in range(height):
@@ -632,7 +632,7 @@ def error_diffusion_dither(
 
         # Clip to valid range
         np.clip(channel, 0, 1, out=channel)
-        result[:, :, channel_idx] = channel
+        result[..., channel_idx] = channel
 
     return convert_dtype(result, input_dtype)
 
@@ -646,11 +646,11 @@ def _apply_dithering_to_grayscale(
     """Convert to grayscale, apply dithering, then broadcast to original channel count.
     Grayscale path: one channel dithered then expanded.
     """
-    original_channels = img.shape[2]
+    original_channels = img.shape[-1]
 
-    if img.shape[2] == 3:
+    if img.shape[-1] == 3:
         gray = to_gray_weighted_average(img)
-    elif img.shape[2] == 1:
+    elif img.shape[-1] == 1:
         gray = img
     else:
         gray = to_gray_average(img)
@@ -658,7 +658,7 @@ def _apply_dithering_to_grayscale(
     dithered = _apply_single_dithering_method(gray, method, n_colors, **kwargs)
 
     return cast(
-        "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", np.repeat(dithered, original_channels, axis=2)
+        "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", np.repeat(dithered, original_channels, axis=-1)
     )
 
 
@@ -693,7 +693,7 @@ def _apply_single_dithering_method(
         and n_colors == 2
         and kwargs.get("error_diffusion_algorithm", "floyd_steinberg") == "floyd_steinberg"
         and not kwargs.get("serpentine", False)
-        and img.shape[2] == 1
+        and img.shape[-1] == 1
     ):
         return _floyd_steinberg_binary_uint8(cast("ImageUInt8", img))
 

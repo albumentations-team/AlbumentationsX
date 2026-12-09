@@ -1199,3 +1199,14 @@ def test_keypoint_remap_methods(image_shape, keypoints, distortion_type):
             atol=1.0,
             err_msg="Identity transformation changed keypoint positions",
         )
+
+
+@pytest.mark.parametrize("image_shape", [(224, 224), (64, 96)])
+def test_remap_keypoints_via_mask_identity_keeps_interior_keypoints(image_shape):
+    height, width = image_shape
+    map_x, map_y = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    keypoints = np.array([[20, 30, 0.5, 1.5], [37, 41, 0, 0], [width - 7, 7, 1, 2]], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, image_shape)
+
+    np.testing.assert_allclose(result, keypoints, atol=1e-6)

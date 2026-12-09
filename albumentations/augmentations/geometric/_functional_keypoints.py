@@ -566,9 +566,10 @@ def remap_keypoints_via_mask(
     new_points = []
     for idx, kp in enumerate(keypoints, start=1):
         # Find points with this index
-        points = np.where(transformed_kp_mask == idx)
-        if len(points[0]) > 0:
-            new_points.append(np.concatenate([[points[1][0], points[0][0]], kp[2:]]))
+        rows, cols = np.nonzero(transformed_kp_mask == idx)
+        if len(rows) > 0:
+            # The centroid of the remapped disk, not its first raster pixel (the disk's top edge).
+            new_points.append(np.concatenate([[cols.mean(), rows.mean()], kp[2:]]))
 
     return np.array(new_points) if new_points else np.zeros((0, keypoints.shape[1]))
 

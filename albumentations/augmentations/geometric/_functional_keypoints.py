@@ -687,6 +687,7 @@ def pad_keypoints(
     image_shape: tuple[int, int],
     copy_id_stride: int = 0,
     visible_window: tuple[int, int, int, int] | None = None,
+    copied: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pad keypoints by given pad_top, pad_bottom, pad_left, pad_right. border_mode
     and image_shape; reflection or shift. For Pad with keypoints.
@@ -706,6 +707,8 @@ def pad_keypoints(
             instance ID, so it follows its box. Default is 0.
         visible_window (tuple[int, int, int, int] | None): Part of the padded image that border copies must fall into,
             as (x_min, y_min, x_max, y_max). Default is the whole padded image.
+        copied (np.ndarray | None): Boolean mask over the input rows; only the rows marked True get border copies.
+            Default is every row.
 
     Returns:
         np.ndarray: The padded keypoints.
@@ -744,7 +747,7 @@ def pad_keypoints(
         return keypoints
     if visible_window is None:
         visible_window = (0, 0, pad_left + cols + pad_right, pad_top + rows + pad_bottom)
-    return _drop_hidden_border_copies(keypoints, grid_dimensions, visible_window)
+    return _drop_hidden_border_copies(keypoints, grid_dimensions, visible_window, copied)
 
 
 def validate_keypoints(
@@ -907,9 +910,11 @@ def _drop_hidden_border_copies(
     keypoints: np.ndarray,
     grid_dims: dict[str, tuple[int, int]],
     visible_window: tuple[int, int, int, int],
+    copied: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Remove border copies that fall outside `visible_window` (x_min, y_min, x_max, y_max). Keypoints of the source
-    image are all kept, so that `KeypointParams.remove_invisible` alone decides about them.
+    """Remove border copies that fall outside `visible_window` (x_min, y_min, x_max, y_max), and the copies of rows
+    that `copied` excludes. Keypoints of the source image are all kept, in input order, so that
+    `KeypointParams.remove_invisible` alone decides about them.
     """
     grid_rows, grid_cols = grid_dims["grid_shape"]
     original_row, original_col = grid_dims["original_position"]
@@ -917,6 +922,8 @@ def _drop_hidden_border_copies(
     x_min, y_min, x_max, y_max = visible_window
     x, y = keypoints[:, 0], keypoints[:, 1]
     keep = (x >= x_min - 0.5) & (x <= x_max - 0.5) & (y >= y_min - 0.5) & (y <= y_max - 0.5)
+    if copied is not None:
+        keep &= np.tile(copied, grid_rows * grid_cols)
     start = (original_row * grid_cols + original_col) * count
     keep[start : start + count] = True
     return keypoints[keep]

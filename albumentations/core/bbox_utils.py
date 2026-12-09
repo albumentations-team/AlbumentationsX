@@ -65,13 +65,14 @@ class BboxParams(Params):
             this value will be removed. Default: 0.0.
 
         min_visibility (float): Minimum fraction of area for a bounding box to remain this box in the result.
-            Should be in [0.0, 1.0] range. Default: 0.0. The fraction is measured against the box as it entered the
-            current filtering step, which is already clipped by earlier steps. With `check_each_transform=True`
-            and several cropping or affine transforms, the per-step fractions multiply, so the visible part of the
-            original box can end below `min_visibility`. `check_each_transform=False` filters once at the end
-            against the transformed, unclipped box, which for chained crops equals the visible fraction of the
-            original box when `clip_after_transform=True`; without clipping both areas are the same unclipped
-            area and the box is kept.
+            Should be in [0.0, 1.0] range. Default: 0.0. The fraction is the clipped area divided by the area of the box
+            as it entered the current filtering step, so it can drop below 1 only with `clip_after_transform=True`.
+            With clipping and `check_each_transform=True`, each step measures against the box already clipped by
+            earlier steps, so across several cropping or affine transforms the fractions multiply and the visible part
+            of the original box can end below `min_visibility`. `check_each_transform=False` filters once at the end
+            against the transformed, unclipped box, which for chained crops is the visible fraction of the original
+            box. Without clipping the box passes this test, though `min_area`, `min_width`, `min_height` and transforms
+            that filter boxes themselves, such as `MaskDropout`, can still remove it.
 
         min_width (float): Minimum width of a bounding box in pixels or normalized units. Bounding boxes with width
             less than this value will be removed. Default: 0.0.

@@ -1091,7 +1091,10 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
         return clip_bboxes(bboxes, shape)
 
     extents = obb_corner_extents(bboxes, shape)
-    outside = np.maximum(-extents, extents - 1).max(axis=1) > _OBB_EDGE_TOLERANCE
+    # The extents use absolute side lengths, so a row with a reversed or empty side would turn into a valid box.
+    # Such a row is left for the filter or the bounds check to reject.
+    positive_size = (bboxes[:, 2] > bboxes[:, 0]) & (bboxes[:, 3] > bboxes[:, 1])
+    outside = (np.maximum(-extents, extents - 1).max(axis=1) > _OBB_EDGE_TOLERANCE) & positive_size
 
     if not outside.any():
         return bboxes

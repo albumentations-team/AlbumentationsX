@@ -3644,3 +3644,44 @@ def test_clip_bboxes_on_input_wraps_the_clipped_corners_of_an_obb_crossing_the_e
 
     np.testing.assert_allclose(result, [[0, 50 - reach, 25 + reach, 50 + reach, 0]], atol=1e-3)
     np.testing.assert_array_equal(box, original)
+
+
+@pytest.mark.parametrize("filter_invalid_bboxes", [False, True])
+@pytest.mark.parametrize("box", [[90, 10, 10, 90, 45], [40, 40, 40, 60, 30], [40, 40, 60, 40, 30]])
+def test_clip_bboxes_on_input_does_not_turn_an_empty_or_reversed_obb_into_a_valid_box(
+    box: list[float],
+    filter_invalid_bboxes: bool,
+) -> None:
+    image = np.zeros((100, 100, 3), np.uint8)
+    boxes = np.array([box], np.float32)
+
+    def run(clip_bboxes_on_input: bool) -> np.ndarray | str:
+        pipeline = A.Compose(
+            [A.NoOp()],
+            bbox_params=A.BboxParams(
+                coord_format="pascal_voc",
+                bbox_type="obb",
+                clip_bboxes_on_input=clip_bboxes_on_input,
+                filter_invalid_bboxes=filter_invalid_bboxes,
+            ),
+        )
+        try:
+            return pipeline(image=image, bboxes=boxes)["bboxes"]
+        except ValueError as error:
+            return str(error).split(" for bbox")[0]
+
+    assert str(run(clip_bboxes_on_input=True)) == str(run(clip_bboxes_on_input=False))
+
+
+def test_clip_bboxes_on_input_leaves_the_callers_albumentations_array_unchanged() -> None:
+    boxes = np.array([[-0.3, 0.485, 0.8, 0.515, 45], [0.2, 0.2, 0.4, 0.4, 10]], np.float32)
+    original = boxes.copy()
+    pipeline = A.Compose(
+        [A.NoOp()],
+        bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb", clip_bboxes_on_input=True),
+    )
+
+    result = pipeline(image=np.zeros((100, 100, 3), np.uint8), bboxes=boxes)["bboxes"]
+
+    np.testing.assert_array_equal(boxes, original)
+    assert result[0, 4] == 0

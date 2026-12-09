@@ -268,3 +268,37 @@ def test_mask_dropout_inpainting_keeps_shape_and_dtype(dtype: type, channels: in
     assert result.dtype == image.dtype
     assert result.shape == image.shape
     assert not np.array_equal(result[5:15, 5:15], image[5:15, 5:15])
+
+
+@pytest.mark.parametrize("fit_mode", ["cover", "contain"])
+@pytest.mark.parametrize("mask_dtype", [np.uint8, np.int32, np.float32])
+def test_mosaic_instance_masks_follow_the_mask_settings(fit_mode: str, mask_dtype: type) -> None:
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 256, (40, 60, 3), np.uint8)
+    mask = np.zeros((40, 60), mask_dtype)
+    mask[7:33, 11:49] = 1
+    transform = A.Compose(
+        [
+            A.Mosaic(
+                cell_shape=(53, 53),
+                target_size=(64, 64),
+                center_range=(0.5, 0.5),
+                fit_mode=fit_mode,
+                interpolation=cv2.INTER_LINEAR,
+                mask_interpolation=cv2.INTER_NEAREST,
+                fill=114,
+                fill_mask=0,
+                p=1,
+            ),
+        ],
+        seed=137,
+    )
+
+    result = transform(image=image, mask=mask, masks=np.stack([mask, 1 - mask]), mosaic_metadata=[])
+
+    # Every cell replicates the primary, so each of its instances matches the semantic mask inside that cell.
+    instances = result["masks"]
+    assert instances.dtype == mask_dtype
+    assert instances.shape == (8, 64, 64)
+    np.testing.assert_array_equal(instances[::2].max(axis=0), result["mask"])
+    assert set(np.unique(instances).tolist()) <= {0, 1}

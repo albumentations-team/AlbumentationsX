@@ -990,6 +990,13 @@ def process_cell_geometry(
         if value is not None:
             geom_input[name] = value
 
+    instance_masks = item.get("masks")
+    if isinstance(instance_masks, np.ndarray) and instance_masks.size > 0:
+        if instance_masks.ndim == 4 and instance_masks.shape[-1] == 1:
+            instance_masks = np.squeeze(instance_masks, axis=-1)
+        if instance_masks.ndim == 3:
+            geom_input["masks"] = instance_masks
+
     # Apply the pipeline (`force_apply` explicit so **geom_input cannot bind to it under mypy)
     processed_item = geom_pipeline(force_apply=False, **geom_input)
 
@@ -1004,34 +1011,8 @@ def process_cell_geometry(
     if additional_masks:
         result["additional_masks"] = {name: processed_item[name] for name in additional_masks}
 
-    raw_masks = item.get("masks")
-    if raw_masks is not None and isinstance(raw_masks, np.ndarray) and raw_masks.size > 0:
-        m = raw_masks
-        if m.ndim == 4 and m.shape[-1] == 1:
-            m = np.squeeze(m, axis=-1)
-        if m.ndim == 3 and m.shape[0] > 0:
-            geom_masks_only = _mosaic_cell_geometry_compose(
-                cell_shape,
-                target_shape,
-                fill,
-                fill_mask,
-                fit_mode,
-                interpolation,
-                mask_interpolation,
-                cell_position,
-                bbox_type=None,
-                with_keypoint_params=False,
-            )
-            ref_dtype = item["image"].dtype
-            planes: list[np.ndarray] = []
-            for i in range(m.shape[0]):
-                layer = m[i]
-                img3 = np.stack([layer, layer, layer], axis=-1)
-                if img3.dtype != ref_dtype:
-                    img3 = img3.astype(ref_dtype, copy=False)
-                out_img = geom_masks_only(force_apply=False, image=img3)["image"]
-                planes.append(out_img[..., 0])
-            result["masks"] = np.stack(planes, axis=0)
+    if "masks" in geom_input:
+        result["masks"] = processed_item["masks"]
 
     return result
 

@@ -14,6 +14,7 @@ import numpy as np
 from albucore import (
     MAX_VALUES_BY_DTYPE,
     get_num_channels,
+    get_opencv_max_channels,
     reduce_sum,
     warp_affine,
 )
@@ -30,7 +31,7 @@ from albumentations.augmentations.utils import handle_empty_array
 from albumentations.core.type_definitions import ImageUInt8
 
 # OpenCV 5 matrices hold at most this many channels.
-CV2_MAX_CHANNELS = 128
+CV2_MAX_CHANNELS = get_opencv_max_channels()
 
 FillValueLiteral = Literal["random", "random_uniform", "inpaint_telea", "inpaint_ns", "grayscale"]
 

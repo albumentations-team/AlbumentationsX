@@ -513,6 +513,7 @@ def keypoints_transpose(keypoints: np.ndarray) -> np.ndarray:
     return transposed_keypoints
 
 
+@handle_empty_array("keypoints")
 def remap_keypoints_via_mask(
     keypoints: np.ndarray,
     map_x: np.ndarray,
@@ -523,10 +524,6 @@ def remap_keypoints_via_mask(
     samples new (x,y) from map. For distortion transforms with keypoints.
     """
     height, width = image_shape[:2]
-
-    # Handle empty keypoints array
-    if len(keypoints) == 0:
-        return np.zeros((0, 2 if keypoints.size == 0 else keypoints.shape[1]))
 
     # Create mask where each keypoint has unique index
     kp_mask = np.zeros((height, width), dtype=np.int16)

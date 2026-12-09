@@ -353,6 +353,7 @@ def test_empty_annotations_keep_their_shape(bbox_type: str) -> None:
 
     assert fgeometric.remap_bboxes(bboxes, map_x, map_y, shape, bbox_type).shape == (0, 6)
     assert fgeometric.keypoints_scale(keypoints, 2, 2).shape == (0, 6)
+    assert fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, shape).shape == (0, 6)
 
 
 @pytest.mark.parametrize(("height", "width"), [(30, 200), (200, 30)])

@@ -1202,11 +1202,41 @@ def test_keypoint_remap_methods(image_shape, keypoints, distortion_type):
 
 
 @pytest.mark.parametrize("image_shape", [(224, 224), (64, 96)])
-def test_remap_keypoints_via_mask_identity_keeps_interior_keypoints(image_shape):
+def test_remap_keypoints_via_mask_identity_keeps_keypoints(image_shape):
     height, width = image_shape
     map_x, map_y = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
-    keypoints = np.array([[20, 30, 0.5, 1.5], [37, 41, 0, 0], [width - 7, 7, 1, 2]], dtype=np.float32)
+    keypoints = np.array(
+        [
+            [20, 30, 0.5, 1.5],
+            [37.3, 41.7, 0, 0],  # fractional
+            [0, 0, 1, 2],  # corner, clipped disk
+            [20, 0, 1, 2],  # edge, clipped disk
+            [width - 1, height - 1, 1, 2],
+            [50, 50, 1, 2],
+            [51, 50, 1, 2],  # overlapped by the previous disk
+        ],
+        dtype=np.float32,
+    )
 
     result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, image_shape)
 
-    np.testing.assert_allclose(result, keypoints, atol=1e-6)
+    np.testing.assert_allclose(result, keypoints, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.PiecewiseAffine(scale_range=(0, 0), p=1),
+        A.OpticalDistortion(distort_range=(0, 0), p=1),
+        A.GridDistortion(distort_range=(0, 0), p=1),
+        A.ThinPlateSpline(scale_range=(0, 0), p=1),
+    ],
+)
+def test_mask_keypoint_remapping_keeps_keypoints_for_identity_distortion(transform):
+    image = np.zeros((96, 128, 3), dtype=np.uint8)
+    keypoints = np.array([[20, 30], [64.4, 48.6], [100, 7]], dtype=np.float32)
+    pipeline = A.Compose([transform], keypoint_params=A.KeypointParams(coord_format="xy"), seed=137)
+
+    result = pipeline(image=image, keypoints=keypoints)["keypoints"]
+
+    np.testing.assert_allclose(result[:, :2], keypoints, atol=0.05)

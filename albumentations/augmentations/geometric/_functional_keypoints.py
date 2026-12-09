@@ -563,15 +563,31 @@ def remap_keypoints_via_mask(
         interpolation=cv2.INTER_NEAREST,
     )[..., 0]
 
+    num_labels = len(keypoints) + 1
+    source_count, source_x, source_y = _label_centroid_sums(kp_mask, num_labels)
+    target_count, target_x, target_y = _label_centroid_sums(transformed_kp_mask, num_labels)
+
     new_points = []
     for idx, kp in enumerate(keypoints, start=1):
-        # Find points with this index
-        rows, cols = np.nonzero(transformed_kp_mask == idx)
-        if len(rows) > 0:
-            # The centroid of the remapped disk, not its first raster pixel (the disk's top edge).
-            new_points.append(np.concatenate([[cols.mean(), rows.mean()], kp[2:]]))
+        if target_count[idx] == 0:
+            continue
+        # Displacement of the visible disk centroid (clipping and overlap affect both sides alike),
+        # applied to the keypoint so identity maps keep subpixel positions.
+        new_x = target_x[idx] / target_count[idx] + kp[0] - source_x[idx] / source_count[idx]
+        new_y = target_y[idx] / target_count[idx] + kp[1] - source_y[idx] / source_count[idx]
+        new_points.append(np.concatenate([[new_x, new_y], kp[2:]]))
 
     return np.array(new_points) if new_points else np.zeros((0, keypoints.shape[1]))
+
+
+def _label_centroid_sums(label_mask: np.ndarray, num_labels: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-label pixel count and coordinate sums of a label mask (label 0 is background)."""
+    rows, cols = np.nonzero(label_mask)
+    labels = label_mask[rows, cols]
+    count = np.bincount(labels, minlength=num_labels)
+    sum_x = np.bincount(labels, weights=cols, minlength=num_labels)
+    sum_y = np.bincount(labels, weights=rows, minlength=num_labels)
+    return count, sum_x, sum_y
 
 
 @handle_empty_array("keypoints")

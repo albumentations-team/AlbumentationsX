@@ -9,6 +9,7 @@ proper data flow and maintaining consistent behavior across the augmentation pip
 import contextlib
 import copy
 import inspect
+import itertools
 import types
 import warnings
 from collections import defaultdict
@@ -1497,10 +1498,17 @@ class BaseCompose(InvocationRngOwner, Serializable):
         if "masks" in binding:
             masks = data.get("masks")
             if isinstance(masks, np.ndarray) and len(masks) == instance_count:
-                return np.any(masks, axis=tuple(range(1, masks.ndim)))
+                axes = tuple(range(1, masks.ndim))
+                # For uint8, `max` is vectorized and `any` is not.
+                if masks.dtype == np.uint8 and masks.size:
+                    return masks.max(axis=axes) != 0
+                return np.any(masks, axis=axes)
         elif "mask" in binding:
             mask = data.get("mask")
             if isinstance(mask, np.ndarray) and mask.ndim >= 3 and mask.shape[-1] == instance_count:
+                # Reducing a few interleaved channels is slow in NumPy; splitting stops paying off with many.
+                if mask.dtype == np.uint8 and mask.ndim == 3 and 1 < instance_count <= 16 and mask.size:
+                    return np.array([cv2.hasNonZero(plane) for plane in cv2.split(mask)])
                 return np.any(mask, axis=tuple(range(mask.ndim - 1)))
 
         mask_with_axis = self._bound_mask_with_instance_axis(data, binding, instance_count)
@@ -2039,7 +2047,8 @@ class Compose(BaseCompose, HubMixin):
             return
         with contextlib.suppress(Exception):
             client = get_telemetry_client()
-            telemetry_data = {**get_environment_info(), **collect_pipeline_info(self)}
+            # An opted-out pipeline reaches the client, which drops it, without paying for collection.
+            telemetry_data = {**get_environment_info(), **collect_pipeline_info(self)} if telemetry else {}
             client.track_compose_init(telemetry_data, telemetry=telemetry)
 
     @property
@@ -3406,10 +3415,11 @@ class Compose(BaseCompose, HubMixin):
         if not isinstance(keypoints, np.ndarray) or not len(keypoints):
             return
 
-        keypoint_ids = keypoints[:, -1].tolist()
+        id_column = keypoints[:, -1]
         n = len(bbox_ids)
-        if not rebase and all(0 <= keypoint_id < n for keypoint_id in keypoint_ids):
+        if not rebase and id_column.min() >= 0 and id_column.max() < n:
             return
+        keypoint_ids = id_column.tolist()
         if rebase:
             positions = {bbox_id: index for index, bbox_id in enumerate(bbox_ids)}
             ids = [positions.get(keypoint_id, -1) for keypoint_id in keypoint_ids]
@@ -3705,17 +3715,24 @@ class Compose(BaseCompose, HubMixin):
             raise RuntimeError(msg)
         bound_mask = self._bound_mask_with_instance_axis(data, binding, n)
         mask_instance_axis = bound_mask[1] if bound_mask is not None else None
+        if channel_restorations is None:
+            channel_restorations = invocation_state.channel_restorations
+
+        # Group keypoint rows by instance once instead of scanning every row for every instance.
+        keypoint_rows: list[np.ndarray] | None = None
+        if kp_ids.size:
+            order = np.argsort(kp_ids, kind="stable")
+            bounds = np.searchsorted(kp_ids[order], np.arange(n + 1)).tolist()
+            keypoint_rows = [order[start:stop] for start, stop in itertools.pairwise(bounds)]
 
         data["instances"] = [
             self._repack_one_instance(
                 data,
                 binding,
-                bbox_row_idx=row_idx,
-                mask_row_idx=row_idx,
-                kp_group_id=row_idx,
-                kp_ids=kp_ids,
-                mask_instance_axis=mask_instance_axis,
-                channel_restorations=channel_restorations,
+                row_idx,
+                None if keypoint_rows is None else keypoint_rows[row_idx],
+                mask_instance_axis,
+                channel_restorations,
             )
             for row_idx in range(n)
         ]
@@ -3726,19 +3743,17 @@ class Compose(BaseCompose, HubMixin):
         self,
         data: dict[str, Any],
         binding: frozenset[str],
-        bbox_row_idx: int,
-        mask_row_idx: int,
-        kp_group_id: int,
-        kp_ids: np.ndarray,
+        row_idx: int,
+        keypoint_rows: np.ndarray | None,
         mask_instance_axis: int | None,
-        channel_restorations: Mapping[str, ChannelRestorationState] | None = None,
+        channel_restorations: Mapping[str, ChannelRestorationState],
     ) -> dict[str, Any]:
         inst: dict[str, Any] = {}
-        self._repack_mask_into(inst, data, binding, mask_row_idx, mask_instance_axis, channel_restorations)
-        self._repack_bbox_into(inst, data, binding, bbox_row_idx)
-        self._repack_keypoints_into(inst, data, binding, kp_group_id, kp_ids)
-        self._repack_bbox_labels_into(inst, data, bbox_row_idx)
-        self._repack_kp_labels_into(inst, data, binding, kp_group_id, kp_ids)
+        self._repack_mask_into(inst, data, binding, row_idx, mask_instance_axis, channel_restorations)
+        self._repack_bbox_into(inst, data, binding, row_idx)
+        self._repack_keypoints_into(inst, data, binding, keypoint_rows)
+        self._repack_bbox_labels_into(inst, data, row_idx)
+        self._repack_kp_labels_into(inst, data, binding, keypoint_rows)
         return inst
 
     def _repack_mask_into(
@@ -3748,14 +3763,11 @@ class Compose(BaseCompose, HubMixin):
         binding: frozenset[str],
         original_instance_idx: int,
         mask_instance_axis: int | None,
-        channel_restorations: Mapping[str, ChannelRestorationState] | None = None,
+        channel_restorations: Mapping[str, ChannelRestorationState],
     ) -> None:
         if "masks" in binding and "masks" in data:
             mask = data["masks"][original_instance_idx]
-            restorations = (
-                self._invocation_state().channel_restorations if channel_restorations is None else channel_restorations
-            )
-            added = "masks" in restorations
+            added = "masks" in channel_restorations
             if added and mask.shape[-1] == 1:
                 mask = mask.squeeze(-1)
             inst["mask"] = mask
@@ -3777,13 +3789,12 @@ class Compose(BaseCompose, HubMixin):
         inst: dict[str, Any],
         data: dict[str, Any],
         binding: frozenset[str],
-        old_idx: int,
-        kp_ids: np.ndarray,
+        keypoint_rows: np.ndarray | None,
     ) -> None:
         if "keypoints" not in binding or "keypoints" not in data:
             return
-        if kp_ids.size > 0:
-            inst["keypoints"] = data["keypoints"][kp_ids == old_idx]
+        if keypoint_rows is not None:
+            inst["keypoints"] = data["keypoints"][keypoint_rows]
         else:
             kp_proc = self.processors.get("keypoints")
             if isinstance(kp_proc, KeypointsProcessor):
@@ -3805,21 +3816,16 @@ class Compose(BaseCompose, HubMixin):
         inst: dict[str, Any],
         data: dict[str, Any],
         binding: frozenset[str],
-        old_idx: int,
-        kp_ids: np.ndarray,
+        keypoint_rows: np.ndarray | None,
     ) -> None:
         if not (self._kp_label_map and "keypoints" in binding):
             return
-        inst["keypoint_labels"] = {}
-        for internal_name, user_name in self._kp_label_map.items():
-            if internal_name not in data:
-                continue
-            field_values = data[internal_name]
-            if kp_ids.size > 0:
-                kp_mask = kp_ids == old_idx
-                inst["keypoint_labels"][user_name] = [field_values[i] for i, keep in enumerate(kp_mask) if keep]
-            else:
-                inst["keypoint_labels"][user_name] = []
+        rows = [] if keypoint_rows is None else keypoint_rows.tolist()
+        inst["keypoint_labels"] = {
+            user_name: [data[internal_name][row] for row in rows]
+            for internal_name, user_name in self._kp_label_map.items()
+            if internal_name in data
+        }
 
     def _cleanup_instance_data(self, data: dict[str, Any], binding: frozenset[str]) -> None:
         for key in ("mask", "masks", "bboxes", "keypoints"):

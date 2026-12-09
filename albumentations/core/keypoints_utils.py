@@ -591,7 +591,7 @@ def filter_keypoints(
 
     # Keep the public ownership contract: filtering returns a detached array even
     # when every keypoint survives.
-    return keypoints[visible]
+    return keypoints.copy() if visible.all() else keypoints[visible]
 
 
 def convert_keypoints_to_albumentations(
@@ -655,10 +655,10 @@ def convert_keypoints_to_albumentations(
         if idx is not None:
             processed_keypoints[:, i] = keypoints[:, idx]
 
-    if angle_in_degrees and indices[3] is not None:  # angle is now at index 3
-        processed_keypoints[:, 3] = np.radians(processed_keypoints[:, 3])
-
-    processed_keypoints[:, 3] = angle_to_2pi_range(processed_keypoints[:, 3])  # angle is now at index 3
+    if indices[3] is not None:  # angle is now at index 3
+        if angle_in_degrees:
+            processed_keypoints[:, 3] = np.radians(processed_keypoints[:, 3])
+        processed_keypoints[:, 3] = angle_to_2pi_range(processed_keypoints[:, 3])
 
     if extra_columns > 0:
         processed_keypoints[:, NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS:] = keypoints[:, source_width:]
@@ -719,25 +719,22 @@ def convert_keypoints_from_albumentations(
     if target_format not in keypoint_formats:
         raise ValueError(f"Unknown target_format {target_format}. Supported formats are: {keypoint_formats}")
 
-    angle = angle_to_2pi_range(keypoints[:, 3])
-
     if check_validity:
-        check_keypoints(
-            np.column_stack((keypoints[:, :3], angle, keypoints[:, 4])),
-            shape,
-        )
-
-    if angle_in_degrees:
-        angle = np.degrees(angle)
+        # Coordinates only: the angle is range-reduced below.
+        check_keypoints(keypoints[:, :3], shape)
 
     source_indices = _KEYPOINTS_FROM_ALBUMENTATIONS_INDICES[target_format]
     extra_columns = keypoints.shape[1] - NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS
     result = np.empty(
         (keypoints.shape[0], len(source_indices) + max(extra_columns, 0)),
-        dtype=np.result_type(keypoints.dtype, angle.dtype),
+        dtype=np.result_type(keypoints.dtype, 0.0),
     )
     for output_index, source_index in enumerate(source_indices):
-        result[:, output_index] = angle if source_index == 3 else keypoints[:, source_index]
+        if source_index == 3:
+            angle = angle_to_2pi_range(keypoints[:, 3])
+            result[:, output_index] = np.degrees(angle) if angle_in_degrees else angle
+        else:
+            result[:, output_index] = keypoints[:, source_index]
     if extra_columns > 0:
         result[:, len(source_indices) :] = keypoints[:, NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS:]
     return result

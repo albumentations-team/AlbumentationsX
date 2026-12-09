@@ -35,6 +35,9 @@ Then review the behavior the hook cannot prove.
   channel-free compatibility branches inside `apply_*` methods and kernels that `Compose` dispatches to. Explicit
   single-channel or per-channel-group processing that the operation requires stays allowed, and public functional
   helpers keep their documented `(H, W)` support for direct calls. Labels belong in the mask targets.
+- In NumPy code reject `shape[2]` or `axis=2` used for channels (Tensor handlers are channel-first); require
+  `shape[-1]` and `axis=-1`, which also hold for `images`,
+  `volume`, and `volumes`.
 - Take bbox type from `BboxParams.bbox_type`, never column count. Convert OpenCV rotated rectangles through
   `cv2.boxPoints` and `polygons_to_obb`.
 - Remove unreachable code and unused helpers after checking external callers and inherited dispatch.

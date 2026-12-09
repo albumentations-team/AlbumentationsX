@@ -74,6 +74,9 @@ Implement the operation in the corresponding functional module, without transfor
   as alpha, or exempt it from the operation; masks and labels go through the mask targets. An operation may process channel groups differently, including a single-channel branch,
   when the math requires it (`ImageCompression` encodes one channel as grayscale, the first three together, and each
   further one as grayscale). Restrict channel counts only when needed, and say so in the docstring.
+- In NumPy code address the channel axis from the end: `shape[-1]`, `shape[:-1]`, `axis=-1` (Tensor handlers are
+  channel-first). Never `shape[2]` or `axis=2` for
+  channels, so the same code serves `image`, `images`, `volume`, and `volumes`.
 - Keep reusable pixel arithmetic in `functional.py`, not in a transform class.
 
 ## 4. Add batch optimization (`apply_to_images`)

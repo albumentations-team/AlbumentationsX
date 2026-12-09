@@ -217,3 +217,21 @@ def test_border_tile_ignores_rounding_noise_on_a_tile_boundary(border_mode: int)
     noisy_boundaries = np.array([-0.5, 99.5]) - 3.6e-15  # an inverted resize matrix lands this close to a boundary
     np.testing.assert_array_equal(transform._border_tile(noisy_boundaries, 100), [0, 1])
     np.testing.assert_array_equal(transform._border_tile(np.array([-0.6, 99.4]), 100), [-1, 0])
+
+
+def test_pad_keypoints_gives_no_copies_to_excluded_rows_when_copies_get_instance_ids() -> None:
+    keypoints = np.array([[15, 15, 0, 0, 0], [70, 15, 0, 0, 1]], dtype=np.float32)
+    result = fgeometric.pad_keypoints(
+        keypoints,
+        0,
+        0,
+        0,
+        50,
+        cv2.BORDER_WRAP,
+        image_shape=(100, 100),
+        copy_id_stride=2,
+        copied=np.array([False, True]),
+    )
+    parents = np.where(result[:, -1] < 0, -result[:, -1] - 1, result[:, -1]) % 2
+    assert 0 in parents[result[:, -1] >= 0]
+    assert 0 not in parents[result[:, -1] < 0]

@@ -743,11 +743,13 @@ def pad_keypoints(
     keypoints[:, 0] -= original_col * period[1] - pad_left  # x
     keypoints[:, 1] -= original_row * period[0] - pad_top  # y
 
-    if copy_id_stride:
-        return keypoints
-    if visible_window is None:
-        visible_window = (0, 0, pad_left + cols + pad_right, pad_top + rows + pad_bottom)
-    return _drop_hidden_border_copies(keypoints, grid_dimensions, visible_window, copied)
+    if copy_id_stride:  # every copy of a bound keypoint is kept, and follows its box
+        window = None
+    elif visible_window is None:
+        window = (0, 0, pad_left + cols + pad_right, pad_top + rows + pad_bottom)
+    else:
+        window = visible_window
+    return _drop_hidden_border_copies(keypoints, grid_dimensions, window, copied)
 
 
 def validate_keypoints(
@@ -909,19 +911,21 @@ def generate_reflected_keypoints(
 def _drop_hidden_border_copies(
     keypoints: np.ndarray,
     grid_dims: dict[str, tuple[int, int]],
-    visible_window: tuple[int, int, int, int],
+    visible_window: tuple[int, int, int, int] | None,
     copied: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Remove border copies that fall outside `visible_window` (x_min, y_min, x_max, y_max), and the copies of rows
-    that `copied` excludes. Keypoints of the source image are all kept, in input order, so that
+    """Remove border copies that fall outside `visible_window` (x_min, y_min, x_max, y_max; None keeps all), and the
+    copies of rows that `copied` excludes. Keypoints of the source image are all kept, in input order, so that
     `KeypointParams.remove_invisible` alone decides about them.
     """
     grid_rows, grid_cols = grid_dims["grid_shape"]
     original_row, original_col = grid_dims["original_position"]
     count = len(keypoints) // (grid_rows * grid_cols)
-    x_min, y_min, x_max, y_max = visible_window
-    x, y = keypoints[:, 0], keypoints[:, 1]
-    keep = (x >= x_min - 0.5) & (x <= x_max - 0.5) & (y >= y_min - 0.5) & (y <= y_max - 0.5)
+    keep = np.ones(len(keypoints), dtype=bool)
+    if visible_window is not None:
+        x_min, y_min, x_max, y_max = visible_window
+        x, y = keypoints[:, 0], keypoints[:, 1]
+        keep = (x >= x_min - 0.5) & (x <= x_max - 0.5) & (y >= y_min - 0.5) & (y <= y_max - 0.5)
     if copied is not None:
         keep &= np.tile(copied, grid_rows * grid_cols)
     start = (original_row * grid_cols + original_col) * count

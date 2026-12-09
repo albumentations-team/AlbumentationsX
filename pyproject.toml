@@ -171,6 +171,7 @@ ci-types = [
   "opencv-python-headless>=5.1.0.95",
   "pre-commit>=4.6.2",
   "pyrefly>=1.2.0",
+  "scipy-stubs>=1.15.3",
   "types-PyYAML>=6.0.12.20260724",
   "types-setuptools>=84.0.0.20260812",
 ]

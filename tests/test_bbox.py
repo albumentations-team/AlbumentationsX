@@ -3546,3 +3546,40 @@ def test_mosaic_clips_rotated_corners_at_cell_edge():
     clipped = [100 - half_extent, 50 - half_extent, 100, 50 + half_extent, 0.0]
     shifted = np.add(clipped, [100, 0, 100, 0, 0])
     np.testing.assert_allclose(result["bboxes"], [clipped, shifted], atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("transform", "keeps_all"),
+    [
+        (A.BBoxSafeRandomCrop(p=1), True),
+        (A.RandomSizedBBoxSafeCrop(height=100, width=100, p=1), True),
+        (A.BBoxSubsetSafeRandomCrop(subset_fraction_range=(1, 1), p=1), True),
+        (A.AtLeastOneBBoxRandomCrop(height=120, width=120, p=1), False),
+    ],
+)
+@pytest.mark.parametrize("bbox_type", ["hbb", "obb"])
+def test_bbox_safe_crops_do_not_cut_boxes(transform, keeps_all: bool, bbox_type: str) -> None:
+    image = np.zeros((200, 300, 3), np.uint8)
+    boxes = np.array([[60, 95, 140, 105, 45], [170.5, 60.3, 240.2, 90.7, 20]], np.float32)
+    if bbox_type == "hbb":
+        boxes = boxes[:, :4]
+    if bbox_type == "obb":
+        corners = np.stack([cv2.boxPoints(((x, y), (w, h), a)) for x, y, w, h, a in _center_size_angle(boxes)])
+        low, high = corners.min(axis=1), corners.max(axis=1)
+    else:
+        low, high = boxes[:, :2], boxes[:, 2:]
+    pipeline = A.ReplayCompose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type=bbox_type),
+        seed=0,
+    )
+
+    for _ in range(300):
+        replay = pipeline(image=image, bboxes=boxes)["replay"]
+        x_min, y_min, x_max, y_max = replay["transforms"][0]["params"]["params"]["crop_coords"]
+        contained = np.all((low >= (x_min - 1e-3, y_min - 1e-3)) & (high <= (x_max + 1e-3, y_max + 1e-3)), axis=1)
+        assert contained.all() if keeps_all else contained.any()
+
+
+def _center_size_angle(boxes: np.ndarray) -> np.ndarray:
+    return np.column_stack(((boxes[:, :2] + boxes[:, 2:4]) / 2, boxes[:, 2:4] - boxes[:, :2], boxes[:, 4]))

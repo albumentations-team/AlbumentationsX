@@ -28,6 +28,7 @@ __all__ = [
     "denormalize_bboxes",
     "filter_bboxes",
     "normalize_bboxes",
+    "obb_corner_extents",
     "obb_to_polygons",
     "polygons_to_obb",
     "union_of_bboxes",
@@ -961,7 +962,7 @@ def convert_bboxes_from_albumentations(
     return converted_bboxes
 
 
-def _obb_corner_extents(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+def obb_corner_extents(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     """Return normalized (x_min, y_min, x_max, y_max) of the rotated corners of normalized OBBs. Rotation does not
     commute with the unequal x and y normalization, so the extents are taken in pixels.
     """
@@ -1002,7 +1003,7 @@ def check_bboxes(
     if not np.all(valid_range):
         valid_range |= np.isclose(coordinates, 0) | np.isclose(coordinates, 1)
         if bbox_type == "obb" and shape is not None and bboxes.shape[1] >= BBOX_OBB_MIN_COLUMNS:
-            extents = _obb_corner_extents(bboxes, shape)
+            extents = obb_corner_extents(bboxes, shape)
             inside = np.maximum(-extents, extents - 1).max(axis=1) <= _OBB_EDGE_TOLERANCE
             valid_range |= inside[:, None]
         if not np.all(valid_range):
@@ -1084,7 +1085,7 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
         # HBB fast path - just clip coordinates (current behavior)
         return clip_bboxes(bboxes, shape)
 
-    extents = _obb_corner_extents(bboxes, shape)
+    extents = obb_corner_extents(bboxes, shape)
     outside = np.maximum(-extents, extents - 1).max(axis=1) > _OBB_EDGE_TOLERANCE
 
     if not outside.any():

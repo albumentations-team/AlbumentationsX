@@ -5,7 +5,7 @@ from typing import Annotated, Any, ClassVar
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric._functional_vector_fields import crop_and_resize_vector_field_2d
-from albumentations.core.bbox_utils import BboxProcessor
+from albumentations.core.bbox_utils import BboxProcessor, obb_corner_extents
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetSet
 
@@ -31,6 +31,18 @@ from .base import (
     CropSizeError,
 )
 
+# Pixel overshoot that float32 normalized coordinates can add to a box edge lying on a whole pixel.
+_PIXEL_EDGE_TOLERANCE = 1e-4
+
+
+def _extents_to_contain(bboxes: np.ndarray, shape: tuple[int, int], params: dict[str, Any]) -> np.ndarray:
+    """Return the normalized extents a crop must cover to keep each box: the stored coordinates of an HBB, the rotated
+    corners of an OBB, whose stored coordinates describe it before rotation.
+    """
+    if params.get("bbox_type") == "obb":
+        return obb_corner_extents(bboxes, shape)
+    return bboxes
+
 
 class _BBoxSafeRandomCropInitSchema(BaseTransformInitSchema):
     erosion_rate: float = Field(
@@ -54,7 +66,7 @@ class BBoxSafeRandomCrop(BaseCrop):
 
     The algorithm:
     1. If bounding boxes exist:
-        - Computes the union of all bounding boxes
+        - Computes the union of all bounding boxes, taken over the rotated corners for OBB
         - Applies erosion based on erosion_rate to this union
         - Clips the eroded union to valid image coordinates [0,1]
         - Randomly samples crop coordinates within the clipped union area
@@ -180,7 +192,8 @@ class BBoxSafeRandomCrop(BaseCrop):
             crop_coords = self._get_coords_no_bbox(image_shape, sampling)
             return SampledParams(params={"crop_coords": crop_coords})
 
-        bbox_union = union_of_bboxes(bboxes=data["bboxes"], erosion_rate=self.erosion_rate)
+        extents = _extents_to_contain(data["bboxes"], image_shape, params)
+        bbox_union = union_of_bboxes(bboxes=extents, erosion_rate=self.erosion_rate)
 
         if bbox_union is None:
             crop_coords = self._get_coords_no_bbox(image_shape, sampling)
@@ -200,8 +213,9 @@ class BBoxSafeRandomCrop(BaseCrop):
 
         bbox_xmax = x_max + (1 - x_max) * sampling.py_random.random()
         bbox_ymax = y_max + (1 - y_max) * sampling.py_random.random()
-        crop_x_max = int(bbox_xmax * image_width)
-        crop_y_max = int(bbox_ymax * image_height)
+        # Truncating alone would cut a union that ends between two pixels.
+        crop_x_max = max(int(bbox_xmax * image_width), math.ceil(x_max * image_width - _PIXEL_EDGE_TOLERANCE))
+        crop_y_max = max(int(bbox_ymax * image_height), math.ceil(y_max * image_height - _PIXEL_EDGE_TOLERANCE))
 
         return SampledParams(params={"crop_coords": (crop_x_min, crop_y_min, crop_x_max, crop_y_max)})
 
@@ -612,7 +626,8 @@ class BBoxSubsetSafeRandomCrop(BBoxSafeRandomCrop):
 
         subset_size = sampling.random_generator.integers(min_subset_size, max_subset_size + 1)
         bbox_indices = sampling.random_generator.choice(num_bboxes, size=subset_size, replace=False)
-        bbox_union = union_of_bboxes(data["bboxes"][bbox_indices], erosion_rate=self.erosion_rate)
+        extents = _extents_to_contain(data["bboxes"][bbox_indices], image_shape, params)
+        bbox_union = union_of_bboxes(extents, erosion_rate=self.erosion_rate)
         return SampledParams(
             params={
                 "crop_coords": self._get_crop_coords(bbox_union, image_shape, sampling),
@@ -785,11 +800,10 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
             )
 
         if len(bboxes) > 0:
-            bboxes = denormalize_bboxes(bboxes, shape=(image_height, image_width))
-
             # Pick a bbox amongst all possible as our reference bbox.
             idx = sampling.random_generator.integers(0, len(bboxes))
-            reference_bbox = bboxes[idx]
+            extents = _extents_to_contain(bboxes[idx : idx + 1], (image_height, image_width), params)
+            reference_bbox = denormalize_bboxes(extents, shape=(image_height, image_width))[0]
 
             bbox_x1, bbox_y1, bbox_x2, bbox_y2 = reference_bbox[:4]
 
@@ -856,8 +870,15 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
             max_crop_y = image_height - self.height
 
         # Randomly draw the upper-left corner of the crop.
-        crop_x1 = int(sampling.py_random.uniform(a=min_crop_x, b=max_crop_x))
-        crop_y1 = int(sampling.py_random.uniform(a=min_crop_y, b=max_crop_y))
+        # Truncating alone could start the crop before the first position that reaches the far edge of the box.
+        crop_x1 = max(
+            int(sampling.py_random.uniform(a=min_crop_x, b=max_crop_x)),
+            math.ceil(min_crop_x - _PIXEL_EDGE_TOLERANCE),
+        )
+        crop_y1 = max(
+            int(sampling.py_random.uniform(a=min_crop_y, b=max_crop_y)),
+            math.ceil(min_crop_y - _PIXEL_EDGE_TOLERANCE),
+        )
 
         crop_x2 = crop_x1 + self.width
         crop_y2 = crop_y1 + self.height

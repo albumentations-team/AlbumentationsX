@@ -3264,3 +3264,12 @@ def test_applied_config_resolves_copy_and_paste_blend_sigma_range():
         f"CopyAndPaste.applied_config['blend_sigma_range'] should be a float scalar, got {sampled!r}"
     )
     assert 0.5 <= sampled <= 2.0
+
+
+def test_strict_setter_stores_value_after_construction():
+    transform = A.HorizontalFlip(p=1)
+    assert transform.strict is False
+    transform.strict = True
+    assert transform.strict is True
+    transform.strict = False
+    assert transform.strict is False

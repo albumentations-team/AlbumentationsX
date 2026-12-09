@@ -588,28 +588,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
     @strict.setter
     def strict(self, value: bool) -> None:
-        """Set strict mode and validate for invalid arguments if enabled. When True, invalid
-        __init__ args raise ValueError. Use at init or before apply.
-        """
-        if value == self._strict:
-            return  # No change needed
-
-        # Only validate if strict is being set to True and we have stored init args
-        if value and hasattr(self, "_init_args"):
-            valid_args = {"p", "strict"}  # Base valid args
-            if hasattr(self, "InitSchema"):
-                valid_args.update(self.InitSchema.model_fields.keys())
-
-            invalid_args = [name_arg for name_arg in self._init_args if name_arg not in valid_args]
-
-            if invalid_args:
-                message = (
-                    f"Argument(s) '{', '.join(invalid_args)}' are not valid for transform {self.__class__.__name__}"
-                )
-                if value:  # In strict mode
-                    raise ValueError(message)
-                warn(message, stacklevel=2)
-
+        """Set strict mode. Invalid `__init__` arguments are rejected at construction, not here."""
         self._strict = value
 
     @property

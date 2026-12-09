@@ -3546,3 +3546,74 @@ def test_mosaic_clips_rotated_corners_at_cell_edge():
     clipped = [100 - half_extent, 50 - half_extent, 100, 50 + half_extent, 0.0]
     shifted = np.add(clipped, [100, 0, 100, 0, 0])
     np.testing.assert_allclose(result["bboxes"], [clipped, shifted], atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("transform", "keeps_all"),
+    [
+        (A.BBoxSafeRandomCrop(p=1), True),
+        (A.RandomSizedBBoxSafeCrop(height=100, width=100, p=1), True),
+        (A.BBoxSubsetSafeRandomCrop(subset_fraction_range=(1, 1), p=1), True),
+        (A.AtLeastOneBBoxRandomCrop(height=120, width=120, p=1), False),
+    ],
+)
+@pytest.mark.parametrize("bbox_type", ["hbb", "obb"])
+def test_bbox_safe_crops_do_not_cut_boxes(transform, keeps_all: bool, bbox_type: str) -> None:
+    image = np.zeros((200, 300, 3), np.uint8)
+    boxes = np.array([[60, 95, 140, 105, 45], [170.5, 60.3, 240.2, 90.7, 20]], np.float32)
+    if bbox_type == "hbb":
+        boxes = boxes[:, :4]
+    if bbox_type == "obb":
+        corners = np.stack([cv2.boxPoints(((x, y), (w, h), angle)) for x, y, w, h, angle in _center_size_angle(boxes)])
+        low, high = corners.min(axis=1), corners.max(axis=1)
+    else:
+        low, high = boxes[:, :2], boxes[:, 2:]
+    pipeline = A.ReplayCompose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type=bbox_type),
+        seed=0,
+    )
+
+    crops = set()
+    for _ in range(300):
+        replay = pipeline(image=image, bboxes=boxes)["replay"]
+        crop = replay["transforms"][0]["params"]["params"]["crop_coords"]
+        crops.add(crop)
+        x_min, y_min, x_max, y_max = crop
+        contained = np.all((low >= (x_min - 1e-3, y_min - 1e-3)) & (high <= (x_max + 1e-3, y_max + 1e-3)), axis=1)
+        assert contained.all() if keeps_all else contained.any()
+    # A transform that always returned the full image would pass the checks above.
+    assert len(crops) > 1
+
+
+def test_safe_crop_keeps_the_angle_of_an_obb_ending_just_above_a_pixel() -> None:
+    image = np.zeros((20, 20, 3), np.uint8)
+    box = np.array([[5, 7.92886148, 15, 12.07113852, 45]], np.float32)
+    pipeline = A.Compose(
+        [A.BBoxSafeRandomCrop(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"), seed=0
+    )
+
+    angles = [pipeline(image=image, bboxes=box)["bboxes"][0][4] for _ in range(300)]
+
+    assert all(angle == pytest.approx(45) for angle in angles)
+
+
+def test_at_least_one_crop_keeps_sampling_when_the_box_is_larger_than_the_crop() -> None:
+    image = np.zeros((200, 200, 3), np.uint8)
+    box = np.array([[40, 95, 160, 105, -45]], np.float32)
+    pipeline = A.ReplayCompose(
+        [A.AtLeastOneBBoxRandomCrop(height=20, width=20, p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", bbox_type="obb"),
+        seed=0,
+    )
+
+    crops = {
+        pipeline(image=image, bboxes=box)["replay"]["transforms"][0]["params"]["params"]["crop_coords"]
+        for _ in range(50)
+    }
+
+    assert len(crops) > 1
+
+
+def _center_size_angle(boxes: np.ndarray) -> np.ndarray:
+    return np.column_stack(((boxes[:, :2] + boxes[:, 2:4]) / 2, boxes[:, 2:4] - boxes[:, :2], boxes[:, 4]))

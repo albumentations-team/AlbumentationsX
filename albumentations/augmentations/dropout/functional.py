@@ -365,7 +365,7 @@ def fill_volume_holes_with_grayscale(
     if volume.ndim == 3 or holes.size == 0:
         return volume
 
-    num_channels = volume.shape[3]
+    num_channels = volume.shape[-1]
     if num_channels == 1:
         return volume
 
@@ -412,9 +412,7 @@ def fill_holes_with_random(
 
     """
     for x_min, y_min, x_max, y_max in holes:
-        shape = (1,) if uniform else (y_max - y_min, x_max - x_min)
-        # All images now have channel dimension at img.shape[2]
-        shape = (1, img.shape[2]) if uniform else (*shape, img.shape[2])
+        shape = (1, img.shape[-1]) if uniform else (y_max - y_min, x_max - x_min, img.shape[-1])
 
         random_fill = generate_random_fill(img.dtype, shape, random_generator)
         img[y_min:y_max, x_min:x_max] = random_fill
@@ -441,7 +439,7 @@ def fill_volume_holes_with_random(
     for x_min, y_min, x_max, y_max in holes:
         shape = (volume.shape[0], 1, 1) if uniform else (volume.shape[0], y_max - y_min, x_max - x_min)
         if volume.ndim != 3:
-            shape = (volume.shape[0], 1, 1, volume.shape[3]) if uniform else (*shape, volume.shape[3])
+            shape = (volume.shape[0], 1, 1, volume.shape[-1]) if uniform else (*shape, volume.shape[-1])
 
         random_fill = generate_random_fill(volume.dtype, shape, random_generator)
         volume[:, y_min:y_max, x_min:x_max] = random_fill
@@ -497,9 +495,9 @@ def cutout(
 
     # For images (which all have channel dimension), verify fill matches number of channels
     fill_array = fill_array.ravel()
-    if fill_array.size != img.shape[2]:
+    if fill_array.size != img.shape[-1]:
         raise ValueError(
-            f"Fill value must have same number of channels as image. Got {fill_array.size}, expected {img.shape[2]}",
+            f"Fill value must have same number of channels as image. Got {fill_array.size}, expected {img.shape[-1]}",
         )
 
     return fill_holes_with_value(img, holes, fill_array)
@@ -557,10 +555,10 @@ def cutout_on_volume(
     # For multi-channel images, verify fill matches number of channels
     if volume.ndim == 4:
         fill_array = fill_array.ravel()
-        if fill_array.size != volume.shape[3]:
+        if fill_array.size != volume.shape[-1]:
             raise ValueError(
                 f"Fill value must have same number of channels as image. "
-                f"Got {fill_array.size}, expected {volume.shape[3]}",
+                f"Got {fill_array.size}, expected {volume.shape[-1]}",
             )
 
     return fill_volume_holes_with_value(volume, holes, fill_array)
@@ -849,14 +847,6 @@ def mask_dropout_bboxes(
     """
     height, width = image_shape
 
-    if dropout_mask.ndim > 2:
-        if dropout_mask.shape[0] == 1:  # Shape is (1, H, W)
-            dropout_mask = dropout_mask.squeeze(0)
-        elif dropout_mask.shape[-1] <= 4:  # Shape is (H, W, C)
-            dropout_mask = np.any(dropout_mask, axis=-1)
-        else:  # Shape is (C, H, W)
-            dropout_mask = np.any(dropout_mask, axis=0)
-
     # Use floor for inclusive min corners and ceil for exclusive max corners so
     # fractional coordinates don't silently lose a pixel row/column.  Clip to
     # valid image bounds to handle bboxes that extend outside the image (e.g.
@@ -917,14 +907,6 @@ def mask_dropout_keypoints(
         np.ndarray: Filtered keypoints
 
     """
-    if dropout_mask.ndim > 2:
-        if dropout_mask.shape[0] == 1:  # Shape is (1, H, W)
-            dropout_mask = dropout_mask.squeeze(0)
-        elif dropout_mask.shape[-1] <= 4:  # Shape is (H, W, C)
-            dropout_mask = np.any(dropout_mask, axis=-1)
-        else:  # Shape is (C, H, W)
-            dropout_mask = np.any(dropout_mask, axis=0)
-
     coords = keypoints[:, :2].astype(int)
 
     # Filter out keypoints that are outside the mask dimensions
@@ -1099,7 +1081,7 @@ def get_holes_from_mask(
         np.ndarray: Holes (n, 4) [x1,y1,x2,y2].
 
     """
-    binary_mask = np.isin(mask[:, :, 0], np.array(mask_indices))
+    binary_mask = np.isin(mask[..., 0], np.array(mask_indices))
     if not np.any(binary_mask):  # If no target objects found
         return np.array([], dtype=np.int32).reshape((0, 4))
 
@@ -1253,9 +1235,9 @@ def generate_grid_mask_holes(
 
     center = (diag // 2, diag // 2)
     rot_mat = cv2.getRotationMatrix2D(center, math.degrees(rotation), 1.0)
-    grid_3d = grid_mask[:, :, np.newaxis]
+    grid_3d = grid_mask[..., np.newaxis]
     rotated_3d = warp_affine(grid_3d, rot_mat, (diag, diag), border_value=1)
-    rotated = rotated_3d[:, :, 0]
+    rotated = rotated_3d[..., 0]
 
     start_y = (diag - height) // 2
     start_x = (diag - width) // 2

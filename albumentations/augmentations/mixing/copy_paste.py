@@ -1207,7 +1207,7 @@ class CopyAndPaste(DualTransform):
 
     @staticmethod
     def _zero_out_paste_region(surviving: np.ndarray, paste_region: np.ndarray) -> None:
-        surviving *= ~paste_region[np.newaxis, :, :, np.newaxis]
+        surviving *= ~paste_region[np.newaxis, ..., np.newaxis]
 
     def apply_to_masks(
         self,

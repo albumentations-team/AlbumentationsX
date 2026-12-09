@@ -165,7 +165,7 @@ class MaskDropout(DualTransform):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
-        mask = np.squeeze(data["mask"], axis=2)
+        mask = np.squeeze(data["mask"], axis=-1)
 
         label_image, num_labels = fdropout.label(mask, return_num=True)
 

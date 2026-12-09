@@ -447,8 +447,8 @@ class Mosaic(DualTransform):
             raise ValueError(f"Mosaic {context} must be a non-empty HW or HWC NumPy image")
         if value.dtype not in (np.uint8, np.float16, np.float32) or value.dtype != reference.dtype:
             raise ValueError(f"Mosaic {context} must have dtype {reference.dtype} (uint8, float16, or float32)")
-        channels = value.shape[2] if value.ndim == 3 else 1
-        reference_channels = reference.shape[2] if reference.ndim == 3 else 1
+        channels = value.shape[-1] if value.ndim == 3 else 1
+        reference_channels = reference.shape[-1] if reference.ndim == 3 else 1
         if channels > 128:
             raise ValueError(f"Mosaic {context} must have at most 128 channels (got {channels})")
         if value.shape[:2] != image_shape[:2] or channels != reference_channels:
@@ -473,7 +473,7 @@ class Mosaic(DualTransform):
         if isinstance(self.fill, tuple):
             for name in ("image", *aliases):
                 image = data[name]
-                channels = image.shape[2] if image.ndim == 3 else 1
+                channels = image.shape[-1] if image.ndim == 3 else 1
                 if len(self.fill) != channels:
                     raise ValueError(
                         f"Mosaic fill must match channels of target {name!r}; use a scalar for mixed channels"
@@ -503,8 +503,8 @@ class Mosaic(DualTransform):
             raise ValueError(f"Mosaic {context} must be a non-empty HW or HWC NumPy mask")
         if value.dtype != reference.dtype:
             raise ValueError(f"Mosaic {context} must have dtype {reference.dtype}")
-        channels = value.shape[2] if value.ndim == 3 else 1
-        reference_channels = reference.shape[2] if reference.ndim == 3 else 1
+        channels = value.shape[-1] if value.ndim == 3 else 1
+        reference_channels = reference.shape[-1] if reference.ndim == 3 else 1
         if channels > 128:
             raise ValueError(f"Mosaic {context} must have at most 128 channels (got {channels})")
         if value.shape[:2] != image_shape[:2] or channels != reference_channels:
@@ -536,7 +536,7 @@ class Mosaic(DualTransform):
         if isinstance(self.fill_mask, tuple):
             for name in ("mask", *aliases):
                 mask = data[name]
-                channels = mask.shape[2] if mask.ndim == 3 else 1
+                channels = mask.shape[-1] if mask.ndim == 3 else 1
                 if len(self.fill_mask) != channels:
                     raise ValueError(
                         f"Mosaic fill_mask must match channels of target {name!r}; use a scalar for mixed channels"

@@ -79,7 +79,7 @@ def copy_and_paste_blend(
     y_offset, x_offset = offset
     blended_image = base_image if inplace else base_image.copy()
     paste = overlay_mask > 0
-    if paste.ndim == 3 and paste.shape[2] == 1:
+    if paste.ndim == 3 and paste.shape[-1] == 1:
         paste = paste[..., 0]
     height, width = paste.shape[:2]
     region = blended_image[y_offset : y_offset + height, x_offset : x_offset + width]
@@ -90,7 +90,7 @@ def copy_and_paste_blend(
         and paste.shape == region.shape[:2]
         and overlay_image.dtype == region.dtype
         and region.dtype in (np.uint8, np.float16, np.float32)
-        and (region.ndim == 2 or region.shape[2] <= CV2_MAX_CHANNELS)
+        and (region.ndim == 2 or region.shape[-1] <= CV2_MAX_CHANNELS)
     ):
         cv2.copyTo(overlay_image, paste.view(np.uint8), region)
     else:

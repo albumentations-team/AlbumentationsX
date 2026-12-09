@@ -120,3 +120,10 @@ def test_params_error_names_coord_format(params: type, coord_format: str) -> Non
 
 def test_params_keep_their_signature() -> None:
     assert "coord_format" in signature(A.BboxParams.__init__).parameters
+
+
+def test_validation_error_skips_hint_when_replacement_is_supplied() -> None:
+    with pytest.raises(ValueError, match="blur_range") as error:
+        A.Blur(blur_limit=15, blur_range=(7, 3))
+
+    assert "renamed" not in str(error.value)

@@ -65,10 +65,15 @@ class ValidatedTransformMeta(type):
                 try:
                     validated_kwargs = cls._validate_parameters(dct["InitSchema"], full_kwargs, strict)
                 except (TypeError, ValueError) as error:
-                    if not hints:
+                    unused = "".join(
+                        f"'{old}' was renamed to '{renames[old]}'. "
+                        for old in invalid_args
+                        if old in renames and renames[old] not in kwargs
+                    )
+                    if not unused:
                         raise
-                    # The dropped argument left a default that fails validation: name the cause.
-                    raise type(error)(f"{error}\n{hints.strip()} Use the new name.") from error
+                    # A dropped argument may have left a default that fails validation.
+                    raise type(error)(f"{error}\nIgnored renamed argument(s): {unused.strip()}") from error
                 if invalid_args:
                     message = (
                         f"Argument(s) '{', '.join(invalid_args)}' are not valid for transform {name}. "

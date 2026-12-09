@@ -428,11 +428,11 @@ class PixelDropout(DualTransform):
             return bboxes
 
         image_shape = shape[:2]
-
+        # Without per_channel every channel drops the same pixels, so one plane describes them all.
         denormalized_bboxes = denormalize_bboxes(bboxes, image_shape)
         result = fdropout.mask_dropout_bboxes(
             denormalized_bboxes,
-            drop_mask,
+            drop_mask[..., 0],
             image_shape,
             processor.params.min_area,
             processor.params.min_visibility,

@@ -41,7 +41,7 @@ def _draw_channelwise(
         draw_fn(image, color[0])
         return
 
-    channel_colors = _normalize_color(color, image.shape[2])
+    channel_colors = _normalize_color(color, image.shape[-1])
     for channel_index, channel_color in enumerate(channel_colors):
         channel = np.ascontiguousarray(image[..., channel_index])
         draw_fn(channel, channel_color)

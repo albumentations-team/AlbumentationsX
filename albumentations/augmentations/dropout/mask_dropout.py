@@ -14,13 +14,14 @@ from numpy.typing import NDArray
 from pydantic.functional_validators import AfterValidator
 
 import albumentations.augmentations.dropout.functional as fdropout
+from albumentations.augmentations.pixel._functional_shared import to_uint8_working_image
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
 from albumentations.core.pydantic import check_range_bounds
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import BaseTransformInitSchema, DualTransform
-from albumentations.core.type_definitions import VECTOR_FIELD_TARGETS, Targets
+from albumentations.core.type_definitions import VECTOR_FIELD_TARGETS, ImageUInt8, Targets
 
 __all__ = ["MaskDropout"]
 
@@ -161,7 +162,7 @@ class MaskDropout(DualTransform):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
-        mask = np.squeeze(data["mask"], axis=2)
+        mask = np.squeeze(data["mask"], axis=-1)
 
         label_image, num_labels = fdropout.label(mask, return_num=True)
 
@@ -193,23 +194,22 @@ class MaskDropout(DualTransform):
         if dropout_mask is None:
             return img
 
-        if self.fill in {"inpaint_telea", "inpaint_ns"}:
-            _, _, width, height = cv2.boundingRect(dropout_mask)
-            radius = max(1, min(3, max(width, height) // 2))
-            inpaint_method = cv2.INPAINT_TELEA if self.fill == "inpaint_telea" else cv2.INPAINT_NS
-            return cast(
-                "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
-                cv2.inpaint(img, dropout_mask, radius, inpaint_method),
-            )
-
         if self.fill == "grayscale":
             return fdropout.fill_mask_with_grayscale(img, dropout_mask)
 
-        img = img.copy()
+        if isinstance(self.fill, str):
+            _, _, width, height = cv2.boundingRect(dropout_mask)
+            radius = max(1, min(3, max(width, height) // 2))
+            inpaint_method = cv2.INPAINT_TELEA if self.fill == "inpaint_telea" else cv2.INPAINT_NS
+            # OpenCV inpaints these inputs natively and drops a single channel axis.
+            if img.dtype == np.uint8 or (img.dtype == np.float32 and img.shape[-1] == 1):
+                result = cv2.inpaint(img, dropout_mask, radius, inpaint_method).reshape(img.shape)
+                return cast("NDArray[np.uint8] | NDArray[np.float32]", result)
+            working, _ = to_uint8_working_image(img)
+            result = cv2.inpaint(working, dropout_mask, radius, inpaint_method).reshape(img.shape)
+            return fdropout.restore_inpainted(cast("ImageUInt8", result), img, dropout_mask)
 
-        img[dropout_mask] = self.fill
-
-        return img
+        return fdropout.fill_masked_pixels(img, dropout_mask, self.fill)
 
     def apply_to_mask(
         self,
@@ -220,10 +220,7 @@ class MaskDropout(DualTransform):
         if dropout_mask is None or self.fill_mask is None:
             return mask
 
-        mask = mask.copy()
-
-        mask[dropout_mask] = self.fill_mask
-        return mask
+        return fdropout.fill_masked_pixels(mask, dropout_mask, self.fill_mask)
 
     def apply_to_bboxes(
         self,

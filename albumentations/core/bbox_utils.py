@@ -72,7 +72,9 @@ class BboxParams(Params):
             of the original box can end below `min_visibility`. `check_each_transform=False` filters once at the end
             against the transformed, unclipped box, which for chained crops is the visible fraction of the original
             box. Without clipping the box passes this test, though `min_area`, `min_width`, `min_height` and transforms
-            that filter boxes themselves, such as `MaskDropout`, can still remove it.
+            that filter boxes themselves, such as `MaskDropout`, can still remove it. The fraction is the visible share
+            only for horizontal boxes: a clipped oriented box is measured by its axis-aligned wrapper, so its ratio can
+            differ from the visible share of the polygon and even exceed 1.
 
         min_width (float): Minimum width of a bounding box in pixels or normalized units. Bounding boxes with width
             less than this value will be removed. Default: 0.0.

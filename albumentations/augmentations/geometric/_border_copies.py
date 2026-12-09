@@ -18,6 +18,9 @@ if TYPE_CHECKING:
     from albumentations.core.transforms_interface import SampledParams, TargetSet
 
 
+_TILE_EDGE_TOLERANCE = 1e-6
+
+
 class BorderCopyInstances:
     """Make every box copied by a reflect or wrap border a separate bound instance with its own mask and keypoints.
 
@@ -130,7 +133,8 @@ class BorderCopyInstances:
 
     def _border_tile(self, source: np.ndarray, size: int) -> np.ndarray:
         """Return the tile index along one axis, following the period of the image's border mode."""
-        pixel = np.floor(source + 0.5).astype(np.int32)
+        # The inverse of the output matrix leaves rounding noise of about 1e-14 px on a tile boundary.
+        pixel = np.floor(source + (0.5 + _TILE_EDGE_TOLERANCE)).astype(np.int32)
         if self.border_mode != cv2.BORDER_REFLECT_101 or size == 1:
             return pixel // size
         # REFLECT_101 does not repeat edge pixels, so the period is size - 1 and tile 0 keeps both of its edges.

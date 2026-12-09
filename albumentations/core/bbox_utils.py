@@ -29,6 +29,7 @@ __all__ = [
     "filter_bboxes",
     "normalize_bboxes",
     "obb_corner_extents",
+    "obb_polygons_reach_image",
     "obb_to_polygons",
     "polygons_to_obb",
     "union_of_bboxes",
@@ -982,6 +983,35 @@ def obb_corner_extents(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray
     return np.concatenate((centers - radii, centers + radii), axis=1) / scale
 
 
+def obb_polygons_reach_image(bboxes: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Return which normalized OBBs have a rotated polygon that overlaps the image.
+
+    The corner extents of a rotated box can overlap the image although the polygon lies outside it, so the extent test
+    is refined with the separating axes of the box; the extents give the separating axes of the image.
+    """
+    height, width = shape[:2]
+    pixels = bboxes[:, :4].astype(np.float64) * np.array((width, height, width, height))
+    center_x, center_y = (pixels[:, 0] + pixels[:, 2]) * 0.5, (pixels[:, 1] + pixels[:, 3]) * 0.5
+    half_width, half_height = np.abs(pixels[:, 2] - pixels[:, 0]) * 0.5, np.abs(pixels[:, 3] - pixels[:, 1]) * 0.5
+    angles = np.deg2rad(-bboxes[:, 4].astype(np.float64))  # same convention as obb_to_polygons
+    cos_a, sin_a = np.cos(angles), np.sin(angles)
+    radius_x = np.abs(cos_a) * half_width + np.abs(sin_a) * half_height
+    radius_y = np.abs(sin_a) * half_width + np.abs(cos_a) * half_height
+    reaches = (
+        (center_x + radius_x > 0)
+        & (center_x - radius_x < width)
+        & (center_y + radius_y > 0)
+        & (center_y - radius_y < height)
+    )
+    # The image projected on a box axis (axis_x, axis_y) spans [low, high]; the box spans center +- half.
+    for axis_x, axis_y, half in ((cos_a, -sin_a, half_width), (sin_a, cos_a, half_height)):
+        box_center = center_x * axis_x + center_y * axis_y
+        image_low = np.minimum(0, width * axis_x) + np.minimum(0, height * axis_y)
+        image_high = np.maximum(0, width * axis_x) + np.maximum(0, height * axis_y)
+        reaches &= (box_center + half > image_low) & (box_center - half < image_high)
+    return np.asarray(reaches)
+
+
 @handle_empty_array("bboxes")
 def check_bboxes(
     bboxes: np.ndarray,
@@ -1102,6 +1132,15 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
     result = bboxes.copy()
     result[outside, :4] = extents[outside].clip(0, 1)
     result[outside, 4] = 0.0
+    # A polygon that misses the image has nothing to clip to; like an HBB beyond the edge it collapses to zero size.
+    # Only a box whose extents cross an x edge and a y edge can miss the image there: the polygon touches every side of
+    # its extents, so with one axis inside the image it always reaches it.
+    x_min, y_min, x_max, y_max = extents.T
+    corner = outside & ((x_min < 0) | (x_max > 1)) & ((y_min < 0) | (y_max > 1))
+    if corner.any():
+        misses = corner.copy()
+        misses[corner] = ~obb_polygons_reach_image(bboxes[corner], shape)
+        result[misses, 2:4] = result[misses, :2]
     return result
 
 

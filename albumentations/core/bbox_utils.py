@@ -1004,11 +1004,11 @@ def obb_polygons_reach_image(bboxes: np.ndarray, shape: tuple[int, int]) -> np.n
         & (center_y - radius_y < height)
     )
     # The image projected on a box axis (axis_x, axis_y) spans [low, high]; the box spans center +- half.
-    for axis_x, axis_y, half in ((cos_a, -sin_a, half_width), (sin_a, cos_a, half_height)):
+    for axis_x, axis_y, half_extent in ((cos_a, -sin_a, half_width), (sin_a, cos_a, half_height)):
         box_center = center_x * axis_x + center_y * axis_y
         image_low = np.minimum(0, width * axis_x) + np.minimum(0, height * axis_y)
         image_high = np.maximum(0, width * axis_x) + np.maximum(0, height * axis_y)
-        reaches &= (box_center + half > image_low) & (box_center - half < image_high)
+        reaches &= (box_center + half_extent > image_low) & (box_center - half_extent < image_high)
     return np.asarray(reaches)
 
 
@@ -1089,6 +1089,8 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
     - For HBB: clips (x_min, y_min, x_max, y_max) coordinates to [0, 1] (fast path)
     - For OBB: if any rotated corner is outside the image, clips the corners in pixel coordinates and returns
       the axis-aligned wrapping box with angle=0. A box whose corners are all inside is returned unchanged.
+    - For OBB: a box whose rotated polygon misses the image, although its corner extents overlap a corner of it,
+      collapses to zero size, like an HBB beyond the edge, so that filtering removes it.
 
     Args:
         bboxes (np.ndarray): Array of bounding boxes in albumentations format (normalized).

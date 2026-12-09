@@ -42,13 +42,13 @@ class BorderCopyInstances:
         return cast("tuple[int, int]", tuple(params["shape"][:2]))
 
     def _takes_no_stride(self, data: Mapping[str, Any]) -> bool:
-        """Whether every input resolves to a pixel target, as frame routes and additional targets rename inputs."""
-        invocation = get_current_invocation()
-        routes = {} if invocation is None or invocation.frame_state is None else invocation.frame_state.routes
-        aliases: Mapping[str, str] = self._additional_targets  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
-        if not routes and not aliases:
+        """Whether no input reaches an annotation handler; frame routes only rename inputs to images."""
+        if not self._additional_targets:  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
             return data.keys() <= _PIXEL_TARGETS
-        return all(routes.get(name, aliases.get(name, name)) in _PIXEL_TARGETS for name in data)
+        # Additional targets can chain a name to any handler, so only the handlers themselves tell.
+        handlers = self._key2func  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
+        annotation_handlers = (self.apply_to_bboxes, self.apply_to_keypoints)  # type: ignore[attr-defined]  # pyrefly: ignore[missing-attribute]
+        return not any(handlers.get(name) in annotation_handlers for name in data)
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         apply = super().apply_with_uniform_params  # type: ignore[misc]  # pyrefly: ignore[missing-attribute]

@@ -245,3 +245,11 @@ def test_pixel_target_name_remapped_to_keypoints_still_transforms(border_mode: i
     pipeline_result = pipeline(image=image, mask=np.array([[3.0, 4.0, 0.0, 0.0, 0.0]], np.float32))
 
     np.testing.assert_array_equal(pipeline_result["mask"][0, :2], [5.0, 6.0])
+
+
+def test_chained_alias_to_keypoints_still_transforms() -> None:
+    transform = A.Pad(2, p=1)
+    transform.add_targets({"mask": "keypoints", "extra": "mask"})
+    padded = transform(image=np.zeros((10, 10, 3), np.uint8), extra=np.array([[3.0, 4.0, 0.0, 0.0, 0.0]], np.float32))
+
+    np.testing.assert_array_equal(padded["extra"][0, :2], [5.0, 6.0])

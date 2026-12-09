@@ -500,10 +500,15 @@ class BboxProcessor(DataProcessor[BboxParams]):
                 )
 
             if self.params.clip_bboxes_on_input and converted_data.size > 0:
-                # Canonical input is caller-owned. Clipping is the first operation that
-                # writes coordinates, so take one working copy only for this opt-in path.
-                converted_data = converted_data.copy()
-                np.clip(converted_data[:, :4], 0, 1, out=converted_data[:, :4])
+                if self.params.bbox_type == "obb":
+                    # The stored coordinates of an OBB describe it before rotation; clip its rotated corners.
+                    # This returns a new array only when a corner is outside.
+                    converted_data = clip_bboxes_geometry(converted_data, shape_2d, "obb")
+                else:
+                    # Canonical input is caller-owned. Clipping is the first operation that
+                    # writes coordinates, so take one working copy only for this opt-in path.
+                    converted_data = converted_data.copy()
+                    np.clip(converted_data[:, :4], 0, 1, out=converted_data[:, :4])
 
             # Then filter invalid boxes if requested
             if self.params.filter_invalid_bboxes:
@@ -1086,7 +1091,10 @@ def clip_bboxes_geometry(bboxes: np.ndarray, shape: tuple[int, int], bbox_type: 
         return clip_bboxes(bboxes, shape)
 
     extents = obb_corner_extents(bboxes, shape)
-    outside = np.maximum(-extents, extents - 1).max(axis=1) > _OBB_EDGE_TOLERANCE
+    # The extents use absolute side lengths, so a row with a reversed or empty side would turn into a valid box.
+    # Such a row is left for the filter or the bounds check to reject.
+    positive_size = (bboxes[:, 2] > bboxes[:, 0]) & (bboxes[:, 3] > bboxes[:, 1])
+    outside = (np.maximum(-extents, extents - 1).max(axis=1) > _OBB_EDGE_TOLERANCE) & positive_size
 
     if not outside.any():
         return bboxes

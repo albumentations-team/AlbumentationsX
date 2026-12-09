@@ -23,6 +23,7 @@ from ._functional_shared import (
     ImageFloat32,
     ImageUInt8,
     add,
+    apply_hsv_shift,
     apply_uint8_lut,
     clip,
     convert_dtype,
@@ -94,28 +95,7 @@ def shift_hsv(
         )
 
     img = cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", cv2.cvtColor(img, cv2.COLOR_RGB2HSV))
-    hue, sat, val = (cast("ImageUInt8", channel) for channel in cv2.split(img))
-
-    if hue_shift != 0:
-        lut_hue = np.arange(0, 256, dtype=np.int16)
-        lut_hue = np.mod(lut_hue + hue_shift, 180).astype(np.uint8)
-        hue = apply_uint8_lut(hue, lut_hue)
-
-    if sat_shift != 0:
-        # These should remain grayscale regardless of saturation change
-        grayscale_mask = sat == 0
-
-        saturation = sat[..., np.newaxis]
-        add(saturation, sat_shift, out=saturation)
-
-        # Reset saturation for white pixels
-        sat[grayscale_mask] = 0
-
-    if val_shift != 0:
-        value_channel = val[..., np.newaxis]
-        add(value_channel, val_shift, out=value_channel)
-
-    img = cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", cv2.merge((hue, sat, val)))
+    apply_hsv_shift(cast("ImageUInt8", img), hue_shift, sat_shift, val_shift)
     img = cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", cv2.cvtColor(img, cv2.COLOR_HSV2RGB))
 
     if is_gray:

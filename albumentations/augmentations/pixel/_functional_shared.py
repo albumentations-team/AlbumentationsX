@@ -62,6 +62,15 @@ def restore_uint8_working_image(
     return convert_dtype(img, input_dtype)
 
 
+def apply_hsv_shift(hsv: ImageUInt8, hue_shift: float, sat_shift: float, val_shift: float) -> None:
+    """Shift a uint8 HSV image in place with one interleaved lookup. Zero-saturation pixels stay gray."""
+    ramp = np.arange(256, dtype=np.uint8).reshape(256, 1, 1)
+    hue = np.mod(ramp.astype(np.int16) + hue_shift, 180).astype(np.uint8)
+    lut = np.concatenate((hue, add(ramp, sat_shift), add(ramp, val_shift)), axis=2)
+    lut[0, 0, 1] = 0
+    apply_uint8_lut(hsv, lut, out=hsv)
+
+
 __all__ = [
     "MAX_VALUES_BY_DTYPE",
     "MONO_CHANNEL_DIMENSIONS",
@@ -77,6 +86,7 @@ __all__ = [
     "Sequence",
     "add",
     "add_weighted",
+    "apply_hsv_shift",
     "apply_uint8_lut",
     "clip",
     "convert_dtype",

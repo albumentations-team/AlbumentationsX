@@ -146,6 +146,16 @@ def test_glass_blur_fast(dtype: type, channels: int, shape: tuple[int, int]) -> 
     _assert_identical(result, _reference_glass_blur(image, 0.7, 4, dxy))
 
 
+@pytest.mark.parametrize("mode", ["fast", "exact"])
+def test_glass_blur_direct_call_without_channel_axis(mode: str) -> None:
+    image = _image((17, 13, 1), np.uint8)
+    dxy = np.random.default_rng(137).integers(-4, 4, (45, 2, 2))
+
+    result = fblur.glass_blur(image[..., 0], 0.7, 4, 2, dxy, mode)
+
+    _assert_identical(result, fblur.glass_blur(image, 0.7, 4, 2, dxy, mode)[..., 0])
+
+
 def _reference_motion_kernel(size: int, angle: float, direction: float, shifted: bool, seed: int) -> np.ndarray:
     half = size // 2
     start = -half * (1 - max(direction, 0))
@@ -177,39 +187,74 @@ def test_motion_kernel(size: int, shifted: bool) -> None:
 
 
 @pytest.mark.parametrize("channels", [1, 2, 3, 4, 128, 129])
-@pytest.mark.parametrize("shape", SHAPES)
-def test_shared_channel_drop_mask(shape: tuple[int, int], channels: int) -> None:
-    expected = np.repeat((np.random.default_rng(137).random(shape) < 0.5)[..., None], channels, axis=2)
+@pytest.mark.parametrize("spatial", [*SHAPES, (3, 4, 5), (2, 3, 4, 5), (0, 4, 5)])
+def test_shared_channel_drop_mask(spatial: tuple[int, ...], channels: int) -> None:
+    expected = np.repeat((np.random.default_rng(137).random(spatial) < 0.5)[..., None], channels, axis=-1)
 
-    result = fpixel.get_drop_mask((*shape, channels), False, 0.5, np.random.default_rng(137))
+    result = fpixel.get_drop_mask((*spatial, channels), False, 0.5, np.random.default_rng(137))
 
     _assert_identical(result, expected)
 
 
-@pytest.mark.parametrize(
-    "transform",
-    [A.RandomToneCurve(p=1), A.PlanckianJitter(p=1), A.PlanckianJitter(sampling_method="gaussian", p=1)],
-)
-def test_scalar_parameters_stay_in_range(transform: A.ImageOnlyTransform) -> None:
-    pipeline = A.Compose([transform], save_applied_params=True, seed=137)
+@pytest.mark.parametrize("spatial", [(4, 5), (2, 4, 5), (2, 2, 4, 5)])
+def test_drop_values_cover_the_last_axis(spatial: tuple[int, ...]) -> None:
+    array = np.zeros((*spatial, 3), dtype=np.uint8)
+
+    result = fpixel.prepare_drop_values(array, (1, 2, 3), np.random.default_rng(137))
+
+    _assert_identical(result, np.broadcast_to(np.array((1, 2, 3), dtype=np.uint8), array.shape))
+
+
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_tone_curve_points_stay_in_range(monkeypatch: pytest.MonkeyPatch, per_channel: bool) -> None:
+    points = []
+
+    def record(img: np.ndarray, low_y: float | np.ndarray, high_y: float | np.ndarray, num_channels: int) -> np.ndarray:
+        points.extend((low_y, high_y))
+        return img
+
+    monkeypatch.setattr(fpixel, "move_tone_curve", record)
+    pipeline = A.Compose([A.RandomToneCurve(scale=1, per_channel=per_channel, p=1)], seed=137)
     for _ in range(50):
-        params = pipeline(image=_image((8, 8, 3), np.uint8), bboxes=[])["applied_transforms"][0][1]
-        if "temperature_range" in params:
-            low, high = transform.temperature_range
-            assert low <= params["temperature_range"][0] <= high
+        pipeline(image=_image((8, 8, 3), np.uint8))
+
+    values = np.array(points)
+    assert values.min() == 0
+    assert values.max() == 1
+
+
+@pytest.mark.parametrize("sampling_method", ["uniform", "gaussian"])
+def test_planckian_temperature_stays_in_range(sampling_method: str) -> None:
+    transform = A.PlanckianJitter(sampling_method=sampling_method, p=1)
+    pipeline = A.Compose([transform], save_applied_params=True, seed=137)
+    low, high = transform.temperature_range
+    for _ in range(50):
+        params = pipeline(image=_image((8, 8, 3), np.uint8))["applied_transforms"][0][1]
+        assert low <= params["temperature_range"][0] <= high
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])
 @pytest.mark.parametrize("channels", [128, 129, 200])
 @pytest.mark.parametrize("per_channel", [False, True])
-def test_pixel_dropout_above_opencv_channel_limit(dtype: type, channels: int, per_channel: bool) -> None:
+def test_pixel_dropout_above_opencv_channel_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: type,
+    channels: int,
+    per_channel: bool,
+) -> None:
     image = _image((16, 24, channels), dtype)
+    masks = []
+    get_drop_mask = fpixel.get_drop_mask
+
+    def record(*args: object) -> np.ndarray:
+        masks.append(get_drop_mask(*args))
+        return masks[-1]
+
+    monkeypatch.setattr(fpixel, "get_drop_mask", record)
     transform = A.Compose([A.PixelDropout(dropout_prob=0.5, per_channel=per_channel, drop_value=0, p=1)], seed=137)
 
     result = transform(image=image)["image"]
 
-    assert result.dtype == image.dtype
-    assert result.shape == image.shape
-    dropped = result != image
-    assert dropped.any()
-    assert not result[dropped].any()
+    assert masks[0].any()
+    assert not masks[0].all()
+    _assert_identical(result, np.where(masks[0], 0, image).astype(dtype))

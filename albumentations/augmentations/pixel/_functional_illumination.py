@@ -647,7 +647,7 @@ def apply_linear_illumination(
 
     # Add channel dimension if needed
     if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-        num_channels = img.shape[2]
+        num_channels = img.shape[-1]
         if num_channels > 1:
             gradient = cv2.merge([gradient] * num_channels)
             result = cast("ImageFloat32", cv2.add(img, gradient))
@@ -801,7 +801,7 @@ def apply_corner_illumination(
         pattern = create_corner_illumination_gradient(height, width, intensity, corner)
 
         if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-            num_channels = img.shape[2]
+            num_channels = img.shape[-1]
             pattern = pattern[..., np.newaxis] if num_channels == 1 else cv2.merge([pattern] * num_channels)
 
         result = multiply(img, pattern)
@@ -831,7 +831,7 @@ def apply_gaussian_illumination(
         x = create_gaussian_illumination_gradient(height, width, intensity, center, sigma)
 
         if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-            num_channels = img.shape[2]
+            num_channels = img.shape[-1]
             x = x[..., np.newaxis] if num_channels == 1 else cv2.merge([x] * num_channels)
 
         result = multiply(img, x)
@@ -852,7 +852,7 @@ def apply_gaussian_illumination_spots(
         x = create_gaussian_illumination_gradient_from_spots(height, width, spots)
 
         if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-            num_channels = img.shape[2]
+            num_channels = img.shape[-1]
             x = x[..., np.newaxis] if num_channels == 1 else cv2.merge([x] * num_channels)
 
         result = multiply(img, x)
@@ -1124,14 +1124,15 @@ def get_drop_mask(
         np.ndarray: Dropout mask
 
     """
-    if per_channel or len(shape) == 2:
+    if per_channel:
         return random_generator.random(shape) < dropout_prob
 
-    mask_2d = random_generator.random(shape[:2]) < dropout_prob
-    num_channels = shape[2]
-    if 1 < num_channels <= OPENCV_MAX_CHANNELS and mask_2d.size:
-        return cv2.merge([mask_2d.view(np.uint8)] * num_channels).view(bool)
-    return np.repeat(mask_2d[..., None], num_channels, axis=2)
+    mask = random_generator.random(shape[:-1]) < dropout_prob
+    num_channels = shape[-1]
+    if 1 < num_channels <= OPENCV_MAX_CHANNELS and mask.size:
+        rows = mask.view(np.uint8).reshape(-1, shape[-2])
+        return cv2.merge([rows] * num_channels).reshape(shape).view(bool)
+    return np.repeat(mask[..., None], num_channels, axis=-1)
 
 
 def generate_random_values(
@@ -1189,12 +1190,7 @@ def prepare_drop_values(
     else:
         values = np.array(value, dtype=array.dtype).reshape(-1)
 
-    # For monochannel input, return single value
-    if array.ndim == 2:
-        return np.full(array.shape, values[0], dtype=array.dtype)
-
-    # For multichannel input, broadcast values to match image shape
-    channels = array.shape[2]
+    channels = array.shape[-1]
     if len(values) != channels:
         # If number of values doesn't match channels:
         # - Single value: repeat for all channels
@@ -1269,7 +1265,7 @@ def apply_vignette(
 
     vignette_mask = _create_vignette_mask(height, width, intensity, center_x, center_y)
 
-    return multiply(img, vignette_mask[:, :, np.newaxis])
+    return multiply(img, vignette_mask[..., None])
 
 
 def apply_film_grain(
@@ -1424,7 +1420,7 @@ def apply_lens_flare(
 
     np.clip(flare_layer, 0, 1, out=flare_layer)
 
-    flare_3d = flare_layer[:, :, np.newaxis] * max_val
+    flare_3d = flare_layer[..., None] * max_val
 
     return clip(np.add(img, flare_3d, dtype=np.float32), img.dtype)
 

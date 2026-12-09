@@ -105,7 +105,7 @@ def pixel_dropout(
     elif drop_mask.ndim == image.ndim - 1:
         drop_mask = drop_mask[..., None]
     # cv2.copyTo rejects more than OPENCV_MAX_CHANNELS channels; np.where takes those like the batch path.
-    if image.ndim <= NUM_MULTI_CHANNEL_DIMENSIONS and (image.ndim == 2 or image.shape[-1] <= OPENCV_MAX_CHANNELS):
+    if image.ndim <= NUM_MULTI_CHANNEL_DIMENSIONS and image.shape[-1] <= OPENCV_MAX_CHANNELS:
         if drop_values.shape != image.shape:
             fill_values = np.empty_like(image)
             fill_values[...] = drop_values
@@ -321,7 +321,7 @@ def planckian_jitter(
     red_multiplier, blue_multiplier = _get_planckian_coeffs(mode, temperature)
     if input_dtype == np.uint8:
         ramp = np.arange(256, dtype=np.uint8).reshape(256, 1, 1)
-        lut = np.concatenate((multiply(ramp, red_multiplier), ramp, multiply(ramp, blue_multiplier)), axis=2)
+        lut = np.concatenate((multiply(ramp, red_multiplier), ramp, multiply(ramp, blue_multiplier)), axis=-1)
         return apply_uint8_lut(cast("ImageUInt8", img), lut)
 
     img = img.copy()

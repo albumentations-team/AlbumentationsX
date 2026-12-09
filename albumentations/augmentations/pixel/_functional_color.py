@@ -48,7 +48,7 @@ _MAX_SPLIT_REDUCTION_CHANNELS = 4
 
 def _reshape_xhwc_for_opencv(data: np.ndarray) -> tuple[np.ndarray, tuple[int, ...]]:
     """Flatten the leading batch or depth axis before a channel-last OpenCV operation."""
-    return data.reshape(-1, data.shape[2], data.shape[3]), data.shape
+    return data.reshape(-1, *data.shape[-2:]), data.shape
 
 
 def _restore_xhwc_from_opencv(data: np.ndarray, original_shape: tuple[int, ...]) -> np.ndarray:

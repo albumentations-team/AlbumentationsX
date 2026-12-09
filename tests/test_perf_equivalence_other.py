@@ -239,3 +239,18 @@ def test_rotated_grid_mask_holes_match_the_rasterized_lines() -> None:
     assert 0 < zeros.sum() < zeros.size
     np.testing.assert_array_equal(fdropout.mask_to_rects((~zeros).astype(np.uint8)), holes)
     assert cv2.countNonZero(zeros.view(np.uint8)) == sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in holes.tolist())
+
+
+@pytest.mark.parametrize("channels", [5, 6, 128])
+@pytest.mark.parametrize(("min_visibility", "kept"), [(0.3, 2), (0.7, 0)])
+def test_pixel_dropout_filters_bboxes_of_many_channel_images(channels: int, min_visibility: float, kept: int) -> None:
+    image = np.ones((40, 50, channels), np.uint8)
+    bboxes = np.array([[2, 2, 30, 30], [10, 5, 45, 35]], np.float32)
+    transform = A.Compose(
+        [A.PixelDropout(dropout_prob=0.5, p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", min_visibility=min_visibility),
+        seed=137,
+    )
+
+    # About half of every box stays visible.
+    assert len(transform(image=image, bboxes=bboxes)["bboxes"]) == kept

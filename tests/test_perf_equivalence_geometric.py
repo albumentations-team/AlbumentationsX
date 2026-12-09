@@ -2,6 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
+import albumentations as A
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.core.bbox_utils import bboxes_from_masks, masks_from_bboxes
 
@@ -65,3 +66,16 @@ def test_bbox_distort_image_accepts_more_boxes_than_opencv_channels() -> None:
     result = fgeometric.bbox_distort_image(bboxes, mesh, shape)
 
     np.testing.assert_array_equal(result, _reference_distorted_boxes(bboxes, mesh, shape))
+
+
+@pytest.mark.parametrize("interpolation", [cv2.INTER_CUBIC, cv2.INTER_LANCZOS4])
+@pytest.mark.parametrize("size", [(20, 30), (30, 30)])
+def test_letterbox_without_resampling_keeps_float_values_and_fill(size: tuple[int, int], interpolation: int) -> None:
+    image = np.full((20, 30, 3), -2.0, dtype=np.float32)
+
+    result = A.LetterBox(size=size, interpolation=interpolation, fill=3.0, p=1)(image=image)["image"]
+
+    pad_top = (size[0] - 20) // 2
+    expected = np.full((*size, 3), 3.0, dtype=np.float32)
+    expected[pad_top : pad_top + 20] = -2.0
+    np.testing.assert_array_equal(result, expected)

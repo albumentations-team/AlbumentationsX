@@ -1043,7 +1043,8 @@ class LetterBox(DualTransform):
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         resized = fgeometric.resize(img, (new_height, new_width), interpolation=self.interpolation)
-        result = fgeometric.pad_with_params(
+        resized = fgeometric.clip_if_interpolation_can_overshoot(resized, self.interpolation, source=img)
+        return fgeometric.pad_with_params(
             resized,
             pad_top,
             pad_bottom,
@@ -1052,7 +1053,6 @@ class LetterBox(DualTransform):
             border_mode=cv2.BORDER_CONSTANT,
             value=self.fill,
         )
-        return fgeometric.clip_if_interpolation_can_overshoot(result, self.interpolation, source=img)
 
     def _apply_vector_field_target(
         self,

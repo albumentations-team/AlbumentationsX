@@ -324,3 +324,44 @@ def test_mosaic_instance_masks_follow_the_mask_settings(fit_mode: str, mask_dtyp
     assert instances.shape == (8, 64, 64)
     np.testing.assert_array_equal(instances[::2].max(axis=0), result["mask"])
     assert set(np.unique(instances).tolist()) <= {0, 1}
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5])
+def test_mosaic_keeps_multi_channel_instance_masks(channels: int) -> None:
+    image = np.zeros((40, 60, 3), np.uint8)
+    masks = np.ones((2, 40, 60, channels), np.uint8)
+    transform = A.Compose([A.Mosaic(cell_shape=(53, 53), target_size=(64, 64), p=1)], seed=137)
+
+    result = transform(image=image, masks=masks, mosaic_metadata=[])["masks"]
+
+    assert result.shape == (8, 64, 64, channels)
+    assert result.any(axis=(1, 2)).all()
+
+
+@pytest.mark.parametrize(
+    ("channels", "donor_shape"), [(1, (40, 60)), (1, (40, 60, 1)), (3, (40, 60, 3)), (5, (40, 60))]
+)
+def test_copy_and_paste_writes_multi_channel_semantic_masks(channels: int, donor_shape: tuple[int, ...]) -> None:
+    image = np.zeros((40, 60, 3), np.uint8)
+    donor_mask = np.zeros((40, 60), np.uint8)
+    donor_mask[:10, :10] = 1
+    donor = {"image": image + 200, "mask": donor_mask, "semantic_mask": np.full(donor_shape, 7, np.uint8)}
+    transform = A.Compose([A.CopyAndPaste(p=1)], seed=137)
+
+    result = transform(image=image, mask=np.zeros((40, 60, channels), np.uint8), copy_paste_metadata=[donor])
+
+    pasted = (result["image"] == 200).all(axis=-1)
+    assert pasted.sum() == 100
+    np.testing.assert_array_equal(result["mask"], np.repeat(pasted[..., None] * np.uint8(7), channels, axis=-1))
+
+
+def test_copy_and_paste_direct_call_keeps_an_hw_semantic_mask() -> None:
+    image = np.zeros((40, 60, 3), np.uint8)
+    donor_mask = np.zeros((40, 60), np.uint8)
+    donor_mask[:10, :10] = 1
+    donor = {"image": image + 200, "mask": donor_mask, "semantic_mask": np.full((40, 60), 7, np.uint8)}
+
+    result = A.CopyAndPaste(p=1)(image=image, mask=np.zeros((40, 60), np.uint8), copy_paste_metadata=[donor])["mask"]
+
+    assert result.shape == (40, 60)
+    assert (result == 7).sum() == 100

@@ -92,7 +92,7 @@ class CopyAndPaste(DualTransform):
             - bbox (np.ndarray | list): Horizontal bounding box of the object in
               `BboxParams.coord_format` on donor dims. Required for bbox-only donors; optional
               otherwise (a tight box is derived from `mask` if absent).
-            - semantic_mask (np.ndarray): Optional semantic label map (Hd, Wd), same dims as
+            - semantic_mask (np.ndarray): Optional semantic label map (Hd, Wd) or (Hd, Wd, C), same dims as
               `image`. When provided AND the pipeline passes a `mask` target, the donor's class
               ids replace the primary semantic mask inside the paste footprint. When the pipeline
               has a `mask` target but no donor supplies `semantic_mask`, a `UserWarning` fires
@@ -940,8 +940,13 @@ class CopyAndPaste(DualTransform):
 
         y0, x0 = self._sample_placement(h_s, w_s, target_shape, sampling)
 
-        if scaled["semantic_mask"] is not None and semantic_canvas_holder[0] is None:
-            semantic_canvas_holder[0] = np.zeros(target_shape, dtype=scaled["semantic_mask"].dtype)
+        semantic_mask = scaled["semantic_mask"]
+        if semantic_mask is not None:
+            # Donor semantic masks may arrive as (H, W); the canvas always carries a channel axis.
+            if semantic_mask.ndim == 2:
+                scaled["semantic_mask"] = semantic_mask = semantic_mask[..., np.newaxis]
+            if semantic_canvas_holder[0] is None:
+                semantic_canvas_holder[0] = np.zeros((*target_shape, semantic_mask.shape[-1]), semantic_mask.dtype)
 
         stamped_mask, bbox_target_px, kp_target_alb = self._stamp(
             scaled,
@@ -1160,11 +1165,8 @@ class CopyAndPaste(DualTransform):
         if paste_region is None or paste_donor_mask is None:
             return mask
         result = mask.copy()
-        donor = paste_donor_mask
-        if result.ndim > donor.ndim:
-            donor = donor[..., np.newaxis]
-        if result.ndim > paste_region.ndim:
-            paste_region = paste_region[..., np.newaxis]
+        # A direct transform call may pass an (H, W) mask.
+        donor = paste_donor_mask if result.ndim == 3 else paste_donor_mask[..., 0]
         result[paste_region] = donor[paste_region]
         return result
 

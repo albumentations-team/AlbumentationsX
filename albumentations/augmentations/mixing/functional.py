@@ -992,10 +992,7 @@ def process_cell_geometry(
 
     instance_masks = item.get("masks")
     if isinstance(instance_masks, np.ndarray) and instance_masks.size > 0:
-        if instance_masks.ndim == 4 and instance_masks.shape[-1] == 1:
-            instance_masks = np.squeeze(instance_masks, axis=-1)
-        if instance_masks.ndim == 3:
-            geom_input["masks"] = instance_masks
+        geom_input["masks"] = instance_masks
 
     # Apply the pipeline (`force_apply` explicit so **geom_input cannot bind to it under mypy)
     processed_item = geom_pipeline(force_apply=False, **geom_input)

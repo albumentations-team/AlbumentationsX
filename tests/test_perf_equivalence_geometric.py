@@ -9,6 +9,7 @@ from albumentations.augmentations.geometric._functional_distortion import (
     evaluate_control_grid,
 )
 from albumentations.augmentations.geometric._functional_images import is_identity_matrix
+from albumentations.core import bbox_utils
 from albumentations.core.bbox_utils import (
     bboxes_from_masks,
     bboxes_to_mask,
@@ -397,3 +398,8 @@ def test_zero_channel_mask_batches_keep_their_length(
     result = A.Compose([transform], seed=0)(image=image, masks=masks)
 
     assert result["masks"].shape == (2, *(spatial_shape or result["image"].shape[:2]), 0)
+
+
+@pytest.mark.parametrize("name", ["bboxes_from_masks", "bboxes_to_mask", "mask_to_bboxes", "masks_from_bboxes"])
+def test_geometric_functional_keeps_bbox_mask_helpers(name: str) -> None:
+    assert getattr(fgeometric, name) is getattr(bbox_utils, name)

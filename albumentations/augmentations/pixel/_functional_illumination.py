@@ -1081,8 +1081,8 @@ def get_histogram_bounds(hist: np.ndarray, cutoff: float) -> tuple[int, int]:
     min_intensity = 0
     for i in range(len(hist)):
         cumsum += hist[i]
-        if cumsum >= pixels_to_cut:  # Use >= for left bound
-            min_intensity = i + 1
+        if cumsum > pixels_to_cut:  # first bin the cut does not fully remove
+            min_intensity = i
             break
     min_intensity = min(min_intensity, len(hist) - 1)
 
@@ -1091,7 +1091,7 @@ def get_histogram_bounds(hist: np.ndarray, cutoff: float) -> tuple[int, int]:
     max_intensity = len(hist) - 1
     for i in range(len(hist) - 1, -1, -1):
         cumsum += hist[i]
-        if cumsum >= pixels_to_cut:  # Use >= for right bound
+        if cumsum > pixels_to_cut:  # first bin the cut does not fully remove
             max_intensity = i
             break
 

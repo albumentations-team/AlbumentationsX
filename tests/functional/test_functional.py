@@ -2381,7 +2381,7 @@ def test_create_contrast_lut_properties():
         (
             np.array([10, 10, 10, 10, 10]),  # Uniform histogram
             20,
-            (1, 4),  # Should cut 20% from each end
+            (1, 3),  # Should cut 20% from each end
         ),
         # Test with 50% cutoff
         (
@@ -2413,6 +2413,13 @@ def test_get_histogram_bounds(hist: np.ndarray, cutoff: float, expected: tuple[i
     assert min_intensity >= 0
     assert max_intensity < len(hist)
     assert (min_intensity, max_intensity) == expected
+
+
+def test_get_histogram_bounds_keeps_bin_with_pixels_above_cut():
+    """The lower bound stays on the bin where the cut ends (issue #751)."""
+    hist = np.zeros(256)
+    hist[[10, 20, 30]] = 100
+    assert fpixel.get_histogram_bounds(hist, 1) == (10, 30)
 
 
 def test_get_histogram_bounds_properties():

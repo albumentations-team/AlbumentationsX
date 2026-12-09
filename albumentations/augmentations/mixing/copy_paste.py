@@ -92,7 +92,7 @@ class CopyAndPaste(DualTransform):
             - bbox (np.ndarray | list): Horizontal bounding box of the object in
               `BboxParams.coord_format` on donor dims. Required for bbox-only donors; optional
               otherwise (a tight box is derived from `mask` if absent).
-            - semantic_mask (np.ndarray): Optional semantic label map (Hd, Wd), same dims as
+            - semantic_mask (np.ndarray): Optional semantic label map (Hd, Wd) or (Hd, Wd, C), same dims as
               `image`. When provided AND the pipeline passes a `mask` target, the donor's class
               ids replace the primary semantic mask inside the paste footprint. When the pipeline
               has a `mask` target but no donor supplies `semantic_mask`, a `UserWarning` fires
@@ -488,12 +488,9 @@ class CopyAndPaste(DualTransform):
         bounds: tuple[int, int, int, int] | None = None
 
         mask = item.get("mask")
-        if mask is not None and np.any(mask > 0):
-            rows = np.any(mask > 0, axis=1)
-            cols = np.any(mask > 0, axis=0)
-            row_idx = np.where(rows)[0]
-            col_idx = np.where(cols)[0]
-            bounds = (int(row_idx[0]), int(row_idx[-1]) + 1, int(col_idx[0]), int(col_idx[-1]) + 1)
+        x, y, mask_width, mask_height = (0, 0, 0, 0) if mask is None else cv2.boundingRect((mask > 0).view(np.uint8))
+        if mask_width:
+            bounds = (y, y + mask_height, x, x + mask_width)
         elif bbox_px is not None:
             x0_f, y0_f, x1_f, y1_f = (float(v) for v in bbox_px[:4])
             bounds = (
@@ -670,14 +667,9 @@ class CopyAndPaste(DualTransform):
         """
         h_s, w_s = scaled["shape"]
         stamped_mask = np.zeros(target_shape, dtype=np.uint8)
-        donor_mask = scaled["mask"]
-        stamped_mask[y0 : y0 + h_s, x0 : x0 + w_s] = (donor_mask > 0).astype(np.uint8)
-
-        donor_image = scaled["image"]
-        # Use offset slicing on composite to avoid building a target-shaped copy of the donor image.
-        local_bool = donor_mask > 0
-        comp_view = composite_image[y0 : y0 + h_s, x0 : x0 + w_s]
-        comp_view[local_bool] = donor_image[local_bool]
+        local_bool = scaled["mask"] > 0
+        stamped_mask[y0 : y0 + h_s, x0 : x0 + w_s] = local_bool
+        fmixing.copy_and_paste_blend(composite_image, scaled["image"], local_bool, (y0, x0), inplace=True)
 
         if semantic_canvas is not None and scaled["semantic_mask"] is not None:
             sem_view = semantic_canvas[y0 : y0 + h_s, x0 : x0 + w_s]
@@ -704,25 +696,10 @@ class CopyAndPaste(DualTransform):
         """Derive a tight HBB from a binary mask in BboxParams.coord_format via internal Pascal VOC pixels; OBB appends
         angle zero.
         """
-        rows = np.any(mask > 0, axis=1)
         height, width = mask.shape[:2]
-        if not np.any(rows):
-            pascal_px = np.zeros((1, 4), dtype=np.float32)
-        else:
-            cols = np.any(mask > 0, axis=0)
-            row_indices = np.where(rows)[0]
-            col_indices = np.where(cols)[0]
-            pascal_px = np.array(
-                [
-                    [
-                        float(col_indices[0]),
-                        float(row_indices[0]),
-                        float(col_indices[-1] + 1),
-                        float(row_indices[-1] + 1),
-                    ],
-                ],
-                dtype=np.float32,
-            )
+        # An empty mask gives the zero rectangle.
+        x, y, box_width, box_height = cv2.boundingRect((mask > 0).view(np.uint8))
+        pascal_px = np.array([[x, y, x + box_width, y + box_height]], dtype=np.float32)
 
         if bbox_processor.params.bbox_type == "obb":
             pascal_px = np.column_stack([pascal_px, np.zeros(1, dtype=np.float32)])
@@ -963,8 +940,13 @@ class CopyAndPaste(DualTransform):
 
         y0, x0 = self._sample_placement(h_s, w_s, target_shape, sampling)
 
-        if scaled["semantic_mask"] is not None and semantic_canvas_holder[0] is None:
-            semantic_canvas_holder[0] = np.zeros(target_shape, dtype=scaled["semantic_mask"].dtype)
+        semantic_mask = scaled["semantic_mask"]
+        if semantic_mask is not None:
+            # Donor semantic masks may arrive as (H, W); the canvas always carries a channel axis.
+            if semantic_mask.ndim == 2:
+                scaled["semantic_mask"] = semantic_mask = semantic_mask[..., np.newaxis]
+            if semantic_canvas_holder[0] is None:
+                semantic_canvas_holder[0] = np.zeros((*target_shape, semantic_mask.shape[-1]), semantic_mask.dtype)
 
         stamped_mask, bbox_target_px, kp_target_alb = self._stamp(
             scaled,
@@ -1094,9 +1076,10 @@ class CopyAndPaste(DualTransform):
 
         valid_items, pasted_masks_list, composite_image, donor_mask = gathered
         pasted_masks = np.stack(pasted_masks_list, axis=0)
-        paste_union_mask = np.any(pasted_masks > 0, axis=0)
+        # Stamped masks hold 0 and 1, so their maximum is the union.
+        paste_union_mask = pasted_masks.max(axis=0).view(bool)
 
-        alpha = fmixing.create_copy_paste_alpha(pasted_masks, self.blend_mode, blend_sigma)
+        alpha = fmixing.create_copy_paste_alpha(paste_union_mask[np.newaxis], self.blend_mode, blend_sigma)
 
         surviving_indices, paste_primary_instance_count = self._compute_surviving_indices(data, paste_union_mask)
 
@@ -1134,6 +1117,7 @@ class CopyAndPaste(DualTransform):
                 "paste_donor_image": composite_image,
                 "paste_alpha": alpha,
                 "paste_instance_masks": pasted_masks,
+                "paste_region": paste_union_mask,
                 "paste_surviving_indices": surviving_indices,
                 "paste_surviving_ids_ordered": paste_surviving_ids_ordered,
                 "paste_primary_instance_count": paste_primary_instance_count,
@@ -1150,6 +1134,7 @@ class CopyAndPaste(DualTransform):
             "paste_donor_image": None,
             "paste_alpha": None,
             "paste_instance_masks": None,
+            "paste_region": None,
             "paste_surviving_indices": None,
             "paste_surviving_ids_ordered": None,
             "paste_primary_instance_count": None,
@@ -1173,27 +1158,17 @@ class CopyAndPaste(DualTransform):
     def apply_to_mask(
         self,
         mask: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        paste_alpha: np.ndarray | None,
         paste_donor_mask: np.ndarray | None,
-        paste_instance_masks: np.ndarray | None,
+        paste_region: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if paste_alpha is None:
+        if paste_region is None or paste_donor_mask is None:
             return mask
-        if paste_donor_mask is not None:
-            result = mask.copy()
-            if paste_instance_masks is not None:
-                paste_region = np.any(paste_instance_masks > 0, axis=0)
-            else:
-                paste_region = paste_alpha > 0
-            donor = paste_donor_mask
-            if result.ndim > donor.ndim:
-                donor = donor[..., np.newaxis]
-            if result.ndim > paste_region.ndim:
-                paste_region = paste_region[..., np.newaxis]
-            result[paste_region] = donor[paste_region]
-            return result
-        return mask
+        result = mask.copy()
+        # A direct transform call may pass an (H, W) mask.
+        donor = paste_donor_mask if result.ndim == 3 else paste_donor_mask[..., 0]
+        result[paste_region] = donor[paste_region]
+        return result
 
     @staticmethod
     def _normalize_existing_masks(
@@ -1226,27 +1201,26 @@ class CopyAndPaste(DualTransform):
         """
         if paste_surviving_ids_ordered is not None:
             if len(paste_surviving_ids_ordered) > 0:
-                return masks[paste_surviving_ids_ordered].copy()
+                return masks[paste_surviving_ids_ordered]
             return np.empty((0, *masks.shape[1:]), dtype=masks.dtype)
         if paste_surviving_indices is not None:
-            return masks[paste_surviving_indices].copy()
+            return masks[paste_surviving_indices]
         return masks.copy()
 
     @staticmethod
     def _zero_out_paste_region(surviving: np.ndarray, paste_region: np.ndarray) -> None:
-        region = paste_region[np.newaxis, :, :, np.newaxis]
-        np.putmask(surviving, np.broadcast_to(region, surviving.shape), 0)
+        surviving *= ~paste_region[np.newaxis, ..., np.newaxis]
 
     def apply_to_masks(
         self,
         masks: StackedMasks4D,
-        paste_alpha: np.ndarray | None,
         paste_instance_masks: np.ndarray | None,
+        paste_region: np.ndarray | None,
         paste_surviving_indices: np.ndarray | None,
         paste_surviving_ids_ordered: list[int] | None,
         **params: Any,
     ) -> StackedMasks4D:
-        if paste_alpha is None or paste_instance_masks is None:
+        if paste_instance_masks is None or paste_region is None:
             return masks
 
         existing, pasted = self._normalize_existing_masks(masks, paste_instance_masks)
@@ -1260,7 +1234,6 @@ class CopyAndPaste(DualTransform):
         if surviving.size == 0:
             return StackedMasks4D(pasted)
 
-        paste_region = np.any(paste_instance_masks > 0, axis=0)
         self._zero_out_paste_region(surviving, paste_region)
         return StackedMasks4D(np.concatenate([surviving, pasted], axis=0))
 

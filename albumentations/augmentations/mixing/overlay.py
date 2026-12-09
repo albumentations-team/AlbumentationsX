@@ -250,11 +250,14 @@ class OverlayElements(DualTransform):
         overlay_data: list[dict[str, Any]],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not overlay_data:
+            return img
+        img = img.copy()
         for data in overlay_data:
             overlay_image = data["overlay_image"]
             overlay_mask = data["overlay_mask"]
             offset = data["offset"]
-            img = fmixing.copy_and_paste_blend(img, overlay_image, overlay_mask, offset=offset)
+            fmixing.copy_and_paste_blend(img, overlay_image, overlay_mask, offset=offset, inplace=True)
         return img
 
     def apply_to_mask(

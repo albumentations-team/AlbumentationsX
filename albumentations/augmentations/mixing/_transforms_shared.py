@@ -3,7 +3,6 @@
 import random
 import warnings
 from collections.abc import Sequence
-from copy import deepcopy
 from typing import Annotated, Any, ClassVar, Literal, Self, cast
 
 import cv2
@@ -66,7 +65,6 @@ __all__ = [
     "convert_keypoints_from_albumentations",
     "convert_keypoints_to_albumentations",
     "cv2",
-    "deepcopy",
     "denormalize_bboxes",
     "fgeometric",
     "filter_bboxes_with_mask",

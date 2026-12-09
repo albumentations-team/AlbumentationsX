@@ -97,13 +97,15 @@ def test_export_runtime_requirements_uses_repository_root(monkeypatch: pytest.Mo
 
 
 def test_main_reports_uv_export_failure(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    export_error = subprocess.CalledProcessError(2, ["uv", "export"])
+
     def fail_export() -> None:
-        raise subprocess.CalledProcessError(2, ["uv", "export"])
+        raise export_error
 
     monkeypatch.setattr(verify_dependency_licenses, "export_runtime_requirements", fail_export)
 
     assert verify_dependency_licenses.main(["--export-runtime"]) == 1
-    assert "ERROR: Command '['uv', 'export']' returned non-zero exit status 2." in capsys.readouterr().err
+    assert f"ERROR: {export_error}" in capsys.readouterr().err
 
 
 def test_enrich_sbom_writes_the_reviewed_expression(tmp_path: Path) -> None:

@@ -3139,6 +3139,8 @@ def test_instance_without_keypoints_uses_two_dimensional_empty_array() -> None:
 _TILED_MODES = [cv2.BORDER_WRAP, cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT]
 _BORDER_COPY_TRANSFORMS = [
     (A.Pad, {"padding": (150, 130)}),
+    (A.CropAndPad, {"px": (70, 50, 60, -4), "keep_size": False}),
+    (A.CropAndPad, {"px": (50, 40, 30, 20), "keep_size": True}),
     (A.RandomCrop, {"height": 220, "width": 260, "pad_if_needed": True}),
     (A.Affine, {"scale": (0.5, 0.5), "rotate": (25, 25)}),
     (A.SafeRotate, {"angle_range": (30, 30)}),

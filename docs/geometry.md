@@ -127,14 +127,14 @@ Where `border_mode` is configurable, `BORDER_CONSTANT` uses `fill` for images an
 default is constant zero. `BORDER_REPLICATE` extends the edge, `BORDER_WRAP` repeats the raster periodically, and
 `BORDER_REFLECT` and `BORDER_REFLECT_101` mirror it with different treatment of the edge sample. PixelSpread and
 WaterRefraction default to `BORDER_REFLECT_101`. LetterBox and GridElasticDeform use fixed constant padding or fill.
-`Pad`, `PadIfNeeded`, pad-before-crop, `Affine`, and `Rotate` add boxes and keypoints for the copies that the reflect
+`Pad`, `PadIfNeeded`, `CropAndPad`, pad-before-crop, `Affine`, and `Rotate` add boxes and keypoints for the copies that the reflect
 modes and `BORDER_WRAP` place in the border: mirrored for reflection, shifted without flipping for wrap. Neighboring
 copies are one frame size apart, except with `BORDER_REFLECT_101`, where they share an edge pixel and are one pixel
 closer, so an annotation on that pixel appears once from each side. With
 `remove_invisible=False`, keypoints of the source image stay wherever they land, while copies outside the output are
 dropped. When `instance_binding` includes boxes, [every copy is a separate instance](design/instance_binding.md#border-copies).
-Other annotation paths, including `CropAndPad`, follow the family's coordinate or mask policy, so a raster border mode
-alone gives no guarantee of copied annotations. [Pad and reflection tests](../tests/test_bbox.py) ·
+`CropAndPad` crops first, so its copies follow the cropped image. Other annotation paths follow the family's coordinate
+or mask policy, so a raster border mode alone gives no guarantee of copied annotations. [Pad and reflection tests](../tests/test_bbox.py) ·
 [Border copy alignment](../tests/test_border_copy_alignment.py) ·
 [Fill tests](../tests/test_crop.py)
 

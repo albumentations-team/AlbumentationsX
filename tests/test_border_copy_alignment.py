@@ -15,6 +15,9 @@ _CASES = [
     ((17, 23), A.Pad, {"padding": (70, 55)}),
     ((17, 23), A.PadIfNeeded, {"min_height": 120, "min_width": 150}),
     ((17, 23), A.RandomCrop, {"height": 110, "width": 140, "pad_if_needed": True}),
+    ((17, 23), A.CropAndPad, {"px": 55, "keep_size": False}),
+    # Crops the left columns before padding, so the copies follow the cropped image.
+    ((17, 23), A.CropAndPad, {"px": (40, 30, 33, -3), "keep_size": False}),
     ((17, 23), A.Affine, {"translate_px": {"x": (61, 61), "y": (-47, -47)}, "interpolation": cv2.INTER_NEAREST}),
     ((16, 80), A.Affine, {"rotate": (90, 90), "interpolation": cv2.INTER_NEAREST}),
     ((16, 80), A.Rotate, {"angle_range": (90, 90), "interpolation": cv2.INTER_NEAREST}),

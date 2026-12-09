@@ -309,7 +309,7 @@ instance survival (driven by their parent bbox).
 
 ## Border copies
 
-Reflect modes and `cv2.BORDER_WRAP` in `Pad`, `PadIfNeeded`, pad-before-crop, `Affine`, and `Rotate` repeat objects in
+Reflect modes and `cv2.BORDER_WRAP` in `Pad`, `PadIfNeeded`, `CropAndPad`, pad-before-crop, `Affine`, and `Rotate` repeat objects in
 the border. With `"bboxes"` bound, each copy that reaches the output is a separate instance:
 
 - its box and labels come from the source instance, mirrored where the image is mirrored;

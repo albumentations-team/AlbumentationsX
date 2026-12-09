@@ -3321,5 +3321,29 @@ def test_resized_border_copies_keep_the_masks_that_nearest_resizing_samples() ->
         mask=np.stack([column_instance(0, "a")["mask"], column_instance(9, "b")["mask"]], axis=-1),
     )["mask"]
 
-    union = np.any([np.asarray(i["mask"]).squeeze() > 0 for i in result["instances"]], axis=0)
-    np.testing.assert_array_equal(union, plain.any(axis=-1))
+    expected = {"a": plain[..., 0], "b": plain[..., 1]}
+    for instance in result["instances"]:
+        actual = np.asarray(instance["mask"]).squeeze() > 0
+        np.testing.assert_array_equal(actual, expected[instance["bbox_labels"]["label"]] > 0)
+
+
+@pytest.mark.parametrize("binding", ["mask", "masks"])
+def test_crop_and_pad_keeps_masks_aligned_when_the_crop_removes_a_leading_instance(binding: str) -> None:
+    def instance(x_min: int, label: str) -> dict[str, Any]:
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[10:20, x_min : x_min + 10] = 1
+        return {
+            "mask": mask,
+            "bbox": np.array([x_min, 10, x_min + 10, 20], dtype=np.float32),
+            "bbox_labels": {"label": label},
+        }
+
+    result = A.Compose(
+        [A.CropAndPad(px=(0, 1, 0, -50), border_mode=cv2.BORDER_WRAP, keep_size=False, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        instance_binding=[binding, "bboxes"],
+        seed=0,
+    )(image=np.zeros((100, 100, 3), dtype=np.uint8), instances=[instance(10, "removed"), instance(60, "kept")])
+
+    assert [item["bbox_labels"]["label"] for item in result["instances"]] == ["kept"]
+    assert np.asarray(result["instances"][0]["mask"]).sum() == 100

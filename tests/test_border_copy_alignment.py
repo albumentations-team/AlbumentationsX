@@ -130,3 +130,40 @@ def test_crop_and_pad_does_not_copy_annotations_that_the_crop_removed() -> None:
 
     np.testing.assert_allclose(sorted(result["bboxes"][:, 0]), [10, 60], atol=1e-3)
     np.testing.assert_allclose(sorted(result["keypoints"][:, 0]), [20, 70], atol=1e-3)
+
+
+def test_crop_and_pad_does_not_copy_oriented_boxes_whose_polygon_misses_the_crop() -> None:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    boxes = np.array([[0.42, 0.475, 0.54, 0.485, -45.0]])
+
+    def run(border_mode: int) -> np.ndarray:
+        transform = A.Compose(
+            [A.CropAndPad(px=(-50, 50, 50, -50), border_mode=border_mode, keep_size=False, p=1.0)],
+            bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb", label_fields=["labels"]),
+            seed=0,
+        )
+        return transform(image=image, bboxes=boxes, labels=[0])["bboxes"]
+
+    np.testing.assert_allclose(run(cv2.BORDER_WRAP), run(cv2.BORDER_CONSTANT))
+
+
+def test_crop_and_pad_does_not_copy_an_unbound_keypoint_that_the_crop_removed_when_boxes_are_bound() -> None:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    result = A.Compose(
+        [A.CropAndPad(px=(0, 50, 0, -50), border_mode=cv2.BORDER_WRAP, keep_size=False, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["mask", "bboxes"],
+        seed=0,
+    )(
+        image=image,
+        instances=[
+            {
+                "mask": np.zeros((100, 100), np.uint8),
+                "bbox": np.array([60, 10, 70, 20], np.float32),
+                "bbox_labels": {"labels": 0},
+            }
+        ],
+        keypoints=np.array([[15.0, 15.0], [70.0, 15.0]], dtype=np.float32),
+    )
+    np.testing.assert_allclose(sorted(result["keypoints"][:, 0]), [20, 70], atol=1e-3)

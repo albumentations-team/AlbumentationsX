@@ -582,32 +582,26 @@ class PlanckianJitter(ImageOnlyTransform):
             # Sample values from asymmetric gaussian distribution
             if sampling.py_random.random() < sampling_prob_boundary:
                 # Left side
-                shift = np.abs(
+                shift = abs(
                     sampling.py_random.gauss(
                         0,
-                        np.abs(sampling_temp_boundary - self.temperature_range[0]) / 3,
+                        abs(sampling_temp_boundary - self.temperature_range[0]) / 3,
                     ),
                 )
                 temperature = sampling_temp_boundary - shift
             else:
                 # Right side
-                shift = np.abs(
+                shift = abs(
                     sampling.py_random.gauss(
                         0,
-                        np.abs(self.temperature_range[1] - sampling_temp_boundary) / 3,
+                        abs(self.temperature_range[1] - sampling_temp_boundary) / 3,
                     ),
                 )
                 temperature = sampling_temp_boundary + shift
         else:
             raise ValueError(f"Unknown sampling method: {self.sampling_method}")
 
-        temperature = np.clip(
-            temperature,
-            self.temperature_range[0],
-            self.temperature_range[1],
-        )
-
-        temperature = int(temperature)
+        temperature = int(min(max(temperature, self.temperature_range[0]), self.temperature_range[1]))
         sampling.applied_overrides["temperature_range"] = (temperature, temperature)
         return SampledParams(params={"temperature": temperature})
 

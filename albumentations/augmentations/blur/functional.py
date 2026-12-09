@@ -85,16 +85,14 @@ def glass_blur(
     if img.dtype.type is np.uint8:
         # The byte workspace avoids a measured small-image Gaussian slowdown.
         working = working.copy(order="C")
-    single_channel = img.shape[-1] == 1
     x = np.empty_like(working, order="C")
     cv2.GaussianBlur(working, sigmaX=sigma, ksize=(0, 0), dst=x)
-    swap_image = x[..., 0] if single_channel else x
 
     if mode == "fast":
-        # Flat int32 pixel indices replace two-axis int64 fancy indexing; the write order, and therefore the
-        # result for repeated destinations, is unchanged.
-        width = swap_image.shape[1]
-        pixels = swap_image.reshape(swap_image.shape[0] * width, -1)
+        # Each pixel moves as one opaque item, so a swap costs the same for any channel count. Flat int32 indices
+        # replace two-axis int64 fancy indexing; the write order, and the result for repeated destinations, match.
+        width = img.shape[1]
+        pixels = x.reshape(-1).view(np.dtype((np.void, x.shape[-1] * x.itemsize)))
         hs = np.arange(img.shape[0] - max_delta, max_delta, -1, dtype=np.int32)
         ws = np.arange(img.shape[1] - max_delta, max_delta, -1, dtype=np.int32)
         source = np.tile(hs, ws.shape[0]) * np.int32(width) + np.repeat(ws, hs.shape[0])
@@ -106,6 +104,7 @@ def glass_blur(
             pixels[target] = source_values
 
     elif mode == "exact":
+        swap_image = x[..., 0] if img.shape[-1] == 1 else x
         for ind, (i, h, w) in enumerate(
             product(
                 range(iterations),
@@ -284,7 +283,7 @@ def create_motion_kernel(
 
     """
     # Validate direction range to prevent unexpected interpolation results
-    direction = np.clip(direction, -1.0, 1.0)
+    direction = min(max(direction, -1.0), 1.0)
 
     kernel = np.zeros((kernel_size, kernel_size), dtype=np.float32)
     center = kernel_size // 2
@@ -327,15 +326,9 @@ def create_motion_kernel(
         y += shift_y
 
     # Round coordinates and clip to kernel bounds
-    x = np.clip(np.round(x), 0, kernel_size - 1).astype(int)
-    y = np.clip(np.round(y), 0, kernel_size - 1).astype(int)
-
-    # Keep only unique points to avoid multiple assignments
-    points = np.unique(np.column_stack([y, x]), axis=0)
-    kernel[points[:, 0], points[:, 1]] = 1
-
-    if not kernel.any():
-        kernel[center, center] = 1
+    x = np.round(x).clip(0, kernel_size - 1).astype(int)
+    y = np.round(y).clip(0, kernel_size - 1).astype(int)
+    kernel[y, x] = 1
 
     return kernel
 

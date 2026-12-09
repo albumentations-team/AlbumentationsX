@@ -11,6 +11,7 @@ from ._functional_shared import (
     NUM_MULTI_CHANNEL_DIMENSIONS,
     ImageFloat32,
     ImageUInt8,
+    apply_uint8_lut,
     clip,
     convert_dtype,
     cv2,
@@ -273,7 +274,7 @@ def _get_planckian_coeffs(
 ) -> tuple[float, float]:
     min_temp = min(PLANCKIAN_COEFFS[mode].keys())
     max_temp = max(PLANCKIAN_COEFFS[mode].keys())
-    temperature = int(np.clip(temperature, min_temp, max_temp))
+    temperature = min(max(temperature, min_temp), max_temp)
 
     step = 500
     t_left = max((temperature // step) * step, min_temp)
@@ -315,9 +316,13 @@ def planckian_jitter(
 
     """
     input_dtype = img.dtype
-    img = img.copy()
     red_multiplier, blue_multiplier = _get_planckian_coeffs(mode, temperature)
+    if input_dtype == np.uint8:
+        ramp = np.arange(256, dtype=np.uint8).reshape(256, 1, 1)
+        lut = np.concatenate((multiply(ramp, red_multiplier), ramp, multiply(ramp, blue_multiplier)), axis=2)
+        return apply_uint8_lut(cast("ImageUInt8", img), lut)
 
+    img = img.copy()
     if img.dtype == np.float32:
         np.multiply(img[..., 0], red_multiplier, out=img[..., 0])
         np.multiply(img[..., 2], blue_multiplier, out=img[..., 2])
@@ -327,7 +332,7 @@ def planckian_jitter(
         multiply(red, red_multiplier, out=red)
         multiply(blue, blue_multiplier, out=blue)
 
-    return img if input_dtype == np.uint8 else clip(img, input_dtype)
+    return clip(img, input_dtype)
 
 
 def convolve(

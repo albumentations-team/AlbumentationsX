@@ -196,8 +196,8 @@ class RandomToneCurve(ImageOnlyTransform):
                     1,
                 )
             else:
-                low_y = np.clip(sampling.random_generator.normal(loc=0.25, scale=self.scale), 0, 1)
-                high_y = np.clip(sampling.random_generator.normal(loc=0.75, scale=self.scale), 0, 1)
+                low_y = min(max(sampling.random_generator.normal(loc=0.25, scale=self.scale), 0.0), 1.0)
+                high_y = min(max(sampling.random_generator.normal(loc=0.75, scale=self.scale), 0.0), 1.0)
             groups.append(
                 TargetParams(
                     targets=tuple(target.name for target in views),

@@ -19,6 +19,7 @@ from albucore import (
     clip,
     convert_dtype,
     get_num_channels,
+    get_opencv_max_channels,
     is_grayscale_image,
     is_rgb_image,
     maybe_process_in_chunks,
@@ -48,6 +49,7 @@ from albumentations.core.type_definitions import (
 
 MULTICHANNEL_LUT_MEDIUM_IMAGE_PIXELS = 512 * 512
 MULTICHANNEL_LUT_LARGE_IMAGE_PIXELS = 1024 * 1024
+OPENCV_MAX_CHANNELS = get_opencv_max_channels()
 
 
 def to_uint8_working_image(
@@ -78,6 +80,7 @@ __all__ = [
     "MULTICHANNEL_LUT_MEDIUM_IMAGE_PIXELS",
     "NUM_MULTI_CHANNEL_DIMENSIONS",
     "NUM_RGB_CHANNELS",
+    "OPENCV_MAX_CHANNELS",
     "PCA",
     "Any",
     "ImageFloat32",

@@ -19,6 +19,7 @@ from ._functional_shared import (
     MONO_CHANNEL_DIMENSIONS,
     MULTICHANNEL_LUT_MEDIUM_IMAGE_PIXELS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
+    OPENCV_MAX_CHANNELS,
     ImageFloat32,
     ImageUInt8,
     add,
@@ -1127,7 +1128,10 @@ def get_drop_mask(
         return random_generator.random(shape) < dropout_prob
 
     mask_2d = random_generator.random(shape[:2]) < dropout_prob
-    return np.repeat(mask_2d[..., None], shape[2], axis=2)
+    num_channels = shape[2]
+    if 1 < num_channels <= OPENCV_MAX_CHANNELS and mask_2d.size:
+        return cv2.merge([mask_2d.view(np.uint8)] * num_channels).view(bool)
+    return np.repeat(mask_2d[..., None], num_channels, axis=2)
 
 
 def generate_random_values(

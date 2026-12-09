@@ -84,7 +84,9 @@ def test_bbox_distort_image_accepts_more_boxes_than_opencv_channels() -> None:
 def test_letterbox_without_resampling_keeps_float_values_and_fill(size: tuple[int, int], interpolation: int) -> None:
     image = np.full((20, 30, 3), -2.0, dtype=np.float32)
 
-    result = A.LetterBox(size=size, interpolation=interpolation, fill=3.0, p=1)(image=image)["image"]
+    transform = A.Compose([A.LetterBox(size=size, interpolation=interpolation, fill=3.0, p=1)])
+
+    result = transform(image=image)["image"]
 
     pad_top = (size[0] - 20) // 2
     expected = np.full((*size, 3), 3.0, dtype=np.float32)
@@ -289,6 +291,13 @@ def test_apply_affine_to_points_matches_reference(last_row: tuple[float, float, 
     np.testing.assert_array_equal(fgeometric.apply_affine_to_points(points, matrix), transformed[:, :2] / w[:, None])
 
 
+def test_apply_affine_to_points_accepts_2x3_matrix() -> None:
+    points = np.array([[1.0, 2.0], [-3.0, 4.0]])
+    matrix = np.array([[2.0, 0.0, 5.0], [1.0, 3.0, -1.0]])
+
+    np.testing.assert_array_equal(fgeometric.apply_affine_to_points(points, matrix), [[7.0, 6.0], [-1.0, 8.0]])
+
+
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("offset", [0.0, 9e-9, 1.1e-8, 9e-6, 1.1e-5, np.nan, np.inf])
 def test_is_identity_matrix_matches_allclose(dtype: type[np.floating], offset: float) -> None:
@@ -300,7 +309,7 @@ def test_is_identity_matrix_matches_allclose(dtype: type[np.floating], offset: f
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])
-@pytest.mark.parametrize("channels", [1, 3, 130])
+@pytest.mark.parametrize("channels", [0, 1, 3, 130])
 def test_zero_padding_returns_contiguous_pixels(dtype: type[np.generic], channels: int) -> None:
     image = np.arange(8 * 9 * channels).reshape(8, 9, channels).astype(dtype)
 

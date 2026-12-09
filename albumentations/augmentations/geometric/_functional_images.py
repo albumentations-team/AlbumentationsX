@@ -365,14 +365,14 @@ def apply_affine_to_points(points: np.ndarray, matrix: np.ndarray) -> np.ndarray
 
     Args:
         points (np.ndarray): Array of points with shape (N, 2).
-        matrix (np.ndarray): 3x3 affine transformation matrix.
+        matrix (np.ndarray): 2x3 affine or 3x3 transformation matrix.
 
     Returns:
         np.ndarray: Transformed points with shape (N, 2).
 
     """
     homogeneous_points = np.column_stack([points, np.ones(points.shape[0])])
-    if matrix[2, 0] == 0 and matrix[2, 1] == 0 and matrix[2, 2] == 1:
+    if len(matrix) == 2 or (matrix[2, 0] == 0 and matrix[2, 1] == 0 and matrix[2, 2] == 1):
         # Affine: the homogeneous coordinate is 1, so there is nothing to divide by.
         return np.dot(homogeneous_points, matrix[:2].T)
     transformed_points = np.dot(homogeneous_points, matrix.T)
@@ -698,6 +698,9 @@ def pad_with_params(
         np.ndarray: Padded image. With no padding, a contiguous input is returned as is.
 
     """
+    if not (h_pad_top or h_pad_bottom or w_pad_left or w_pad_right):
+        return np.ascontiguousarray(img)
+
     # For 0-channel images, return empty array of correct padded size
     if img.size == 0:
         height, width = img.shape[:2]
@@ -705,9 +708,6 @@ def pad_with_params(
             (height + h_pad_top + h_pad_bottom, width + w_pad_left + w_pad_right, 0),
             dtype=img.dtype,
         )
-
-    if not (h_pad_top or h_pad_bottom or w_pad_left or w_pad_right):
-        return np.ascontiguousarray(img)
 
     num_channels = img.shape[-1] if img.ndim >= 3 else 1
     if value is not None and border_mode == cv2.BORDER_CONSTANT:

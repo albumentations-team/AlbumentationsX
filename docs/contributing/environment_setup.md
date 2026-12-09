@@ -57,9 +57,16 @@ This uses the same dependency declarations as uv. Pip resolves allowed versions 
 above when reproducing the locked CI environment. In the commands below, omit `uv run` when using this activated
 pip environment.
 
-The local pre-commit hooks run `python -m ...` with the interpreter on `PATH`, so they use the active environment and
-never create a `.venv` of their own. In a fresh git worktree, activate an environment that has PyTorch (or run
-`uv sync` there first) before `pre-commit run`; otherwise Pyrefly reports `missing-import` for `torch`.
+Most local pre-commit hooks run `python -m ...` with the interpreter on `PATH`, so they use the active environment and
+never create a `.venv` of their own (the `language: python` hooks use pre-commit's own isolated environments). In a
+fresh git worktree, sync a Torch-enabled environment and activate it before `pre-commit run`; otherwise Pyrefly
+reports `missing-import` for `torch`:
+
+```bash
+uv sync --locked --group dev --group ci-torch-cpu --inexact
+source .venv/bin/activate
+pre-commit run --all-files
+```
 
 Lockfile checks and the complete pre-commit suite require uv. A pip-only environment can run tests and the mypy and
 Pyrefly hooks through its active Python interpreter.

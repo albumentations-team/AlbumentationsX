@@ -16,6 +16,7 @@ from numpy.typing import NDArray
 
 import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.crops.transforms import Crop
+from albumentations.augmentations.dropout.functional import CV2_MAX_CHANNELS
 from albumentations.augmentations.geometric.resize import LongestMaxSize, SmallestMaxSize
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.composition import (
@@ -52,6 +53,8 @@ def copy_and_paste_blend(
     overlay_image: np.ndarray,
     overlay_mask: np.ndarray,
     offset: tuple[int, int],
+    *,
+    inplace: bool = False,
 ) -> np.ndarray:
     """Copy overlay pixels onto the base image where mask > 0, at the given (y, x) offset.
     Same shape as base_image; overlay and mask must match.
@@ -61,25 +64,38 @@ def copy_and_paste_blend(
     from the top-left corner of the base image.
 
     Args:
-        base_image (np.ndarray): The destination image that will be modified.
+        base_image (np.ndarray): The destination image.
         overlay_image (np.ndarray): The source image containing pixels to copy.
         overlay_mask (np.ndarray): Binary mask indicating which pixels to copy from the overlay.
             Pixels are copied where mask > 0.
         offset (tuple[int, int]): The (y, x) offset specifying where to place the
             top-left corner of the overlay relative to the base image.
+        inplace (bool): Write into base_image, which must then be C-contiguous. Default: False.
 
     Returns:
         np.ndarray: The blended image with the overlay applied to the base image.
 
     """
     y_offset, x_offset = offset
+    blended_image = base_image if inplace else base_image.copy()
+    paste = overlay_mask > 0
+    if paste.ndim == 3 and paste.shape[2] == 1:
+        paste = paste[..., 0]
+    height, width = paste.shape[:2]
+    region = blended_image[y_offset : y_offset + height, x_offset : x_offset + width]
 
-    blended_image = base_image.copy()
-    mask_indices = np.where(overlay_mask > 0)
-    blended_image[mask_indices[0] + y_offset, mask_indices[1] + x_offset] = overlay_image[
-        mask_indices[0],
-        mask_indices[1],
-    ]
+    # OpenCV needs the whole overlay inside the base image with the same dtype and channels.
+    if (
+        overlay_image.shape == region.shape
+        and paste.shape == region.shape[:2]
+        and overlay_image.dtype == region.dtype
+        and region.dtype in (np.uint8, np.float16, np.float32)
+        and (region.ndim == 2 or region.shape[2] <= CV2_MAX_CHANNELS)
+    ):
+        cv2.copyTo(overlay_image, paste.view(np.uint8), region)
+    else:
+        rows, columns = np.nonzero(paste)[:2]
+        blended_image[rows + y_offset, columns + x_offset] = overlay_image[rows, columns]
     return blended_image
 
 
@@ -253,12 +269,8 @@ def blend_images_using_alpha(
     """
     img_dtype = base_image.dtype
 
-    is_hard = np.all((alpha == 0) | (alpha == 1))
-    if is_hard:
-        result = base_image.copy()
-        paste_mask = alpha > 0
-        result[paste_mask] = donor_image[paste_mask]
-        return result
+    if cv2.countNonZero(alpha) == cv2.countNonZero((alpha == 1).view(np.uint8)):
+        return copy_and_paste_blend(base_image, donor_image, alpha, (0, 0))
 
     alpha_3d = alpha[..., np.newaxis].astype(np.float32)
     blended: NDArray[np.float32]
@@ -323,8 +335,11 @@ def compute_instance_visibility(
         np.ndarray: (N,) array of visibility ratios in [0, 1]. 1.0 = fully visible, 0.0 = fully occluded.
 
     """
-    binary_masks = np.ascontiguousarray(existing_masks > 0, dtype=np.uint8)
-    opaque_region = np.ascontiguousarray(paste_mask > 0, dtype=np.uint8)
+    # uint8 masks need no binarization: countNonZero and `& 255` accept any nonzero foreground value.
+    binary_masks = np.ascontiguousarray(
+        existing_masks if existing_masks.dtype == np.uint8 else existing_masks > 0, dtype=np.uint8
+    )
+    opaque_region = np.ascontiguousarray(paste_mask > 0, dtype=np.uint8) * np.uint8(255)
     overlap = np.empty_like(opaque_region)
     visibility = np.empty(existing_masks.shape[0], dtype=np.float64)
 
@@ -866,7 +881,8 @@ def _mosaic_cell_geometry_compose(
         Compose: Cell pipeline with shared geometry for images, semantic masks, and registered aliases.
 
     """
-    compose_kwargs: dict[str, Any] = {"p": 1.0, "additional_targets": additional_targets}
+    # An internal per-cell pipeline is not a user pipeline, so it reports no telemetry.
+    compose_kwargs: dict[str, Any] = {"p": 1.0, "additional_targets": additional_targets, "telemetry": False}
     if bbox_type is not None:
         compose_kwargs["bbox_params"] = {"coord_format": "albumentations", "bbox_type": bbox_type}
     if with_keypoint_params:
@@ -1108,7 +1124,7 @@ def assemble_mosaic_instance_masks_stack(
     actual_fill = fill if fill is not None else 0
     fill_value = np.array(actual_fill, dtype=dtype)
 
-    layers: list[np.ndarray] = []
+    placed_stacks: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
     channels = 1
     for placement_coords, cell_data in processed_cells.items():
         stack = cell_data.get("masks")
@@ -1119,15 +1135,17 @@ def assemble_mosaic_instance_masks_stack(
         if stack.ndim != 4:
             continue
         channels = stack.shape[-1]
-        tgt_x1, tgt_y1, tgt_x2, tgt_y2 = placement_coords
-        for i in range(stack.shape[0]):
-            canvas = np.full((canvas_h, canvas_w, channels), fill_value=fill_value, dtype=dtype)
-            canvas[tgt_y1:tgt_y2, tgt_x1:tgt_x2, :] = stack[i]
-            layers.append(canvas)
+        placed_stacks.append((placement_coords, stack))
 
-    if not layers:
-        return np.empty((0, canvas_h, canvas_w, channels), dtype=dtype)
-    return np.stack(layers, axis=0)
+    count = sum(len(stack) for _, stack in placed_stacks)
+    canvas = np.zeros((count, canvas_h, canvas_w, channels), dtype=dtype)
+    if fill_value.any():
+        canvas[...] = fill_value
+    start = 0
+    for (tgt_x1, tgt_y1, tgt_x2, tgt_y2), stack in placed_stacks:
+        canvas[start : start + len(stack), tgt_y1:tgt_y2, tgt_x1:tgt_x2] = stack
+        start += len(stack)
+    return canvas
 
 
 def _mosaic_cell_local_instance_ids(

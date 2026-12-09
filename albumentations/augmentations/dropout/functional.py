@@ -29,6 +29,9 @@ from albumentations.augmentations.pixel.functional import grayscale_to_multichan
 from albumentations.augmentations.utils import handle_empty_array
 from albumentations.core.type_definitions import ImageUInt8
 
+# OpenCV 5 matrices hold at most this many channels.
+CV2_MAX_CHANNELS = 128
+
 FillValueLiteral = Literal["random", "random_uniform", "inpaint_telea", "inpaint_ns", "grayscale"]
 
 __all__ = [
@@ -81,9 +84,9 @@ def channel_dropout(
         isinstance(fill, (int, float))
         and (fill == 0 or len(selected_channels) > 2)
         and img.size
-        and img.shape[-1] <= 128
+        and img.shape[-1] <= CV2_MAX_CHANNELS
     ):
-        # OpenCV fills channels in cache-sized blocks; OpenCV 5 supports at most 128 channels.
+        # OpenCV fills channels in cache-sized blocks.
         view = img.reshape(-1, img.shape[-2], img.shape[-1])
         source_channel = -1
         if fill != 0:
@@ -216,13 +219,23 @@ def fill_masked_pixels(
     dropout_mask: np.ndarray,
     fill: tuple[float, ...] | float,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    """Fill an arbitrary two-dimensional dropout mask across an image or image batch."""
+    """Fill an arbitrary boolean two-dimensional dropout mask across an image or image batch."""
     result = img.copy()
     fill_array = np.asarray(fill, dtype=img.dtype)
     num_channels = get_num_channels(img)
     if fill_array.size not in {1, num_channels}:
         raise ValueError(f"Fill value must have 1 or {num_channels} values, got {fill_array.size}")
-    if img.ndim == 2:
+    # OpenCV copies one HWC image of its own dtypes much faster than NumPy boolean assignment.
+    if (
+        img.ndim == 3
+        and img.size
+        and num_channels <= CV2_MAX_CHANNELS
+        and img.dtype in (np.uint8, np.float16, np.float32)
+    ):
+        values = np.empty(img.shape, img.dtype)
+        values[...] = fill_array
+        cv2.copyTo(values, dropout_mask.view(np.uint8), result)
+    elif img.ndim == 2:
         result[dropout_mask] = fill_array
     else:
         result[..., dropout_mask, :] = fill_array
@@ -270,7 +283,7 @@ def fill_holes_with_value(
         fill (np.ndarray): Value to fill the holes with
 
     """
-    for x_min, y_min, x_max, y_max in holes:
+    for x_min, y_min, x_max, y_max in np.asarray(holes).tolist():
         img[y_min:y_max, x_min:x_max] = fill
     return img
 
@@ -373,7 +386,7 @@ def fill_volume_holes_with_value(
         fill (np.ndarray): Value to fill the holes with
 
     """
-    for x_min, y_min, x_max, y_max in holes:
+    for x_min, y_min, x_max, y_max in np.asarray(holes).tolist():
         volume[:, y_min:y_max, x_min:x_max] = fill
     return volume
 
@@ -589,35 +602,15 @@ def resize_boxes_to_visible_area(
     """Resize boxes to largest visible rectangular region inside hole_mask. boxes (N,4);
     hole_mask: binary. Returns resized boxes for dropout bbox handling.
     """
-    x1 = boxes[:, 0].astype(int)
-    y1 = boxes[:, 1].astype(int)
-    x2 = boxes[:, 2].astype(int)
-    y2 = boxes[:, 3].astype(int)
-
-    # Process each box individually to avoid array shape issues
     new_boxes: list[np.ndarray] = []
-
-    regions = [hole_mask[y1[i] : y2[i], x1[i] : x2[i]] for i in range(len(boxes))]
-    visible_areas = [1 - region for region in regions]
-
-    for i, (visible, box) in enumerate(zip(visible_areas, boxes, strict=True)):
-        if not visible.any():
+    for box, (x1, y1, x2, y2) in zip(boxes, boxes[:, :4].astype(int).tolist(), strict=True):
+        x, y, width, height = cv2.boundingRect((hole_mask[y1:y2, x1:x2] == 0).view(np.uint8))
+        if not width:
             continue
-
-        # Find visible coordinates
-        y_visible = visible.any(axis=1)
-        x_visible = visible.any(axis=0)
-
-        y_coords = np.nonzero(y_visible)[0]
-        x_coords = np.nonzero(x_visible)[0]
 
         # Update only the coordinate part of the box
         new_box = box.copy()
-        new_box[0] = x1[i] + x_coords[0]  # x_min
-        new_box[1] = y1[i] + y_coords[0]  # y_min
-        new_box[2] = x1[i] + x_coords[-1] + 1  # x_max
-        new_box[3] = y1[i] + y_coords[-1] + 1  # y_max
-
+        new_box[:4] = x1 + x, y1 + y, x1 + x + width, y1 + y + height
         new_boxes.append(new_box)
 
     return np.array(new_boxes) if new_boxes else np.zeros((0, boxes.shape[1]), dtype=boxes.dtype)
@@ -657,7 +650,9 @@ def filter_bboxes_by_holes(
     # Filter boxes by area and visibility
     bboxes_int = bboxes.astype(int)
     box_areas = (bboxes_int[:, 2] - bboxes_int[:, 0]) * (bboxes_int[:, 3] - bboxes_int[:, 1])
-    intersection_areas = np.array([reduce_sum(hole_mask[y:y2, x:x2]) for x, y, x2, y2 in bboxes_int[:, :4]])
+    intersection_areas = np.array(
+        [cv2.countNonZero(hole_mask[y:y2, x:x2]) for x, y, x2, y2 in bboxes_int[:, :4].tolist()]
+    )
     remaining_areas = box_areas - intersection_areas
     # Safe division: avoid division by zero when box_areas=0
     visibility_ratios = np.divide(
@@ -1168,20 +1163,21 @@ def mask_to_rects(mask: np.ndarray) -> np.ndarray:
         np.ndarray: Array of shape (N, 4) with [x1, y1, x2, y2] rectangles, or empty (0, 4) array.
 
     """
-    zero = (mask == 0).astype(np.int8)
+    height, width = mask.shape
+    padded = np.zeros((height, width + 2), dtype=bool)
+    padded[:, 1:-1] = mask == 0
 
-    # Detect left/right edges of every zero-run in every row simultaneously.
-    padded = np.pad(zero, ((0, 0), (1, 1)))
-    hdiff = np.diff(padded, axis=1)
-    row_indices, x_starts = np.where(hdiff == 1)
-    _, x_ends = np.where(hdiff == -1)
+    # Every zero-run has one rising and one falling edge, so row-major edges alternate between start and end.
+    row_indices, x_edges = np.divmod(np.flatnonzero(padded[:, 1:] != padded[:, :-1]), width + 1)
+    row_indices, x_starts, x_ends = row_indices[::2], x_edges[::2], x_edges[1::2]
 
     if len(row_indices) == 0:
         return np.empty((0, 4), dtype=np.int32)
 
-    # Sort so that identical (x_start, x_end) spans are adjacent and rows
-    # within each span are in ascending order.
-    order = np.lexsort((row_indices, x_ends, x_starts))
+    # Two stable sorts keep rows ascending within a span; the narrow key dtype selects NumPy's radix sort.
+    key_dtype = np.min_scalar_type(width)
+    order = np.argsort(x_ends.astype(key_dtype), kind="stable")
+    order = order[np.argsort(x_starts[order].astype(key_dtype), kind="stable")]
     row_indices = row_indices[order]
     x_starts = x_starts[order]
     x_ends = x_ends[order]
@@ -1189,23 +1185,11 @@ def mask_to_rects(mask: np.ndarray) -> np.ndarray:
     # A new rectangle begins when the span changes OR there is a row gap.
     span_changed = (x_starts[1:] != x_starts[:-1]) | (x_ends[1:] != x_ends[:-1])
     row_gap = row_indices[1:] != row_indices[:-1] + 1
-    new_rect = np.concatenate(([True], span_changed | row_gap))
+    first = np.flatnonzero(np.concatenate(([True], span_changed | row_gap)))
+    last = np.append(first[1:], len(row_indices)) - 1
 
-    rect_ids = np.cumsum(new_rect) - 1
-    num_rects = int(rect_ids[-1]) + 1
-
-    y1 = np.empty(num_rects, dtype=np.int32)
-    y2 = np.zeros(num_rects, dtype=np.int32)
-    xs = np.empty(num_rects, dtype=np.int32)
-    xe = np.empty(num_rects, dtype=np.int32)
-
-    first = new_rect
-    y1[rect_ids[first]] = row_indices[first]
-    xs[rect_ids[first]] = x_starts[first]
-    xe[rect_ids[first]] = x_ends[first]
-    np.maximum.at(y2, rect_ids, row_indices + 1)
-
-    return np.stack([xs, y1, xe, y2], axis=1).astype(np.int32)
+    rects = np.stack([x_starts[first], row_indices[first], x_ends[first], row_indices[last] + 1], axis=1)
+    return rects.astype(np.int32)
 
 
 def generate_grid_mask_holes(
@@ -1253,7 +1237,6 @@ def generate_grid_mask_holes(
 
         return np.array(holes, dtype=np.int32) if holes else np.empty((0, 4), dtype=np.int32)
 
-    mask = np.ones((height, width), dtype=np.uint8)
     diag = int(np.sqrt(height**2 + width**2)) + cell_size * 2
     grid_mask = np.ones((diag, diag), dtype=np.uint8)
 
@@ -1272,8 +1255,4 @@ def generate_grid_mask_holes(
 
     start_y = (diag - height) // 2
     start_x = (diag - width) // 2
-    crop = rotated[start_y : start_y + height, start_x : start_x + width]
-
-    mask *= crop
-
-    return mask_to_rects(mask)
+    return mask_to_rects(rotated[start_y : start_y + height, start_x : start_x + width])

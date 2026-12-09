@@ -20,7 +20,6 @@ from ._transforms_shared import (
     StackedMasks4D,
     Targets,
     check_range_bounds,
-    deepcopy,
     filter_bboxes_with_mask,
     fmixing,
     model_validator,
@@ -414,8 +413,8 @@ class Mosaic(DualTransform):
         num_needed: int,
     ) -> list[fmixing.ProcessedMosaicItem]:
         num_replications = max(0, num_needed - len(additional_items))
-        replicated = [deepcopy(primary) for _ in range(num_replications)]
-        return [primary, *additional_items, *replicated]
+        # Cell processing only reads an item, so replicated cells share the primary arrays.
+        return [primary, *additional_items, *[primary] * num_replications]
 
     def _prepare_mosaic_items(
         self,

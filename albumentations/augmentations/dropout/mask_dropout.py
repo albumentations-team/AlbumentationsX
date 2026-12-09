@@ -193,7 +193,10 @@ class MaskDropout(DualTransform):
         if dropout_mask is None:
             return img
 
-        if self.fill in {"inpaint_telea", "inpaint_ns"}:
+        if self.fill == "grayscale":
+            return fdropout.fill_mask_with_grayscale(img, dropout_mask)
+
+        if isinstance(self.fill, str):
             _, _, width, height = cv2.boundingRect(dropout_mask)
             radius = max(1, min(3, max(width, height) // 2))
             inpaint_method = cv2.INPAINT_TELEA if self.fill == "inpaint_telea" else cv2.INPAINT_NS
@@ -202,14 +205,7 @@ class MaskDropout(DualTransform):
                 cv2.inpaint(img, dropout_mask, radius, inpaint_method),
             )
 
-        if self.fill == "grayscale":
-            return fdropout.fill_mask_with_grayscale(img, dropout_mask)
-
-        img = img.copy()
-
-        img[dropout_mask] = self.fill
-
-        return img
+        return fdropout.fill_masked_pixels(img, dropout_mask, self.fill)
 
     def apply_to_mask(
         self,
@@ -220,10 +216,7 @@ class MaskDropout(DualTransform):
         if dropout_mask is None or self.fill_mask is None:
             return mask
 
-        mask = mask.copy()
-
-        mask[dropout_mask] = self.fill_mask
-        return mask
+        return fdropout.fill_masked_pixels(mask, dropout_mask, self.fill_mask)
 
     def apply_to_bboxes(
         self,

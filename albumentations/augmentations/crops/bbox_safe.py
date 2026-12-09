@@ -31,8 +31,14 @@ from .base import (
     CropSizeError,
 )
 
-# Pixel overshoot that float32 normalized coordinates can add to a box edge lying on a whole pixel.
-_PIXEL_EDGE_TOLERANCE = 1e-4
+# Normalized overshoot that float32 coordinates can add to a box edge lying on a whole pixel. It stays below the
+# tolerance of OBB clipping, so a crop edge snapped by it cannot reset the angle of a kept OBB.
+_EDGE_TOLERANCE = 5e-7
+
+
+def _whole_pixel_ceil(value: float, size: int) -> int:
+    """Round a pixel coordinate up to a whole pixel, ignoring float32 noise above a whole pixel."""
+    return math.ceil(value - _EDGE_TOLERANCE * size)
 
 
 def _extents_to_contain(bboxes: np.ndarray, shape: tuple[int, int], params: dict[str, Any]) -> np.ndarray:
@@ -214,8 +220,8 @@ class BBoxSafeRandomCrop(BaseCrop):
         bbox_xmax = x_max + (1 - x_max) * sampling.py_random.random()
         bbox_ymax = y_max + (1 - y_max) * sampling.py_random.random()
         # Truncating alone would cut a union that ends between two pixels.
-        crop_x_max = max(int(bbox_xmax * image_width), math.ceil(x_max * image_width - _PIXEL_EDGE_TOLERANCE))
-        crop_y_max = max(int(bbox_ymax * image_height), math.ceil(y_max * image_height - _PIXEL_EDGE_TOLERANCE))
+        crop_x_max = max(int(bbox_xmax * image_width), _whole_pixel_ceil(x_max * image_width, image_width))
+        crop_y_max = max(int(bbox_ymax * image_height), _whole_pixel_ceil(y_max * image_height, image_height))
 
         return SampledParams(params={"crop_coords": (crop_x_min, crop_y_min, crop_x_max, crop_y_max)})
 
@@ -870,15 +876,14 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
             max_crop_y = image_height - self.height
 
         # Randomly draw the upper-left corner of the crop.
+        crop_x1 = int(sampling.py_random.uniform(a=min_crop_x, b=max_crop_x))
+        crop_y1 = int(sampling.py_random.uniform(a=min_crop_y, b=max_crop_y))
         # Truncating alone could start the crop before the first position that reaches the far edge of the box.
-        crop_x1 = max(
-            int(sampling.py_random.uniform(a=min_crop_x, b=max_crop_x)),
-            math.ceil(min_crop_x - _PIXEL_EDGE_TOLERANCE),
-        )
-        crop_y1 = max(
-            int(sampling.py_random.uniform(a=min_crop_y, b=max_crop_y)),
-            math.ceil(min_crop_y - _PIXEL_EDGE_TOLERANCE),
-        )
+        # A box larger than the crop has no such position, so its range is left as it was.
+        if min_crop_x <= max_crop_x:
+            crop_x1 = max(crop_x1, _whole_pixel_ceil(min_crop_x, image_width))
+        if min_crop_y <= max_crop_y:
+            crop_y1 = max(crop_y1, _whole_pixel_ceil(min_crop_y, image_height))
 
         crop_x2 = crop_x1 + self.width
         crop_y2 = crop_y1 + self.height

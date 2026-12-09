@@ -4,7 +4,18 @@ import pytest
 
 import albumentations as A
 from albumentations.augmentations.geometric import functional as fgeometric
-from albumentations.core.bbox_utils import bboxes_from_masks, masks_from_bboxes
+from albumentations.augmentations.geometric._functional_distortion import (
+    _spline_parameters_for_coordinates,
+    evaluate_control_grid,
+)
+from albumentations.augmentations.geometric._functional_images import is_identity_matrix
+from albumentations.core.bbox_utils import (
+    bboxes_from_masks,
+    bboxes_to_mask,
+    mask_to_bboxes,
+    masks_from_bboxes,
+    obb_to_polygons,
+)
 
 
 @pytest.mark.parametrize("bbox_type", ["hbb", "obb"])
@@ -79,3 +90,279 @@ def test_letterbox_without_resampling_keeps_float_values_and_fill(size: tuple[in
     expected = np.full((*size, 3), 3.0, dtype=np.float32)
     expected[pad_top : pad_top + 20] = -2.0
     np.testing.assert_array_equal(result, expected)
+
+
+def _maps(shape: tuple[int, int], kind: str, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    height, width = shape
+    map_x, map_y = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
+    if kind == "half_pixel":
+        return map_x + 0.5, map_y - 0.5
+    if kind == "far":
+        return width - 1 - map_x, height - 1 - map_y
+    if kind == "non_finite":
+        map_x[3:9, 4:20] = np.nan
+        map_y[10:14, 30:50] = np.inf
+        return map_x + 2, map_y - 1
+    noise_x, noise_y = rng.uniform(-6, 6, (2, *shape)).astype(np.float32)
+    return map_x + noise_x, map_y + noise_y
+
+
+def _reference_remapped_boxes(
+    bboxes: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    shape: tuple[int, int],
+    bbox_type: str,
+) -> np.ndarray:
+    masks = []
+    for box in bboxes:
+        if bbox_type == "obb":
+            mask = np.zeros(shape, dtype=np.uint8)
+            cv2.fillConvexPoly(mask, np.rint(obb_to_polygons(box[None])[0]).astype(np.int32), 1)
+        else:
+            mask = bboxes_to_mask(box[None], shape)[..., 0]
+        # Three channels: the rounding the box-count independent fix standardizes on.
+        masks.append(cv2.remap(cv2.merge((mask, mask, mask)), map_x, map_y, cv2.INTER_NEAREST)[..., 0])
+    return mask_to_bboxes(np.stack(masks, axis=-1), bboxes, bbox_type=bbox_type)
+
+
+@pytest.mark.parametrize("kind", ["half_pixel", "far", "noise", "non_finite"])
+@pytest.mark.parametrize("bbox_type", ["hbb", "obb"])
+@pytest.mark.parametrize("num_boxes", [1, 2, 5, 131])
+def test_remap_bboxes_matches_reference(kind: str, bbox_type: str, num_boxes: int) -> None:
+    shape = (41, 59)
+    rng = np.random.default_rng(num_boxes)
+    map_x, map_y = _maps(shape, kind, rng)
+    bboxes = _random_boxes(num_boxes, shape, rng)
+    if bbox_type == "obb":
+        bboxes = np.column_stack((bboxes[:, :4], rng.uniform(-90, 90, num_boxes), bboxes[:, 4:])).astype(np.float32)
+
+    result = fgeometric.remap_bboxes(bboxes, map_x, map_y, shape, bbox_type)
+
+    expected = _reference_remapped_boxes(bboxes, map_x, map_y, shape, bbox_type)
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result, expected)
+
+
+def _reference_shuffled_boxes(
+    bboxes: np.ndarray,
+    tiles: np.ndarray,
+    mapping: list[int],
+    shape: tuple[int, int],
+    min_area: float,
+    min_visibility: float,
+) -> np.ndarray:
+    components_masks, extras = [], []
+    for index, mask in enumerate(masks_from_bboxes(bboxes, shape)):
+        num_components, components = cv2.connectedComponents(fgeometric.swap_tiles_on_image(mask, tiles, mapping))
+        for label in range(1, num_components):
+            component = (components == label).astype(np.uint8)
+            area = float(component.sum())
+            if area >= min_area and area / float(mask.sum()) >= min_visibility:
+                components_masks.append(component)
+                extras.append(bboxes[index, 4:])
+    if not components_masks:
+        return np.zeros((0, bboxes.shape[1]), dtype=bboxes.dtype)
+    return np.column_stack([bboxes_from_masks(np.array(components_masks)), np.array(extras)])
+
+
+@pytest.mark.parametrize(("min_area", "min_visibility"), [(0, 0), (30, 0.25), (1e9, 0)])
+@pytest.mark.parametrize("grid", [(2, 2), (5, 4), (9, 7)])
+def test_bboxes_grid_shuffle_matches_reference(grid: tuple[int, int], min_area: float, min_visibility: float) -> None:
+    shape = (47, 63)
+    rng = np.random.default_rng(grid[0])
+    tiles = fgeometric.split_uniform_grid(shape, grid, rng)
+    mapping = fgeometric.shuffle_tiles_within_shape_groups(fgeometric.create_shape_groups(tiles), rng)
+    bboxes = _random_boxes(40, shape, rng)
+
+    result = fgeometric.bboxes_grid_shuffle(bboxes, tiles, mapping, shape, min_area, min_visibility, "hbb")
+
+    expected = _reference_shuffled_boxes(bboxes, tiles, mapping, shape, min_area, min_visibility)
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("operation", ["dilation", "erosion"])
+@pytest.mark.parametrize("kernel_size", [1, 2, 5, 12, 80])
+def test_bboxes_morphology_matches_reference(operation: str, kernel_size: int) -> None:
+    shape = (47, 63)
+    rng = np.random.default_rng(kernel_size)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    bboxes = _random_boxes(40, shape, rng)
+    bboxes[0, :4] = 0, 0, 63, 47
+
+    result = fgeometric.bboxes_morphology(bboxes, kernel, operation, shape, "hbb")
+
+    masks = masks_from_bboxes(bboxes, shape)
+    expected = bboxes.copy()
+    expected[:, :4] = bboxes_from_masks(np.stack([fgeometric.morphology(m, kernel, operation) for m in masks]))
+    np.testing.assert_array_equal(result, expected)
+
+
+def _reference_keypoints_via_mask(
+    keypoints: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    shape: tuple[int, int],
+) -> np.ndarray:
+    height, width = shape
+    mask = np.zeros(shape, dtype=np.int16)
+    for label, keypoint in enumerate(keypoints, start=1):
+        if -0.5 <= keypoint[0] <= width - 0.5 and -0.5 <= keypoint[1] <= height - 0.5:
+            center = min(max(round(keypoint[0]), 0), width - 1), min(max(round(keypoint[1]), 0), height - 1)
+            cv2.circle(mask, center, 1, label, -1)
+    moved = cv2.remap(mask, map_x, map_y, cv2.INTER_NEAREST)
+    points = []
+    for label, keypoint in enumerate(keypoints, start=1):
+        target_y, target_x = np.nonzero(moved == label)
+        if target_x.size:
+            source_y, source_x = np.nonzero(mask == label)
+            x = target_x.sum() / target_x.size + keypoint[0] - source_x.sum() / source_x.size
+            y = target_y.sum() / target_y.size + keypoint[1] - source_y.sum() / source_y.size
+            points.append(np.concatenate([[x, y], keypoint[2:]]))
+    return np.array(points) if points else np.zeros((0, keypoints.shape[1]))
+
+
+def _random_keypoints(num: int, shape: tuple[int, int], rng: np.random.Generator) -> np.ndarray:
+    keypoints = rng.uniform(0, 1, (num, 6))
+    keypoints[:, 0] = keypoints[:, 0] * (shape[1] + 4) - 2
+    keypoints[:, 1] = keypoints[:, 1] * (shape[0] + 4) - 2
+    return keypoints.astype(np.float32)
+
+
+@pytest.mark.parametrize("kind", ["half_pixel", "far", "noise"])
+@pytest.mark.parametrize("num_keypoints", [1, 60])
+def test_remap_keypoints_via_mask_matches_reference(kind: str, num_keypoints: int) -> None:
+    shape = (41, 59)
+    rng = np.random.default_rng(num_keypoints)
+    map_x, map_y = _maps(shape, kind, rng)
+    keypoints = _random_keypoints(num_keypoints, shape, rng)
+
+    result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, shape)
+
+    expected = _reference_keypoints_via_mask(keypoints, map_x, map_y, shape)
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32])
+@pytest.mark.parametrize("scale_x", [0.37, np.float64(1.7), 3])
+def test_keypoints_scale_matches_reference(dtype: type[np.generic], scale_x: float) -> None:
+    keypoints = (_random_keypoints(20, (41, 59), np.random.default_rng(0)) * 3).astype(dtype)
+    x, y, z, angle, scale = keypoints[:, :5].T
+    scaled = [(x + 0.5) * scale_x - 0.5, (y + 0.5) * 2.5 - 0.5, z, angle, scale * max(scale_x, 2.5)]
+
+    result = fgeometric.keypoints_scale(keypoints, scale_x, 2.5)
+
+    expected = np.column_stack([np.column_stack(scaled), keypoints[:, 5:]])
+    assert result.dtype == expected.dtype
+    assert result.flags.c_contiguous
+    assert not np.shares_memory(result, keypoints)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("num_points", [0, 1, 200])
+def test_evaluate_control_grid_matches_reference(num_points: int) -> None:
+    shape = (41, 59)
+    rng = np.random.default_rng(num_points)
+    points = rng.uniform(-5, 70, (num_points, 2))
+    control = rng.uniform(-9, 9, (7, 6, 2))
+    rows, row_weights = _spline_parameters_for_coordinates(points[:, 1], shape[0], 7)
+    columns, column_weights = _spline_parameters_for_coordinates(points[:, 0], shape[1], 6)
+    expected = np.zeros((num_points, 2))
+    for i in range(4):
+        for j in range(4):
+            expected += control[rows[:, i], columns[:, j]] * row_weights[:, i, None] * column_weights[:, j, None]
+
+    np.testing.assert_array_equal(evaluate_control_grid(points, control, shape), expected)
+
+
+@pytest.mark.parametrize("last_row", [(0, 0, 1), (1e-3, -2e-3, 1), (0, 0, 2), (0, 0, 0)])
+def test_apply_affine_to_points_matches_reference(last_row: tuple[float, float, float]) -> None:
+    rng = np.random.default_rng(0)
+    points = rng.uniform(-100, 100, (50, 2)).astype(np.float32)
+    matrix = np.vstack((rng.uniform(-3, 3, (2, 3)), last_row))
+    transformed = np.column_stack([points, np.ones(50)]) @ matrix.T
+    eps = np.finfo(np.float64).eps
+    w = np.where(np.abs(transformed[:, 2]) < eps, np.copysign(eps, transformed[:, 2]), transformed[:, 2])
+
+    np.testing.assert_array_equal(fgeometric.apply_affine_to_points(points, matrix), transformed[:, :2] / w[:, None])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("offset", [0.0, 9e-9, 1.1e-8, 9e-6, 1.1e-5, np.nan, np.inf])
+def test_is_identity_matrix_matches_allclose(dtype: type[np.floating], offset: float) -> None:
+    for position in np.ndindex(3, 3):
+        matrix = np.eye(3, dtype=dtype)
+        matrix[position] += offset
+
+        assert is_identity_matrix(matrix) == np.allclose(matrix, np.eye(3, dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 130])
+def test_zero_padding_returns_contiguous_pixels(dtype: type[np.generic], channels: int) -> None:
+    image = np.arange(8 * 9 * channels).reshape(8, 9, channels).astype(dtype)
+
+    assert fgeometric.pad_with_params(image, 0, 0, 0, 0, cv2.BORDER_CONSTANT, 0) is image
+
+    view = image[1:5, 2:7]
+    result = fgeometric.pad_with_params(view, 0, 0, 0, 0, cv2.BORDER_REFLECT_101, None)
+    assert result.flags.c_contiguous
+    np.testing.assert_array_equal(result, view)
+
+
+@pytest.mark.parametrize(
+    "padding",
+    [
+        A.Pad(padding=0, p=1),
+        A.PadIfNeeded(min_height=32, min_width=32, p=1),
+        A.LetterBox(size=(32, 32), p=1),
+        A.RandomCrop(height=32, width=32, pad_if_needed=True, p=1),
+    ],
+    ids=lambda transform: type(transform).__name__,
+)
+@pytest.mark.parametrize(
+    "dropout",
+    [
+        A.CoarseDropout(num_holes_range=(4, 4), fill=7, fill_mask=3, p=1),
+        A.ChannelDropout(p=1),
+        A.PixelDropout(dropout_prob=0.5, mask_drop_value=3, p=1),
+        A.MaskDropout(max_objects_range=(1, 1), p=1),
+    ],
+    ids=lambda transform: type(transform).__name__,
+)
+def test_dropout_after_zero_padding_keeps_the_input(padding: A.BasicTransform, dropout: A.BasicTransform) -> None:
+    image = np.full((32, 32, 3), 100, dtype=np.uint8)
+    mask = np.ones((32, 32, 1), dtype=np.uint8)
+    original_image, original_mask = image.copy(), mask.copy()
+
+    result = A.Compose([padding, dropout], seed=0)(image=image, mask=mask)
+
+    assert not np.array_equal(result["image"], original_image)
+    np.testing.assert_array_equal(image, original_image)
+    np.testing.assert_array_equal(mask, original_mask)
+
+
+@pytest.mark.parametrize("bbox_type", ["hbb", "obb"])
+def test_empty_annotations_keep_their_shape(bbox_type: str) -> None:
+    shape = (41, 59)
+    bboxes = np.zeros((0, 6), dtype=np.float32)
+    keypoints = np.zeros((0, 6), dtype=np.float32)
+    map_x, map_y = _maps(shape, "noise", np.random.default_rng(0))
+
+    assert fgeometric.remap_bboxes(bboxes, map_x, map_y, shape, bbox_type).shape == (0, 6)
+    assert fgeometric.keypoints_scale(keypoints, 2, 2).shape == (0, 6)
+
+
+@pytest.mark.parametrize(("height", "width"), [(30, 200), (200, 30)])
+def test_remap_bboxes_with_maps_smaller_than_the_image(height: int, width: int) -> None:
+    shape = (height, width)
+    map_x, map_y = _maps((20, 20), "noise", np.random.default_rng(0))
+    map_x += width - 25
+    map_y += height - 25
+    bboxes = _random_boxes(9, shape, np.random.default_rng(1))
+
+    result = fgeometric.remap_bboxes(bboxes, map_x, map_y, shape, "hbb")
+
+    np.testing.assert_array_equal(result, _reference_remapped_boxes(bboxes, map_x, map_y, shape, "hbb"))

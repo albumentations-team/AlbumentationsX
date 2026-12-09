@@ -23,7 +23,6 @@ from ._functional_images import (
     rotation2d_matrix_to_euler_angles,
 )
 from ._functional_shared import (
-    NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS,
     NUM_MULTI_CHANNEL_DIMENSIONS,
     TILED_BORDER_MODES,
     angle_2pi_range,
@@ -63,7 +62,7 @@ def keypoints_rot90(
         return keypoints
 
     height, width = image_shape[:2]
-    rotated_keypoints = keypoints.copy().astype(np.float32)
+    rotated_keypoints = keypoints.astype(np.float32, order="C")
 
     x, y, angle = keypoints[:, 0], keypoints[:, 1], keypoints[:, 3]
 
@@ -151,28 +150,11 @@ def keypoints_scale(
         np.ndarray: Scaled keypoints
 
     """
-    x, y, z, angle, scale = (
-        keypoints[:, 0],
-        keypoints[:, 1],
-        keypoints[:, 2],
-        keypoints[:, 3],
-        keypoints[:, 4],
-    )
-
-    x_scaled = (x + 0.5) * scale_x - 0.5
-    y_scaled = (y + 0.5) * scale_y - 0.5
-
+    scaled_keypoints = keypoints.astype(np.result_type(keypoints, scale_x, scale_y, 0.5), order="C")
+    scaled_keypoints[:, 0] = (keypoints[:, 0] + 0.5) * scale_x - 0.5
+    scaled_keypoints[:, 1] = (keypoints[:, 1] + 0.5) * scale_y - 0.5
     # Scale the keypoint scale by the maximum of scale_x and scale_y
-    scale_scaled = scale * max(scale_x, scale_y)
-
-    scaled_keypoints = np.column_stack([x_scaled, y_scaled, z, angle, scale_scaled])
-
-    # If there are additional columns, preserve them
-    if keypoints.shape[1] > NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS:
-        return np.column_stack(
-            [scaled_keypoints, keypoints[:, NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS:]],
-        )
-
+    scaled_keypoints[:, 4] = keypoints[:, 4] * max(scale_x, scale_y)
     return scaled_keypoints
 
 
@@ -224,7 +206,7 @@ def keypoints_affine(
         >>> transformed_keypoints = keypoints_affine(keypoints, matrix, (480, 640), scale, cv2.BORDER_REFLECT_101)
 
     """
-    keypoints = keypoints.copy().astype(np.float32)
+    keypoints = keypoints.astype(np.float32, order="C")
 
     if is_identity_matrix(matrix):
         return keypoints
@@ -470,7 +452,7 @@ def keypoints_vflip(keypoints: np.ndarray, rows: int) -> np.ndarray:
         np.ndarray: Vertically flipped keypoints
 
     """
-    flipped_keypoints = keypoints.copy().astype(np.float32)
+    flipped_keypoints = keypoints.astype(np.float32, order="C")
 
     # Flip y-coordinates
     flipped_keypoints[:, 1] = (rows - 1) - keypoints[:, 1]
@@ -495,7 +477,7 @@ def keypoints_hflip(keypoints: np.ndarray, cols: int) -> np.ndarray:
         np.ndarray: Horizontally flipped keypoints
 
     """
-    flipped_keypoints = keypoints.copy().astype(np.float32)
+    flipped_keypoints = keypoints.astype(np.float32, order="C")
 
     # Flip x-coordinates
     flipped_keypoints[:, 0] = (cols - 1) - keypoints[:, 0]
@@ -548,18 +530,18 @@ def remap_keypoints_via_mask(
 
     # Create mask where each keypoint has unique index
     kp_mask = np.zeros((height, width), dtype=np.int16)
-    for idx, kp in enumerate(keypoints, start=1):
-        if -0.5 <= kp[0] <= width - 0.5 and -0.5 <= kp[1] <= height - 0.5:
-            x = min(max(round(kp[0]), 0), width - 1)
-            y = min(max(round(kp[1]), 0), height - 1)
+    for idx, (kp_x, kp_y) in enumerate(keypoints[:, :2].tolist(), start=1):
+        if -0.5 <= kp_x <= width - 0.5 and -0.5 <= kp_y <= height - 0.5:
+            x = min(max(round(kp_x), 0), width - 1)
+            y = min(max(round(kp_y), 0), height - 1)
             # Note: cv2.circle takes (x,y) coordinates
             cv2.circle(kp_mask, (x, y), 1, idx, -1)
 
     # Remap the mask
     transformed_kp_mask = remap(
         kp_mask[..., np.newaxis],
-        map_x.astype(np.float32),
-        map_y.astype(np.float32),
+        map_x.astype(np.float32, copy=False),
+        map_y.astype(np.float32, copy=False),
         interpolation=cv2.INTER_NEAREST,
     )[..., 0]
 
@@ -567,23 +549,28 @@ def remap_keypoints_via_mask(
     source_count, source_x, source_y = _label_centroid_sums(kp_mask, num_labels)
     target_count, target_x, target_y = _label_centroid_sums(transformed_kp_mask, num_labels)
 
-    new_points = []
-    for idx, kp in enumerate(keypoints, start=1):
-        if target_count[idx] == 0:
-            continue
-        # Displacement of the visible disk centroid (clipping and overlap affect both sides alike),
-        # applied to the keypoint so identity maps keep subpixel positions.
-        new_x = target_x[idx] / target_count[idx] + kp[0] - source_x[idx] / source_count[idx]
-        new_y = target_y[idx] / target_count[idx] + kp[1] - source_y[idx] / source_count[idx]
-        new_points.append(np.concatenate([[new_x, new_y], kp[2:]]))
+    labels = np.flatnonzero(target_count[1:]) + 1
+    if not labels.size:
+        return np.zeros((0, keypoints.shape[1]))
 
-    return np.array(new_points) if new_points else np.zeros((0, keypoints.shape[1]))
+    visible = keypoints[labels - 1]
+    new_keypoints = visible.astype(np.float64, order="C")
+    # Displacement of the visible disk centroid (clipping and overlap affect both sides alike),
+    # applied to the keypoint so identity maps keep subpixel positions.
+    for axis, (target_sum, source_sum) in enumerate(((target_x, source_x), (target_y, source_y))):
+        new_keypoints[:, axis] = (
+            target_sum[labels] / target_count[labels] + visible[:, axis] - source_sum[labels] / source_count[labels]
+        )
+    return new_keypoints
 
 
 def _label_centroid_sums(label_mask: np.ndarray, num_labels: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Per-label pixel count and coordinate sums of a label mask (label 0 is background)."""
-    rows, cols = np.nonzero(label_mask)
-    labels = label_mask[rows, cols]
+    flat = label_mask.ravel()
+    # A boolean scan plus divmod is cheaper than the 2D nonzero of a sparse integer mask.
+    indices = np.flatnonzero(flat != 0)
+    labels = flat[indices]
+    rows, cols = np.divmod(indices, label_mask.shape[1])
     count = np.bincount(labels, minlength=num_labels)
     sum_x = np.bincount(labels, weights=cols, minlength=num_labels)
     sum_y = np.bincount(labels, weights=rows, minlength=num_labels)

@@ -285,3 +285,28 @@ def test_bound_box_copies_leave_unbound_keypoint_labels(transform: A.DualTransfo
     )
 
     assert set(np.asarray(transformed["keypoint_labels"]).tolist()) == {7, 9}
+
+
+def test_nested_pad_call_keeps_the_outer_copy_ids() -> None:
+    class PadCallingPad(A.Pad):
+        def apply(self, img: np.ndarray, *args: object, **params: object) -> np.ndarray:
+            A.Pad(2, border_mode=cv2.BORDER_REFLECT_101, p=1)(image=img, bboxes=np.array([[0.1, 0.1, 0.4, 0.4, 0.0]]))
+            return super().apply(img, *args, **params)
+
+    mask = np.zeros((20, 20), np.uint8)
+    mask[2:8, 2:8] = 1
+    instances = [{"bbox": np.array([2, 2, 8, 8], np.float32), "mask": mask}]
+
+    outputs = [
+        A.Compose(
+            [pad(10, border_mode=cv2.BORDER_REFLECT_101, p=1)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc"),
+            instance_binding=["bboxes", "masks"],
+        )(image=np.zeros((20, 20, 3), np.uint8), instances=instances)["instances"]
+        for pad in (A.Pad, PadCallingPad)
+    ]
+
+    assert len(outputs[0]) == len(outputs[1]) > 1
+    for expected, actual in zip(*outputs, strict=True):
+        np.testing.assert_array_equal(actual["bbox"], expected["bbox"])
+        np.testing.assert_array_equal(actual["mask"], expected["mask"])

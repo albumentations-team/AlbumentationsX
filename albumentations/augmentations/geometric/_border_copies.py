@@ -54,10 +54,11 @@ class BorderCopyInstances:
             return None
         stride = len(bboxes)
         context = invocation  # a non-optional name for the closure
+        outer = context.copy_id_strides  # a transform called from another's handler must not clear its strides
         context.copy_id_strides = stride, stride if "keypoints" in binding else 0
 
         def split(result: dict[str, Any], params: Mapping[str, Any]) -> None:
-            context.copy_id_strides = 0, 0
+            context.copy_id_strides = outer
             self._split_border_copies(result, binding, params, stride)
 
         return split

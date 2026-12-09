@@ -563,14 +563,31 @@ def remap_keypoints_via_mask(
         interpolation=cv2.INTER_NEAREST,
     )[..., 0]
 
+    num_labels = len(keypoints) + 1
+    source_count, source_x, source_y = _label_centroid_sums(kp_mask, num_labels)
+    target_count, target_x, target_y = _label_centroid_sums(transformed_kp_mask, num_labels)
+
     new_points = []
     for idx, kp in enumerate(keypoints, start=1):
-        # Find points with this index
-        points = np.where(transformed_kp_mask == idx)
-        if len(points[0]) > 0:
-            new_points.append(np.concatenate([[points[1][0], points[0][0]], kp[2:]]))
+        if target_count[idx] == 0:
+            continue
+        # Displacement of the visible disk centroid (clipping and overlap affect both sides alike),
+        # applied to the keypoint so identity maps keep subpixel positions.
+        new_x = target_x[idx] / target_count[idx] + kp[0] - source_x[idx] / source_count[idx]
+        new_y = target_y[idx] / target_count[idx] + kp[1] - source_y[idx] / source_count[idx]
+        new_points.append(np.concatenate([[new_x, new_y], kp[2:]]))
 
     return np.array(new_points) if new_points else np.zeros((0, keypoints.shape[1]))
+
+
+def _label_centroid_sums(label_mask: np.ndarray, num_labels: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-label pixel count and coordinate sums of a label mask (label 0 is background)."""
+    rows, cols = np.nonzero(label_mask)
+    labels = label_mask[rows, cols]
+    count = np.bincount(labels, minlength=num_labels)
+    sum_x = np.bincount(labels, weights=cols, minlength=num_labels)
+    sum_y = np.bincount(labels, weights=rows, minlength=num_labels)
+    return count, sum_x, sum_y
 
 
 @handle_empty_array("keypoints")
@@ -687,6 +704,7 @@ def pad_keypoints(
     image_shape: tuple[int, int],
     copy_id_stride: int = 0,
     visible_window: tuple[int, int, int, int] | None = None,
+    copied: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pad keypoints by given pad_top, pad_bottom, pad_left, pad_right. border_mode
     and image_shape; reflection or shift. For Pad with keypoints.
@@ -706,6 +724,8 @@ def pad_keypoints(
             instance ID, so it follows its box. Default is 0.
         visible_window (tuple[int, int, int, int] | None): Part of the padded image that border copies must fall into,
             as (x_min, y_min, x_max, y_max). Default is the whole padded image.
+        copied (np.ndarray | None): Boolean mask over the input rows; only the rows marked True get border copies.
+            Default is every row.
 
     Returns:
         np.ndarray: The padded keypoints.
@@ -740,11 +760,13 @@ def pad_keypoints(
     keypoints[:, 0] -= original_col * period[1] - pad_left  # x
     keypoints[:, 1] -= original_row * period[0] - pad_top  # y
 
-    if copy_id_stride:
-        return keypoints
-    if visible_window is None:
-        visible_window = (0, 0, pad_left + cols + pad_right, pad_top + rows + pad_bottom)
-    return _drop_hidden_border_copies(keypoints, grid_dimensions, visible_window)
+    if copy_id_stride:  # every copy of a bound keypoint is kept, and follows its box
+        window = None
+    elif visible_window is None:
+        window = (0, 0, pad_left + cols + pad_right, pad_top + rows + pad_bottom)
+    else:
+        window = visible_window
+    return _drop_hidden_border_copies(keypoints, grid_dimensions, window, copied)
 
 
 def validate_keypoints(
@@ -906,17 +928,23 @@ def generate_reflected_keypoints(
 def _drop_hidden_border_copies(
     keypoints: np.ndarray,
     grid_dims: dict[str, tuple[int, int]],
-    visible_window: tuple[int, int, int, int],
+    visible_window: tuple[int, int, int, int] | None,
+    copied: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Remove border copies that fall outside `visible_window` (x_min, y_min, x_max, y_max). Keypoints of the source
-    image are all kept, so that `KeypointParams.remove_invisible` alone decides about them.
+    """Remove border copies that fall outside `visible_window` (x_min, y_min, x_max, y_max; None keeps all), and the
+    copies of rows that `copied` excludes. Keypoints of the source image are all kept, in input order, so that
+    `KeypointParams.remove_invisible` alone decides about them.
     """
     grid_rows, grid_cols = grid_dims["grid_shape"]
     original_row, original_col = grid_dims["original_position"]
     count = len(keypoints) // (grid_rows * grid_cols)
-    x_min, y_min, x_max, y_max = visible_window
-    x, y = keypoints[:, 0], keypoints[:, 1]
-    keep = (x >= x_min - 0.5) & (x <= x_max - 0.5) & (y >= y_min - 0.5) & (y <= y_max - 0.5)
+    keep = np.ones(len(keypoints), dtype=bool)
+    if visible_window is not None:
+        x_min, y_min, x_max, y_max = visible_window
+        x, y = keypoints[:, 0], keypoints[:, 1]
+        keep = (x >= x_min - 0.5) & (x <= x_max - 0.5) & (y >= y_min - 0.5) & (y <= y_max - 0.5)
+    if copied is not None:
+        keep &= np.tile(copied, grid_rows * grid_cols)
     start = (original_row * grid_cols + original_col) * count
     keep[start : start + count] = True
     return keypoints[keep]

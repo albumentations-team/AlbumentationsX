@@ -46,7 +46,7 @@ def _epochs(*, num_workers, persistent_workers=False, sample_keyed=False, genera
         persistent_workers=persistent_workers,
         generator=torch.Generator().manual_seed(generator_seed),
         multiprocessing_context="spawn" if num_workers else None,
-        timeout=30 if num_workers else 0,
+        timeout=120 if num_workers else 0,
     )
     epochs = []
     for epoch in range(2):

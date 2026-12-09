@@ -16,6 +16,7 @@ from albumentations.core.bbox_utils import (
     bboxes_to_mask,
     calculate_bbox_areas_in_pixels,
     check_bboxes,
+    clip_bboxes_geometry,
     convert_bboxes_from_albumentations,
     convert_bboxes_to_albumentations,
     denormalize_bboxes,
@@ -3700,3 +3701,23 @@ def test_min_visibility_is_evaluated_per_step_for_chained_crops() -> None:
     assert run(chain) == [[0.0, 0.0, 40.0, 100.0]]
     assert run(chain, check_each_transform=False) == []
     assert run([A.Crop(60, 0, 620, 480, p=1)]) == []
+
+
+def test_clip_bboxes_geometry_collapses_an_oriented_box_whose_polygon_misses_the_image() -> None:
+    # The corner extents of this box overlap the top-left corner, but the rotated polygon lies outside the image.
+    bboxes = np.array([[-0.08, -0.025, 0.04, -0.015, -45.0], [0.2, 0.2, 0.4, 0.3, 0.0]])
+    clipped = clip_bboxes_geometry(bboxes, (100, 100), "obb")
+
+    assert clipped[0, 2] == clipped[0, 0]
+    assert clipped[0, 3] == clipped[0, 1]
+    np.testing.assert_array_equal(clipped[1], bboxes[1])
+
+
+def test_oriented_box_that_misses_the_image_after_a_crop_is_removed() -> None:
+    result = A.Compose(
+        [A.CropAndPad(px=(-50, 0, 0, -50), border_mode=cv2.BORDER_CONSTANT, keep_size=False, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="albumentations", bbox_type="obb", label_fields=["labels"]),
+        seed=0,
+    )(image=np.zeros((100, 100, 3), np.uint8), bboxes=np.array([[0.42, 0.475, 0.54, 0.485, -45.0]]), labels=[0])
+
+    assert len(result["bboxes"]) == 0

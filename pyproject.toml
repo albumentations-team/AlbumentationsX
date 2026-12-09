@@ -155,6 +155,7 @@ ci-test = [
   "threadpoolctl>=3.6.0",
 ]
 ci-quality = [
+  "albu-spec>=0.0.8",
   "defusedxml>=0.7.1",
   "google-docstring-parser>=0.0.11",
   "hypothesis>=6.165.5",

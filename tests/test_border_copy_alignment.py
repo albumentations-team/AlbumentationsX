@@ -200,3 +200,38 @@ def test_crop_and_pad_leaves_no_keypoint_copies_for_an_instance_that_the_crop_re
 
     assert {item["bbox_labels"]["label"] for item in result["instances"]} == {"kept"}
     assert all(len(item["keypoints"]) == 1 for item in result["instances"])
+
+
+def test_crop_and_pad_keeps_the_order_of_unbound_keypoints_when_the_crop_removes_some() -> None:
+    result = A.Compose(
+        [A.CropAndPad(px=(0, 1, 0, -50), border_mode=cv2.BORDER_WRAP, keep_size=False, p=1.0)],
+        keypoint_params=A.KeypointParams(coord_format="xy", remove_invisible=False),
+        seed=0,
+    )(image=np.zeros((100, 100, 3), dtype=np.uint8), keypoints=np.array([[15, 15], [70, 15]], dtype=np.float32))
+    np.testing.assert_allclose(result["keypoints"], [[-35, 15], [20, 15]], atol=1e-3)
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_WRAP, cv2.BORDER_REFLECT, cv2.BORDER_REFLECT_101])
+def test_border_tile_ignores_rounding_noise_on_a_tile_boundary(border_mode: int) -> None:
+    transform = A.CropAndPad(px=10, border_mode=border_mode, p=1.0)
+    noisy_boundaries = np.array([-0.5, 99.5]) - 3.6e-15  # an inverted resize matrix lands this close to a boundary
+    np.testing.assert_array_equal(transform._border_tile(noisy_boundaries, 100), [0, 1])
+    np.testing.assert_array_equal(transform._border_tile(np.array([-0.6, 99.4]), 100), [-1, 0])
+
+
+def test_pad_keypoints_gives_no_copies_to_excluded_rows_when_copies_get_instance_ids() -> None:
+    keypoints = np.array([[15, 15, 0, 0, 0], [70, 15, 0, 0, 1]], dtype=np.float32)
+    result = fgeometric.pad_keypoints(
+        keypoints,
+        0,
+        0,
+        0,
+        50,
+        cv2.BORDER_WRAP,
+        image_shape=(100, 100),
+        copy_id_stride=2,
+        copied=np.array([False, True]),
+    )
+    parents = np.where(result[:, -1] < 0, -result[:, -1] - 1, result[:, -1]) % 2
+    assert 0 in parents[result[:, -1] >= 0]
+    assert 0 not in parents[result[:, -1] < 0]

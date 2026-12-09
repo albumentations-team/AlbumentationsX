@@ -429,24 +429,20 @@ def crop_and_pad_keypoints(
         cropped_shape = (crop_y2 - crop_y1, crop_x2 - crop_x1)
 
     if pad_params is not None:
-
-        def pad(rows: np.ndarray) -> np.ndarray:
-            return fgeometric.pad_keypoints(
-                rows,
-                *pad_params,
-                border_mode,
-                image_shape=cropped_shape,
-                copy_id_stride=copy_id_stride,
-            )
-
-        if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride:
-            # An unbound keypoint that the crop removed has no pixels to copy; a bound one follows its box's copies.
-            copied = _inside_image(transformed_keypoints, cropped_shape)
-            transformed_keypoints = np.concatenate(
-                (pad(transformed_keypoints[copied]), _shift_by_pad(transformed_keypoints[~copied], pad_params, (0,))),
-            )
-        else:
-            transformed_keypoints = pad(transformed_keypoints)
+        # An unbound keypoint that the crop removed has no pixels to copy; a bound one follows its box's copies.
+        copied = (
+            _inside_image(transformed_keypoints, cropped_shape)
+            if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride
+            else None
+        )
+        transformed_keypoints = fgeometric.pad_keypoints(
+            transformed_keypoints,
+            *pad_params,
+            border_mode,
+            image_shape=cropped_shape,
+            copy_id_stride=copy_id_stride,
+            copied=copied,
+        )
 
     rows, cols = image_shape[:2]
     result_rows, result_cols = result_shape[:2]

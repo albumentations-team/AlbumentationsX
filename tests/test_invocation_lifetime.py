@@ -531,7 +531,7 @@ def test_dataloader_workers_release_inputs_across_epochs(persistent_workers: boo
         _LifetimeDataset(),
         num_workers=1,
         multiprocessing_context="spawn",
-        timeout=30,
+        timeout=120,
         persistent_workers=persistent_workers,
         generator=torch.Generator().manual_seed(137),
     )

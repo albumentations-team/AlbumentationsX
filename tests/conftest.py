@@ -1,3 +1,5 @@
+import os
+
 import cv2
 import numpy as np
 import pytest
@@ -15,6 +17,8 @@ cv2.setRNGSeed(137)
 np.random.seed(137)
 
 
+# Wall-clock deadlines flake when xdist workers saturate the CPU; examples are still bounded by max_examples.
+settings.register_profile("default", deadline=None)
 settings.register_profile(
     "local",
     max_examples=25,
@@ -24,6 +28,8 @@ settings.register_profile(
 settings.register_profile("ci-fast", max_examples=10, deadline=None, derandomize=True)
 settings.register_profile("ci-nightly", max_examples=75, deadline=None, derandomize=True)
 settings.register_profile("release", max_examples=100, deadline=None, derandomize=True)
+
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "default"))
 
 
 @pytest.fixture

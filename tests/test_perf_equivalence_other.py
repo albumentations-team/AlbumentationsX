@@ -254,3 +254,17 @@ def test_pixel_dropout_filters_bboxes_of_many_channel_images(channels: int, min_
 
     # About half of every box stays visible.
     assert len(transform(image=image, bboxes=bboxes)["bboxes"]) == kept
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("channels", [1, 3])
+def test_mask_dropout_inpainting_keeps_shape_and_dtype(dtype: type, channels: int) -> None:
+    image = random_image(np.random.default_rng(137), (40, 40, channels), dtype)
+    mask = np.zeros((40, 40), np.uint8)
+    mask[5:15, 5:15] = 1
+
+    result = A.Compose([A.MaskDropout(fill="inpaint_telea", p=1)], seed=137)(image=image, mask=mask)["image"]
+
+    assert result.dtype == image.dtype
+    assert result.shape == image.shape
+    assert not np.array_equal(result[5:15, 5:15], image[5:15, 5:15])

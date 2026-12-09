@@ -3685,3 +3685,18 @@ def test_clip_bboxes_on_input_leaves_the_callers_albumentations_array_unchanged(
 
     np.testing.assert_array_equal(boxes, original)
     assert result[0, 4] == 0
+
+
+def test_min_visibility_is_evaluated_per_step_for_chained_crops() -> None:
+    """min_visibility compares each step with the box entering it, so chained crops multiply (issue #736)."""
+    image = np.zeros((480, 640, 3), np.uint8)
+    boxes = np.array([[0, 0, 100, 100]], np.float32)
+    chain = [A.Crop(40, 0, 640, 480, p=1), A.Crop(20, 0, 600, 480, p=1)]
+
+    def run(transforms: list, **kwargs: bool) -> list:
+        params = A.BboxParams(coord_format="pascal_voc", min_visibility=0.5, **kwargs)
+        return A.Compose(transforms, bbox_params=params)(image=image, bboxes=boxes)["bboxes"].tolist()
+
+    assert run(chain) == [[0.0, 0.0, 40.0, 100.0]]
+    assert run(chain, check_each_transform=False) == []
+    assert run([A.Crop(60, 0, 620, 480, p=1)]) == []

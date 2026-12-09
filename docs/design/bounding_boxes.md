@@ -167,6 +167,12 @@ Minimum visible area ratio [0.0, 1.0] after transformation:
 ```python
 BboxParams(coord_format="pascal_voc", min_visibility=0.3)  # Remove boxes with <30% visible area
 ```
+The ratio is evaluated per filtering step against the box as it entered that step (already clipped by earlier
+steps). With `check_each_transform=True` and chained crops or affine transforms, per-step fractions multiply: two
+crops that each keep 60% and 67% leave 40% of the original box, which passes `min_visibility=0.5`. Setting
+`check_each_transform=False` filters once, against the box at input. Exact cumulative tracking would need a hidden
+per-box column carried through label handling, Mosaic, CopyAndPaste and OBB, and is not implemented
+([#736](https://github.com/albumentations-team/AlbumentationsX/issues/736)).
 
 #### `min_width: float = 0.0` and `min_height: float = 0.0`
 Minimum dimensions (in pixels) after transformation:

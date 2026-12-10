@@ -6,7 +6,7 @@ scaling with aspect ratio preservation, and size-constrained transformations.
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self, cast
 
 import cv2
 import numpy as np
@@ -628,8 +628,8 @@ class LongestMaxSize(BaseMaxSizeTransform):
             max_size = self.max_size if isinstance(self.max_size, int) else sampling.py_random.choice(self.max_size)
             sampling.applied_overrides["max_size"] = max_size
             scale = max_size / max(img_h, img_w)
-        elif self.max_size_hw is not None:
-            max_h, max_w = self.max_size_hw
+        else:
+            max_h, max_w = cast("tuple[int | None, int | None]", self.max_size_hw)
             if max_h is not None and max_w is not None:
                 h_scale = max_h / img_h
                 w_scale = max_w / img_w
@@ -637,11 +637,7 @@ class LongestMaxSize(BaseMaxSizeTransform):
             elif max_h is not None:
                 scale = max_h / img_h
             else:
-                if max_w is None:
-                    raise RuntimeError("max_w must be initialized when max_h is not set")
-                scale = max_w / img_w
-        else:
-            raise RuntimeError("Either max_size or max_size_hw must be set")
+                scale = cast("int", max_w) / img_w
 
         return self._sampled_scale(params, (img_h, img_w), {"scale": scale})
 
@@ -750,8 +746,8 @@ class SmallestMaxSize(BaseMaxSizeTransform):
             max_size = self.max_size if isinstance(self.max_size, int) else sampling.py_random.choice(self.max_size)
             sampling.applied_overrides["max_size"] = max_size
             scale = max_size / min(img_h, img_w)
-        elif self.max_size_hw is not None:
-            max_h, max_w = self.max_size_hw
+        else:
+            max_h, max_w = cast("tuple[int | None, int | None]", self.max_size_hw)
             if max_h is not None and max_w is not None:
                 h_scale = max_h / img_h
                 w_scale = max_w / img_w
@@ -759,11 +755,7 @@ class SmallestMaxSize(BaseMaxSizeTransform):
             elif max_h is not None:
                 scale = max_h / img_h
             else:
-                if max_w is None:
-                    raise RuntimeError("max_w must be initialized when max_h is not set")
-                scale = max_w / img_w
-        else:
-            raise RuntimeError("Either max_size or max_size_hw must be set")
+                scale = cast("int", max_w) / img_w
 
         return self._sampled_scale(params, (img_h, img_w), {"scale": scale})
 

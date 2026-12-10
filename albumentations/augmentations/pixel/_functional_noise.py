@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Literal, cast
 
 from numpy.typing import NDArray
@@ -225,6 +226,17 @@ def get_safe_brightness_contrast_params(
     return safe_alpha, safe_beta
 
 
+def cycle_ranges(ranges: list[Any], num_channels: int) -> list[Any]:
+    """Return one noise range per channel, repeating `ranges` cyclically when there are fewer than channels."""
+    if 1 < len(ranges) < num_channels:
+        warnings.warn(
+            f"Noise has {len(ranges)} ranges for {num_channels} channels; they are repeated cyclically.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return [ranges[index % len(ranges)] for index in range(num_channels)]
+
+
 def generate_constant_noise_with_py_random(
     noise_type: Literal["uniform", "gaussian", "laplace", "beta"],
     shape: tuple[int, ...],
@@ -255,17 +267,11 @@ def generate_constant_noise_with_py_random(
     num_channels = shape[-1]
 
     if noise_type == "uniform":
-        ranges = params["ranges"]
-        if len(ranges) == 1:
-            ranges = ranges * num_channels
-        elif len(ranges) < num_channels:
-            raise ValueError(
-                f"Not enough ranges provided. Expected {num_channels}, got {len(ranges)}",
-            )
+        ranges = cycle_ranges(params["ranges"], num_channels)
         # Use py_random for constant mode (faster for small number of values)
         return (
             np.array(
-                [py_random.uniform(low, high) for low, high in ranges[:num_channels]],
+                [py_random.uniform(low, high) for low, high in ranges],
                 dtype=np.float32,
             )
             * max_value
@@ -850,6 +856,7 @@ __all__ = [
     "add_noise",
     "add_noise_by_patches",
     "apply_salt_and_pepper",
+    "cycle_ranges",
     "generate_constant_noise_with_py_random",
     "generate_enhance_matrix",
     "generate_patch_noise",

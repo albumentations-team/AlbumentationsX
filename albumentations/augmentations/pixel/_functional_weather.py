@@ -20,7 +20,6 @@ from ._functional_shared import (
     convert_dtype,
     cv2,
     maybe_process_in_chunks,
-    non_rgb_error,
     np,
     reduce_sum,
     restore_uint8_working_image,
@@ -792,7 +791,6 @@ def add_gravel(
 
     """
     img, input_dtype = to_uint8_working_image(img)
-    non_rgb_error(img)
     image_hls = cv2.cvtColor(img, cv2.COLOR_RGB2HLS)
 
     for gravel in gravels:

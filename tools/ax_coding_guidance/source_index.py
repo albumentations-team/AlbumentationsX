@@ -40,6 +40,7 @@ class FileUnit:
     source: str
     tree: ast.Module
     aliases: dict[str, str] = field(default_factory=dict)
+    star_imports: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -99,7 +100,7 @@ class SourceIndex:
         return cls(units)
 
     @staticmethod
-    def _module_name(key: str) -> str:
+    def module_name(key: str) -> str:
         if key.endswith("/__init__.py"):
             return key[: -len("/__init__.py")].replace("/", ".")
         if key.endswith(".py"):
@@ -107,7 +108,7 @@ class SourceIndex:
         return key.replace("/", ".")
 
     def _collect_aliases(self, unit: FileUnit) -> None:
-        module = self._module_name(unit.key)
+        module = self.module_name(unit.key)
         for node in unit.tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -119,11 +120,12 @@ class SourceIndex:
                     base = f"{prefix}.{base}" if base else prefix
                 for alias in node.names:
                     if alias.name == "*":
+                        unit.star_imports.append(base)
                         continue
                     unit.aliases[alias.asname or alias.name] = f"{base}.{alias.name}" if base else alias.name
 
     def _collect_classes(self, unit: FileUnit) -> None:
-        module = self._module_name(unit.key)
+        module = self.module_name(unit.key)
 
         def visit(body: list[ast.stmt], prefix: str) -> None:
             for node in body:
@@ -154,7 +156,7 @@ class SourceIndex:
         candidate = ".".join([root, *parts[1:]]) if parts[1:] else root
         if candidate in self.classes:
             return candidate
-        local = f"{self._module_name(unit.key)}.{name}"
+        local = f"{self.module_name(unit.key)}.{name}"
         if local in self.classes:
             return local
         matches = self.simple_classes.get(parts[-1], ())

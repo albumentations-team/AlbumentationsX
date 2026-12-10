@@ -1,6 +1,7 @@
 """OverlayElements mixing transform."""
 
-from typing import Any
+import warnings
+from typing import Any, cast
 
 from numpy.typing import NDArray
 
@@ -12,7 +13,6 @@ from ._transforms_shared import (
     BaseTransformInitSchema,
     DualTransform,
     Targets,
-    check_bboxes,
     cv2,
     denormalize_bboxes,
     fgeometric,
@@ -149,7 +149,7 @@ class OverlayElements(DualTransform):
         metadata: dict[str, Any],
         img_shape: tuple[int, int],
         random_state: random.Random,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         overlay_image = metadata["image"]
         overlay_height, overlay_width = overlay_image.shape[:2]
         image_height, image_width = img_shape[:2]
@@ -157,10 +157,17 @@ class OverlayElements(DualTransform):
         if "bbox" in metadata:
             bbox = metadata["bbox"]
             bbox_np = np.array([bbox])
-            check_bboxes(bbox_np)
-            denormalized_bbox = denormalize_bboxes(bbox_np, img_shape[:2])[0]
-
-            x_min, y_min, x_max, y_max = (int(x) for x in denormalized_bbox[:4])
+            x_min = y_min = x_max = y_max = 0
+            # The same float tolerance as `check_bboxes`; NaN fails the comparison.
+            if all(-1e-8 <= corner <= 1 + 1e-5 for corner in bbox_np[0, :4].tolist()):
+                x_min, y_min, x_max, y_max = (int(x) for x in denormalize_bboxes(bbox_np, img_shape[:2])[0][:4])
+            if x_max <= x_min or y_max <= y_min:
+                warnings.warn(
+                    "OverlayElements: an element whose bbox covers no pixel of the image is skipped.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return None
 
             if "mask" in metadata:
                 mask = metadata["mask"]
@@ -229,14 +236,13 @@ class OverlayElements(DualTransform):
                 None,
             )
         )
-        if reference is None or reference.descriptor.spatial_shape is None:
-            raise ValueError("OverlayElements requires a spatial target with a known shape")
-        img_shape = (reference.descriptor.spatial_shape[-2], reference.descriptor.spatial_shape[-1])
+        if reference is None:
+            return SampledParams(params={"overlay_data": []})
+        img_shape = cast("tuple[int, int]", reference.raster_shape[-2:])
 
-        if isinstance(metadata, list):
-            overlay_data = [self.preprocess_metadata(md, img_shape, sampling.py_random) for md in metadata]
-        else:
-            overlay_data = [self.preprocess_metadata(metadata, img_shape, sampling.py_random)]
+        elements = metadata if isinstance(metadata, list) else [metadata]
+        prepared = (self.preprocess_metadata(element, img_shape, sampling.py_random) for element in elements)
+        overlay_data = [element for element in prepared if element is not None]
 
         return SampledParams(
             params={

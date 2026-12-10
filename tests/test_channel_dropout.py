@@ -89,17 +89,20 @@ def test_channel_dropout_rejects_invalid_configuration(kwargs: dict[str, Any], m
 
 
 @pytest.mark.parametrize("dropout_ratio", [0, 0.5, 1])
-def test_channel_dropout_validates_indices_for_every_target(dropout_ratio: float) -> None:
+def test_channel_dropout_ignores_indices_a_target_does_not_have(dropout_ratio: float) -> None:
     transform = A.Compose(
         [A.ChannelDropout(channels_to_drop=(4, 0), dropout_ratio=dropout_ratio, p=1)],
         strict=True,
     )
 
-    with pytest.raises(ValueError, match="input's 3 channels"):
-        transform(
+    with pytest.warns(UserWarning, match="indices the input does not have"):
+        result = transform(
             image=np.ones((4, 7, 5), dtype=np.float32),
             volume=np.ones((2, 4, 7, 3), dtype=np.float32),
         )
+
+    np.testing.assert_array_equal(result["image"][..., 1:4], 1)
+    np.testing.assert_array_equal(result["volume"][..., 1:], 1)
 
 
 @pytest.mark.parametrize("channels_to_drop", [None, (4, 0, 2)])

@@ -22,12 +22,19 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     apply_histogram,
     fourier_domain_adaptation,
 )
+from albumentations.augmentations.utils import warn_unchanged
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.pydantic import (
     check_range_bounds,
     nondecreasing,
 )
-from albumentations.core.transform_params import SampledParams, TargetParams, TargetSet, requirements_for_views
+from albumentations.core.transform_params import (
+    SampledParams,
+    TargetParams,
+    TargetSet,
+    TargetView,
+    requirements_for_views,
+)
 from albumentations.core.transforms_interface import BaseTransformInitSchema, ImageOnlyTransform
 
 __all__ = [
@@ -172,29 +179,20 @@ class BaseDomainAdaptation(ImageOnlyTransform):
 
     def _get_reference_image(
         self, data: dict[str, Any], sampling: SamplingContext
-    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        """Retrieve a reference image from data[metadata_key]. Returns one image from the
-        sequence; raises ValueError or TypeError if missing or invalid type.
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None:
+        """Pick one reference image from the sequence at data[metadata_key]. Returns None, with a UserWarning, when
+        the sequence holds no NumPy images.
         """
         metadata_images = data.get(self.metadata_key)
-
-        if not metadata_images:
-            raise ValueError(
-                f"{self.__class__.__name__} requires reference images. Provide them via the `metadata_key` "
-                f"'{self.metadata_key}' in the input data.",
-            )
-
-        if not isinstance(metadata_images, Sequence):
-            raise TypeError(
-                f"Metadata key '{self.metadata_key}' should contain a non-empty sequence of numpy arrays.",
-            )
-
-        if not isinstance(metadata_images[0], np.ndarray):
-            raise TypeError(
-                f"Images in metadata key '{self.metadata_key}' should be numpy arrays.",
-            )
-
-        return sampling.py_random.choice(metadata_images)
+        candidates = (
+            [image for image in metadata_images if isinstance(image, np.ndarray)]
+            if isinstance(metadata_images, Sequence)
+            else []
+        )
+        if not candidates:
+            warn_unchanged(type(self).__name__, f"metadata key '{self.metadata_key}' holds no reference images")
+            return None
+        return sampling.py_random.choice(candidates)
 
     @staticmethod
     def _reference_for_target(reference_image: np.ndarray, target_dtype: Any) -> np.ndarray:
@@ -204,13 +202,28 @@ class BaseDomainAdaptation(ImageOnlyTransform):
 
         return convert_dtype(reference_image, target_numpy_dtype)
 
+    def _fit_reference(self, reference_image: np.ndarray | None, view: TargetView) -> np.ndarray | None:
+        """Resize and convert the reference to the target, or return None when their channel counts differ."""
+        if reference_image is None:
+            return None
+        reference_channels = reference_image.shape[-1] if reference_image.ndim > 2 else 1
+        channels = view.descriptor.channels or 1
+        if channels != reference_channels:
+            warn_unchanged(
+                type(self).__name__,
+                f"the reference image has {reference_channels} channels and {view.name!r} has {channels}",
+            )
+            return None
+        height, width = view.raster_shape[-2:]
+        resized = fgeometric.resize(reference_image, (height, width), cv2.INTER_LINEAR)
+        return self._reference_for_target(resized, view.descriptor.dtype)
+
     def _target_reference_params(
         self,
-        reference_image: np.ndarray,
+        reference_image: np.ndarray | None,
         targets: TargetSet,
         parameter_name: str,
     ) -> tuple[TargetParams, ...]:
-        reference_channels = reference_image.shape[-1] if reference_image.ndim > 2 else 1
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(
             lambda view: (
@@ -219,21 +232,11 @@ class BaseDomainAdaptation(ImageOnlyTransform):
                 str(view.descriptor.dtype),
             ),
         ):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError(f"{self.__class__.__name__} requires image-like targets with known spatial shapes")
-            channels = views[0].descriptor.channels or 1
-            if channels != reference_channels:
-                raise ValueError(
-                    f"{self.__class__.__name__} reference image has {reference_channels} channels; "
-                    f"target {views[0].name!r} has {channels}",
-                )
-            height, width = spatial_shape[-2:]
-            resized_reference = fgeometric.resize(reference_image, (height, width), cv2.INTER_LINEAR)
+            parameter = self._fit_reference(reference_image, views[0])
             groups.append(
                 TargetParams(
                     targets=tuple(view.name for view in views),
-                    params={parameter_name: self._reference_for_target(resized_reference, views[0].descriptor.dtype)},
+                    params={parameter_name: parameter},
                     requirements=requirements_for_views(views, spatial_shape_suffix=True, channels=True, dtype=True),
                 ),
             )
@@ -372,10 +375,12 @@ class HistogramMatching(BaseDomainAdaptation):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
         blend_ratio: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if reference_image is None:
+            return img
         return apply_histogram(img, reference_image, blend_ratio)
 
 
@@ -559,10 +564,12 @@ class FDA(BaseDomainAdaptation):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        target_image: np.ndarray,
+        target_image: np.ndarray | None,
         beta: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if target_image is None:
+            return img
         return fourier_domain_adaptation(img, target_image, beta)
 
 
@@ -746,10 +753,12 @@ class PixelDistributionAdaptation(BaseDomainAdaptation):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
         blend_ratio: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if reference_image is None:
+            return img
         return adapt_pixel_distribution(
             img,
             ref=reference_image,

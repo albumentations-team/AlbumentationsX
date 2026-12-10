@@ -3733,21 +3733,21 @@ def test_spatter_apply_to_images_preserves_empty_batch_identity(dtype):
         pytest.param((2, 17, 19, 1), id="one-channel"),
         pytest.param((2, 17, 19, 5), id="five-channel"),
         pytest.param((2, 17, 19), id="raw-grayscale"),
-        pytest.param((3, 3, 3), id="raw-grayscale-width-three"),
     ],
 )
-def test_spatter_apply_to_images_rejects_non_rgb_batches(shape):
-    images = np.zeros(shape, dtype=np.uint8)
-    transform = A.Spatter(p=1.0)
+def test_spatter_apply_to_images_returns_non_rgb_batches_unchanged(shape):
+    images = np.full(shape, 137, dtype=np.uint8)
 
-    with pytest.raises(ValueError, match="This transformation expects 3-channel images"):
-        transform.apply_to_images(
+    with pytest.warns(UserWarning, match="Spatter: .*the input is returned unchanged"):
+        result = A.Spatter(p=1.0).apply_to_images(
             images,
             mode="rain",
             drops=np.zeros((*shape[1:3], 3), dtype=np.float32),
             non_mud=None,
             mud=None,
         )
+
+    np.testing.assert_array_equal(result, images, strict=True)
 
 
 @pytest.mark.parametrize("mode", ["rain", "mud"])

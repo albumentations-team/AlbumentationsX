@@ -34,7 +34,6 @@ from ._functional_shared import (
     is_grayscale_image,
     is_rgb_image,
     mean,
-    non_rgb_error,
     normalize_per_image,
     np,
     power,
@@ -861,7 +860,6 @@ def iso_noise_images(
     """
     original_dtype = images.dtype
     images = convert_dtype(images, np.float32)
-    non_rgb_error(images[0])
     h, w = images.shape[1:3]
 
     hls_batch = np.empty_like(images)
@@ -902,7 +900,6 @@ def iso_noise_volume(
     """
     original_dtype = volume.dtype
     volume = convert_dtype(volume, np.float32)
-    non_rgb_error(volume[0])
     hls_volume = np.empty_like(volume)
     for depth_index, image in enumerate(volume):
         cv2.cvtColor(image, cv2.COLOR_RGB2HLS, dst=hls_volume[depth_index])

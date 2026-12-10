@@ -41,7 +41,7 @@ We use pre-commit hooks to maintain consistent code quality. These hooks automat
 AX repository checks run through one configurable hook: `pre-commit run check-ax-rules --all-files`. Its enabled
 rules are listed in `[tool.ax-rules.rules]` in `pyproject.toml`; set an entry to `false` to disable it. On commit,
 each enabled rule runs only for the files in its own scope; `python -m tools.ax_rules` without filenames runs
-every enabled rule. The `coding-guidance` rule emits `AXG001`–`AXG029` diagnostics for transform API, sampling, schema, naming,
+every enabled rule. The `coding-guidance` rule emits `AXG001`–`AXG030` diagnostics for transform API, sampling, schema, naming,
 performance-shape, documentation, bbox propagation, and target-specific sampling contracts. The public
 `BboxParams.__init__(bbox_type="hbb")` compatibility default is intentional. At the call boundary, `BasicTransform`
 treats box targets as normalized HBBs when no bounding-box processor is configured. Internal transform, processor,
@@ -506,6 +506,21 @@ training worker to fail on these cases.
 Prevent the failure before unsafe arithmetic or backend execution. Do not wrap the pipeline in a blanket exception
 handler. Verify invalid configuration at initialization and verify the actual recovery outputs through the public
 route; a test that expects a sample-dependent training-time exception violates this contract.
+
+Use the same recovery for the same situation:
+
+- A transform that cannot process the channel count, dtype, or values of a sample returns that target unchanged with a
+  `UserWarning` (`warn_unchanged`, `has_supported_channels`).
+- Per-channel values that do not match the channel count are repeated cyclically or truncated with a `UserWarning`
+  (`cycle_to_channels`). A single value always broadcasts.
+- A size that does not fit the sample is clamped or padded, as the transform documents.
+- A mixing transform skips an unusable donor or reference with a `UserWarning`.
+
+`AXG030` enforces the rule. It follows every reference from `__call__`, `sample_parameters`, `get_params*`, `apply*`,
+`_apply*`, and class-body dispatch tables of transforms and compositions, and reports each `raise` and `assert` it
+reaches. Bare re-raises and abstract `NotImplementedError` stubs are allowed. Errors that no valid sample can trigger
+(a malformed call, a replay record for a different call, a broken library invariant, a functional argument that the
+transforms validate or derive) are listed with an exact count in `tools/ax_coding_guidance/raise_exemptions.py`.
 
 Use fixed Pydantic bounds whenever a supported parameter range can be defined at construction. For example,
 `WaterRefraction.InitSchema` restricts both `wavelength_range` endpoints to `[0.001, 1.0]`, excluding unrealistic

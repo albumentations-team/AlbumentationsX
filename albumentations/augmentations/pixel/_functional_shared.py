@@ -37,7 +37,6 @@ from numpy.typing import NDArray
 import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.utils import (
     PCA,
-    non_rgb_error,
 )
 from albumentations.core.type_definitions import (
     MONO_CHANNEL_DIMENSIONS,
@@ -112,7 +111,6 @@ __all__ = [
     "mean",
     "multiply",
     "multiply_add",
-    "non_rgb_error",
     "normalize_per_image",
     "np",
     "power",

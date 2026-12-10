@@ -38,14 +38,6 @@ from ._transforms_shared import (
 )
 
 
-class CropSizeError(Exception):
-    """Raised when requested crop dimensions are incompatible with image size, required padding, or generated crop
-    coordinate constraints.
-
-    Used by crop transforms to fail early before generating invalid crop coordinates.
-    """
-
-
 class BaseCrop(DualTransform):
     """Abstract base for crop-only transforms. Subclasses return crop_coords from
     sample_parameters. All targets cropped consistently.
@@ -913,6 +905,5 @@ __all__ = [
     "BaseCrop",
     "BaseCropAndPad",
     "BaseRandomSizedCropInitSchema",
-    "CropSizeError",
     "_BaseRandomSizedCrop",
 ]

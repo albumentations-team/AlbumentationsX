@@ -92,11 +92,10 @@ class UniformTemporalSubsample(BasicTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         last_index = len(targets.primary_image_like().value) - 1
-        if last_index < 0:
-            raise ValueError("Cannot sample frame_indices from an empty video")
         denominator = max(self.num_frames - 1, 1)
+        num_frames = self.num_frames if last_index >= 0 else 0  # an empty video has no frame to repeat
         return SampledParams(
-            params={"frame_indices": tuple(index * last_index // denominator for index in range(self.num_frames))},
+            params={"frame_indices": tuple(index * last_index // denominator for index in range(num_frames))},
         )
 
     def apply_to_images(

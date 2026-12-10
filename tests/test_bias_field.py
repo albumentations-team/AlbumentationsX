@@ -233,9 +233,13 @@ def test_extreme_strength_clips_and_zero_signal_remains_zero(dtype: type[np.gene
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.int16, np.complex64])
-def test_unsupported_dtype_is_rejected(dtype: type[np.generic]) -> None:
-    with pytest.raises(ValueError, match="uint8, float16 or float32"):
-        A.BiasField(p=1)(image=np.ones((9, 13, 1), dtype=dtype))
+def test_unsupported_dtype_is_returned_unchanged(dtype: type[np.generic]) -> None:
+    image = np.ones((9, 13, 1), dtype=dtype)
+
+    with pytest.warns(UserWarning, match="BiasField: does not support dtype"):
+        result = A.BiasField(p=1)(image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 @pytest.mark.parametrize(

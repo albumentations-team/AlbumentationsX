@@ -5,6 +5,7 @@ and other grid-like data representations where masking in specific directions (t
 can improve model robustness and generalization.
 """
 
+import warnings
 from typing import Annotated, Any, ClassVar, Literal, Self, cast
 
 import numpy as np
@@ -88,7 +89,8 @@ class XYMasking(BaseDropout):
         mask_x_length_range (tuple[int | float, int | float]): Range of vertical-strip widths. Use two integers for
             pixels or two floats in [0.0, 1.0] for fractions of image width. Defaults to (0, 0).
         mask_y_length_range (tuple[int | float, int | float]): Range of horizontal-strip heights. Use two integers for
-            pixels or two floats in [0.0, 1.0] for fractions of image height. Defaults to (0, 0).
+            pixels or two floats in [0.0, 1.0] for fractions of image height. Defaults to (0, 0). Pixel ranges larger
+            than the image are clamped to it with a `UserWarning`.
         fill (float | tuple[float, ...] | str):
             Value for the dropped pixels. Can be:
             - int or float: all channels are filled with this value
@@ -168,8 +170,6 @@ class XYMasking(BaseDropout):
 
         self.mask_x_length_range = mask_x_length_range
         self.mask_y_length_range = mask_y_length_range
-        self._mask_x_length_is_integer = type(mask_x_length_range[0]) is int
-        self._mask_y_length_is_integer = type(mask_y_length_range[0]) is int
 
     def sample_parameters(
         self,
@@ -179,19 +179,21 @@ class XYMasking(BaseDropout):
         sampling: SamplingContext,
     ) -> SampledParams:
         image_shape = targets.require_aligned_spatial_shape(2)
-        self._validate_integer_axis_ranges(image_shape)
+        height, width = image_shape
+        x_length_range = self._fit_length_range(self.mask_x_length_range, width, "mask_x_length_range")
+        y_length_range = self._fit_length_range(self.mask_y_length_range, height, "mask_y_length_range")
 
         masks_x = self._generate_axis_masks(
             self.num_masks_x_range,
             image_shape,
-            self.mask_x_length_range,
+            x_length_range,
             axis="x",
             sampling=sampling,
         )
         masks_y = self._generate_axis_masks(
             self.num_masks_y_range,
             image_shape,
-            self.mask_y_length_range,
+            y_length_range,
             axis="y",
             sampling=sampling,
         )
@@ -211,15 +213,14 @@ class XYMasking(BaseDropout):
         )
         return SampledParams(params={"holes": holes, "seed": int(sampling.random_generator.integers(0, 2**32 - 1))})
 
-    def _validate_integer_axis_ranges(self, image_shape: tuple[int, int]) -> None:
-        if self._mask_x_length_is_integer and self.mask_x_length_range[1] > image_shape[1]:
-            raise ValueError(
-                f"mask_x_length_range range {self.mask_x_length_range} is out of valid range [0, {image_shape[1]}]",
-            )
-        if self._mask_y_length_is_integer and self.mask_y_length_range[1] > image_shape[0]:
-            raise ValueError(
-                f"mask_y_length_range range {self.mask_y_length_range} is out of valid range [0, {image_shape[0]}]",
-            )
+    @staticmethod
+    def _fit_length_range(length_range: MaskLengthRange, size: int, name: str) -> MaskLengthRange:
+        """Clamp an integer pixel range to the axis size; relative (float) ranges always fit."""
+        low, high = length_range
+        if type(low) is not int or high <= size:
+            return length_range
+        warnings.warn(f"{name} exceeds the image size; it is clamped.", UserWarning, stacklevel=3)
+        return min(low, size), size
 
     def _generate_axis_masks(
         self,

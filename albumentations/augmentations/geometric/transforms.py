@@ -11,7 +11,7 @@ from typing import Annotated, Any, ClassVar, Literal, Self, TypeVar, cast
 
 import cv2
 import numpy as np
-from albucore import is_grayscale_image, is_rgb_image, warp_affine
+from albucore import warp_affine
 from numpy.typing import NDArray
 from pydantic import (
     Field,
@@ -934,30 +934,25 @@ class Affine(BorderCopyInstances, DualTransform):
         for key, value in scale.items():
             if isinstance(value, (int, float)):
                 result_scale[key] = float(value)
-            elif isinstance(value, tuple):
-                if balanced_scale:
-                    lower_interval = (value[0], min(value[1], 1.0)) if value[0] < 1 else None
-                    upper_interval = (max(value[0], 1.0), value[1]) if value[1] > 1 else None
+            elif balanced_scale:
+                lower_interval = (value[0], min(value[1], 1.0)) if value[0] < 1 else None
+                upper_interval = (max(value[0], 1.0), value[1]) if value[1] > 1 else None
 
-                    if lower_interval is not None and upper_interval is not None:
-                        selected_interval = random_state.choice(
-                            [lower_interval, upper_interval],
-                        )
-                    elif lower_interval is not None:
-                        selected_interval = lower_interval
-                    elif upper_interval is not None:
-                        selected_interval = upper_interval
-                    else:
-                        result_scale[key] = 1.0
-                        continue
-
-                    result_scale[key] = random_state.uniform(*selected_interval)
+                if lower_interval is not None and upper_interval is not None:
+                    selected_interval = random_state.choice(
+                        [lower_interval, upper_interval],
+                    )
+                elif lower_interval is not None:
+                    selected_interval = lower_interval
+                elif upper_interval is not None:
+                    selected_interval = upper_interval
                 else:
-                    result_scale[key] = random_state.uniform(*value)
+                    result_scale[key] = 1.0
+                    continue
+
+                result_scale[key] = random_state.uniform(*selected_interval)
             else:
-                raise TypeError(
-                    f"Invalid scale value for key {key}: {value}. Expected a float or a tuple of two floats.",
-                )
+                result_scale[key] = random_state.uniform(*value)
 
         if keep_ratio:
             result_scale["y"] = result_scale["x"]
@@ -1299,7 +1294,7 @@ class GridElasticDeform(DualTransform):
     Supported bboxes:
         hbb
     Number of channels:
-        1, 3
+        Any
 
     Examples:
         >>> import numpy as np
@@ -1425,8 +1420,6 @@ class GridElasticDeform(DualTransform):
         generated_mesh: GridElasticGeometry,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if not is_rgb_image(img) and not is_grayscale_image(img):
-            raise ValueError("GridElasticDeform transform is only supported for RGB and grayscale images.")
         result = fgeometric.distort_image(img, generated_mesh, self.interpolation)
         return fgeometric.clip_if_interpolation_can_overshoot(result, self.interpolation, source=img)
 

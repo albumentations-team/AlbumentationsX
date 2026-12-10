@@ -7,7 +7,7 @@ dithering, halftone, and lens flare effects.
 
 import math
 from collections.abc import Sequence
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, cast
 
 import numpy as np
 from albucore import (
@@ -23,7 +23,7 @@ from scipy import special
 from albumentations.augmentations.blur import functional as fblur
 from albumentations.augmentations.blur.transforms import BlurInitSchema
 from albumentations.augmentations.pixel import functional as fpixel
-from albumentations.augmentations.utils import non_rgb_error
+from albumentations.augmentations.utils import cycle_to_channels, has_supported_channels
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.pydantic import (
     check_range_bounds,
@@ -39,7 +39,7 @@ from albumentations.core.transforms_interface import (
     BaseTransformInitSchema,
     ImageOnlyTransform,
 )
-from albumentations.core.type_definitions import CV2_INTER_LINEAR, FullInterpolationType, VolumeType
+from albumentations.core.type_definitions import CV2_INTER_LINEAR, NUM_RGB_CHANNELS, FullInterpolationType, VolumeType
 
 __all__ = [
     "Dithering",
@@ -98,6 +98,9 @@ class Normalize(ImageOnlyTransform):
 
     Note:
         - For "standard" normalization, `mean`, `std`, and `max_pixel_value` must be provided.
+        - A single `mean` or `std` value applies to every channel. When both are sequences of several values, their
+          lengths must match. A sequence shorter than the channel count is repeated cyclically with a `UserWarning`;
+          extra values are ignored.
         - For other normalization types, these parameters are ignored.
         - `normalization="min_max"` and `normalization="min_max_per_channel"` calculate bounds from the current input.
           Keep `normalization="standard"` when using fixed bounds calculated from the whole dataset.
@@ -178,6 +181,9 @@ class Normalize(ImageOnlyTransform):
                 raise ValueError(
                     "mean, std, and max_pixel_value must be provided for standard normalization.",
                 )
+            sizes = [np.size(value) for value in (self.mean, self.std)]
+            if self.normalization == "standard" and (0 in sizes or (min(sizes) > 1 and sizes[0] != sizes[1])):
+                raise ValueError(f"mean and std must be non-empty and of matching length. Got {sizes} values.")
             return self
 
     def __init__(
@@ -215,11 +221,13 @@ class Normalize(ImageOnlyTransform):
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if self.normalization == "standard":
-            normalized = normalize(
-                img,
-                self.mean_np,
-                self.denominator,
-            )
+            mean, denominator = self.mean_np, self.denominator
+            channels = img.shape[-1]
+            if 1 < mean.size < channels:
+                mean = cycle_to_channels(mean, channels, "Normalize mean")
+            if 1 < denominator.size < channels:
+                denominator = cycle_to_channels(denominator, channels, "Normalize std")
+            normalized = normalize(img, mean, denominator)
         else:
             normalized = normalize_per_image(img, self.normalization)
 
@@ -476,10 +484,7 @@ class Sharpen(ImageOnlyTransform):
         sharpening_matrix: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if self.method == "kernel":
-            if sharpening_matrix is None:
-                msg = "sharpening_matrix must be initialized when method is 'kernel'"
-                raise RuntimeError(msg)
+        if sharpening_matrix is not None:
             return fpixel.convolve(img, sharpening_matrix)
         return fpixel.sharpen_gaussian(img, alpha, self.kernel_size, self.sigma)
 
@@ -1379,16 +1384,13 @@ class Dithering(ImageOnlyTransform):
             ),
         ):
             view = views[0]
-            shape = view.descriptor.shape
-            spatial_shape = view.descriptor.spatial_shape
-            if shape is None or spatial_shape is None:
-                raise ValueError("Dithering requires image-like targets with known shapes")
-            height, width = spatial_shape[-2:]
+            shape = cast("tuple[int, ...]", view.descriptor.shape)
+            height, width = view.raster_shape[-2:]
             channels = view.descriptor.channels or 1
             per_item_noise_shape = (height, width, 1) if self.color_mode == "grayscale" else (height, width, channels)
             item_count = 1
             if view.canonical_type in {"volume", "volumes"}:
-                item_count = spatial_shape[0]
+                item_count = view.raster_shape[0]
             elif view.canonical_type == "images":
                 item_count = shape[0]
             noise_shape = per_item_noise_shape if item_count == 1 else (item_count, *per_item_noise_shape)
@@ -1650,7 +1652,8 @@ class LensFlare(ImageOnlyTransform):
         bloom_radius: int,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("LensFlare", img, (NUM_RGB_CHANNELS,)):
+            return img
         return fpixel.apply_lens_flare(
             img,
             flare_center,
@@ -1686,9 +1689,7 @@ class LensFlare(ImageOnlyTransform):
         for views in targets.group_image_like_by(
             lambda view: tuple((view.descriptor.spatial_shape or ())[-2:]),
         ):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("LensFlare requires image-like targets with known shapes")
+            spatial_shape = views[0].raster_shape
             height, width = spatial_shape[-2:]
             fx_lo = min(int(x_min * width), width - 1)
             fx_hi = min(int(x_max * width), width - 1)

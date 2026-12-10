@@ -1,5 +1,6 @@
 """Drop a fraction of eligible image channels."""
 
+import warnings
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -29,7 +30,7 @@ class ChannelDropout(ImageOnlyTransform):
     Args:
         channels_to_drop (tuple[int, ...] | None): Unique, non-negative channel indices eligible for
             dropout. None makes every input channel eligible. An explicit sequence must be
-            non-empty, and every index must exist in each image-like target. Default: None.
+            non-empty; indices an input does not have are ignored with a `UserWarning`. Default: None.
         dropout_ratio (float): Fraction of eligible channels to replace, in [0, 1]. The count
             is rounded to the nearest integer using decimal half-up rounding, then capped at the
             total number of input channels minus one. Default: 0.5.
@@ -61,8 +62,8 @@ class ChannelDropout(ImageOnlyTransform):
         - Retained channel values are unchanged; no dropout rescaling is applied.
 
     Raises:
-        ValueError: If channels_to_drop is empty, contains duplicate or negative indices, or contains
-            an index outside an input target's channel range; or if dropout_ratio is outside [0, 1].
+        ValueError: If channels_to_drop is empty or contains duplicate or negative indices, or if dropout_ratio
+            is outside [0, 1].
 
     Examples:
         >>> import numpy as np
@@ -147,9 +148,14 @@ class ChannelDropout(ImageOnlyTransform):
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(lambda view: view.descriptor.channels):
             num_channels = views[0].descriptor.channels or 1
-            if self.channels_to_drop is not None and max(self.channels_to_drop) >= num_channels:
-                raise ValueError(f"channels_to_drop contains an index outside the input's {num_channels} channels")
             eligible_channels = range(num_channels) if self.channels_to_drop is None else self.channels_to_drop
+            if self.channels_to_drop is not None and max(self.channels_to_drop) >= num_channels:
+                warnings.warn(
+                    "channels_to_drop has indices the input does not have; they are ignored.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                eligible_channels = tuple(channel for channel in self.channels_to_drop if channel < num_channels)
             num_drop_channels = min(
                 (2 * len(eligible_channels) * ratio_numerator + ratio_denominator) // (2 * ratio_denominator),
                 num_channels - 1,

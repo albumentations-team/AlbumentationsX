@@ -18,6 +18,7 @@ import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.crops.transforms import Crop
 from albumentations.augmentations.dropout.functional import CV2_MAX_CHANNELS
 from albumentations.augmentations.geometric.resize import LongestMaxSize, SmallestMaxSize
+from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.composition import (
     _BBOX_INSTANCE_ID,
@@ -651,20 +652,23 @@ def _ensure_mosaic_keypoint_binding_fields(item: dict[str, Any], required_labels
                 item[field] = item[user_key]
 
 
-def _validate_mosaic_item_label_fields(
+def mosaic_label_defect(
     item: dict[str, Any],
-    required_labels: Sequence[str],
+    processor: BboxProcessor | KeypointsProcessor | None,
     data_key: str,
-    params_cls_name: str,
-) -> None:
-    missing = [field for field in required_labels if field not in item]
-    if not missing:
-        return
-    raise ValueError(
-        f"Item contains '{data_key}' but is missing required label fields: {missing}. "
-        f"Ensure all label fields declared in {params_cls_name} ({required_labels}) are present "
-        f"in the item dictionary when '{data_key}' is present.",
-    )
+) -> str | None:
+    """Say why the labels of one donor's `data_key` annotations are unusable, or return None."""
+    if processor is None or item.get(data_key) is None:
+        return None
+    required_labels = processor.params.label_fields or []
+    item = dict(item)
+    if data_key == "bboxes":
+        _ensure_mosaic_bbox_binding_fields(item, required_labels)
+    else:
+        _ensure_mosaic_keypoint_binding_fields(item, required_labels)
+    rows = (len(item[data_key]),)
+    unusable = [field for field in required_labels if field not in item or np.shape(item[field])[:1] != rows]
+    return f"has '{data_key}' without one value per row for label fields {unusable}" if unusable else None
 
 
 def _preprocess_item_annotations(
@@ -673,7 +677,7 @@ def _preprocess_item_annotations(
     data_key: Literal["bboxes", "keypoints"],
 ) -> np.ndarray | None:
     """Preprocess bboxes or keypoints for one item with given processor. Returns processed
-    array or original if no processor; validates label fields.
+    array or original if no processor.
     """
     original_data = item.get(data_key)
 
@@ -686,8 +690,6 @@ def _preprocess_item_annotations(
         _ensure_mosaic_bbox_binding_fields(item, required_labels)
     else:
         _ensure_mosaic_keypoint_binding_fields(item, required_labels)
-
-    _validate_mosaic_item_label_fields(item, required_labels, data_key, type(processor.params).__name__)
 
     temp_data: dict[str, Any] = {"image": item["image"], data_key: item[data_key]}
     for field in required_labels:
@@ -1056,9 +1058,13 @@ def assemble_mosaic_from_processed_cells(
     actual_fill = fill if fill is not None else 0
 
     fill_value = np.array(actual_fill, dtype=dtype)
-    # If fill_value shape is incompatible with target_shape, np.full will raise ValueError. A zero-channel
-    # canvas has nothing to fill, whatever the per-channel fill length.
-    canvas = np.full(target_shape, fill_value=fill_value if 0 not in target_shape else 0, dtype=dtype)
+    # A zero-channel canvas has nothing to fill, whatever the per-channel fill length.
+    if 0 in target_shape:
+        fill_value = np.zeros((), dtype=dtype)
+    elif fill_value.ndim:
+        channels = target_shape[-1] if len(target_shape) == 3 else 1
+        fill_value = cycle_to_channels(fill_value, channels, "Mosaic fill")
+    canvas = np.full(target_shape, fill_value=fill_value, dtype=dtype)
 
     # Iterate and paste segments onto the pre-filled canvas
     for placement_coords, cell_data in processed_cells.items():
@@ -1122,6 +1128,8 @@ def assemble_mosaic_instance_masks_stack(
 
     count = sum(len(stack) for _, stack in placed_stacks)
     canvas = np.zeros((count, canvas_h, canvas_w, channels), dtype=dtype)
+    if fill_value.ndim and channels:
+        fill_value = cycle_to_channels(fill_value, channels, "Mosaic fill_mask")
     if canvas.size and fill_value.any():
         canvas[...] = fill_value
     start = 0

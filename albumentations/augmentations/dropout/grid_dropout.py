@@ -67,7 +67,7 @@ class GridDropout(BaseDropout):
     Note:
         - If both unit_size_range and holes_number_xy are None, the grid size is calculated based on the image size.
         - The actual number of dropped regions may differ slightly from holes_number_xy due to rounding.
-        - Inpainting methods ('inpaint_telea', 'inpaint_ns') work only with grayscale or RGB images.
+        - Inpainting ('inpaint_telea', 'inpaint_ns') processes images other than grayscale or RGB channel by channel.
         - When using `fill="grayscale"`, `fill_mask` must be None.
         - For 'random_uniform' fill, each grid cell gets a single random color, unlike 'random' where each pixel
             gets its own random value.

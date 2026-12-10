@@ -158,7 +158,7 @@ class BaseDropout(DualTransform):
         ...         fill_mask=1,                  # Fill mask holes with 1
         ...         p=1.0                         # Always apply for this example
         ...     )
-        ... ], bbox_params=A.BboxParams(format='yolo', min_visibility=0.3))
+        ... ], bbox_params=A.BboxParams(coord_format='yolo', min_visibility=0.3))
         >>>
         >>> # Apply the transform
         >>> transformed = transform(image=image, mask=mask, bboxes=bboxes)
@@ -186,14 +186,6 @@ class BaseDropout(DualTransform):
         self.fill = fill
         self.fill_mask = fill_mask
 
-    def _validate_fill_channel_count(
-        self, data: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | VolumeType, channel_ndims: set[int]
-    ) -> None:
-        num_channels = data.shape[-1] if data.ndim in channel_ndims else 1
-
-        if self.fill in {"inpaint_telea", "inpaint_ns"} and num_channels not in {1, 3}:
-            raise ValueError("Inpainting works only for 1 or 3 channel images")
-
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
@@ -203,7 +195,6 @@ class BaseDropout(DualTransform):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if holes.size == 0:
             return img
-        self._validate_fill_channel_count(img, {2, 3})
         return cutout(img, holes, self.fill, np.random.default_rng(seed))
 
     def apply_to_images(
@@ -215,7 +206,6 @@ class BaseDropout(DualTransform):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if holes.size == 0:
             return images
-        self._validate_fill_channel_count(images, {4})
         # Images (N, H, W, C) have the same structure as a volume (D, H, W, C)
         return cutout_on_volume(images, holes, self.fill, np.random.default_rng(seed))
 

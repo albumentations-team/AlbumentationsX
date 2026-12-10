@@ -1,0 +1,217 @@
+"""A sample a transform cannot handle must not stop training: the transform adapts it or passes it through."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pytest
+
+import albumentations as A
+
+
+def _image(shape: tuple[int, ...] = (32, 40, 3), dtype: type[np.generic] = np.uint8) -> np.ndarray:
+    values = np.random.default_rng(137).integers(0, 200, shape)
+    return (values / 255).astype(dtype) if np.issubdtype(dtype, np.floating) else values.astype(dtype)
+
+
+def _rows(*rows: tuple[float, ...]) -> np.ndarray:
+    return np.array(rows, dtype=np.float32)
+
+
+def _run(transform: A.BasicTransform, **data: Any) -> dict[str, Any]:
+    return A.Compose([transform], seed=137, strict=True)(**data)
+
+
+@pytest.mark.parametrize(
+    ("transform", "image"),
+    [
+        (A.ToGray(p=1), _image((32, 40, 5))),
+        (A.ToRGB(p=1), _image((32, 40, 4))),
+        (A.ToSepia(p=1), _image((32, 40, 4))),
+        (A.CLAHE(p=1), _image((32, 40, 4))),
+        (A.ISONoise(p=1), _image((32, 40, 1))),
+        (A.RandomFog(p=1), _image((32, 40, 4))),
+        (A.RandomSunFlare(p=1), _image((32, 40, 1))),
+        (A.PlanckianJitter(p=1), _image((32, 40, 4))),
+        (A.AtmosphericFog(p=1), _image((32, 40, 3), np.uint16)),
+        (A.GaussNoise(p=1), _image((32, 40, 3), np.uint16)),
+        (A.HEStain(method="macenko", p=1), np.full((32, 40, 3), 255, dtype=np.uint8)),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_input_a_transform_cannot_process_is_returned_unchanged(transform: A.BasicTransform, image: np.ndarray) -> None:
+    with pytest.warns(UserWarning, match="returned unchanged"):
+        result = _run(transform, image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
+
+
+@pytest.mark.parametrize("target", ["image", "images", "volume", "volumes"])
+def test_normalize_repeats_too_few_statistics_cyclically(target: str) -> None:
+    shape = {"image": (4, 5, 5), "images": (2, 4, 5, 5), "volume": (2, 4, 5, 5), "volumes": (2, 2, 4, 5, 5)}[target]
+    data = _image(shape)
+    mean, std = (0.1, 0.2, 0.3), (0.5, 0.6, 0.7)
+
+    with pytest.warns(UserWarning, match="Normalize.*3 values for 5 channels"):
+        result = _run(A.Normalize(mean=mean, std=std, p=1), **{target: data})[target]
+
+    expected = (data / 255 - np.resize(mean, 5)) / np.resize(std, 5)
+    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize(("mean", "std"), [((0.1, 0.2), (0.5, 0.6, 0.7)), ((), (0.5,)), ((0.1,), ())])
+def test_normalize_checks_statistics_at_construction(mean: tuple[float, ...], std: tuple[float, ...]) -> None:
+    with pytest.raises(ValueError, match="mean"):
+        A.Normalize(mean=mean, std=std)
+
+
+def test_grid_elastic_deform_accepts_any_channel_count() -> None:
+    image = _image((32, 40, 5), np.float32)
+
+    result = _run(A.GridElasticDeform(num_grid_xy=(3, 3), magnitude=4, p=1), image=image)["image"]
+
+    assert result.shape == image.shape
+    assert not np.array_equal(result, image)
+
+
+@pytest.mark.parametrize(
+    ("transform", "extra"),
+    [
+        (A.AtLeastOneBBoxRandomCrop(height=48, width=64, p=1), {}),
+        (A.CropNonEmptyMaskIfExists(height=48, width=64, p=1), {"mask": np.eye(32, 40, dtype=np.uint8)}),
+        (A.Crop(x_max=64, y_max=48, p=1), {}),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_crop_larger_than_the_image_pads_it(transform: A.BasicTransform, extra: dict[str, Any]) -> None:
+    pipeline = A.Compose([transform], bbox_params=A.BboxParams(coord_format="pascal_voc"), seed=137)
+
+    result = pipeline(image=_image(), bboxes=_rows((2, 3, 12, 13)), **extra)
+
+    assert result["image"].shape == (48, 64, 3)
+    assert len(result["bboxes"]) == 1
+
+
+def test_random_crop_3d_pads_a_smaller_volume() -> None:
+    result = _run(A.RandomCrop3D(size=(4, 40, 48), p=1), volume=_image((3, 32, 40, 1)))["volume"]
+
+    assert result.shape == (4, 40, 48, 1)
+
+
+@pytest.mark.parametrize("box", [(10, 10, 10, 20), (30, 20, 5, 8)])
+def test_random_crop_near_degenerate_box_returns_a_crop(box: tuple[int, int, int, int]) -> None:
+    transform = A.RandomCropNearBBox(max_part_shift=(0, 0), p=1)
+
+    result = _run(transform, image=_image(), cropping_bbox=box)["image"]
+
+    assert 0 < result.shape[0] <= 32
+    assert 0 < result.shape[1] <= 40
+
+
+def test_random_crop_near_box_outside_the_image_keeps_the_image() -> None:
+    image = _image()
+
+    with pytest.warns(UserWarning, match="does not overlap"):
+        result = _run(A.RandomCropNearBBox(p=1), image=image, cropping_bbox=(100, 100, 120, 120))["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
+
+
+def test_dropout_fill_is_repeated_to_the_channel_count() -> None:
+    transform = A.CoarseDropout(
+        num_holes_range=(1, 1), hole_height_range=(32, 32), hole_width_range=(40, 40), fill=(1, 2, 3), p=1
+    )
+
+    with pytest.warns(UserWarning, match="3 values for 5 channels"):
+        result = _run(transform, image=_image((32, 40, 5)))["image"]
+
+    np.testing.assert_array_equal(result, np.broadcast_to(np.array([1, 2, 3, 1, 2], np.uint8), (32, 40, 5)))
+
+
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns"])
+def test_dropout_inpaints_any_channel_count(fill: str) -> None:
+    image = _image((32, 40, 5))
+
+    result = _run(A.CoarseDropout(fill=fill, p=1), image=image)["image"]
+
+    assert result.shape == image.shape
+
+
+def test_grid_dropout_clamps_unit_size_to_the_image() -> None:
+    with pytest.warns(UserWarning, match="unit_size_range"):
+        result = _run(A.GridDropout(unit_size_range=(50, 60), p=1), image=_image())["image"]
+
+    assert result.shape == (32, 40, 3)
+
+
+@pytest.mark.parametrize("transform_class", [A.HistogramMatching, A.FDA, A.PixelDistributionAdaptation])
+def test_domain_adaptation_without_a_reference_keeps_the_image(transform_class: type[A.BasicTransform]) -> None:
+    image = _image()
+    transform = transform_class(metadata_key="reference", p=1)
+
+    with pytest.warns(UserWarning, match="returned unchanged"):
+        result = _run(transform, image=image, reference=[])["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
+
+
+@pytest.mark.parametrize("bbox", [(0.5, 0.5, 1.5, 0.9), (0.9, 0.1, 0.2, 0.5), (0.5, 0.5, 0.5, 0.9)])
+def test_overlay_skips_an_unusable_bbox(bbox: tuple[float, ...]) -> None:
+    image = _image()
+
+    with pytest.warns(UserWarning, match="OverlayElements"):
+        result = _run(A.OverlayElements(p=1), image=image, overlay_metadata=[{"image": _image(), "bbox": bbox}])
+
+    np.testing.assert_array_equal(result["image"], image, strict=True)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [{}, {"bbox_labels": {"classes": 1}}, {"bbox_labels": {"classes": 1}, "keypoint_labels": {"parts": [1, 2]}}],
+    ids=["no-labels", "no-keypoint-labels", "wrong-keypoint-count"],
+)
+def test_copy_and_paste_skips_a_donor_with_unusable_labels(labels: dict[str, Any]) -> None:
+    pipeline = A.Compose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["classes"]),
+        keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["parts"]),
+        seed=137,
+    )
+    image = _image()
+    donor = {"image": _image(), "bbox": (1, 2, 9, 10), "keypoints": _rows((3, 4)), **labels}
+
+    with pytest.warns(UserWarning, match="CopyAndPaste skipped a donor"):
+        result = pipeline(
+            image=image,
+            bboxes=_rows((2, 3, 12, 13)),
+            classes=[7],
+            keypoints=_rows((5, 6)),
+            parts=[8],
+            copy_paste_metadata=[donor],
+        )
+
+    np.testing.assert_array_equal(result["image"], image, strict=True)
+    assert list(result["classes"]) == [7]
+    assert list(result["parts"]) == [8]
+
+
+@pytest.mark.parametrize("labels", [{}, {"classes": [1, 2]}], ids=["missing", "wrong-count"])
+def test_mosaic_skips_a_donor_with_unusable_labels(labels: dict[str, Any]) -> None:
+    data = {"image": _image(), "bboxes": _rows((2, 3, 12, 13)), "classes": [7]}
+    donor = {"image": _image(), "bboxes": _rows((1, 2, 9, 10)), **labels}
+    transform, without_donor = (
+        A.Compose(
+            [A.Mosaic(cell_shape=(32, 40), target_size=(32, 40), p=1)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["classes"]),
+            seed=137,
+        )
+        for _ in range(2)
+    )
+
+    with pytest.warns(UserWarning, match="Mosaic skipped a donor"):
+        result = transform(**data, mosaic_metadata=[donor])
+
+    expected = without_donor(**data, mosaic_metadata=[])
+    np.testing.assert_array_equal(result["image"], expected["image"], strict=True)
+    assert list(result["classes"]) == list(expected["classes"])

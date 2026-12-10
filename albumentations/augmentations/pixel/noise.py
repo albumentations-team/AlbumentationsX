@@ -17,7 +17,7 @@ from pydantic.functional_validators import AfterValidator
 
 import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.pixel import functional as fpixel
-from albumentations.augmentations.utils import non_rgb_error
+from albumentations.augmentations.utils import has_supported_channels, warn_unchanged
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.pydantic import (
     check_range_bounds,
@@ -34,7 +34,7 @@ from albumentations.core.transforms_interface import (
     BaseTransformInitSchema,
     ImageOnlyTransform,
 )
-from albumentations.core.type_definitions import CV2_BORDER_REFLECT_101, PAIR, VolumeType
+from albumentations.core.type_definitions import CV2_BORDER_REFLECT_101, NUM_RGB_CHANNELS, PAIR, VolumeType
 
 __all__ = [
     "AdditiveNoise",
@@ -48,21 +48,11 @@ __all__ = [
 ]
 
 
-def _target_noise_map_shape(view: Any) -> tuple[int, ...]:
+def _target_noise_map_shape(view: TargetView) -> tuple[int, ...]:
     descriptor = view.descriptor
-    if descriptor.canonical_type == "image":
-        return (*descriptor.spatial_shape, descriptor.channels or 1)
-    if descriptor.canonical_type == "images":
-        return (*descriptor.spatial_shape, descriptor.channels or 1)
     if descriptor.canonical_type == "volume":
-        if descriptor.shape is None:
-            raise ValueError(f"Volume target {view.name!r} has no shape")
-        return descriptor.shape
-    if descriptor.canonical_type == "volumes":
-        if descriptor.spatial_shape is None:
-            raise ValueError(f"Volume collection {view.name!r} has no spatial shape")
-        return (*descriptor.spatial_shape, descriptor.channels or 1)
-    raise ValueError(f"Noise transforms do not support target {view.name!r}")
+        return cast("tuple[int, ...]", descriptor.shape)
+    return (*view.raster_shape, descriptor.channels or 1)
 
 
 def _target_additive_shape(transform: Any, view: Any) -> tuple[int, ...]:
@@ -78,10 +68,10 @@ def _sampling_family(view: Any, *, volume_is_3d: bool = True) -> str:
     return "image_2d"
 
 
-def _target_value_scale(view: TargetView) -> float:
+def _target_value_scale(view: TargetView, name: str) -> float | None:
     value_scale = view.descriptor.value_scale
     if value_scale is None:
-        raise ValueError(f"Noise target {view.name!r} has an unsupported dtype")
+        warn_unchanged(name, f"does not support dtype {view.descriptor.dtype}")
     return value_scale
 
 
@@ -254,9 +244,8 @@ class StochasticConvolution(_FullVolumeNoiseTransform):
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(lambda view: view.descriptor.channels):
             channel_count = views[0].descriptor.channels
-            if channel_count is None:
-                raise ValueError("StochasticConvolution requires image-like targets with a known channel count")
-            kernel = self._sample_kernel((channel_count, kernel_size, kernel_size), strength, sampling)
+            shape = (cast("int", channel_count), kernel_size, kernel_size)
+            kernel = self._sample_kernel(shape, strength, sampling)
             groups.append(_target_parameter_group(views, "kernel", kernel, channels=True))
         return SampledParams(params={}, target_params=tuple(groups))
 
@@ -336,26 +325,26 @@ class GaussNoise(_FullVolumeNoiseTransform):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        noise_map: np.ndarray,
+        noise_map: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return fpixel.add_noise(img, noise_map)
+        return img if noise_map is None else fpixel.add_noise(img, noise_map)
 
     def apply_to_images(
         self,
         images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        noise_map: np.ndarray,
+        noise_map: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return fpixel.add_noise(images, noise_map)
+        return images if noise_map is None else fpixel.add_noise(images, noise_map)
 
     def apply_to_volume(
         self,
         volume: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        noise_map: np.ndarray,
+        noise_map: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return fpixel.add_noise(volume, noise_map)
+        return volume if noise_map is None else fpixel.add_noise(volume, noise_map)
 
     def sample_parameters(
         self,
@@ -378,13 +367,18 @@ class GaussNoise(_FullVolumeNoiseTransform):
             ),
         ):
             view = views[0]
-            noise_map = fpixel.generate_spatial_noise(
-                noise_type="gaussian",
-                spatial_mode=spatial_mode,
-                shape=_target_noise_map_shape(view),
-                params=noise_params,
-                max_value=_target_value_scale(view),
-                random_generator=sampling.random_generator,
+            value_scale = _target_value_scale(view, "GaussNoise")
+            noise_map = (
+                None
+                if value_scale is None
+                else fpixel.generate_spatial_noise(
+                    noise_type="gaussian",
+                    spatial_mode=spatial_mode,
+                    shape=_target_noise_map_shape(view),
+                    params=noise_params,
+                    max_value=value_scale,
+                    random_generator=sampling.random_generator,
+                )
             )
             groups.append(
                 _target_parameter_group(
@@ -479,7 +473,8 @@ class ISONoise(_FullVolumeNoiseTransform):
         random_seed: int,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("ISONoise", img, (NUM_RGB_CHANNELS,)):
+            return img
         return fpixel.iso_noise(
             img,
             color_shift,
@@ -495,6 +490,8 @@ class ISONoise(_FullVolumeNoiseTransform):
         random_seed: int,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("ISONoise", images, (NUM_RGB_CHANNELS,)):
+            return images
         return fpixel.iso_noise_images(
             images,
             color_shift,
@@ -510,6 +507,8 @@ class ISONoise(_FullVolumeNoiseTransform):
         random_seed: int,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("ISONoise", volume, (NUM_RGB_CHANNELS,)):
+            return volume
         return fpixel.iso_noise_volume(
             volume,
             color_shift,
@@ -1077,10 +1076,12 @@ class AdditiveNoise(ImageOnlyTransform):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        noise_map: np.ndarray,
+        noise_map: np.ndarray | None,
         patches: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if noise_map is None:
+            return img
         if patches is not None:
             return fpixel.add_noise_by_patches(img, noise_map, patches)
         return fpixel.add_noise(img, noise_map)
@@ -1093,7 +1094,7 @@ class AdditiveNoise(ImageOnlyTransform):
     def apply_to_volume(
         self,
         volume: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        noise_map: np.ndarray,
+        noise_map: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return self.apply(volume, noise_map, **params)
@@ -1116,7 +1117,7 @@ class AdditiveNoise(ImageOnlyTransform):
             view = views[0]
             sampled = self._sample_noise_map(
                 _target_additive_shape(self, view),
-                _target_value_scale(view),
+                _target_value_scale(view, type(self).__name__),
                 sampling,
             )
             groups.append(
@@ -1136,12 +1137,14 @@ class AdditiveNoise(ImageOnlyTransform):
     def _sample_noise_map(
         self,
         shape: tuple[int, ...],
-        max_value: float,
+        max_value: float | None,
         sampling: SamplingContext,
     ) -> dict[str, Any]:
         """Generates the noise map for the current layout without replay-policy overrides, keeping pixel execution
         independent from constructor serialization concerns.
         """
+        if max_value is None:
+            return {"noise_map": None, "patches": None}
         num_channels = shape[-1]
         noise_params = cast("dict[str, Any]", self.noise_params)
 
@@ -1152,13 +1155,10 @@ class AdditiveNoise(ImageOnlyTransform):
                 uses_channel_ranges = self.spatial_mode in {"constant", "per_pixel"} or (
                     self.spatial_mode == "patch" and self.per_channel
                 )
-                if uses_channel_ranges and range_count < num_channels:
-                    raise ValueError(
-                        f"Not enough ranges provided. Expected 1 or at least {num_channels}, got {range_count}",
-                    )
-                if not uses_channel_ranges or range_count != num_channels:
-                    resolved_count = num_channels if uses_channel_ranges else 1
-                    noise_params = {**noise_params, "ranges": ranges[:resolved_count]}
+                if not uses_channel_ranges:
+                    noise_params = {**noise_params, "ranges": ranges[:1]}
+                elif range_count != num_channels:
+                    noise_params = {**noise_params, "ranges": fpixel.cycle_ranges(ranges, num_channels)}
 
         if self.spatial_mode == "constant":
             noise_map = fpixel.generate_constant_noise_with_py_random(

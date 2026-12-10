@@ -684,7 +684,7 @@ def test_fda_materializes_reference_images_for_unaligned_aliases():
     assert result["image2"].shape == image2.shape
 
 
-def test_fda_rejects_aliases_with_channels_incompatible_with_reference():
+def test_fda_leaves_aliases_with_channels_incompatible_with_reference_unchanged():
     rng = np.random.default_rng(137)
     image = rng.integers(0, 256, (17, 23, 3), dtype=np.uint8)
     image2 = rng.integers(0, 256, (17, 23, 5), dtype=np.uint8)
@@ -692,8 +692,11 @@ def test_fda_rejects_aliases_with_channels_incompatible_with_reference():
     transform = A.FDA(beta_range=(0.05, 0.05), p=1.0)
     transform.add_targets({"image2": "image"})
 
-    with pytest.raises(ValueError, match="reference image has 3 channels; target 'image2' has 5"):
-        transform(image=image, image2=image2, fda_metadata=[reference])
+    with pytest.warns(UserWarning, match="reference image has 3 channels"):
+        result = transform(image=image, image2=image2, fda_metadata=[reference])
+
+    np.testing.assert_array_equal(result["image2"], image2, strict=True)
+    assert not np.array_equal(result["image"], image)
 
 
 @pytest.mark.parametrize("num_channels", [5, 6])

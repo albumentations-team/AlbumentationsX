@@ -381,8 +381,11 @@ def test_short_fill_is_repeated_cyclically_for_every_channel_count(
 ) -> None:
     image = np.full((32, 40, channels), 7, np.uint8)
     targets = {"image": image, "images": np.stack([image] * 2), "mask": image.copy(), "masks": np.stack([image] * 2)}
-    with pytest.warns(UserWarning, match="repeated cyclically"):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         result = A.Compose([transform], seed=137)(**targets)
+    # The two-value fill is short only above two channels; one channel drops the extra value silently.
+    assert any("repeated cyclically" in str(warning.message) for warning in caught) == (channels > 2)
 
     for key, fill in (("image", (101, 102)), ("images", (101, 102)), ("mask", (103, 104)), ("masks", (103, 104))):
         pixels = result[key].reshape(-1, channels)

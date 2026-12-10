@@ -197,13 +197,13 @@
       "vector_file": "v1/RandomRotate90.npz"
     },
     {
-      "behavior_epoch": "2.4",
+      "behavior_epoch": "2.7.4",
       "environment": {
-        "albumentations": "2.4.10",
-        "numpy": "2.5.1",
-        "opencv": "5.0.0",
-        "platform": "macOS-27.0-arm64-arm-64bit",
-        "python": "3.12.7"
+        "albumentations": "2.7.2",
+        "numpy": "2.5.4",
+        "opencv": "5.1.0",
+        "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+        "python": "3.15.2"
       },
       "id": "Resize",
       "input_recipe": {
@@ -251,10 +251,10 @@
       "input_recipe_name": "hbb_keypoints",
       "outputs": {
         "bbox_labels": {
-          "dtype": "float64",
+          "dtype": "int64",
           "max": 7.0,
           "min": 3.0,
-          "sha256": "04ff484aaa85a80a8704d23c1067cb4eda511cbf448b75bb3e937806b6ea6461",
+          "sha256": "761b59d486d929d4d242938b94eeae7ee280c78da753bba0c9af46ad5e4bef4b",
           "shape": [
             2
           ],
@@ -272,10 +272,10 @@
           "sum": 68.0
         },
         "keypoint_labels": {
-          "dtype": "float64",
+          "dtype": "int64",
           "max": 13.0,
           "min": 11.0,
-          "sha256": "b2f6136618bd8a72143fdf7d3a39544d512d7a932dfc1f51fb30edc96158f103",
+          "sha256": "49782ba3622027bcde851abeaca87b801f23d9697858dbd017ddda10aa4693a2",
           "shape": [
             2
           ],

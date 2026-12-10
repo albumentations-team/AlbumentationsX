@@ -4,6 +4,7 @@ import pytest
 
 import albumentations as A
 from albumentations.augmentations.pixel import functional as fpixel
+from albumentations.core.serialization import decode_replay_value
 from albumentations.core.transform_params import SampledParams, SampledParamsError
 
 
@@ -133,7 +134,7 @@ def test_per_channel_groups_compatible_targets_and_replays() -> None:
     )
 
     original = pipeline(image=image, image2=image2, volume=volume)
-    sampled_params = SampledParams.from_dict(original["replay"]["transforms"][0]["params"])
+    sampled_params = SampledParams.from_dict(decode_replay_value(original["replay"]["transforms"][0]["params"]))
     replayed = A.ReplayCompose.replay(original["replay"], image=image, image2=image2, volume=volume)
 
     assert {params.targets for params in sampled_params.target_params} == {("image", "image2"), ("volume",)}

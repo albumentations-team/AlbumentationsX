@@ -214,8 +214,16 @@ observation. See the [validation contract](validation.md) for rejection behavior
 
 `ReplayCompose` preserves repeated children, skipped visits, execution order, and each visit's sampled parameters in
 `SomeOf` and `RandomOrder`. Selectors, including `OneOf` and `OneOrOther`, store visit metadata in their existing
-`params` dictionary as `visits`; the configured child pool remains constructor policy. Nested selectors and selective
+`params` dictionary as `visits`; the configured child pool remains constructor policy. A child entry under a selector
+reads `applied: true` if the selector ran it, while its parameters stay in `visits`. Nested selectors and selective
 channel scopes use the same invocation recording path. Replay does not sample probabilities or parameter values.
+
+A record is JSON serializable. NumPy arrays and scalars are stored as
+`{"__replay_type__": "ndarray" or "scalar", "dtype": ..., "shape": ..., "data": <base64 bytes>}`, and mappings with
+non-string keys use the same `__replay_type__` marker; replay restores them. Read sampled values as NumPy objects from
+`transform.get_applied_params()` rather than from the record. Dense sampled arrays make records large. JSON turns
+tuples into lists, so a custom transform must accept either for its sampled parameters. A custom transform that samples
+some other type, such as a tensor or an object array, keeps that value as is, and its record then needs `pickle`.
 
 Each repeated visit retains its own parameter payload. Dense sampled arrays therefore make record size grow with
 the number of visits. Replay traces use `skipped_replay` for direct leaf replay skips. Skipped `Compose` and
@@ -235,9 +243,9 @@ pipeline = A.Compose([A.HorizontalFlip(p=0.5)], seed=137)
 restored = A.from_dict(json.loads(json.dumps(A.to_dict(pipeline))))
 np.testing.assert_array_equal(pipeline(image=image)["image"], restored(image=image)["image"])
 
-replay_pipeline = A.ReplayCompose([A.HorizontalFlip(p=0.5)], seed=137)
+replay_pipeline = A.ReplayCompose([A.Rotate(limit=45, p=1.0)], seed=137)
 sample = replay_pipeline(image=image)
-replayed = A.ReplayCompose.replay(sample["replay"], image=image)
+replayed = A.ReplayCompose.replay(json.loads(json.dumps(sample["replay"])), image=image)
 np.testing.assert_array_equal(sample["image"], replayed["image"])
 
 recorded = A.Compose([A.HorizontalFlip(p=1.0)], seed=137, save_applied_params=True)(image=image)

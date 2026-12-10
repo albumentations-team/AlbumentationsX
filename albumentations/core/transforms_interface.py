@@ -59,7 +59,13 @@ from albumentations.core.transform_params import (
 )
 from albumentations.core.validation import ValidatedTransformMeta
 
-from .serialization import Serializable, SerializableMeta, get_shortest_class_fullname
+from .serialization import (
+    Serializable,
+    SerializableMeta,
+    decode_replay_value,
+    encode_replay_value,
+    get_shortest_class_fullname,
+)
 from .type_definitions import ALL_TARGETS, VECTOR_FIELD_TARGET_NAMES, StackedMasks4D, Targets, VolumeType
 from .utils import format_args, get_volume_shape, get_volumes_shape
 
@@ -918,17 +924,17 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
         if self.deterministic:
             if invocation is not None and invocation.replay_params is not None:
-                invocation.replay_params[self.invocation_key] = deepcopy(effective_params.to_dict())
+                invocation.replay_params[self.invocation_key] = encode_replay_value(effective_params.to_dict())
                 return self._apply_with_params(effective_params, targets, **kwargs)
             saved_params = kwargs[self.save_key]
             transform_id = id(self)
             existing = saved_params.get(transform_id)
             if existing is None:
-                saved_params[transform_id] = [deepcopy(effective_params.to_dict())]
+                saved_params[transform_id] = [encode_replay_value(effective_params.to_dict())]
             elif isinstance(existing, list):
-                existing.append(deepcopy(effective_params.to_dict()))
+                existing.append(encode_replay_value(effective_params.to_dict()))
             else:
-                saved_params[transform_id] = [existing, deepcopy(effective_params.to_dict())]
+                saved_params[transform_id] = [existing, encode_replay_value(effective_params.to_dict())]
         return self._apply_with_params(effective_params, targets, **kwargs)
 
     def _sample_parameters(
@@ -1061,7 +1067,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     def _apply_replay_in_route(
         self, state: TransformInvocationState | None, replay_params: dict[str, Any], /, **kwargs: Any
     ) -> Any:
-        sampled_params = SampledParams.from_dict(deepcopy(replay_params))
+        sampled_params = SampledParams.from_dict(decode_replay_value(replay_params))
         targets = self._build_target_set(kwargs)
         self._validate_spatial_targets(targets)
         if self._replay_reference_shape is not None:

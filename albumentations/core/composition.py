@@ -46,6 +46,8 @@ from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
 from .serialization import (
     Serializable,
+    decode_replay_value,
+    encode_replay_value,
     get_shortest_class_fullname,
     instantiate_nonserializable,
     register_additional_transforms,
@@ -152,6 +154,10 @@ def _normalize_semantic_mask_label_mappings(mappings: Any) -> dict[str, dict[int
 
         normalized[transform_name] = normalized_mapping
     return normalized
+
+
+def _keep_value(value: Any) -> Any:
+    return value
 
 
 def _get_replay_param_annotations(cls: type) -> dict[str, Any]:
@@ -4521,6 +4527,8 @@ class ReplayCompose(Compose):
         Parameter replay, constructor serialization, and applied-configuration replay have distinct guarantees.
         See https://github.com/albumentations-team/AlbumentationsX/blob/main/docs/determinism.md.
 
+        The record is JSON serializable: NumPy arrays and scalars are stored with their dtype and shape.
+
     """
 
     def __init__(
@@ -4611,7 +4619,7 @@ class ReplayCompose(Compose):
                 if changed:
                     recorded[name] = changed
             if recorded:
-                data[self.save_key].setdefault(id(self), {})["label_metadata"] = recorded
+                data[self.save_key].setdefault(id(self), {})["label_metadata"] = encode_replay_value(recorded)
         return super().postprocess(data)
 
     def _new_invocation_context(
@@ -4662,11 +4670,16 @@ class ReplayCompose(Compose):
         )
         if self.replay_mode:
             return result
-        serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, result[self.save_key])
-        self.fill_applied(serialized)
-        result[self.save_key] = serialized
+        result[self.save_key] = self._build_replay_record(result[self.save_key])
         return result
+
+    def _build_replay_record(self, all_params: Any) -> dict[str, Any]:
+        """Combine the configured graph with one call's parameters, which were encoded when they were recorded."""
+        # Constructor values are only borrowed here, so objects without a JSON spelling are not copied.
+        serialized = encode_replay_value(self.get_dict_with_id(), copy_other=_keep_value)
+        self.fill_with_params(serialized, all_params)
+        self.fill_applied(serialized)
+        return serialized
 
     def apply_in_invocation(
         self,
@@ -4687,10 +4700,7 @@ class ReplayCompose(Compose):
             return result
         if invocation.replay_params is not None:
             result[self.save_key].setdefault(id(self), {})["_execution"] = self._replay_snapshot(self, invocation)
-        serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, result[self.save_key])
-        self.fill_applied(serialized)
-        result[self.save_key] = serialized
+        result[self.save_key] = self._build_replay_record(result[self.save_key])
         return result
 
     def run_with_trace(
@@ -4714,10 +4724,7 @@ class ReplayCompose(Compose):
         )
         if self.replay_mode:
             return trace_result
-        serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, trace_result.data[self.save_key])
-        self.fill_applied(serialized)
-        trace_result.data[self.save_key] = serialized
+        trace_result.data[self.save_key] = self._build_replay_record(trace_result.data[self.save_key])
         return trace_result
 
     @staticmethod
@@ -4763,6 +4770,7 @@ class ReplayCompose(Compose):
     def _restore_for_replay(
         transform_dict: dict[str, Any],
         lambda_transforms: dict[str, Any] | None = None,
+        under_visits: bool = False,
     ) -> TransformType:
         """Restore transform from replay dict; pass lambda_transforms for Lambda in pipeline.
         Recursively restores nested composes; sets replay_mode, params.
@@ -4770,6 +4778,7 @@ class ReplayCompose(Compose):
         Args:
             transform_dict (dict[str, Any]): A dictionary that contains transform data.
             lambda_transforms (dict[str, Any] | None): Optional dict of Lambda instances keyed by transform name.
+            under_visits (bool): The node sits below a selector with recorded visits, which hold its parameters.
 
         """
         require_serialized_fields(transform_dict, "replay", "__class_fullname__", "applied", "params")
@@ -4784,25 +4793,30 @@ class ReplayCompose(Compose):
             transform = lmbd
         else:
             name = transform_dict["__class_fullname__"]
-            args = {k: v for k, v in transform_dict.items() if k not in ["__class_fullname__", "applied", "params"]}
+            args = {
+                k: v if k == "transforms" else decode_replay_value(v, copy_other=_keep_value)
+                for k, v in transform_dict.items()
+                if k not in ["__class_fullname__", "applied", "params"]
+            }
             cls = resolve_serialized_class(name, "replay")
             if "transforms" in args:
                 if not isinstance(args["transforms"], (list, tuple)):
                     raise TypeError("replay.transforms must be a list or tuple of serialized transforms")
+                child_under_visits = under_visits or (params is not None and "visits" in params)
                 args["transforms"] = [
-                    ReplayCompose._restore_for_replay(t, lambda_transforms=lambda_transforms)
+                    ReplayCompose._restore_for_replay(t, lambda_transforms, child_under_visits)
                     for t in args["transforms"]
                 ]
             transform = cls(**args)
 
         if isinstance(transform, ReplayCompose) and params is not None:
-            transform._replay_label_state = params.get("label_metadata")
+            transform._replay_label_state = decode_replay_value(params.get("label_metadata"))
         if isinstance(transform, (OneOf, SomeOf, OneOrOther)) and params is not None and "visits" in params:
             transform._replay_visits = ReplayCompose._restore_replay_visits(transform, params["visits"])
         transform = cast("BasicTransform", transform)
         if isinstance(transform, BasicTransform) and params is not None:
             transform.params = params
-        elif isinstance(transform, BasicTransform) and applied:
+        elif isinstance(transform, BasicTransform) and applied and not under_visits:
             raise ValueError("replay.params is required for an applied transform. Use the original replay record.")
         transform.replay_mode = True
         transform.applied_in_replay = applied
@@ -4863,9 +4877,19 @@ class ReplayCompose(Compose):
         for index, child in enumerate(templates):
             ReplayCompose._fill_with_execution(child, by_index.get(index))
         if ordered:
+            for index, snapshot in snapshots:
+                ReplayCompose._mark_applied(templates[index], snapshot)
             serialized["params"] = {
                 "visits": [{"index": index, "execution": snapshot} for index, snapshot in snapshots]
             }
+
+    @staticmethod
+    def _mark_applied(serialized: dict[str, Any], execution: dict[str, Any]) -> None:
+        """Flag the configured nodes that a selector's visit ran. Their parameters stay in the visit alone."""
+        if execution["applied"]:
+            serialized["applied"] = True
+        for index, child in execution.get("children", ()):
+            ReplayCompose._mark_applied(serialized["transforms"][index], child)
 
     def fill_with_params(
         self,

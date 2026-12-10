@@ -394,7 +394,7 @@ def run_target_cluster_contract(
     replay_compose_result = replay_pipeline(**replay_compose_data)
     assert_contract_values_equal(replay_compose_data, replay_compose_snapshot, "replay_compose_input")
     replayed_result = A.ReplayCompose.replay(
-        replay_compose_result["replay"],
+        json.loads(json.dumps(replay_compose_result["replay"])),
         **make_target_contract_data(case, profile, np.random.default_rng(seed), image_dtype=image_dtype),
     )
     for key in replay_compose_snapshot:

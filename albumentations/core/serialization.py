@@ -7,14 +7,18 @@ over a network. This is particularly useful for saving augmentation pipelines an
 restoring them later with the exact same configuration.
 """
 
+import base64
+import copy
 import importlib.util
 import json
 import warnings
 from abc import ABC, ABCMeta, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, TextIO
+
+import numpy as np
 
 try:
     import yaml
@@ -39,6 +43,8 @@ _MAPPING_VERSION_KEY = "__albumentations_serialized_mapping_version__"
 _MAPPING_VERSION = 1
 _MAPPING_KEY_ESCAPE_PREFIX = "__albumentations_escaped_mapping_key__"
 _ESCAPED_MAPPING_TYPE_KEY = _MAPPING_KEY_ESCAPE_PREFIX + _MAPPING_TYPE_KEY
+_REPLAY_TYPE_KEY = "__replay_type__"
+_JSON_SCALAR_TYPES = frozenset({bool, float, int, str, type(None)})
 
 
 def shorten_class_name(class_fullname: str) -> str:
@@ -310,6 +316,66 @@ def deserialize_mapping_keys(obj: Any) -> Any:
     if isinstance(obj, list):
         return [deserialize_mapping_keys(value) for value in obj]
     return obj
+
+
+def encode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deepcopy) -> Any:
+    """Copy a replay value, spelling out what JSON cannot hold: NumPy arrays and scalars with their dtype and shape,
+    and non-string mapping keys. Anything else goes through `copy_other`, so recording never raises.
+    """
+    if type(value) in _JSON_SCALAR_TYPES:
+        return value
+    if isinstance(value, dict):
+        items = {key: encode_replay_value(item, copy_other) for key, item in value.items()}
+        if _REPLAY_TYPE_KEY not in value and all(isinstance(key, str) for key in value):
+            return items
+        pairs = [[encode_replay_value(key, copy_other), item] for key, item in items.items()]
+        return {_REPLAY_TYPE_KEY: "mapping", "items": pairs}
+    if isinstance(value, list) or type(value) is tuple:
+        encoded = [encode_replay_value(item, copy_other) for item in value]
+        return tuple(encoded) if type(value) is tuple else encoded
+    if isinstance(value, (np.ndarray, np.generic)):
+        array = np.asarray(value)
+        if not array.dtype.hasobject and array.dtype.names is None:
+            return {
+                _REPLAY_TYPE_KEY: "ndarray" if isinstance(value, np.ndarray) else "scalar",
+                "dtype": array.dtype.str,
+                "shape": list(array.shape),
+                "data": base64.b64encode(array.tobytes()).decode("ascii"),
+            }
+    return copy_other(value)
+
+
+def decode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deepcopy) -> Any:
+    """Return a fresh copy of a recorded replay value with the NumPy values and mapping keys that
+    `encode_replay_value` spelled out restored. Values that were never encoded are copied through `copy_other`.
+    """
+    if type(value) in _JSON_SCALAR_TYPES:
+        return value
+    if isinstance(value, dict):
+        return _decode_replay_dict(value, copy_other)
+    if isinstance(value, list) or type(value) is tuple:
+        decoded = [decode_replay_value(item, copy_other) for item in value]
+        return tuple(decoded) if type(value) is tuple else decoded
+    return copy_other(value)
+
+
+def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any]) -> Any:
+    kind = value.get(_REPLAY_TYPE_KEY)
+    if kind is None:
+        return {key: decode_replay_value(item, copy_other) for key, item in value.items()}
+    if kind == "mapping":
+        return {
+            _as_mapping_key(decode_replay_value(key, copy_other)): decode_replay_value(item, copy_other)
+            for key, item in value["items"]
+        }
+    buffer = bytearray(base64.b64decode(value["data"]))
+    array = np.frombuffer(buffer, dtype=value["dtype"]).reshape(value["shape"])
+    return array if kind == "ndarray" else array[()]
+
+
+def _as_mapping_key(key: Any) -> Any:
+    # JSON spells a tuple key as a list.
+    return tuple(_as_mapping_key(item) for item in key) if isinstance(key, list) else key
 
 
 def _is_encoded_mapping(mapping: Mapping[str, Any]) -> bool:

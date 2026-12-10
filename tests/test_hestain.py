@@ -5,6 +5,7 @@ import pytest
 
 import albumentations as A
 from albumentations.augmentations.medical import functional as fmedical
+from albumentations.core.serialization import decode_replay_value
 from albumentations.core.tensor import numpy_to_tensor_spatial, tensor_to_numpy_spatial
 from albumentations.core.transform_params import SampledParams
 from tests.helpers import TestDataFactory
@@ -407,7 +408,7 @@ def test_hestain_augment_replay_reuses_all_sampled_parameters(
     )
 
     result = pipeline(**{target: data})
-    replay_params = SampledParams.from_dict(result["replay"]["transforms"][0]["params"]).params
+    replay_params = SampledParams.from_dict(decode_replay_value(result["replay"]["transforms"][0]["params"])).params
     replayed = A.ReplayCompose.replay(result["replay"], **{target: data})
 
     assert len(replay_params["scale_factors"]) == 3

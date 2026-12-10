@@ -1,0 +1,136 @@
+"""ReplayCompose records: selector flags and JSON transport (#857)."""
+
+import json
+from typing import Any
+
+import numpy as np
+import pytest
+
+import albumentations as A
+from albumentations.core.serialization import decode_replay_value, encode_replay_value
+
+
+def _image() -> np.ndarray:
+    return np.random.default_rng(137).integers(0, 256, (48, 64, 3), np.uint8)
+
+
+def _applied_tree(record: dict[str, Any]) -> list[Any]:
+    return [
+        (child["applied"], _applied_tree(child)) if "transforms" in child else child["applied"]
+        for child in record["transforms"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        A.OneOf([A.HorizontalFlip(p=1), A.VerticalFlip(p=1)], p=1),
+        A.OneOrOther(A.HorizontalFlip(p=1), A.VerticalFlip(p=1)),
+        A.SomeOf([A.HorizontalFlip(p=1), A.VerticalFlip(p=1)], n=1, p=1),
+        A.RandomOrder([A.HorizontalFlip(p=1), A.VerticalFlip(p=1)], n=1, p=1),
+    ],
+    ids=lambda selector: type(selector).__name__,
+)
+def test_replay_record_marks_the_child_a_selector_ran(selector: A.BaseCompose) -> None:
+    pipeline = A.ReplayCompose([selector], seed=137)
+    image = _image()
+
+    for _ in range(4):
+        result = pipeline(image=image)
+        record = result["replay"]["transforms"][0]
+        ran = {visit["index"] for visit in record["params"]["visits"]}
+        assert [child["applied"] for child in record["transforms"]] == [index in ran for index in range(2)]
+        replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), image=image)
+        np.testing.assert_array_equal(replayed["image"], result["image"])
+
+
+def test_replay_record_marks_nested_children_that_ran() -> None:
+    pipeline = A.ReplayCompose(
+        [
+            A.OneOf(
+                [
+                    A.Sequential([A.HorizontalFlip(p=1), A.VerticalFlip(p=0)], p=1),
+                    A.OneOf([A.Transpose(p=1)], p=0),
+                ],
+                p=1,
+            ),
+            A.SomeOf([A.OneOf([A.Rotate(p=1)], p=1)], n=2, replace=True, p=1),
+        ],
+        seed=137,
+    )
+    image = _image()
+
+    result = pipeline(image=image)
+
+    assert _applied_tree(result["replay"]) == [
+        (True, [(True, [True, False]), (False, [False])]),
+        (True, [(True, [True])]),
+    ]
+    replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), image=image)
+    np.testing.assert_array_equal(replayed["image"], result["image"])
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.arange(6, dtype=np.float32).reshape(2, 3),
+        np.asfortranarray(np.arange(6, dtype=">i2").reshape(2, 3)),
+        np.zeros((0, 4), np.float64),
+        np.array([True, False]),
+        np.array([np.nan, np.inf], np.float16),
+        np.int64(2**62 + 1),
+        np.float32(0.1),
+        np.str_("r90"),
+        [1, [2.5, None], []],
+        {(0, 0, 4, 4): {"mask": np.ones((2, 2), np.uint8)}, 3: "three"},
+        {"__replay_type__": "ndarray"},
+    ],
+    ids=repr,
+)
+def test_replay_values_survive_json(value: Any) -> None:
+    restored = decode_replay_value(json.loads(json.dumps(encode_replay_value(value))))
+
+    assert type(restored) is type(value)
+    np.testing.assert_equal(restored, value)
+    if isinstance(value, (np.ndarray, np.generic)):
+        assert restored.dtype == value.dtype
+
+
+def test_replay_record_stores_arrays_with_dtype_and_shape() -> None:
+    result = A.ReplayCompose([A.Affine(rotate=(30, 30), p=1)], seed=137)(image=_image())
+    record = result["replay"]
+    sampled = record["transforms"][0]["params"]["params"]
+    matrix = sampled["matrix"]
+
+    assert type(sampled["shape"]) is tuple
+    assert matrix["dtype"] == "<f8"
+    assert matrix["shape"] == [3, 3]
+    assert decode_replay_value(matrix).flags.writeable
+
+
+def test_replay_accepts_a_record_with_raw_values_and_unmarked_selector_children() -> None:
+    pipeline = A.ReplayCompose([A.OneOf([A.Affine(rotate=(10, 30), p=1)], p=1)], seed=137)
+    image = _image()
+    result = pipeline(image=image)
+    record = result["replay"]
+    selector = record["transforms"][0]
+    selector["transforms"][0]["applied"] = False
+    execution = selector["params"]["visits"][0]["execution"]
+    execution["params"] = decode_replay_value(execution["params"])
+
+    np.testing.assert_array_equal(A.ReplayCompose.replay(record, image=image)["image"], result["image"])
+
+
+def test_replay_record_encodes_numpy_constructor_values_and_label_metadata() -> None:
+    pipeline = A.ReplayCompose(
+        [A.Affine(rotate=(30, 30), fill=np.uint8(7), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    data = {"image": _image(), "bboxes": np.array([[1, 1, 30, 30]], np.float32), "labels": ["cat"]}
+    result = pipeline(**data)
+
+    replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), **data)
+
+    np.testing.assert_array_equal(replayed["image"], result["image"])
+    assert replayed["labels"] == result["labels"]

@@ -7,6 +7,7 @@ import albumentations as A
 from albumentations.augmentations.geometric import _functional_distortion as distortion
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.core.invocation import SamplingContext
+from albumentations.core.serialization import decode_replay_value
 from albumentations.core.transform_params import SampledParams
 from tests.utils import make_sampling_args
 
@@ -106,8 +107,8 @@ def test_thin_plate_spline_cached_maps_and_outputs_match_uncached(
             uncached = pipeline(image=image, mask=mask)
             for target in ("image", "mask"):
                 np.testing.assert_array_equal(cached[target], uncached[target])
-            cached_params = cached["replay"]["transforms"][0]["params"]
-            uncached_params = uncached["replay"]["transforms"][0]["params"]
+            cached_params = decode_replay_value(cached["replay"]["transforms"][0]["params"])
+            uncached_params = decode_replay_value(uncached["replay"]["transforms"][0]["params"])
             cached_maps = SampledParams.from_dict(cached_params).params_for("image")
             uncached_maps = SampledParams.from_dict(uncached_params).params_for("image")
             for key in ("map_x", "map_y"):
@@ -319,7 +320,9 @@ def test_piecewise_affine_absolute_scale_keeps_full_image_pixels_at_automatic_re
         sampled = []
         for seed in range(8):
             transform.set_random_seed(seed)
-            replay = A.ReplayCompose([transform], seed=seed)(image=image)["replay"]["transforms"][0]["params"]
+            replay = decode_replay_value(
+                A.ReplayCompose([transform], seed=seed)(image=image)["replay"]["transforms"][0]["params"]
+            )
             maps = SampledParams.from_dict(replay).params_for("image")
             sampled.append((maps["map_x"] - np.arange(1024, dtype=np.float32)[None, :]).std())
         spreads.append(np.mean(sampled))

@@ -4,6 +4,7 @@ from albucore import convert_dtype
 
 import albumentations as A
 from albumentations.augmentations.medical import functional as fmedical
+from albumentations.core.serialization import decode_replay_value
 
 
 def test_rician_noise_has_the_expected_low_signal_noise_floor() -> None:
@@ -80,7 +81,7 @@ def test_rician_reconstruction_preserves_sampled_fields_and_replay(shape, dtype,
 
     result = pipeline(**{target: image})
 
-    record = result["replay"]["transforms"][0]["params"]
+    record = decode_replay_value(result["replay"]["transforms"][0]["params"])
     fields = record["target_params"][0]["params"]
     real_noise = fields["real_noise"].copy()
     imaginary_noise = fields["imaginary_noise"].copy()

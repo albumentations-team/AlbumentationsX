@@ -8,6 +8,7 @@ from scipy import ndimage
 
 import albumentations as A
 from albumentations.augmentations.medical import functional as fmedical
+from albumentations.core.serialization import decode_replay_value
 
 
 def _reference_motion(
@@ -93,7 +94,7 @@ def test_large_motion_backend_boundary_matches_independent_reconstruction(shape,
 
     result = pipeline(volume=volume)
 
-    params = result["replay"]["transforms"][0]["params"]["params"]
+    params = decode_replay_value(result["replay"]["transforms"][0]["params"]["params"])
     expected = _reference_motion(volume, params["matrices"], params["boundaries"], axis, cv2.INTER_LINEAR)
     actual = result["volume"].astype(np.float32)
     if dtype == np.uint8:
@@ -147,7 +148,7 @@ def test_public_strided_volume_matches_reference_and_preserves_input(dtype: type
 
     result = pipeline(volume=volume)
 
-    params = result["replay"]["transforms"][0]["params"]["params"]
+    params = decode_replay_value(result["replay"]["transforms"][0]["params"]["params"])
     expected = _reference_motion(volume, params["matrices"], params["boundaries"], 2, cv2.INTER_LINEAR)
     actual = result["volume"].astype(np.float32)
     if dtype == np.uint8:
@@ -191,7 +192,7 @@ def test_replay_and_seed_preserve_all_motion_states_and_annotations() -> None:
         pipeline.set_random_seed(137)
     first, second = (pipeline(**inputs) for pipeline in pipelines)
     replayed = A.ReplayCompose.replay(first["replay"], **inputs)
-    params = first["replay"]["transforms"][0]["params"]["params"]
+    params = decode_replay_value(first["replay"]["transforms"][0]["params"]["params"])
 
     assert len(params["boundaries"]) in (2, 3)
     assert list(params["boundaries"]) == sorted(set(params["boundaries"]))

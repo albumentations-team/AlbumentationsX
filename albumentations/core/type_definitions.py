@@ -224,9 +224,8 @@ NUM_BBOXES_COLUMNS_IN_ALBUMENTATIONS = 4
 
 # Stacked instance masks shape `(N, H, W, C)`. NewType is identity at runtime (zero overhead) and
 # distinct for static checkers, so a function annotated `-> StackedMasks4D` rejects a raw
-# `np.ndarray` return without an explicit `_make_stacked_masks` round-trip. Constructed only by
-# `_make_stacked_masks` (in `albumentations.core.composition`); mixing transforms preserve the
-# brand by returning their input shape rank.
+# `np.ndarray` return that is not branded. `Compose` adds the channel axis during preprocessing;
+# mixing transforms preserve the brand by returning their input shape rank.
 #
 # The `type: ignore` keeps pre-commit's mypy happy when it runs without numpy installed (np.ndarray
 # resolves to Any there, which NewType rejects). Local/CI mypy with numpy installed sees the

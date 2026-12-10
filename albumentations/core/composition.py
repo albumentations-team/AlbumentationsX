@@ -4538,6 +4538,24 @@ class ReplayCompose(Compose):
         Parameter replay, constructor serialization, and applied-configuration replay have distinct guarantees.
         See https://github.com/albumentations-team/AlbumentationsX/blob/main/docs/determinism.md.
 
+        A record holds sampled values as they are, NumPy arrays included. To store it as JSON, pass it through
+        `ReplayCompose.to_json_ready` first; `ReplayCompose.replay` takes either form.
+
+    Examples:
+        >>> import json
+        >>> import numpy as np
+        >>> import albumentations as A
+        >>> image = np.random.randint(0, 256, (64, 64, 3), dtype=np.uint8)
+        >>> transform = A.ReplayCompose([A.GaussNoise(p=1.0)], seed=137)
+        >>> result = transform(image=image)
+        >>> replayed = A.ReplayCompose.replay(result["replay"], image=image)
+        >>> bool(np.array_equal(result["image"], replayed["image"]))
+        True
+        >>> text = json.dumps(A.ReplayCompose.to_json_ready(result["replay"]))
+        >>> restored = A.ReplayCompose.replay(json.loads(text), image=image)
+        >>> bool(np.array_equal(result["image"], restored["image"]))
+        True
+
     """
 
     def __init__(
@@ -4751,18 +4769,6 @@ class ReplayCompose(Compose):
 
         Returns:
             dict[str, Any]: The JSON-ready record. The given record is not changed.
-
-        Examples:
-            >>> import json
-            >>> import numpy as np
-            >>> import albumentations as A
-            >>> image = np.random.randint(0, 256, (64, 64, 3), dtype=np.uint8)
-            >>> transform = A.ReplayCompose([A.GaussNoise(p=1.0)], seed=137)
-            >>> result = transform(image=image)
-            >>> text = json.dumps(A.ReplayCompose.to_json_ready(result["replay"]))
-            >>> replayed = A.ReplayCompose.replay(json.loads(text), image=image)
-            >>> bool(np.array_equal(result["image"], replayed["image"]))
-            True
 
         """
         return {**encode_replay_value(_plain_replay_record(replay)), _JSON_RECORD_KEY: True}

@@ -88,9 +88,17 @@ event activates each mapping only when the caller configured it for that target 
 
 ## 2D Orientation Label Mappings
 
-Orientation-reversing 2D transforms pair keypoints whose labels map to each other, in row order and, with
-`instance_binding`, inside each instance. The two rows of a pair change places together with their labels. A row without
-a partner stays in place and receives the mapped label. Unequal label counts in a sample are valid input and never raise.
+Orientation-reversing 2D transforms apply `KeypointParams.label_mapping` as follows:
+
+- Every output point carries, for every mapped label field, the mapped label of the input point it came from.
+- A row's label is the combination of all mapped fields. Points whose combinations form a mapping cycle (usually a
+  left/right pair) trade rows, in row order, so the mapped fields read the same by row index as in the input.
+  Coordinates and unmapped label fields move with their point.
+- A point without a partner stays in its row and is only renamed. This includes a one-way mapping, and fields whose
+  combined mapped labels match no row. Unequal label counts in a sample are valid input and never raise.
+- With `instance_binding` or `frame_binding`, rows never move between instances or frames.
+
+The [label swapping tests](../../tests/test_keypoint_label_swapping.py) cover these cases.
 
 ## CUDA input normalization
 

@@ -657,6 +657,7 @@ class Mosaic(DualTransform):
                 bbox_proc if isinstance(bbox_proc, BboxProcessor) else None,
                 kp_proc if isinstance(kp_proc, KeypointsProcessor) else None,
             )
+            self._record_labels_in_replay(bbox_proc, kp_proc)
 
         result: dict[str, Any] = {
             "processed_cells": processed_cells,
@@ -691,6 +692,13 @@ class Mosaic(DualTransform):
             del result["additional_mask"]
             target_params += self._mask_target_params(targets)
         return SampledParams(params=result, target_params=target_params)
+
+    @staticmethod
+    def _record_labels_in_replay(*processors: Any) -> None:
+        """The cells hold encoded rows, also those of the primary input, so replay needs their encoding."""
+        for processor in processors:
+            if processor is not None:
+                processor.label_manager.record_fields_in_replay()
 
     @staticmethod
     def _filter_cell_masks_to_surviving_bboxes(

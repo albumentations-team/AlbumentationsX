@@ -224,7 +224,7 @@ def order_stains_combined(stain_colors: np.ndarray) -> tuple[int, int]:
 
 class VahadaneNormalizer(StainNormalizer):
     """Vahadane stain normalizer for histopathology. NMF-based stain separation;
-    fit on reference image, then transform. Used for H&E normalization.
+    fit on an image, then read `stain_matrix_target`. Used for H&E normalization.
 
     This class implements the "Structure-Preserving Color Normalization and Sparse Stain Separation
     for Histological Images" method proposed by Vahadane et al. The technique uses Non-negative
@@ -251,24 +251,21 @@ class VahadaneNormalizer(StainNormalizer):
         >>> import numpy as np
         >>> import albumentations as A
         >>> from albumentations.augmentations.medical import functional as F
-        >>> import cv2
         >>>
-        >>> # Load source and target images (H&E stained histopathology)
-        >>> source_img = cv2.imread('source_image.png')
-        >>> source_img = cv2.cvtColor(source_img, cv2.COLOR_BGR2RGB)
-        >>> target_img = cv2.imread('target_image.png')
-        >>> target_img = cv2.cvtColor(target_img, cv2.COLOR_BGR2RGB)
+        >>> # Random pixels stand in for an H&E stained histopathology image
+        >>> random_generator = np.random.default_rng(137)
+        >>> target_img = random_generator.integers(0, 256, (64, 64, 3), dtype=np.uint8)
         >>>
         >>> normalizer = F.VahadaneNormalizer()
         >>> normalizer.fit(target_img)
-        >>>
-        >>> normalized_img = normalizer.transform(source_img)
+        >>> normalizer.stain_matrix_target.shape  # hematoxylin and eosin RGB vectors
+        (2, 3)
 
     """
 
     def fit(self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]) -> None:
         """Fit the Vahadane stain normalizer to a reference image. Runs NMF on OD
-        matrix; call transform on target images for normalization.
+        matrix and sets `stain_matrix_target`.
 
 
         Args:
@@ -293,7 +290,7 @@ class VahadaneNormalizer(StainNormalizer):
 
 class MacenkoNormalizer(StainNormalizer):
     """Macenko stain normalizer with optimized computations. SVD-based stain
-    separation; fit on reference, then transform. Used for H&E normalization.
+    separation; fit on an image, then read `stain_matrix_target`. Used for H&E normalization.
     """
 
     def __init__(self, angular_percentile: float = 99):

@@ -87,10 +87,18 @@ class BaseDomainAdaptation(ImageOnlyTransform):
         >>> import numpy as np
         >>> import albumentations as A
         >>> import cv2
+        >>> from typing import Any
+        >>> from albucore import mean, std
+        >>> from numpy.typing import NDArray
+        >>> from pydantic import Field
+        >>> from albumentations.augmentations.mixing.domain_adaptation import BaseDomainAdaptation
+        >>> from albumentations.core.invocation import SamplingContext
+        >>> from albumentations.core.transform_params import SampledParams, TargetSet
+        >>> from albumentations.core.transforms_interface import BaseTransformInitSchema
         >>>
         >>> # Implement a simple color transfer domain adaptation transform
-        >>> class SimpleColorTransfer(A.BaseDomainAdaptation):
-        ...     class InitSchema(A.BaseTransformInitSchema):
+        >>> class SimpleColorTransfer(BaseDomainAdaptation):
+        ...     class InitSchema(BaseTransformInitSchema):
         ...         intensity: float = Field(gt=0, le=1)
         ...         reference_key: str
         ...
@@ -100,7 +108,7 @@ class BaseDomainAdaptation(ImageOnlyTransform):
         ...         reference_key: str = "target_image",
         ...         p: float = 1.0
         ...     ):
-        ...         super().__init__(p=p)
+        ...         super().__init__(metadata_key=reference_key, p=p)
         ...         self.intensity = intensity
         ...         self.reference_key = reference_key
         ...

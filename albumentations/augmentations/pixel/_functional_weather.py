@@ -189,9 +189,11 @@ def add_snow_texture(
 
     Examples:
         >>> import numpy as np
-        >>> import albumentations as A
+        >>> from albumentations.augmentations.pixel import functional as fpixel
         >>> image = np.random.randint(0, 256, [100, 100, 3], dtype=np.uint8)
-        >>> snowy_image = A.functional.add_snow_v2(image, snow_coeff=0.5, brightness_coeff=0.2)
+        >>> random_generator = np.random.default_rng(137)
+        >>> snow_texture, sparkle_mask = fpixel.generate_snow_textures(image.shape[:2], random_generator)
+        >>> snowy_image = fpixel.add_snow_texture(image, 0.5, 0.2, snow_texture, sparkle_mask)
 
     Note:
         This function works with both uint8 and float32 image types, automatically
@@ -477,7 +479,7 @@ def add_sun_flare_overlay(
 
     Examples:
         >>> import numpy as np
-        >>> import albumentations as A
+        >>> from albumentations.augmentations.pixel import functional as fpixel
         >>> image = np.random.randint(0, 256, [100, 100, 3], dtype=np.uint8)
         >>> flare_center = (50, 50)
         >>> src_radius = 20
@@ -486,7 +488,7 @@ def add_sun_flare_overlay(
         ...     (0.1, (60, 60), 5, (255, 200, 200)),
         ...     (0.2, (70, 70), 3, (200, 255, 200))
         ... ]
-        >>> flared_image = A.functional.add_sun_flare_overlay(
+        >>> flared_image = fpixel.add_sun_flare_overlay(
         ...     image, flare_center, src_radius, src_color, circles
         ... )
 
@@ -585,7 +587,7 @@ def add_sun_flare_physics_based(
 
     Examples:
         >>> import numpy as np
-        >>> import albumentations as A
+        >>> from albumentations.augmentations.pixel import functional as fpixel
         >>> image = np.random.randint(0, 256, [1000, 1000, 3], dtype=np.uint8)
         >>> flare_center = (500, 500)
         >>> src_radius = 50
@@ -594,7 +596,7 @@ def add_sun_flare_physics_based(
         ...     (0.1, (550, 550), 10, (255, 200, 200)),
         ...     (0.2, (600, 600), 5, (200, 255, 200))
         ... ]
-        >>> flared_image = A.functional.add_sun_flare_physics_based(
+        >>> flared_image = fpixel.add_sun_flare_physics_based(
         ...     image, flare_center, src_radius, src_color, circles
         ... )
 

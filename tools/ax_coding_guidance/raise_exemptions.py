@@ -15,7 +15,6 @@ class Exemption:
     reason: str
 
 
-_PENDING_REPLAY_LABELS = "Replayed labels whose recovery needs a design, issue 880."
 _REPLAY_RECORD = "A replay record that does not describe this call."
 _INTERNAL_INVARIANT = "A programmer error or a broken library invariant; no sample reaches it."
 _INPUT_CONTRACT = "The call itself is malformed: wrong container, missing or unaligned targets, invalid annotations."
@@ -23,18 +22,12 @@ _FUNCTIONAL_ARGUMENT = "Argument check of a functional; transforms validate or d
 
 _GROUPS: tuple[tuple[str, dict[str, int]], ...] = (
     (
-        _PENDING_REPLAY_LABELS,
-        {
-            "core.composition.ReplayCompose._preprocess_processors": 1,
-            "core.label_manager.LabelManager.restore_replay_state": 1,
-        },
-    ),
-    (
         _REPLAY_RECORD,
         {
             "augmentations.geometric.distortion._materialize_elastic_params": 1,
             "augmentations.geometric.transforms._materialize_perspective_params": 1,
             "augmentations.transforms3d.functional.elastic_transform_3d": 1,
+            "core.composition.ReplayCompose._preprocess_processors": 1,
             "core.composition.ReplayCompose.fill_with_params": 1,
             "core.transform_params.SampledParams._validate_required": 1,
             "core.transform_params.SampledParams._validate_target_params": 3,

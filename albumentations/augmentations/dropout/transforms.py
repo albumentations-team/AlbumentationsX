@@ -112,9 +112,10 @@ class BaseDropout(DualTransform):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
+        >>> from albumentations.augmentations.dropout.transforms import BaseDropout
         >>>
         >>> # Example of a custom dropout transform inheriting from BaseDropout
-        >>> class CustomDropout(A.BaseDropout):
+        >>> class CustomDropout(BaseDropout):
         ...     def __init__(self, num_holes_range=(4, 8), hole_size_range=(10, 20), *args, **kwargs):
         ...         super().__init__(*args, **kwargs)
         ...         self.num_holes_range = num_holes_range
@@ -147,7 +148,7 @@ class BaseDropout(DualTransform):
         >>> # Prepare sample data
         >>> image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
         >>> mask = np.random.randint(0, 2, (100, 100), dtype=np.uint8)
-        >>> bboxes = np.array([[0.1, 0.1, 0.4, 0.4], [0.6, 0.6, 0.9, 0.9]])
+        >>> bboxes = np.array([[0.25, 0.25, 0.3, 0.3], [0.75, 0.75, 0.3, 0.3]])
         >>>
         >>> # Create a transform with custom dropout
         >>> transform = A.Compose([

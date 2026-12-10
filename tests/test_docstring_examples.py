@@ -1,8 +1,8 @@
-"""Run the examples in public transform docstrings, so they stay copy-pasteable."""
+"""Run every docstring example in the package, so they stay copy-pasteable."""
 
 import doctest
-import inspect
-import sys
+import importlib
+import pkgutil
 from pathlib import Path
 
 import cv2
@@ -17,43 +17,39 @@ class _IgnoreOutput(doctest.OutputChecker):
         return True
 
 
-def _public_transforms() -> list[type]:
-    return sorted(
-        {
-            value
-            for value in vars(A).values()
-            if inspect.isclass(value) and issubclass(value, (A.BasicTransform, A.BaseCompose))
-        },
-        key=lambda value: value.__name__,
-    )
+def _docstring_examples() -> list[doctest.DocTest]:
+    finder = doctest.DocTestFinder()
+    return [
+        test
+        for module in pkgutil.walk_packages(A.__path__, "albumentations.")
+        # CUDA kernels need packages that exist only on CUDA machines.
+        if not module.name.endswith("_cuda")
+        for test in finder.find(importlib.import_module(module.name))
+        if test.examples
+    ]
 
 
 # The example is correct; it fails until a released albucore fixes the strided batch lookup table.
-_BLOCKED = {A.UniformTemporalSubsample: "https://github.com/albumentations-team/albucore/issues/316"}
+_BLOCKED = {
+    "albumentations.augmentations.other.temporal.UniformTemporalSubsample": (
+        "https://github.com/albumentations-team/albucore/issues/316"
+    ),
+}
 
 
 @pytest.mark.parametrize(
-    "transform_class",
+    "example",
     [
         pytest.param(
-            value,
-            id=value.__name__,
-            marks=[pytest.mark.xfail(reason=_BLOCKED[value], strict=True)] if value in _BLOCKED else [],
+            test,
+            id=test.name,
+            marks=[pytest.mark.xfail(reason=_BLOCKED[test.name], strict=True)] if test.name in _BLOCKED else [],
         )
-        for value in _public_transforms()
+        for test in _docstring_examples()
     ],
 )
-def test_docstring_example_runs(transform_class: type, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_docstring_example_runs(example: doctest.DocTest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    namespace = {
-        **vars(sys.modules[transform_class.__module__]),
-        "A": A,
-        "np": np,
-        "cv2": cv2,
-        "image": np.zeros((100, 100, 3), dtype=np.uint8),
-    }
-    test = doctest.DocTestParser().get_doctest(
-        inspect.getdoc(transform_class) or "", namespace, transform_class.__name__, None, 0
-    )
+    example.globs.update(A=A, np=np, cv2=cv2, image=np.zeros((100, 100, 3), dtype=np.uint8))
 
-    doctest.DebugRunner(checker=_IgnoreOutput()).run(test)
+    doctest.DebugRunner(checker=_IgnoreOutput()).run(example, clear_globs=False)

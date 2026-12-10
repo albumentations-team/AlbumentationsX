@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from albucore import get_opencv_max_channels
 
-from albumentations.core.label_manager import LabelManager
+from albumentations.core.label_manager import LabelManager, LabelReplayState
 
 from .serialization import Serializable
 from .type_definitions import NUM_VOLUME_DIMENSIONS
@@ -582,6 +582,23 @@ class DataProcessor(ABC, Generic[ParamsT]):
             for label_field in self.params.label_fields:
                 del data[label_field]
         return data
+
+    def restore_replay_labels(self, data: dict[str, Any], recorded: LabelReplayState) -> None:
+        """Move this call's encoded labels to the encoding of a replay record. Call after preprocess.
+
+        Args:
+            data (dict[str, Any]): Preprocessed data, whose label columns are rewritten in place.
+            recorded (LabelReplayState): Recorded encoding per target and label field.
+
+        """
+        label_fields = self.params.label_fields or []
+        for data_name, fields in recorded.items():
+            rows = data.get(data_name)
+            for label_field, saved in fields.items():
+                column = None
+                if rows is not None and len(rows):
+                    column = rows[:, rows.shape[1] - len(label_fields) + label_fields.index(label_field)]
+                self.label_manager.restore_replay_field(data_name, label_field, saved, column)
 
     def _process_label_fields(self, data: dict[str, Any], data_name: str) -> np.ndarray:
         data_array = data[data_name]

@@ -274,9 +274,9 @@ def equalize(
 
     Examples:
         >>> import numpy as np
-        >>> import albumentations as A
+        >>> from albumentations.augmentations.pixel import functional as fpixel
         >>> image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
-        >>> equalized = A.equalize(image, mode="cv", by_channels=True)
+        >>> equalized = fpixel.equalize(image, mode="cv", by_channels=True)
         >>> assert equalized.shape == image.shape
         >>> assert equalized.dtype == image.dtype
 

@@ -132,7 +132,6 @@ def generate_random_fill(
         dtype (np.dtype): The data type of the array to be generated.
         shape (tuple[int, ...]): The shape of the array to be generated.
         random_generator (np.random.Generator): The random generator to use for generating values.
-            If None, the default numpy random generator is used.
 
     Returns:
         np.ndarray: A numpy array of the specified shape and dtype, filled with random values.
@@ -142,11 +141,10 @@ def generate_random_fill(
 
     Examples:
         >>> import numpy as np
-        >>> random_state = np.random.RandomState(42)
-        >>> result = generate_random_fill(np.dtype('uint8'), (2, 2), random_state)
-        >>> print(result)
-        [[172 251]
-         [ 80 141]]
+        >>> random_generator = np.random.default_rng(137)
+        >>> result = generate_random_fill(np.dtype('uint8'), (2, 2), random_generator)
+        >>> result.shape, result.dtype
+        ((2, 2), dtype('uint8'))
 
     """
     max_value = MAX_VALUES_BY_DTYPE[dtype]
@@ -665,11 +663,9 @@ def filter_bboxes_by_holes(
         hole_mask[y_min:y_max, x_min:x_max] = 1
 
     # Filter boxes by area and visibility
-    bboxes_int = bboxes.astype(int)
+    bboxes_int = bboxes[:, :4].astype(int)  # later columns hold labels, which may be NaN-coded
     box_areas = (bboxes_int[:, 2] - bboxes_int[:, 0]) * (bboxes_int[:, 3] - bboxes_int[:, 1])
-    intersection_areas = np.array(
-        [cv2.countNonZero(hole_mask[y:y2, x:x2]) for x, y, x2, y2 in bboxes_int[:, :4].tolist()]
-    )
+    intersection_areas = np.array([cv2.countNonZero(hole_mask[y:y2, x:x2]) for x, y, x2, y2 in bboxes_int.tolist()])
     remaining_areas = box_areas - intersection_areas
     # Safe division: avoid division by zero when box_areas=0
     visibility_ratios = np.divide(
@@ -722,15 +718,21 @@ def calculate_grid_dimensions(
         - When using holes_number_xy, the actual number of holes may be slightly different due to integer division.
 
     Examples:
+        >>> import numpy as np
         >>> image_shape = (100, 200)
-        >>> calculate_grid_dimensions(image_shape, unit_size_range=(10, 20))
-        (15, 15)  # Random value between 10 and 20
+        >>> random_generator = np.random.default_rng(137)
+        >>> # One random unit size from [10, 20] for both sides
+        >>> unit_height, unit_width = calculate_grid_dimensions(image_shape, (10, 20), None, random_generator)
+        >>> unit_height == unit_width
+        True
 
-        >>> calculate_grid_dimensions(image_shape, holes_number_xy=(5, 10))
-        (20, 20)  # 100 // 5 and 200 // 10
+        >>> # (200 // 5, 100 // 10) from 5 holes along x and 10 along y
+        >>> calculate_grid_dimensions(image_shape, None, (5, 10), random_generator)
+        (10, 40)
 
-        >>> calculate_grid_dimensions(image_shape)
-        (10, 20)  # Default calculation: max(2, dimension // 10)
+        >>> # Default calculation: max(2, dimension // 10)
+        >>> calculate_grid_dimensions(image_shape, None, None, random_generator)
+        (10, 20)
 
     """
     height, width = image_shape[:2]
@@ -785,7 +787,7 @@ def generate_grid_holes(
         shift_xy (tuple[int, int]): The global shift to apply to all holes as (shift_x, shift_y).
             Only used when random_offset is False.
         random_generator (np.random.Generator): The random generator for generating random offsets
-            and shuffling. If None, a new Generator will be created.
+            and shuffling.
 
     Returns:
         np.ndarray: An array of hole coordinates, where each hole is represented as
@@ -800,17 +802,16 @@ def generate_grid_holes(
         - The function ensures that all holes remain within the image boundaries.
 
     Examples:
+        >>> import numpy as np
         >>> image_shape = (100, 100)
         >>> grid = (5, 5)
         >>> ratio = 0.5
         >>> random_offset = True
-        >>> random_state = np.random.RandomState(42)
         >>> shift_xy = (0, 0)
-        >>> holes = generate_grid_holes(image_shape, grid, ratio, random_offset, random_state, shift_xy)
-        >>> print(holes.shape)
+        >>> random_generator = np.random.default_rng(137)
+        >>> holes = generate_grid_holes(image_shape, grid, ratio, random_offset, shift_xy, random_generator)
+        >>> holes.shape  # one [x1, y1, x2, y2] row per grid cell
         (25, 4)
-        >>> print(holes[0])  # Example output: [x1, y1, x2, y2] of the first hole
-        [ 1 21 11 31]
 
     """
     height, width = image_shape[:2]

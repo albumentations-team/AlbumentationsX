@@ -4209,3 +4209,13 @@ def test_mosaic_instance_binding_does_not_write_into_donor_metadata():
 
     assert set(donor) == keys
     assert [instance["bbox_labels"] for instance in result["instances"]] == [{"label": "dog"}]
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_dropout_box_filtering_ignores_nan_coded_label_columns() -> None:
+    bboxes = np.array([[0, 0, 10, 10, np.nan]], np.float32)
+    holes = np.array([[0, 0, 5, 10]], np.int32)
+
+    kept = A.augmentations.dropout.functional.filter_bboxes_by_holes(bboxes, holes, (20, 20), 1, 0.1)
+
+    assert len(kept) == 1

@@ -676,11 +676,9 @@ def filter_bboxes_by_holes(
         hole_mask[y_min:y_max, x_min:x_max] = 1
 
     # Filter boxes by area and visibility
-    bboxes_int = bboxes.astype(int)
+    bboxes_int = bboxes[:, :4].astype(int)  # later columns hold labels, which may be NaN-coded
     box_areas = (bboxes_int[:, 2] - bboxes_int[:, 0]) * (bboxes_int[:, 3] - bboxes_int[:, 1])
-    intersection_areas = np.array(
-        [cv2.countNonZero(hole_mask[y:y2, x:x2]) for x, y, x2, y2 in bboxes_int[:, :4].tolist()]
-    )
+    intersection_areas = np.array([cv2.countNonZero(hole_mask[y:y2, x:x2]) for x, y, x2, y2 in bboxes_int.tolist()])
     remaining_areas = box_areas - intersection_areas
     # Safe division: avoid division by zero when box_areas=0
     visibility_ratios = np.divide(

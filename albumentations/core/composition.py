@@ -3228,7 +3228,15 @@ class Compose(BaseCompose, HubMixin):
         state: FrameBinding,
         frames: list[dict[str, Any]],
     ) -> None:
-        for name in state.frame_columns:
+        # A shared label field takes the labels of the first target present in the frame: `bboxes`, their aliases,
+        # `keypoints`, their aliases.
+        names = [
+            name
+            for processor in self.processors.values()
+            for name in processor.data_fields
+            if name in state.frame_columns
+        ]
+        for name in names:
             owners = state.rows[name].frame_ids
             values = data.pop(name)
             canonical = self._additional_targets.get(name, name)
@@ -3240,16 +3248,9 @@ class Compose(BaseCompose, HubMixin):
                 selected = owners == index
                 frames[index][name] = self._restore_frame_coordinate_layout(values[selected], original[name], canonical)
                 for field, label_values in () if labels is None else labels.items():
-                    selected_labels = [value for value, keep in zip(label_values, selected, strict=True) if keep]
                     if field in frames[index]:
-                        previous_labels = frames[index][field]
-                        if isinstance(previous_labels, np.ndarray):
-                            previous_labels = previous_labels.tolist()
-                        if previous_labels != selected_labels:
-                            raise ValueError(
-                                f"Frame {index} label field `{field}` has conflicting outputs across targets",
-                            )
                         continue
+                    selected_labels = [value for value, keep in zip(label_values, selected, strict=True) if keep]
                     original_labels = original.get(field)
                     frames[index][field] = (
                         np.asarray(selected_labels, dtype=original_labels.dtype)

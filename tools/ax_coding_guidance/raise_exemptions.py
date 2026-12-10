@@ -15,7 +15,7 @@ class Exemption:
     reason: str
 
 
-_PENDING_REPLAY_LABELS = "Replayed or string-selected labels, pending the label-manager fix for issue 879."
+_PENDING_REPLAY_LABELS = "Replayed labels whose recovery needs a design, issue 880."
 _REPLAY_RECORD = "A replay record that does not describe this call."
 _INTERNAL_INVARIANT = "A programmer error or a broken library invariant; no sample reaches it."
 _INPUT_CONTRACT = "The call itself is malformed: wrong container, missing or unaligned targets, invalid annotations."
@@ -25,8 +25,6 @@ _GROUPS: tuple[tuple[str, dict[str, int]], ...] = (
     (
         _PENDING_REPLAY_LABELS,
         {
-            "augmentations.dropout.coarse_dropout.ConstrainedCoarseDropout.get_boxes_from_bboxes": 2,
-            "augmentations.dropout.guided_coarse_dropout.GuidedCoarseDropout._get_protected_bboxes": 2,
             "core.composition.ReplayCompose._preprocess_processors": 1,
             "core.label_manager.LabelManager.restore_replay_state": 1,
         },
@@ -171,7 +169,6 @@ _GROUPS: tuple[tuple[str, dict[str, int]], ...] = (
             "augmentations.medical._functional_histology._validate_stain_augmentation_inputs": 7,
             "augmentations.mixing.domain_adaptation_functional.adapt_pixel_distribution": 2,
             "augmentations.mixing.domain_adaptation_functional.fourier_domain_adaptation": 1,
-            "augmentations.mixing.functional._mosaic_cell_geometry_compose": 1,
             "augmentations.mixing.functional.get_opposite_crop_coords": 2,
             "augmentations.pixel._functional_color._check_preconditions": 2,
             "augmentations.pixel._functional_color.colorize": 1,

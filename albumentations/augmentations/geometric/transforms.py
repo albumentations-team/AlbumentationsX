@@ -1683,10 +1683,8 @@ class Morphological(DualTransform):
         making the structure of larger objects more pronounced.
 
     Args:
-        scale (int or tuple/list of int): Specifies the size of the structuring element (kernel) used for the operation.
-            - If an integer is provided, a square kernel of that size will be used.
-            - If a tuple or list is provided, it should contain two integers representing the minimum
-                and maximum sizes for the dilation kernel.
+        scale (tuple[int, int]): Fixed (width, height) of the elliptical structuring element. It is not a
+            sampling range: every call uses the same kernel. Default: (2, 3).
         operation (Literal['erosion', 'dilation']): The morphological operation to apply.
             Default is 'dilation'.
         p (float, optional): The probability of applying this transformation. Default is 0.5.
@@ -1754,7 +1752,6 @@ class Morphological(DualTransform):
     class InitSchema(BaseTransformInitSchema):
         scale: Annotated[
             tuple[int, int],
-            AfterValidator(check_range_bounds(1)),
             AfterValidator(check_range_bounds(1, None)),
         ]
         operation: Literal["erosion", "dilation"]

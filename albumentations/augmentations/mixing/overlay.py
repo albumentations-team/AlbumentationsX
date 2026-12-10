@@ -1,6 +1,7 @@
 """OverlayElements mixing transform."""
 
 import warnings
+from collections.abc import Sequence
 from typing import Any, cast
 
 from numpy.typing import NDArray
@@ -22,6 +23,16 @@ from ._transforms_shared import (
 )
 
 
+def _bbox_pixels(bbox: Sequence[float], image_shape: tuple[int, int]) -> tuple[int, int, int, int] | None:
+    """Return the whole pixels of a normalized element bbox, or `None` when it covers no pixel of the image."""
+    corners = np.array([bbox])
+    # The same float tolerance as `check_bboxes`; NaN fails the comparison.
+    if not all(-1e-8 <= corner <= 1 + 1e-5 for corner in corners[0, :4].tolist()):
+        return None
+    x_min, y_min, x_max, y_max = (int(x) for x in denormalize_bboxes(corners, image_shape)[0][:4])
+    return None if x_max <= x_min or y_max <= y_min else (x_min, y_min, x_max, y_max)
+
+
 class OverlayElements(DualTransform):
     """Apply overlay images/masks onto an input image (e.g. stickers, logos). Optional bboxes
     and masks for placement. Uses metadata_key.
@@ -33,11 +44,9 @@ class OverlayElements(DualTransform):
     Possible Metadata Fields:
         - image (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): The overlay image to be applied. This
             is a required field.
-        - bbox (list[int]): The bounding box specifying the region where the overlay should be applied. It should
-                            contain four floats: [y_min, x_min, y_max, x_max]. If `label_id` is provided, it should
-                            be appended as the fifth element in the bbox. BBox should be in Albumentations format,
-                            that is the same as normalized Pascal VOC format
-                            [x_min / width, y_min / height, x_max / width, y_max / height]
+        - bbox (list[float]): Optional region for the overlay, normalized [x_min, y_min, x_max, y_max] (the
+            Albumentations format). Without it the overlay is placed at a random position.
+        - bbox_id (int): Optional identifier kept with the box as its fifth element.
         - mask (np.ndarray): An optional mask that defines the non-rectangular region of the overlay image. If not
                              provided, the entire overlay image is used.
         - mask_id (int): An optional identifier for the mask. If provided, the regions specified by the mask will
@@ -156,18 +165,15 @@ class OverlayElements(DualTransform):
 
         if "bbox" in metadata:
             bbox = metadata["bbox"]
-            bbox_np = np.array([bbox])
-            x_min = y_min = x_max = y_max = 0
-            # The same float tolerance as `check_bboxes`; NaN fails the comparison.
-            if all(-1e-8 <= corner <= 1 + 1e-5 for corner in bbox_np[0, :4].tolist()):
-                x_min, y_min, x_max, y_max = (int(x) for x in denormalize_bboxes(bbox_np, img_shape[:2])[0][:4])
-            if x_max <= x_min or y_max <= y_min:
+            pixels = _bbox_pixels(bbox, img_shape[:2])
+            if pixels is None:
                 warnings.warn(
                     "OverlayElements: an element whose bbox covers no pixel of the image is skipped.",
                     UserWarning,
                     stacklevel=2,
                 )
                 return None
+            x_min, y_min, x_max, y_max = pixels
 
             if "mask" in metadata:
                 mask = metadata["mask"]
@@ -183,11 +189,15 @@ class OverlayElements(DualTransform):
             else:
                 bbox = (x_min, y_min, x_max, y_max, *bbox[4:])
         else:
+            mask = metadata.get("mask")
             if image_height < overlay_height or image_width < overlay_width:
                 overlay_image = fgeometric.resize(overlay_image, (image_height, image_width), cv2.INTER_AREA)
-                overlay_height, overlay_width = overlay_image.shape[:2]
+                overlay_height, overlay_width = image_height, image_width
+                if mask is not None:
+                    mask = fgeometric.resize(mask, (image_height, image_width), cv2.INTER_NEAREST)
 
-            mask = metadata["mask"] if "mask" in metadata else np.ones_like(overlay_image, dtype=np.uint8)
+            if mask is None:
+                mask = np.ones((overlay_height, overlay_width), dtype=np.uint8)
 
             max_x_offset = image_width - overlay_width
             max_y_offset = image_height - overlay_height

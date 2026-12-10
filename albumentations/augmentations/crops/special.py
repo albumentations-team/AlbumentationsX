@@ -270,9 +270,13 @@ class RandomCropNearBBox(BaseCrop):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
-        >>> image = np.zeros((32, 32, 3), dtype=np.uint8)
-        >>> transform = A.Compose([A.RandomCropNearBBox(max_part_shift=(0.1, 0.5), cropping_bbox_key="test_bbox")])
-        >>> result = transform(image=image, test_bbox=[0, 5, 10, 20])
+        >>> image = np.zeros((100, 100, 3), dtype=np.uint8)
+        >>> bboxes = np.array([[10, 10, 40, 40]], dtype=np.float32)
+        >>> aug = A.Compose(
+        ...     [A.RandomCropNearBBox(max_part_shift=(0.1, 0.5), cropping_bbox_key="test_bbox")],
+        ...     bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        ... )
+        >>> result = aug(image=image, bboxes=bboxes, test_bbox=[0, 5, 10, 20])
 
     """
 

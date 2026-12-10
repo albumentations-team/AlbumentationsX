@@ -1735,6 +1735,8 @@ class BaseCompose(InvocationRngOwner, Serializable):
                 runtime_context=self._rng_context,
                 manual=self._manual_random_state,
             )
+            # The handed-over sources are as final as this instance's, which a child process may not confirm yet.
+            new_instance._rng_process_id = self._rng_process_id  # noqa: SLF001 - same configured-graph class
 
         return new_instance
 
@@ -1853,7 +1855,10 @@ class Compose(BaseCompose, HubMixin):
 
     Examples:
         >>> # Basic usage:
+        >>> import numpy as np
         >>> import albumentations as A
+        >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
+        >>> mask = np.zeros((300, 300), dtype=np.uint8)
         >>> transform = A.Compose([
         ...     A.RandomCrop(width=256, height=256),
         ...     A.HorizontalFlip(p=0.5),
@@ -4933,17 +4938,17 @@ class Sequential(BaseCompose):
     Examples:
         >>> import albumentations as A
         >>> transform = A.Compose([
-        >>>    A.OneOf([
-        >>>        A.Sequential([
-        >>>            A.HorizontalFlip(p=0.5),
-        >>>            A.ShiftScaleRotate(p=0.5),
-        >>>        ]),
-        >>>        A.Sequential([
-        >>>            A.VerticalFlip(p=0.5),
-        >>>            A.RandomBrightnessContrast(p=0.5),
-        >>>        ]),
-        >>>    ], p=1)
-        >>> ])
+        ...    A.OneOf([
+        ...        A.Sequential([
+        ...            A.HorizontalFlip(p=0.5),
+        ...            A.ShiftScaleRotate(p=0.5),
+        ...        ]),
+        ...        A.Sequential([
+        ...            A.VerticalFlip(p=0.5),
+        ...            A.RandomBrightnessContrast(p=0.5),
+        ...        ]),
+        ...    ], p=1)
+        ... ])
 
     """
 

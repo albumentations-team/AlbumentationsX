@@ -262,7 +262,7 @@ class MotionBlur(Blur):
         >>> horizontal_shake = A.Compose([
         ...     A.MotionBlur(
         ...         blur_range=(10, 12),     # Strong blur
-        ...         angle_range=(-5, 5),     # Near-horizontal motion (±5°)
+        ...         angle_range=(0, 5),      # Near-horizontal motion (0° to 5°)
         ...         direction_range=(0, 0),  # Symmetric blur (equally in both directions)
         ...         p=1.0                    # Always apply
         ...     )
@@ -1177,8 +1177,8 @@ class AdvancedBlur(ImageOnlyTransform):
 
         beta_range (tuple[float, float]): Shape parameter of the Generalized Gaussian distribution.
             - beta = 1 gives a standard Gaussian distribution
-            - beta < 1 creates heavier tails, resulting in more uniform, box-like blur
-            - beta > 1 creates lighter tails, resulting in more peaked, focused blur
+            - beta < 1 creates a sharper peak with heavier tails
+            - beta > 1 creates a flatter top with lighter tails, closer to a box blur
             Default: (0.5, 8.0)
 
         noise_range (tuple[float, float]): Controls the strength of multiplicative noise
@@ -1226,14 +1226,14 @@ class AdvancedBlur(ImageOnlyTransform):
         >>> gaussian_image = gaussian_result["image"]
         >>> # The image will have a standard Gaussian blur applied
         >>>
-        >>> # Example 2: Box-like blur (beta < 1)
+        >>> # Example 2: Box-like blur (beta > 1)
         >>> box_like = A.Compose([
         ...     A.AdvancedBlur(
         ...         blur_range=(7, 9),
         ...         sigma_x_range=(0.6, 0.8),
         ...         sigma_y_range=(0.6, 0.8),
         ...         rotate_range=(0, 0),
-        ...         beta_range=(0.5, 0.7),  # Box-like blur (beta < 1)
+        ...         beta_range=(1.0, 6.0),  # Box-like blur (beta > 1)
         ...         noise_range=(0.9, 1.1),  # Slight noise
         ...         p=1.0
         ...     )
@@ -1241,16 +1241,16 @@ class AdvancedBlur(ImageOnlyTransform):
         >>>
         >>> box_result = box_like(image=image)
         >>> box_image = box_result["image"]
-        >>> # The image will have a more box-like blur with heavier tails
+        >>> # The image will have a more box-like blur with a flat-topped kernel
         >>>
-        >>> # Example 3: Peaked blur (beta > 1)
+        >>> # Example 3: Peaked blur (beta < 1)
         >>> peaked = A.Compose([
         ...     A.AdvancedBlur(
         ...         blur_range=(7, 9),
         ...         sigma_x_range=(0.6, 0.8),
         ...         sigma_y_range=(0.6, 0.8),
         ...         rotate_range=(0, 0),
-        ...         beta_range=(3.0, 6.0),  # Peaked blur (beta > 1)
+        ...         beta_range=(0.5, 1.0),  # Peaked blur (beta < 1)
         ...         noise_range=(0.9, 1.1),  # Slight noise
         ...         p=1.0
         ...     )
@@ -1258,7 +1258,7 @@ class AdvancedBlur(ImageOnlyTransform):
         >>>
         >>> peaked_result = peaked(image=image)
         >>> peaked_image = peaked_result["image"]
-        >>> # The image will have a more focused, peaked blur with lighter tails
+        >>> # The image will have a more focused, peaked blur with heavier tails
         >>>
         >>> # Example 4: Anisotropic blur (directional)
         >>> directional = A.Compose([

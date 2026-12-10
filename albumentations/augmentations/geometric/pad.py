@@ -181,7 +181,7 @@ class Pad(BorderCopyInstances, DualTransform):
         ...     ),
         ... ])
         >>>
-        >>> padded_mask_result = mask_transform(image=image, mask=binary_mask)
+        >>> padded_mask_result = mask_transform(image=np.zeros((50, 50, 3), dtype=np.uint8), mask=binary_mask)
         >>> padded_binary_mask = padded_mask_result['mask']  # Shape will be (70, 70)
 
     """
@@ -445,6 +445,8 @@ class PadIfNeeded(Pad):
         >>> # This ensures the output dimensions are divisible by the specified values
         >>> transform_divisor = A.Compose([
         ...     A.PadIfNeeded(
+        ...         min_height=None,
+        ...         min_width=None,
         ...         pad_height_divisor=32,
         ...         pad_width_divisor=32,
         ...         border_mode=cv2.BORDER_CONSTANT,
@@ -524,10 +526,10 @@ class PadIfNeeded(Pad):
         ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['bbox_labels']))
         >>>
         >>> padded_mask_result = mask_transform(
-        ...     image=image,
+        ...     image=np.zeros((50, 50, 3), dtype=np.uint8),
         ...     mask=binary_mask,
-        ...     bboxes=bboxes,
-        ...     bbox_labels=bbox_labels
+        ...     bboxes=np.array([[10, 10, 40, 40]], dtype=np.float32),
+        ...     bbox_labels=['square']
         ... )
         >>> padded_binary_mask = padded_mask_result['mask']  # Shape will be (100, 100)
         >>> padded_result_bboxes = padded_mask_result['bboxes']  # Adjusted for padding

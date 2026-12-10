@@ -187,6 +187,78 @@ def _make_object(
     return {"image": img, "mask": mask}
 
 
+@pytest.mark.parametrize(
+    "donor",
+    [
+        {"bbox": [10, 5, 70, 55]},
+        {"bbox": [0, 0, 80, 60], "mask": np.pad(np.ones((20, 20), dtype=np.uint8), ((20, 20), (20, 40)))},
+    ],
+    ids=["rounded-resize", "bbox-larger-than-mask"],
+)
+def test_copy_and_paste_keeps_pasted_boxes_inside_the_image(donor: dict[str, Any]):
+    item = {"image": np.zeros((60, 80, 3), dtype=np.uint8), "bbox_labels": {"class_id": 3}, **donor}
+    for seed in range(137):
+        transform = A.Compose(
+            [A.CopyAndPaste(scale_range=(0.5, 1.0), p=1.0)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["class_id"]),
+            seed=seed,
+        )
+        result = transform(
+            image=np.zeros((100, 100, 3), dtype=np.uint8),
+            bboxes=np.zeros((0, 4), dtype=np.float32),
+            class_id=[],
+            copy_paste_metadata=[item],
+        )
+
+        assert len(result["bboxes"]) == 1
+        assert result["bboxes"].min() >= 0
+        assert result["bboxes"].max() <= 100
+
+
+def test_copy_and_paste_takes_the_box_from_the_mask_when_the_donor_bbox_leaves_the_image():
+    mask = np.zeros((60, 80), dtype=np.uint8)
+    mask[:20, :20] = 1
+    item = {"image": np.full((60, 80, 3), 200, dtype=np.uint8), "mask": mask, "bbox": [50, 40, 70, 55]}
+    from_mask = 0
+    for seed in range(137):
+        transform = A.Compose([A.CopyAndPaste(p=1.0)], bbox_params=A.BboxParams(coord_format="pascal_voc"), seed=seed)
+        result = transform(
+            image=np.zeros((100, 100, 3), dtype=np.uint8),
+            bboxes=np.zeros((0, 4), dtype=np.float32),
+            copy_paste_metadata=[item],
+        )
+
+        (box,) = result["bboxes"]
+        rows, columns = np.nonzero(result["image"][..., 0])
+        if columns.min() + 50 >= 100 or rows.min() + 40 >= 100:
+            from_mask += 1
+            np.testing.assert_allclose(box, [columns.min(), rows.min(), columns.max() + 1, rows.max() + 1], atol=1e-4)
+    assert from_mask
+
+
+def test_copy_and_paste_keeps_donor_edge_keypoints_inside_the_image():
+    item = {
+        "image": np.zeros((60, 80, 3), dtype=np.uint8),
+        "bbox": [10, 5, 70, 55],
+        "keypoints": np.array([[79, 59]], dtype=np.float32),
+    }
+    for seed in range(137):
+        transform = A.Compose(
+            [A.CopyAndPaste(scale_range=(0.5, 1.0), p=1.0)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc"),
+            keypoint_params=A.KeypointParams(coord_format="xy"),
+            seed=seed,
+        )
+        result = transform(
+            image=np.zeros((100, 100, 3), dtype=np.uint8),
+            bboxes=np.zeros((0, 4), dtype=np.float32),
+            keypoints=np.zeros((0, 2), dtype=np.float32),
+            copy_paste_metadata=[item],
+        )
+
+        assert len(result["keypoints"]) == 1
+
+
 def _make_full_cover_object(fill: int, target_shape: tuple[int, int] = (100, 100)) -> dict[str, Any]:
     """Helper: donor whose tight crop equals target dims, so the new transform places it at (0, 0)
     and the paste covers the whole target deterministically. Use for occlusion tests.
@@ -1336,3 +1408,40 @@ def test_copy_and_paste_empty_binding_keeps_multi_channel_donor_dtype() -> None:
     instances = _copy_paste_bound([], [_donor(_channel_donor_mask(3, np.float32, 8))])
 
     assert [instance["mask"].dtype for instance in instances] == [np.float32]
+
+
+@pytest.mark.parametrize("overlay_shape", [(20, 30, 3), (20, 30, 1), (200, 150, 3)])
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_overlay_elements_writes_mask_id_without_bbox(overlay_shape: tuple[int, int, int], with_mask: bool) -> None:
+    height, width, channels = overlay_shape
+    overlay = {"image": np.full(overlay_shape, 200, dtype=np.uint8), "mask_id": 7}
+    if with_mask:
+        overlay["mask"] = np.ones((height, width), dtype=np.uint8)
+    transform = A.Compose([A.OverlayElements(p=1)], seed=137)
+
+    result = transform(
+        image=np.zeros((100, 100, channels), dtype=np.uint8),
+        mask=np.zeros((100, 100), dtype=np.uint8),
+        overlay_metadata=[overlay],
+    )
+
+    pasted = result["image"].any(axis=-1)
+    assert pasted.sum() == min(height, 100) * min(width, 100)
+    np.testing.assert_array_equal(result["mask"], np.where(pasted, 7, 0).astype(np.uint8))
+
+
+def test_overlay_elements_resizes_the_given_mask_with_an_oversize_overlay() -> None:
+    overlay_mask = np.zeros((200, 200), dtype=np.uint8)
+    overlay_mask[:, :100] = 1
+    transform = A.Compose([A.OverlayElements(p=1)], seed=137)
+
+    result = transform(
+        image=np.zeros((100, 100, 3), dtype=np.uint8),
+        mask=np.zeros((100, 100), dtype=np.uint8),
+        overlay_metadata=[{"image": np.full((200, 200, 3), 200, dtype=np.uint8), "mask": overlay_mask, "mask_id": 7}],
+    )
+
+    expected = np.zeros((100, 100), dtype=np.uint8)
+    expected[:, :50] = 7
+    np.testing.assert_array_equal(result["mask"], expected)
+    np.testing.assert_array_equal(result["image"][..., 0], np.where(expected, 200, 0))

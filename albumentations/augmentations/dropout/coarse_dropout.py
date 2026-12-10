@@ -17,6 +17,7 @@ import albumentations.augmentations.dropout.functional as fdropout
 from albumentations.augmentations.dropout.transforms import BaseDropout, BaseDropoutInitSchema, DropoutFillValue
 from albumentations.core.bbox_utils import denormalize_bboxes
 from albumentations.core.invocation import SamplingContext
+from albumentations.core.label_manager import numeric_selection
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.type_definitions import VECTOR_FIELD_TARGETS, Targets
@@ -206,7 +207,7 @@ class CoarseDropout(BaseDropout):
 
 
 class Erasing(BaseDropout):
-    """Randomly erase rectangular regions (Random Erasing). area_ratio_range, aspect_ratio_range, fill.
+    """Randomly erase rectangular regions (Random Erasing). scale, ratio, fill.
     Improves robustness; common in image classification.
 
     This augmentation helps improve model robustness by randomly masking out rectangular regions in the image,
@@ -431,20 +432,28 @@ class ConstrainedCoarseDropout(BaseDropout):
         If both are provided, mask_indices takes precedence.
 
     Examples:
+        >>> import numpy as np
+        >>> import albumentations as A
+        >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
+        >>> mask = np.zeros((300, 300), dtype=np.uint8)
+        >>> mask[20:80, 20:80] = 1
+        >>>
         >>> # Using segmentation mask
-        >>> transform = ConstrainedCoarseDropout(
-        ...     num_holes_range=(2, 4),        # 2-4 holes per object
-        ...     hole_height_range=(0.2, 0.4),  # 20-40% of sqrt(object area)
-        ...     hole_width_range=(0.2, 0.4),   # 20-40% of sqrt(object area)
-        ...     mask_indices=[1, 2],           # Target objects of class 1 and 2
-        ...     fill=0,                        # Fill holes with black
-        ... )
+        >>> transform = A.Compose([
+        ...     A.ConstrainedCoarseDropout(
+        ...         num_holes_range=(2, 4),        # 2-4 holes per object
+        ...         hole_height_range=(0.2, 0.4),  # 20-40% of sqrt(object area)
+        ...         hole_width_range=(0.2, 0.4),   # 20-40% of sqrt(object area)
+        ...         mask_indices=[1, 2],           # Target objects of class 1 and 2
+        ...         fill=0,                        # Fill holes with black
+        ...     )
+        ... ])
         >>> # Apply to image and its segmentation mask
         >>> transformed = transform(image=image, mask=mask)
 
         >>> # Using bounding boxes with Compose
         >>> transform = A.Compose([
-        ...     ConstrainedCoarseDropout(
+        ...     A.ConstrainedCoarseDropout(
         ...         num_holes_range=(1, 3),
         ...         hole_height_range=(0.3, 0.5),  # 30-50% of box height
         ...         hole_width_range=(0.3, 0.5),   # 30-50% of box width
@@ -534,19 +543,15 @@ class ConstrainedCoarseDropout(BaseDropout):
             return None
 
         label_fields = bbox_processor.params.label_fields
-        encoder = None
+        encoder = first_metadata = None
         if label_fields:
             first_metadata = bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
             encoder = None if first_metadata is None else first_metadata.encoder
         if encoder is not None:
             # Labels that this sample does not have select nothing.
             target_labels = encoder.codes_equal_to(self.bbox_labels)
-        elif all(isinstance(label, (int, float)) for label in self.bbox_labels):
-            target_labels = np.array(self.bbox_labels)
-        elif label_fields is None:
-            raise ValueError("BboxParams.label_fields must be specified when using string labels")
         else:
-            raise ValueError(f"No encoder found for label field {label_fields[0]}")
+            target_labels = numeric_selection(self.bbox_labels, first_metadata)
 
         # Filter boxes by labels (usually in column 4)
         mask = np.isin(bboxes[:, 4], target_labels)

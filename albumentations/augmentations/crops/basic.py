@@ -483,14 +483,14 @@ class Crop(BaseCropAndPad):
         >>> # Example 3: Crop with reflection padding and custom position
         >>> transform_reflect = A.Compose([
         ...     A.Crop(
-        ...         x_min=20, y_min=20, x_max=120, y_max=120,  # Extends beyond the image
+        ...         x_min=0, y_min=0, x_max=120, y_max=120,  # Larger than the 100x100 image
         ...         pad_if_needed=True,
         ...         border_mode=cv2.BORDER_REFLECT_101,  # Reflect image for padding
-        ...         pad_position="top_left"  # Apply padding at top-left
+        ...         pad_position="top_left"  # Keep the image at the top-left
         ...     ),
         ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['bbox_labels']))
         >>>
-        >>> # The part of the crop outside the image is filled by reflection
+        >>> # The crop is 120x120: 20 reflected rows are added at the bottom and 20 columns on the right
         >>> reflect_result = transform_reflect(
         ...     image=image,
         ...     bboxes=bboxes,

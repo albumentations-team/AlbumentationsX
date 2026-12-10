@@ -223,8 +223,8 @@ class ChromaticAberration(ImageOnlyTransform):
             Default: (-0.05, 0.05).
 
         mode (Literal['green_purple', 'red_blue', 'random']): Type of color fringing to apply. Options are:
-            - 'green_purple': Distorts red and blue channels in opposite directions, creating green-purple fringing.
-            - 'red_blue': Distorts red and blue channels in the same direction, creating red-blue fringing.
+            - 'green_purple': Distorts red and blue channels in the same direction, creating green-purple fringing.
+            - 'red_blue': Distorts red and blue channels in opposite directions, creating red-blue fringing.
             - 'random': Randomly chooses between 'green_purple' and 'red_blue' modes for each application.
             Default: 'green_purple'.
 

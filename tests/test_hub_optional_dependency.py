@@ -7,6 +7,7 @@ import textwrap
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 import pytest
 
 import albumentations as A
@@ -17,7 +18,7 @@ from albumentations.core import hub_mixin
 def test_hub_without_optional_dependency(tmp_path: Path, route: str) -> None:
     """Verify remote, local, missing-file, and push routes with Hub imports blocked."""
     script = textwrap.dedent(
-        """
+        r"""
         import importlib.abc
         import sys
         from collections.abc import Sequence
@@ -62,7 +63,7 @@ def test_hub_without_optional_dependency(tmp_path: Path, route: str) -> None:
             with pytest.raises(FileNotFoundError, match="huggingface_hub"):
                 A.Compose.from_pretrained(root, local_files_only=True)
         elif route == "push":
-            with pytest.raises(ImportError, match="huggingface_hub"):
+            with pytest.raises(ImportError, match=r"pip install 'albumentationsx\[hub\]'"):
                 transform.push_to_hub("example/nonexistent")
         """,
     )
@@ -139,6 +140,27 @@ def test_local_load_with_hub_installed(tmp_path: Path) -> None:
 
     assert A.to_dict(loaded) == A.to_dict(transform)
     download.assert_not_called()
+
+
+@pytest.mark.parametrize("route", ["local", "download"])
+def test_from_pretrained_restores_nonserializable_transforms(tmp_path: Path, route: str) -> None:
+    flip = A.Lambda(image=lambda image, **_: image[:, ::-1], name="flip", p=1)
+    A.Compose([flip], telemetry=False).save_pretrained(tmp_path)
+    source = tmp_path if route == "local" else "example/nonexistent"
+
+    with (
+        patch.object(
+            hub_mixin,
+            "hf_hub_download",
+            create=True,
+            return_value=str(tmp_path / "albumentations_config_eval.json"),
+        ),
+        patch.object(hub_mixin, "is_huggingface_hub_available", new=True),
+    ):
+        loaded = A.Compose.from_pretrained(source, nonserializable={"flip": flip})
+
+    image = np.arange(12, dtype=np.uint8).reshape(2, 2, 3)
+    np.testing.assert_array_equal(loaded(image=image)["image"], image[:, ::-1])
 
 
 def test_hub_uncached_offline_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

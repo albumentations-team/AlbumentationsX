@@ -109,6 +109,15 @@ Orientation-reversing 2D transforms apply `KeypointParams.label_mapping` as foll
 
 The [label swapping tests](../../tests/test_keypoint_label_swapping.py) cover these cases.
 
+## Label Values and Containers
+
+- A label field returns in the container of the primary input: a list as a list, an array as an array, also when no row
+  is left. An empty primary array gives donor labels its dtype.
+- A label that a donor or `label_mapping` adds keeps its value. An array whose dtype cannot hold it returns as a float
+  or object array: `2.5` widens an integer array to float, and a string turns it into an object array.
+- Numbers added to a numeric field are an exception: they travel as float32, and Compose warns when that changes them.
+- `label_mapping` and label selections on a numeric field match numbers only. Strings that donors add pass through.
+
 ## CUDA input normalization
 
 `InputNormalizer` applies fixed statistics and computes per-sample normalization in FP32 and casts to the requested dtype.

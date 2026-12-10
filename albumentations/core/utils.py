@@ -597,6 +597,8 @@ class DataProcessor(ABC, Generic[ParamsT]):
                 self.validate_label_field_length(num_rows, len(labels[label_field]), data_name, label_field)
             if num_rows:
                 encoded_columns.append(self.label_manager.process_field(data_name, label_field, labels[label_field]))
+            else:
+                self.label_manager.record_empty_field(data_name, label_field, labels[label_field])
 
         if not num_rows:
             return data_array
@@ -645,7 +647,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             shared_labels = None
             if not data[data_name].size:
                 if labels is not None:
-                    self._handle_empty_data_array(labels)
+                    self._handle_empty_data_array(data_name, labels)
                 if self.default_data_name == "bboxes" and data_name in self.label_manager.metadata:
                     data[data_name] = data[data_name][:, : -len(self.params.label_fields)]
                 continue
@@ -653,10 +655,10 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
         return data
 
-    def _handle_empty_data_array(self, data: dict[str, Any]) -> None:
+    def _handle_empty_data_array(self, data_name: str, data: dict[str, Any]) -> None:
         if self.params.label_fields is not None:
             for label_field in self.params.label_fields:
-                data[label_field] = self.label_manager.handle_empty_data()
+                data[label_field] = self.label_manager.handle_empty_data(data_name, label_field)
 
     def _remove_label_fields(self, data: dict[str, Any], data_name: str, labels: dict[str, Any] | None) -> None:
         if self.params.label_fields is None:

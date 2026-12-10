@@ -546,25 +546,15 @@ class ConstrainedCoarseDropout(BaseDropout):
         if label_fields:
             first_metadata = bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
             encoder = None if first_metadata is None else first_metadata.encoder
-        is_numeric_request = all(isinstance(label, (int, float)) for label in self.bbox_labels)
-
-        if is_numeric_request and encoder is not None:
-            # Integer ids beyond float32 range are stored as encoder indices.
-            known = [label for label in self.bbox_labels if label in encoder.classes_]
-            target_labels = encoder.transform(known)
-        elif not is_numeric_request:
-            if label_fields is None:
-                raise ValueError("BboxParams.label_fields must be specified when using string labels")
-
-            first_class_label = label_fields[0]
-            # Access encoder through label_manager's metadata
-            metadata = bbox_processor.label_manager.metadata["bboxes"][first_class_label]
-            if metadata.encoder is None:
-                raise ValueError(f"No encoder found for label field {first_class_label}")
-
-            target_labels = metadata.encoder.transform(self.bbox_labels)
-        else:
+        if encoder is not None:
+            # Labels that this sample does not have select nothing.
+            target_labels = encoder.codes_equal_to(self.bbox_labels)
+        elif all(isinstance(label, (int, float)) for label in self.bbox_labels):
             target_labels = np.array(self.bbox_labels)
+        elif label_fields is None:
+            raise ValueError("BboxParams.label_fields must be specified when using string labels")
+        else:
+            raise ValueError(f"No encoder found for label field {label_fields[0]}")
 
         # Filter boxes by labels (usually in column 4)
         mask = np.isin(bboxes[:, 4], target_labels)

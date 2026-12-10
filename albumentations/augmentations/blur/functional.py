@@ -109,11 +109,11 @@ def glass_blur(
         # read and write Python integers without holding one object per pixel.
         source = np.repeat(hs, ws.shape[0]) * np.int32(width) + np.tile(ws, hs.shape[0])
         order = np.arange(pixels.size, dtype=np.intp)
-        positions = memoryview(order)
+        positions = order.data
         for i in range(iterations):
             offsets = dxy[(i * source.size + np.arange(source.size)) % len(dxy), i]
             target = (source + offsets[:, 0] * width + offsets[:, 1]).astype(np.int32, copy=False)
-            for first, second in zip(memoryview(source), memoryview(target), strict=True):
+            for first, second in zip(source.data, target.data, strict=True):
                 positions[first], positions[second] = positions[second], positions[first]
         pixels[:] = pixels[order]
     else:

@@ -3769,13 +3769,16 @@ class Compose(BaseCompose, HubMixin):
         if "masks" in binding and "masks" in data:
             mask = data["masks"][original_instance_idx]
             added = "masks" in channel_restorations
-            channel_first = (  # the shape alone cannot tell the layouts apart for masks one pixel wide
+            # (1, H, W) from `ToTensorV2(transpose_mask=True)`. The configured value decides only when the last
+            # axis has length one too, as it can then be either the width or the channel.
+            channel_first = (
                 isinstance(mask, torch.Tensor)
                 and mask.ndim == 3
-                and self._configured_tensor_mask_instance_axis(self.transforms) == 0
+                and mask.shape[0] == 1
+                and (mask.shape[-1] != 1 or self._configured_tensor_mask_instance_axis(self.transforms) == 0)
             )
             if channel_first:
-                if self._unpacks_instance_masks and mask.shape[0] == 1:  # packed `mask` gives (H, W) instances
+                if self._unpacks_instance_masks:  # packed `mask` gives (H, W) instances
                     mask = mask[0]
             elif added and mask.shape[-1] == 1:
                 mask = mask.squeeze(-1)

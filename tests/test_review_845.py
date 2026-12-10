@@ -86,3 +86,16 @@ def test_one_pixel_instance_mask_follows_transpose_mask(transpose_mask: bool, sh
     result = pipeline(image=np.zeros((1, 1, 3), np.uint8), instances=[instance])["instances"]
 
     assert tuple(result[0]["mask"].shape) == shape
+
+
+def test_unused_transposing_converter_does_not_change_the_instance_layout() -> None:
+    pipeline = A.Compose(
+        [A.OneOf([A.ToTensorV2(p=1), A.ToTensorV2(transpose_mask=True, p=0)], p=1)],
+        instance_binding=["masks", "bboxes"],
+        bbox_params=_PASCAL,
+    )
+    instance = {"mask": np.ones((4, 6), np.uint8), "bbox": np.array([0, 0, 6, 4], np.float32)}
+
+    result = pipeline(image=np.zeros((4, 6, 3), np.uint8), instances=[instance])["instances"]
+
+    assert tuple(result[0]["mask"].shape) == (4, 6)

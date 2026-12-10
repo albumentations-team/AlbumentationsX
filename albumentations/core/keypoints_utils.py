@@ -11,6 +11,7 @@ import warnings
 from array import array
 from collections.abc import Sequence
 from contextlib import suppress
+from numbers import Real
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -98,12 +99,12 @@ def _numeric_pairs(mapping: dict[Any, Any]) -> dict[Any, Any]:
 
 
 def _column_mapping(mapping: dict[Any, Any], metadata: LabelMetadata) -> dict[Any, Any]:
-    """Express a numeric mapping in column values, with reserved codes for labels that float32 cannot hold."""
+    """Express a mapping in the values of a numeric column, with reserved codes for labels that float32 cannot hold."""
     targets = metadata.column_values(mapping.values(), register=True)
     column_mapping = dict(zip(metadata.column_values(mapping, register=True), targets, strict=True))
     # Rows that arrived as float32 hold a fraction rounded. A source that spells the rounded value keeps its target.
     for source, target in zip(mapping, targets, strict=True):
-        if source % 1:
+        if isinstance(source, Real) and source % 1:
             column_mapping.setdefault(np.float32(source), target)
     return column_mapping
 
@@ -408,6 +409,15 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
             # The encoder holds every mapping label, so each pair applies. A source that this sample does not have
             # matches no point, and a target that it does not have is a rename.
             encoded_mapping.update(metadata.encoder.encode_mapping(mapping))
+        elif metadata.maps_other_labels:
+            # Recorded rows hold numbers, which a JSON round trip spells as strings; this call's rows hold other labels.
+            strings = {source: target for source, target in mapping.items() if isinstance(source, str)}
+            numbers = {
+                _parse_number(source): _parse_number(target)
+                for source, target in mapping.items()
+                if _converts_to_number(source) and _converts_to_number(target)
+            }
+            encoded_mapping.update(_column_mapping({**strings, **numbers}, metadata))
         else:
             numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):

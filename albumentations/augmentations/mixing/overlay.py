@@ -176,11 +176,15 @@ class OverlayElements(DualTransform):
             else:
                 bbox = (x_min, y_min, x_max, y_max, *bbox[4:])
         else:
+            mask = metadata.get("mask")
             if image_height < overlay_height or image_width < overlay_width:
                 overlay_image = fgeometric.resize(overlay_image, (image_height, image_width), cv2.INTER_AREA)
-                overlay_height, overlay_width = overlay_image.shape[:2]
+                overlay_height, overlay_width = image_height, image_width
+                if mask is not None:
+                    mask = fgeometric.resize(mask, (image_height, image_width), cv2.INTER_NEAREST)
 
-            mask = metadata["mask"] if "mask" in metadata else np.ones_like(overlay_image, dtype=np.uint8)
+            if mask is None:
+                mask = np.ones((overlay_height, overlay_width), dtype=np.uint8)
 
             max_x_offset = image_width - overlay_width
             max_y_offset = image_height - overlay_height

@@ -68,7 +68,6 @@ from .transforms_interface import BasicTransform, DualTransform
 from .type_definitions import (
     VECTOR_FIELD_TARGET_INFO_BY_NAME,
     VECTOR_FIELD_TARGET_NAMES,
-    StackedMasks4D,
     Targets,
 )
 from .utils import DataProcessor, coordinate_dtype, format_args, get_shape
@@ -322,24 +321,6 @@ def _describe_annotation(value: Any) -> str:
     if isinstance(value, np.ndarray):
         return f"array of shape {value.shape}"
     return type(value).__name__
-
-
-def _make_stacked_masks(rows: list[np.ndarray]) -> StackedMasks4D:
-    """Sole construction site for stacked instance masks; only place the canonical 4-D
-    `(N, H, W, C)` shape brand is minted from raw per-instance arrays.
-
-    Input rows may be `(H, W)` or `(H, W, C)`; output is always `(N, H, W, C)` with the canonical
-    trailing channel dim added here so every consumer can index `masks.shape[3]` without rank
-    checks.
-
-    Empty `rows` returns a zero-row 4-D placeholder with `C=1` since no per-instance shape is known.
-    """
-    if not rows:
-        return StackedMasks4D(np.empty((0, 0, 0, 1), dtype=np.uint8))
-    arr = np.stack(rows, axis=0)
-    if arr.ndim == 3:
-        arr = arr[..., np.newaxis]
-    return StackedMasks4D(arr)
 
 
 class BaseCompose(InvocationRngOwner, Serializable):
@@ -3515,7 +3496,8 @@ class Compose(BaseCompose, HubMixin):
 
     def _init_empty_instance_data(self, data: dict[str, Any], binding: frozenset[str]) -> None:
         if "masks" in binding:
-            data["masks"] = _make_stacked_masks([])
+            # (N, H, W) like a non-empty stack, so preprocessing records the channel axis to remove from pasted masks.
+            data["masks"] = np.empty((0, 0, 0), dtype=np.uint8)
         if "bboxes" in binding:
             bbox_proc = self.processors["bboxes"]
             if isinstance(bbox_proc, BboxProcessor):

@@ -206,8 +206,7 @@ def test_copy_and_paste_erases_existing_masks_without_mutating_them(mask_dtype: 
     visibility = [(m & ~region).sum() / m.sum() if m.any() else 1.0 for m in masks > 0]
     survivors = masks[[value >= min_visibility for value in visibility]]
     survivors[:, region] = 0
-    # Appending the uint8 pasted masks promotes bool inputs.
-    assert result["masks"].dtype == np.result_type(masks.dtype, np.uint8)
+    assert result["masks"].dtype == masks.dtype
     np.testing.assert_array_equal(result["masks"][: len(survivors)], survivors)
     pasted = result["masks"][len(survivors) :]
     assert len(pasted) == 2

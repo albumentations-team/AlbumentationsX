@@ -991,7 +991,7 @@ def process_cell_geometry(
             geom_input[name] = value
 
     instance_masks = item.get("masks")
-    if isinstance(instance_masks, np.ndarray) and instance_masks.size > 0:
+    if isinstance(instance_masks, np.ndarray) and len(instance_masks) > 0:
         geom_input["masks"] = instance_masks
 
     # Apply the pipeline (`force_apply` explicit so **geom_input cannot bind to it under mypy)
@@ -1106,7 +1106,7 @@ def assemble_mosaic_instance_masks_stack(
     channels = 1
     for placement_coords, cell_data in processed_cells.items():
         stack = cell_data.get("masks")
-        if stack is None or not isinstance(stack, np.ndarray) or stack.size == 0:
+        if stack is None or not isinstance(stack, np.ndarray) or len(stack) == 0:
             continue
         if stack.ndim == 3:
             stack = stack[..., np.newaxis]

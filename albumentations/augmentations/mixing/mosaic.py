@@ -675,7 +675,7 @@ class Mosaic(DualTransform):
         out: dict[tuple[int, int, int, int], fmixing.ProcessedMosaicItem] = {}
         for placement, cell in processed_cells.items():
             masks = cell.get("masks")
-            if masks is None or not isinstance(masks, np.ndarray) or masks.size == 0:
+            if masks is None or not isinstance(masks, np.ndarray) or len(masks) == 0:
                 out[placement] = cell
                 continue
             bboxes = cell.get("bboxes")

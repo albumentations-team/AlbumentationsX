@@ -162,7 +162,9 @@ class MaskDropout(DualTransform):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
-        mask = np.squeeze(data["mask"], axis=-1)
+        mask = data["mask"]
+        # A zero-channel mask has no objects.
+        mask = np.squeeze(mask, axis=-1) if mask.shape[-1] else np.zeros(mask.shape[:2], dtype=mask.dtype)
 
         label_image, num_labels = fdropout.label(mask, return_num=True)
 

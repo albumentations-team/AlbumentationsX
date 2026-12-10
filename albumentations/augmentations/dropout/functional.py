@@ -1095,7 +1095,8 @@ def get_holes_from_mask(
         np.ndarray: Holes (n, 4) [x1,y1,x2,y2].
 
     """
-    binary_mask = np.isin(mask[..., 0], np.array(mask_indices))
+    # Reducing an empty first-channel slice selects nothing from a zero-channel mask.
+    binary_mask = np.isin(mask[..., :1], np.array(mask_indices)).any(axis=-1)
     if not np.any(binary_mask):  # If no target objects found
         return np.array([], dtype=np.int32).reshape((0, 4))
 

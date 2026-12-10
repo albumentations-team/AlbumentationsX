@@ -155,7 +155,7 @@ class CopyAndPaste(DualTransform):
         ...         scale_range=(0.5, 1.0),  # randomly shrink donors to 50%-100% of fit
         ...         p=1.0,
         ...     ),
-        ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['class_labels']))
+        ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['class_labels']), seed=137)
         >>>
         >>> result = transform(
         ...     image=image,

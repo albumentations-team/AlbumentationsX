@@ -206,7 +206,7 @@ class CoarseDropout(BaseDropout):
 
 
 class Erasing(BaseDropout):
-    """Randomly erase rectangular regions (Random Erasing). area_ratio_range, aspect_ratio_range, fill.
+    """Randomly erase rectangular regions (Random Erasing). scale, ratio, fill.
     Improves robustness; common in image classification.
 
     This augmentation helps improve model robustness by randomly masking out rectangular regions in the image,
@@ -431,8 +431,14 @@ class ConstrainedCoarseDropout(BaseDropout):
         If both are provided, mask_indices takes precedence.
 
     Examples:
+        >>> import numpy as np
+        >>> import albumentations as A
+        >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
+        >>> mask = np.zeros((300, 300), dtype=np.uint8)
+        >>> mask[20:80, 20:80] = 1
+        >>>
         >>> # Using segmentation mask
-        >>> transform = ConstrainedCoarseDropout(
+        >>> transform = A.ConstrainedCoarseDropout(
         ...     num_holes_range=(2, 4),        # 2-4 holes per object
         ...     hole_height_range=(0.2, 0.4),  # 20-40% of sqrt(object area)
         ...     hole_width_range=(0.2, 0.4),   # 20-40% of sqrt(object area)
@@ -444,7 +450,7 @@ class ConstrainedCoarseDropout(BaseDropout):
 
         >>> # Using bounding boxes with Compose
         >>> transform = A.Compose([
-        ...     ConstrainedCoarseDropout(
+        ...     A.ConstrainedCoarseDropout(
         ...         num_holes_range=(1, 3),
         ...         hole_height_range=(0.3, 0.5),  # 30-50% of box height
         ...         hole_width_range=(0.3, 0.5),   # 30-50% of box width
@@ -452,7 +458,7 @@ class ConstrainedCoarseDropout(BaseDropout):
         ...         fill=127,                      # Fill holes with gray
         ...     )
         ... ], bbox_params=A.BboxParams(
-        ...     format='pascal_voc',  # [x_min, y_min, x_max, y_max]
+        ...     coord_format='pascal_voc',  # [x_min, y_min, x_max, y_max]
         ...     label_fields=['labels']  # Specify field containing labels
         ... ))
         >>> # Apply to image and its bounding boxes

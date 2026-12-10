@@ -127,7 +127,7 @@ class ToGray(ImageOnlyTransform):
         >>> transform_lab = A.ToGray(
         ...     method="from_lab",
         ...     p=1.0
-        >>> )
+        ... )
         >>> result = transform_lab(image=image)
         >>> gray_lab = result['image']
         >>>
@@ -135,7 +135,7 @@ class ToGray(ImageOnlyTransform):
         >>> transform_avg = A.ToGray(
         ...     method="average",
         ...     p=1.0
-        >>> )
+        ... )
         >>> result = transform_avg(image=image)
         >>> gray_avg = result['image']
         >>>
@@ -143,7 +143,7 @@ class ToGray(ImageOnlyTransform):
         >>> transform_max = A.ToGray(
         ...     method="max",
         ...     p=1.0
-        >>> )
+        ... )
         >>> result = transform_max(image=image)
         >>> gray_max = result['image']
         >>>
@@ -523,7 +523,7 @@ class ToSepia(ImageOnlyTransform):
         >>> assert 0 <= sepia_image.min() <= sepia_image.max() <= 1.0
         >>>
         # No effect on grayscale images
-        >>> gray_image = np.random.randint(0, 256, (100, 100), dtype=np.uint8)
+        >>> gray_image = np.random.randint(0, 256, (100, 100, 1), dtype=np.uint8)
         >>> transform = A.ToSepia(p=1.0)
         >>> result = transform(image=gray_image)['image']
         >>> assert np.array_equal(result, gray_image)

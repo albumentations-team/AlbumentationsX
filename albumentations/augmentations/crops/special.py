@@ -117,10 +117,10 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         ...         p=1.0
         ...     ),
         ... ], bbox_params=A.BboxParams(
-        ...     format='pascal_voc',
+        ...     coord_format='pascal_voc',
         ...     label_fields=['bbox_labels']
         ... ), keypoint_params=A.KeypointParams(
-        ...     format='xy',
+        ...     coord_format='xy',
         ...     label_fields=['keypoint_labels']
         ... ))
         >>>
@@ -262,8 +262,14 @@ class RandomCropNearBBox(BaseCrop):
     Supported bboxes:
         hbb, obb
     Examples:
-        >>> aug = Compose([RandomCropNearBBox(max_part_shift=(0.1, 0.5), cropping_bbox_key='test_bbox')],
-        >>>              bbox_params=BboxParams("pascal_voc"))
+        >>> import numpy as np
+        >>> import albumentations as A
+        >>> image = np.zeros((100, 100, 3), dtype=np.uint8)
+        >>> bboxes = np.array([[10, 10, 40, 40]], dtype=np.float32)
+        >>> aug = A.Compose(
+        ...     [A.RandomCropNearBBox(max_part_shift=(0.1, 0.5), cropping_bbox_key="test_bbox")],
+        ...     bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        ... )
         >>> result = aug(image=image, bboxes=bboxes, test_bbox=[0, 5, 10, 20])
 
     """

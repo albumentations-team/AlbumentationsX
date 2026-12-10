@@ -227,8 +227,8 @@ class BBoxSafeRandomCrop(BaseCrop):
 
 
 class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
-    """Random crop keeping every bbox inside, then resize to (height, width). erosion_rate sets
-    minimum crop size. Use when no object can be cut off.
+    """Random crop keeping every bbox inside, then resize to (height, width). A positive
+    erosion_rate lets the crop cut into the union of the boxes.
 
     This transform first attempts to crop a random portion of the input image while ensuring that all bounding boxes
     remain within the cropped area. It then resizes the crop to the specified size. This is particularly useful for
@@ -237,14 +237,15 @@ class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
     Args:
         height (int): Height of the output image after resizing.
         width (int): Width of the output image after resizing.
-        erosion_rate (float): A value between 0.0 and 1.0 that determines the minimum allowable size of the crop
-            as a fraction of the original image size. For example, an erosion_rate of 0.2 means the crop will be
-            at least 80% of the original image height and width. Default: 0.0 (no minimum size).
+        erosion_rate (float): Value in [0.0, 1.0]: the fraction by which the union of the boxes may be shrunk
+            before the crop is drawn around it. 0.0 keeps every box whole; larger values let boxes at the edge of
+            the union be cut. A single box is not shrunk for values below 1.0. Without boxes (and at 1.0) the crop
+            height is drawn from [(1 - erosion_rate) * image_height, image_height], at least 1 pixel. Default: 0.0.
         interpolation (OpenCV flag): Flag that is used to specify the interpolation algorithm. Should be one of:
-            cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.AREA, cv2.INTER_LANCZOS4.
+            cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.INTER_AREA, cv2.INTER_LANCZOS4.
             Default: cv2.INTER_LINEAR.
         mask_interpolation (OpenCV flag): Flag that is used to specify the interpolation algorithm for mask.
-            Should be one of: cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.AREA, cv2.INTER_LANCZOS4.
+            Should be one of: cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.INTER_AREA, cv2.INTER_LANCZOS4.
             Default: cv2.INTER_NEAREST.
         p (float): Probability of applying the transform. Default: 1.0.
 
@@ -259,21 +260,17 @@ class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
     Supported bboxes:
         hbb, obb
     Note:
-        - This transform ensures that all bounding boxes in the original image are fully contained within the
-          cropped area. If it's not possible to find such a crop (e.g., when bounding boxes are too spread out),
-          it will default to cropping the entire image.
+        - With erosion_rate=0.0 every bounding box is fully contained in the cropped area.
         - After cropping, the result is resized to the specified (height, width) size.
         - Bounding box coordinates are adjusted to match the new image size.
         - Keypoints are moved along with the crop and scaled to the new image size.
         - If there are no bounding boxes in the image, it will fall back to a random crop.
 
     Mathematical Details:
-        1. A crop region is selected that includes all bounding boxes.
-        2. The crop size is determined by the erosion_rate:
-           min_crop_size = (1 - erosion_rate) * original_size
-        3. If the selected crop is smaller than min_crop_size, it's expanded to meet this requirement.
-        4. The crop is then resized to the specified (height, width) size.
-        5. Bounding box coordinates are transformed to match the new image size:
+        1. The union of all boxes is shrunk to (1 - erosion_rate) of its width and height, around its center.
+        2. A random crop that contains the shrunk union is selected.
+        3. The crop is resized to the specified (height, width) size.
+        4. Bounding box coordinates are transformed to match the new image size:
            new_coord = (old_coord - crop_start) * (new_size / crop_size)
 
     Examples:
@@ -305,10 +302,10 @@ class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
         >>> transform_basic = A.Compose([
         ...     A.RandomSizedBBoxSafeCrop(height=224, width=224, p=1.0),
         ... ], bbox_params=A.BboxParams(
-        ...     format='pascal_voc',
+        ...     coord_format='pascal_voc',
         ...     label_fields=['bbox_labels']
         ... ), keypoint_params=A.KeypointParams(
-        ...     format='xy',
+        ...     coord_format='xy',
         ...     label_fields=['keypoint_labels']
         ... ))
         >>>
@@ -330,22 +327,22 @@ class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
         >>> transformed_keypoints = result_basic['keypoints']  # Keypoints adjusted to new coordinates
         >>> transformed_keypoint_labels = result_basic['keypoint_labels']  # Original labels preserved
         >>>
-        >>> # Example 2: With erosion_rate for more flexibility in crop placement
+        >>> # Example 2: With erosion_rate, so the crop may cut into the union of the boxes
         >>> transform_erosion = A.Compose([
         ...     A.RandomSizedBBoxSafeCrop(
         ...         height=256,
         ...         width=256,
-        ...         erosion_rate=0.2,  # Allows 20% flexibility in crop placement
+        ...         erosion_rate=0.2,  # The union of the boxes may be shrunk by 20%
         ...         interpolation=cv2.INTER_CUBIC,  # Higher quality interpolation
         ...         mask_interpolation=cv2.INTER_NEAREST,  # Preserve mask edges
         ...         p=1.0
         ...     ),
         ... ], bbox_params=A.BboxParams(
-        ...     format='pascal_voc',
+        ...     coord_format='pascal_voc',
         ...     label_fields=['bbox_labels'],
         ...     min_visibility=0.3  # Only keep bboxes with at least 30% visibility
         ... ), keypoint_params=A.KeypointParams(
-        ...     format='xy',
+        ...     coord_format='xy',
         ...     label_fields=['keypoint_labels'],
         ...     remove_invisible=True  # Remove keypoints outside the crop
         ... ))
@@ -360,8 +357,7 @@ class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # With erosion_rate=0.2, the crop has more flexibility in placement
-        >>> # while still ensuring all bounding boxes are included
+        >>> # With erosion_rate=0.2 the outer boxes may be partly cut off
 
     """
 

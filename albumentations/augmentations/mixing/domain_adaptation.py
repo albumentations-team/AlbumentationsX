@@ -499,7 +499,7 @@ class FDA(BaseDomainAdaptation):
         ...     for j in range(100):
         ...         another_target[i, j, 0] = (i // 10) * 25
         ...         another_target[i, j, 1] = (j // 10) * 25
-        ...         another_target[i, j, 2] = ((i + j) // 10) * 25
+        ...         another_target[i, j, 2] = ((i + j) // 20) * 25
         >>> target_imgs.append(another_target)
         >>>
         >>> # Using default FDA settings with multiple target images

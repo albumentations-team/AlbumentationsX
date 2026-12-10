@@ -1337,3 +1337,23 @@ def test_copy_and_paste_empty_binding_keeps_multi_channel_donor_dtype() -> None:
     instances = _copy_paste_bound([], [_donor(_channel_donor_mask(3, np.float32, 8))])
 
     assert [instance["mask"].dtype for instance in instances] == [np.float32]
+
+
+@pytest.mark.parametrize("overlay_shape", [(20, 30, 3), (20, 30, 1), (200, 150, 3)])
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_overlay_elements_writes_mask_id_without_bbox(overlay_shape: tuple[int, int, int], with_mask: bool) -> None:
+    height, width, channels = overlay_shape
+    overlay = {"image": np.full(overlay_shape, 200, dtype=np.uint8), "mask_id": 7}
+    if with_mask:
+        overlay["mask"] = np.ones((height, width), dtype=np.uint8)
+    transform = A.Compose([A.OverlayElements(p=1)], seed=137)
+
+    result = transform(
+        image=np.zeros((100, 100, channels), dtype=np.uint8),
+        mask=np.zeros((100, 100), dtype=np.uint8),
+        overlay_metadata=[overlay],
+    )
+
+    pasted = result["image"].any(axis=-1)
+    assert pasted.sum() == min(height, 100) * min(width, 100)
+    np.testing.assert_array_equal(result["mask"], np.where(pasted, 7, 0).astype(np.uint8))

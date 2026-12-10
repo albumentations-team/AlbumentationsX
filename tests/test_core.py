@@ -3386,3 +3386,132 @@ def test_donor_replay_accepts_new_nan_label_objects():
     replayed = A.ReplayCompose.replay(first["replay"], **data())
 
     np.testing.assert_array_equal(replayed["labels"], first["labels"])
+
+
+def _shared_label_compose(transforms: list[Any], **kwargs: Any) -> A.Compose:
+    return A.Compose(
+        transforms,
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["label"]),
+        keypoint_params=A.KeypointParams("xy", label_fields=["label"], **kwargs),
+        additional_targets={"bboxes2": "bboxes", "keypoints2": "keypoints"},
+    )
+
+
+@pytest.mark.parametrize("labels", [["cat", "dog"], np.array(["cat", "dog"]), [137, 138]])
+@pytest.mark.parametrize(
+    ["targets", "kept_row"],
+    [
+        (("bboxes", "keypoints"), 1),
+        (("bboxes2", "keypoints"), 1),
+        (("bboxes",), 1),
+        (("keypoints",), 0),
+        (("keypoints2",), 0),
+    ],
+)
+def test_shared_label_field_returns_bbox_labels(labels, targets, kept_row):
+    # The crop keeps the second box and the first point.
+    rows = {
+        "bboxes": np.array([[0, 0, 4, 4], [10, 0, 14, 4]], np.float32),
+        "keypoints": np.array([[12, 2], [2, 2]], np.float32),
+    }
+    compose = _shared_label_compose([A.Crop(x_min=8, y_min=0, x_max=16, y_max=8)])
+
+    result = compose(
+        image=np.zeros((8, 16, 3), np.uint8),
+        label=labels,
+        **{name: rows[name.rstrip("2")] for name in targets},
+    )
+
+    assert [len(result[name]) for name in targets] == [1] * len(targets)
+    np.testing.assert_array_equal(result["label"], [labels[kept_row]])
+    assert type(result["label"]) is type(labels)
+
+
+def test_shared_label_field_ignores_keypoint_label_mapping_when_boxes_are_passed():
+    compose = _shared_label_compose([A.HorizontalFlip(p=1)], label_mapping={"HorizontalFlip": {"label": {"l": "r"}}})
+    image = np.zeros((8, 16, 3), np.uint8)
+    points = np.array([[2, 2]], np.float32)
+
+    with_boxes = compose(image=image, bboxes=np.array([[0, 0, 4, 4]], np.float32), keypoints=points, label=["l"])
+    without_boxes = compose(image=image, keypoints=points, label=["l"])
+
+    assert with_boxes["label"] == ["l"]
+    assert without_boxes["label"] == ["r"]
+
+
+def test_shared_label_field_with_empty_targets():
+    compose = _shared_label_compose([A.NoOp()])
+
+    result = compose(
+        image=np.zeros((8, 16, 3), np.uint8),
+        bboxes=np.empty((0, 4), np.float32),
+        keypoints=np.empty((0, 2), np.float32),
+        label=[],
+    )
+
+    assert result["label"] == []
+
+
+def test_shared_label_field_needs_one_label_per_keypoint():
+    compose = _shared_label_compose([A.NoOp()])
+
+    with pytest.raises(ValueError, match="keypoints and label do not match"):
+        compose(
+            image=np.zeros((8, 16, 3), np.uint8),
+            bboxes=np.array([[0, 0, 4, 4]], np.float32),
+            keypoints=np.array([[1, 1], [2, 2]], np.float32),
+            label=["cat"],
+        )
+
+
+@pytest.mark.parametrize("instance_binding", [None, ["bboxes", "masks"]])
+def test_shared_label_field_mosaic_donor_keeps_labels_per_target(instance_binding):
+    image = np.zeros((20, 100, 3), np.uint8)
+    box = np.array([0, 0, 100, 20], np.float32)
+    point = np.array([[50, 5]], np.float32)
+    donor = {"image": image, "keypoints": point, "keypoint_labels": {"label": ["point"]}}
+    primary: dict[str, Any] = {"image": image, "keypoints": np.empty((0, 2), np.float32), "label": []}
+    if instance_binding is None:
+        donor |= {"bboxes": box[None], "bbox_labels": {"label": ["box"]}}
+        primary["bboxes"] = np.empty((0, 4), np.float32)
+    else:
+        mask = np.ones((20, 100), np.uint8)
+        donor |= {"masks": mask[None], "bboxes": box[None], "bbox_labels": {"label": ["box"]}}
+        primary = {"image": image, "instances": [], "keypoints": primary["keypoints"], "label": []}
+    compose = A.Compose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(20, 200), cell_shape=(20, 100), center_range=(0.5, 0.5), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["label"]),
+        keypoint_params=A.KeypointParams("xy", label_fields=["label"]),
+        instance_binding=instance_binding,
+    )
+
+    result = compose(**primary, mosaic_metadata=[donor])
+
+    if instance_binding is None:
+        assert result["label"] == ["box"]
+    else:
+        assert [instance["bbox_labels"] for instance in result["instances"]] == [{"label": "box"}]
+        assert result["label"] == ["point"]
+
+
+def test_mosaic_instance_binding_does_not_write_into_donor_metadata():
+    image = np.zeros((20, 100, 3), np.uint8)
+    donor = {
+        "image": image,
+        "masks": np.ones((1, 20, 100), np.uint8),
+        "bboxes": np.array([[0, 0, 100, 20]], np.float32),
+        "label": ["cat"],
+    }
+    compose = A.Compose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(20, 200), cell_shape=(20, 100), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["label"]),
+        instance_binding=["bboxes", "masks"],
+    )
+    keys = set(donor)
+    compose(image=image, instances=[], mosaic_metadata=[donor])
+    donor["label"] = ["dog"]
+
+    result = compose(image=image, instances=[], mosaic_metadata=[donor])
+
+    assert set(donor) == keys
+    assert [instance["bbox_labels"] for instance in result["instances"]] == [{"label": "dog"}]

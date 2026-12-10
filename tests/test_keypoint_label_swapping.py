@@ -854,3 +854,18 @@ def test_numeric_strings_still_map_numeric_labels_without_warning() -> None:
         )
 
     assert result["ids"] == [2.0]
+
+
+def test_string_mapping_labels_that_the_sample_lacks_are_silent() -> None:
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["l"], label_mapping={"HorizontalFlip": {"l": {"absent": "unused", "a": "new"}}}
+        ),
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = transform(image=np.zeros((20, 100, 3), np.uint8), keypoints=np.zeros((1, 2), np.float32), l=["a"])
+
+    assert result["l"] == ["new"]

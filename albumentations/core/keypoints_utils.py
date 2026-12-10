@@ -367,45 +367,15 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         }
 
     def _convert_single_mapping(self, mapping: dict[Any, Any], metadata: LabelMetadata) -> dict[int, int]:
-        """Convert one label field mapping to encoded ints (private). Uses metadata.encoder;
-        warns if labels not in encoder. Call from convert_label_mappings_to_encoded.
-        """
+        """Convert one label field mapping to encoded ints (private). Call from convert_label_mappings_to_encoded."""
         encoded_mapping: dict[int, int] = {}
 
         if metadata.encoder is not None:
-            # Pre-filter valid labels to avoid repeated lookups
-            encoder_classes = set(metadata.encoder.classes_)
-            valid_from_labels = set(mapping.keys()) & encoder_classes
-            valid_to_labels = set(mapping.values()) & encoder_classes
-
-            # Filter to only valid mappings where both from and to exist
-            valid_mappings = {k: v for k, v in mapping.items() if k in valid_from_labels and v in valid_to_labels}
-
-            if valid_mappings:
-                from_labels = list(valid_mappings.keys())
-                to_labels = list(valid_mappings.values())
-                from_encoded = metadata.encoder.transform(from_labels)
-                to_encoded = metadata.encoder.transform(to_labels)
-
-                encoded_mapping.update(dict(zip(from_encoded, to_encoded, strict=True)))
-
-            # Track missing labels for warning
-            missing_labels = []
-            for from_label, to_label in mapping.items():
-                if from_label not in encoder_classes:
-                    missing_labels.append(from_label)
-                if to_label not in encoder_classes:
-                    missing_labels.append(to_label)
-
-            # Warn about missing labels
-            if missing_labels:
-                unique_missing = list(set(missing_labels))
-                warnings.warn(
-                    f"Labels {unique_missing} in label_mapping are not found in the dataset. "
-                    "These mappings will be ignored. Check your label_mapping configuration.",
-                    UserWarning,
-                    stacklevel=3,
-                )
+            # The encoder holds every mapping label, so each pair applies. A source that this sample does not have
+            # matches no point, and a target that it does not have is a rename.
+            from_encoded = metadata.encoder.transform(list(mapping.keys()))
+            to_encoded = metadata.encoder.transform(list(mapping.values()))
+            encoded_mapping.update(dict(zip(from_encoded, to_encoded, strict=True)))
         else:
             numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):

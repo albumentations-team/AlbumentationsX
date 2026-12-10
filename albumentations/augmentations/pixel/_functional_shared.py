@@ -54,7 +54,7 @@ OPENCV_MAX_CHANNELS = get_opencv_max_channels()
 
 def apply_cv2_filter(process_fn: Callable[..., np.ndarray], img: np.ndarray, **kwargs: Any) -> np.ndarray:
     """Call an OpenCV filter on `img`, splitting channels only above OpenCV's channel limit."""
-    if img.shape[-1] > OPENCV_MAX_CHANNELS:
+    if img.ndim > 2 and img.shape[-1] > OPENCV_MAX_CHANNELS:
         return maybe_process_in_chunks(process_fn, **kwargs)(img)
     return process_fn(img, **kwargs)
 

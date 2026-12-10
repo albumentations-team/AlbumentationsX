@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal
 
 from numpy.typing import NDArray
 
+import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import (
     SampledParams,
@@ -18,7 +19,6 @@ from ._color_shared import (
     Field,
     ImageOnlyTransform,
     Self,
-    albucore,
     check_range_bounds,
     cv2,
     fpixel,
@@ -52,9 +52,7 @@ def _generate_resized_plasma(
         roughness=roughness,
         random_generator=random_generator,
     )
-    if plasma_shape == target_shape:
-        return plasma
-    return albucore.resize(plasma, (target_shape[1], target_shape[0]), interpolation=cv2.INTER_LINEAR)
+    return fgeometric.resize(plasma, target_shape, cv2.INTER_LINEAR)
 
 
 class PlasmaBrightnessContrast(ImageOnlyTransform):

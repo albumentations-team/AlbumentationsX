@@ -33,6 +33,7 @@ from albumentations.core.transforms_interface import (
     ImageOnlyTransform,
 )
 from albumentations.core.type_definitions import VolumeType
+from albumentations.core.utils import call_with_channel_axis
 
 from . import functional as fblur
 
@@ -605,7 +606,7 @@ class MedianBlur(Blur):
     def apply(
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], kernel: int, **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return median_blur(img, kernel)
+        return call_with_channel_axis(median_blur, img, kernel)
 
 
 class GaussianBlur(ImageOnlyTransform):

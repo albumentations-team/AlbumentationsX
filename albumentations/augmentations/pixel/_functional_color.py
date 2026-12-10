@@ -622,7 +622,7 @@ def channel_shuffle(
     ):
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", _swap_rgb_channels(img))
 
-    if img.shape[-1] > OPENCV_MAX_CHANNELS:
+    if img.ndim > 2 and img.shape[-1] > OPENCV_MAX_CHANNELS:
         return cast(
             "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", np.take(img, channels_shuffled, axis=-1)
         )

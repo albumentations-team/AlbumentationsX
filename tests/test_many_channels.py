@@ -1,4 +1,4 @@
-"""Images with more channels than OpenCV accepts (#800)."""
+"""Images with more channels than OpenCV accepts (#800), and `(H, W)` images that are wider than that."""
 
 from typing import Any
 
@@ -14,7 +14,7 @@ WIDE_CHANNELS = (OPENCV_MAX_CHANNELS + 1, OPENCV_MAX_CHANNELS + 2)
 
 PER_CHANNEL_CASES: list[tuple[type[A.ImageOnlyTransform], dict[str, Any]]] = [
     (A.GaussianBlur, {}),
-    (A.GaussianBlur, {"blur_range": (0, 0)}),
+    (A.GaussianBlur, {"blur_range": (3, 3)}),
     (A.GlassBlur, {"mode": "fast"}),
     (A.GlassBlur, {"mode": "exact"}),
     (A.Blur, {}),
@@ -156,3 +156,40 @@ def test_he_stain_fit_rejects_non_rgb_images(method: str, channels: int) -> None
 
     with pytest.raises(ValueError, match="expects 3-channel images"):
         transform(image=_image(channels, np.uint8))
+
+
+@pytest.mark.parametrize("transform_cls", [A.PlasmaBrightnessContrast, A.PlasmaShadow])
+def test_plasma_is_resized_to_images_wider_than_the_channel_limit(
+    transform_cls: type[A.ImageOnlyTransform],
+) -> None:
+    transform = transform_cls(plasma_size=OPENCV_MAX_CHANNELS + 1, p=1)
+    image = np.full((150, 160, 3), 100, np.uint8)
+
+    assert _apply(transform, image).shape == image.shape
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Blur(p=1),
+        A.MedianBlur(p=1),
+        A.GaussianBlur(p=1),
+        A.GlassBlur(p=1),
+        A.Morphological(p=1),
+        A.UnsharpMask(p=1),
+        A.Emboss(p=1),
+        A.PadIfNeeded(min_height=32, min_width=160, p=1),
+    ],
+    ids=lambda transform: type(transform).__name__,
+)
+def test_direct_call_keeps_a_wide_grayscale_image_two_dimensional(transform: A.BasicTransform, dtype: type) -> None:
+    image = _image(1, dtype)[..., 0].repeat(6, axis=1)
+    transform.set_random_seed(137)
+    expected = transform(image=image[..., None])["image"]
+    transform.set_random_seed(137)
+
+    result = transform(image=image)["image"]
+
+    assert result.ndim == 2
+    np.testing.assert_array_equal(result, expected.reshape(result.shape))

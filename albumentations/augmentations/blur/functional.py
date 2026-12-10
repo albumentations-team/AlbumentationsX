@@ -22,6 +22,7 @@ from pydantic import ValidationInfo
 from albumentations.augmentations.geometric.functional import scale
 from albumentations.augmentations.pixel.functional import apply_cv2_filter, convolve
 from albumentations.core.type_definitions import EIGHT, ImageFloat32, ImageUInt8
+from albumentations.core.utils import call_with_channel_axis
 
 __all__ = ["box_blur", "central_zoom", "defocus", "glass_blur", "zoom_blur"]
 
@@ -52,7 +53,7 @@ def box_blur(
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Blurred image.
 
     """
-    return albucore.box_blur(img, ksize)
+    return call_with_channel_axis(albucore.box_blur, img, ksize)
 
 
 def glass_blur(

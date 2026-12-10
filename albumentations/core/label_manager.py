@@ -8,7 +8,6 @@ values and restoration of original data types after processing.
 """
 
 import math
-import warnings
 from array import array
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -23,7 +22,7 @@ import numpy as np
 # float32 represents every integer up to 2**24 exactly; larger ids need an index table.
 MAX_FLOAT32_EXACT_INT = 2**24
 # An arbitrary float32 bit pattern near -3e38, which no round decimal gives. It and the values after it stand for donor
-# labels that are not numbers in a numeric label column.
+# labels that float32 cannot hold in a numeric label column: strings, large ids.
 _FIRST_OTHER_LABEL_BITS = 0xFF6A5C3B
 _COLUMN_NUMBER_TYPES = frozenset((int, float, bool))
 # A float32 column returns floats, so fields of these types are converted back.
@@ -119,7 +118,7 @@ def _python_scalars(labels: np.ndarray) -> list[Any]:
 
 
 def _dtype_holds(dtype: np.dtype, labels: np.ndarray) -> bool:
-    """Return True when an array of a numeric or bool `dtype` keeps each label. A float dtype may round."""
+    """Return True when each label is a number in the range of a numeric or bool `dtype`. A float dtype may round."""
     values = labels.tolist()  # a list is faster to scan than an object array
     label_types = set(map(type, values))
     if any(issubclass(label_type, np.generic) for label_type in label_types):
@@ -148,13 +147,23 @@ def restore_label_array(labels: np.ndarray, dtype: np.dtype) -> np.ndarray:
             return labels
         restored = np.asarray(labels.tolist())
         return restored.astype(np.result_type(dtype, restored.dtype), copy=False)
-    if dtype.kind not in "biuf" or _dtype_holds(dtype, labels):
+    if dtype.kind not in "biuf" or (dtype.kind != "f" and _dtype_holds(dtype, labels)):
         return labels.astype(dtype)
-    if dtype.kind in "iu" and _dtype_holds(np.dtype(np.float64), labels):
-        widened = labels.astype(np.float64)
-        # float64 must keep each value; NaN equals nothing, itself included.
-        if all(new == old or _is_nan(old) for new, old in zip(widened.tolist(), _python_scalars(labels), strict=True)):
-            return widened
+    # float64 holds every float; only other labels need the check below.
+    if dtype == np.float64 and {float}.issuperset(map(type, labels.tolist())):
+        return labels.astype(dtype)
+    # A bool array does not turn into numbers.
+    if dtype.kind != "b" and _dtype_holds(np.dtype(np.float64), labels):
+        originals = _python_scalars(labels)
+        for candidate in (dtype, np.dtype(np.float64)) if dtype.kind == "f" else (np.dtype(np.float64),):
+            with np.errstate(over="ignore"):
+                converted = labels.astype(candidate)
+            # NaN equals nothing, itself included. float32 and float16 keep their own precision for fractions.
+            if all(
+                new == old or _is_nan(old) or (candidate.itemsize <= 4 and old % 1)
+                for new, old in zip(converted.tolist(), originals, strict=True)
+            ):
+                return converted
     return labels
 
 
@@ -409,8 +418,8 @@ class LabelEncoder:
 @dataclass
 class LabelMetadata:
     """Stores metadata for a label field: input_type, is_numerical, dtype, the element type of an int or bool
-    sequence, and optional LabelEncoder for encoding and decoding. A numeric field also lists the donor labels that
-    are not numbers, in the order of their reserved codes.
+    sequence, and optional LabelEncoder for encoding and decoding. A numeric field also lists the donor and
+    label_mapping labels that its float32 column cannot hold, in the order of their reserved codes.
     """
 
     input_type: type
@@ -419,6 +428,39 @@ class LabelMetadata:
     encoder: LabelEncoder | None = None
     element_type: type | None = None
     other_labels: list[Any] = field(default_factory=list)
+
+    def column_values(self, labels: Iterable[Any], *, register: bool) -> list[Any]:
+        """Return the values that labels have in the numeric column. A label that float32 cannot hold has a reserved
+        code. With `register`, a new such label gets one; without it, a label without a code is left out.
+        """
+        # Fractions of a float32 or float16 array have the precision that the user chose.
+        rounds_fractions = self.dtype is not None and self.dtype.kind == "f" and self.dtype.itemsize <= 4
+        # Equal numbers share a code; other labels also differ by type.
+        indices = {
+            (Real if isinstance(label, Real) else type(label), label): index
+            for index, label in enumerate(self.other_labels)
+        }
+        values = []
+        # A number beyond the float32 range becomes inf and so gets a code.
+        with np.errstate(over="ignore"):
+            for label in labels:
+                kind, value = type(label), label
+                if isinstance(label, (Real, np.bool_)):
+                    number = label.item() if isinstance(label, np.generic) else label
+                    stored = np.float32(number)
+                    # NaN equals nothing, itself included.
+                    if float(stored) == number or _is_nan(number) or (rounds_fractions and number % 1):
+                        values.append(stored)
+                        continue
+                    kind, value = Real, number
+                index = indices.get((kind, value))
+                if index is None:
+                    if not register:
+                        continue
+                    index = indices[kind, value] = len(self.other_labels)
+                    self.other_labels.append(value)
+                values.append(_other_label_code(index))
+        return values
 
 
 class LabelReplayMetadata(TypedDict):
@@ -587,16 +629,11 @@ class LabelManager:
         via LabelEncoder. Returns ndarray. Used before applying transforms.
         """
         if metadata.is_numerical:
-            if from_donor and has_values_beyond_float32(field_data):
-                warnings.warn(
-                    "Labels that float32 cannot hold exactly were added to a label field that started with "
-                    "labels it can hold. They are stored as float32 and may change. Put such labels in the "
-                    "first annotation source to keep them exact.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-            if from_donor and np.asarray(field_data).dtype.kind not in "biuf":
-                return self._encode_mixed_donor_labels(field_data, metadata)
+            if from_donor and (
+                has_values_beyond_float32(field_data) or np.asarray(field_data).dtype.kind not in "biuf"
+            ):
+                labels = field_data.tolist() if isinstance(field_data, np.ndarray) else field_data
+                return np.array(metadata.column_values(labels, register=True), dtype=np.float32).reshape(-1, 1)
             # For numerical values, convert to float32 for processing
             if isinstance(field_data, np.ndarray):
                 return field_data.reshape(-1, 1).astype(np.float32)
@@ -606,22 +643,6 @@ class LabelManager:
         if metadata.encoder is None:
             raise ValueError("Encoder not initialized for non-numerical data")
         return metadata.encoder.transform(field_data).reshape(-1, 1)
-
-    @staticmethod
-    def _encode_mixed_donor_labels(field_data: Any, metadata: LabelMetadata) -> np.ndarray:
-        """Encode donor labels for a numeric column, giving each distinct label that is not a number a reserved code."""
-        labels = field_data.tolist() if isinstance(field_data, np.ndarray) else field_data
-        column = np.empty((len(labels), 1), dtype=np.float32)
-        indices = {(type(label), label): index for index, label in enumerate(metadata.other_labels)}
-        for row, label in enumerate(labels):
-            if isinstance(label, (Real, np.bool_)):
-                column[row] = label
-                continue
-            index = indices.setdefault((type(label), label), len(metadata.other_labels))
-            if index == len(metadata.other_labels):
-                metadata.other_labels.append(label)
-            column[row] = _other_label_code(index)
-        return column
 
     @staticmethod
     def _restore_other_labels(encoded_data: np.ndarray, metadata: LabelMetadata) -> list[Any] | np.ndarray | None:
@@ -641,7 +662,7 @@ class LabelManager:
             else _restore_number(value, element_type)
             for value in values
         ]
-        return labels if metadata.dtype is None else np.array(labels, dtype=object)
+        return labels if metadata.dtype is None else restore_label_array(np.array(labels, dtype=object), metadata.dtype)
 
     def _decode_data(self, encoded_data: np.ndarray, metadata: LabelMetadata) -> np.ndarray:
         """Decode encoded array back to labels using metadata (dtype or encoder inverse_transform).
@@ -650,11 +671,12 @@ class LabelManager:
         if metadata.is_numerical:
             if metadata.dtype is None:
                 return encoded_data.flatten()  # Flatten for list conversion
-            if metadata.dtype.kind not in "iu":
+            # A float32 column converts to float32 and wider floats without loss.
+            if metadata.dtype.kind not in "iu" and metadata.dtype.itemsize >= 4:
                 return encoded_data.astype(metadata.dtype)
-            with np.errstate(invalid="ignore"):
+            with np.errstate(invalid="ignore", over="ignore"):
                 converted = encoded_data.astype(metadata.dtype)
-            # A donor or label_mapping number that the integer dtype cannot hold widens the array.
+            # A donor or label_mapping number that an integer or float16 dtype cannot hold widens the array.
             return converted if (converted == encoded_data).all() else encoded_data.astype(np.float64)
 
         if metadata.encoder is None:

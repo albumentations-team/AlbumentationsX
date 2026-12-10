@@ -534,7 +534,7 @@ class ConstrainedCoarseDropout(BaseDropout):
             return None
 
         label_fields = bbox_processor.params.label_fields
-        encoder = None
+        encoder = first_metadata = None
         if label_fields:
             first_metadata = bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
             encoder = None if first_metadata is None else first_metadata.encoder
@@ -543,6 +543,8 @@ class ConstrainedCoarseDropout(BaseDropout):
             target_labels = encoder.codes_equal_to(self.bbox_labels)
         elif all(isinstance(label, (int, float)) for label in self.bbox_labels):
             target_labels = np.array(self.bbox_labels)
+            if first_metadata is not None and first_metadata.other_labels:
+                target_labels = np.array(first_metadata.column_values(self.bbox_labels, register=False))
         elif label_fields is None:
             raise ValueError("BboxParams.label_fields must be specified when using string labels")
         else:

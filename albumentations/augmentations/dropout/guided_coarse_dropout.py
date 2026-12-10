@@ -177,6 +177,8 @@ class GuidedCoarseDropout(BaseDropout):
             protected_labels = first_metadata.encoder.codes_equal_to(self.protected_bbox_labels)
         elif all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
             protected_labels = np.asarray(self.protected_bbox_labels)
+            if first_metadata is not None and first_metadata.other_labels:
+                protected_labels = np.array(first_metadata.column_values(self.protected_bbox_labels, register=False))
         elif label_fields is None:
             raise ValueError("BboxParams.label_fields is required for string protected_bbox_labels")
         else:

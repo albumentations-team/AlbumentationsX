@@ -114,7 +114,8 @@ The [label swapping tests](../../tests/test_keypoint_label_swapping.py) cover th
   is left. An empty primary array gives donor labels its dtype.
 - A label that a donor or `label_mapping` adds keeps its value. An array whose dtype cannot hold it returns as a float
   or object array: `2.5` widens an integer array to float, and a string turns it into an object array.
-- Numbers added to a numeric field are an exception: they travel as float32, and Compose warns when that changes them.
+- Annotation columns are float32. An added label that float32 cannot hold, such as a large id, travels as a reserved
+  code. Fractions added to a float32 or float16 array keep that array's precision.
 - `label_mapping` and label selections on a numeric field match numbers only. Strings that donors add pass through.
 
 ## CUDA input normalization

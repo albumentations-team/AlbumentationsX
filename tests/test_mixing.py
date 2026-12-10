@@ -1150,8 +1150,7 @@ def test_copy_and_paste_donor_mask_with_one_channel_axis(masks_shape: tuple[int,
     assert result["masks"].max() == 1
 
 
-# Resizing above OpenCV's 128 channels needs Albucore newer than 0.3.13 (#800), so 129 channels stay unscaled.
-@pytest.mark.parametrize(("channels", "donor_size"), [(3, 64), (3, 129), (5, 64), (5, 129), (129, 64)])
+@pytest.mark.parametrize(("channels", "donor_size"), [(3, 64), (3, 129), (5, 64), (5, 129), (129, 64), (129, 129)])
 @pytest.mark.parametrize("dtype", [np.uint8, np.int32, np.float32])
 def test_copy_and_paste_carries_donor_mask_channels(channels: int, dtype: Any, donor_size: int) -> None:
     masks = np.zeros((2, 64, 64, channels), dtype)

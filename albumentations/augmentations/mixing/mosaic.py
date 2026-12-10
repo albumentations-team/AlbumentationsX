@@ -119,14 +119,14 @@ class Mosaic(DualTransform):
         and match its primary target's dtype and channel count. HW and HWC1 donor arrays are compatible.
         uint8, float16, and float32 targets can be combined; use a scalar fill for targets with different
         channel counts.
-        Active image aliases may have at most 128 channels. Wider aliases and incomplete pairs
-        raise ValueError before geometry and donor selection, including surplus donors.
+        Incomplete or mismatched pairs raise ValueError before geometry and donor selection,
+        including surplus donors.
         An alias absent from the primary call does not require corresponding donor fields.
 
         Semantic mask aliases registered as 'mask' also retain their own pixels, dtype and channels
         through the same donor selection and geometry. They use mask_interpolation and fill_mask.
         Each supplied, non-None alias requires a non-empty HW/HWC NumPy array in every valid donor,
-        matching that donor's image H/W and its primary alias's dtype and channel count (1-128).
+        matching that donor's image H/W and its primary alias's dtype and channel count.
         HW and HWC1 are compatible. Mask dtypes follow the canonical mask operations; for example,
         int32 supports nearest resizing but not linear resizing. No dtype conversion is added.
         Every valid donor must also provide a non-None canonical mask when a semantic mask alias
@@ -449,8 +449,6 @@ class Mosaic(DualTransform):
             raise ValueError(f"Mosaic {context} must have dtype {reference.dtype} (uint8, float16, or float32)")
         channels = value.shape[-1] if value.ndim == 3 else 1
         reference_channels = reference.shape[-1] if reference.ndim == 3 else 1
-        if channels > 128:
-            raise ValueError(f"Mosaic {context} must have at most 128 channels (got {channels})")
         if value.shape[:2] != image_shape[:2] or channels != reference_channels:
             raise ValueError(f"Mosaic {context} must match its paired image H/W and primary target channels")
 
@@ -505,8 +503,6 @@ class Mosaic(DualTransform):
             raise ValueError(f"Mosaic {context} must have dtype {reference.dtype}")
         channels = value.shape[-1] if value.ndim == 3 else 1
         reference_channels = reference.shape[-1] if reference.ndim == 3 else 1
-        if channels > 128:
-            raise ValueError(f"Mosaic {context} must have at most 128 channels (got {channels})")
         if value.shape[:2] != image_shape[:2] or channels != reference_channels:
             raise ValueError(f"Mosaic {context} must match its paired image H/W and primary target channels")
 

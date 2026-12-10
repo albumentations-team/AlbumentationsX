@@ -63,3 +63,48 @@ def test_processor_with_slots_keeps_them_in_its_call_session() -> None:
     pipeline.processors["bboxes"] = processor
 
     pipeline(image=np.zeros((8, 8, 3), np.uint8), bboxes=np.array([[1, 1, 4, 4]], np.float32))
+
+
+def _semantic_donor(channels: int, value: int) -> dict:
+    footprint = np.zeros((40, 60), np.uint8)
+    footprint[:10, :10] = 1
+    return {
+        "image": np.zeros((40, 60, 3), np.uint8),
+        "mask": footprint,
+        "semantic_mask": np.full((40, 60, channels), value, np.uint8),
+    }
+
+
+def test_image_only_copy_and_paste_ignores_donor_semantic_masks() -> None:
+    pipeline = A.Compose([A.CopyAndPaste(p=1)], seed=1)
+
+    pipeline(image=np.zeros((40, 60, 3), np.uint8), copy_paste_metadata=[_semantic_donor(2, 1), _semantic_donor(3, 2)])
+
+
+def test_copy_and_paste_skips_a_donor_with_incompatible_semantic_channels() -> None:
+    image = np.zeros((40, 60, 3), np.uint8)
+    pipeline = A.Compose([A.CopyAndPaste(p=1)], seed=1)
+
+    with pytest.warns(UserWarning, match=r"2 channels, mask targets have \[3\]"):
+        result = pipeline(
+            image=image,
+            mask=np.zeros((40, 60, 3), np.uint8),
+            copy_paste_metadata=[_semantic_donor(2, 1)],
+        )
+
+    np.testing.assert_array_equal(result["image"], image)
+    assert not result["mask"].any()
+
+
+def test_one_channel_donor_reaches_mask_targets_of_different_channel_counts() -> None:
+    pipeline = A.Compose([A.CopyAndPaste(p=1)], additional_targets={"other_mask": "mask"}, seed=1)
+
+    result = pipeline(
+        image=np.zeros((40, 60, 3), np.uint8),
+        mask=np.zeros((40, 60, 3), np.uint8),
+        other_mask=np.zeros((40, 60, 2), np.uint8),
+        copy_paste_metadata=[_semantic_donor(1, 4)],
+    )
+
+    assert (result["mask"] == 4).sum() == 300
+    assert (result["other_mask"] == 4).sum() == 200

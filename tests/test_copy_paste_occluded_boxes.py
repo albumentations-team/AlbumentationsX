@@ -123,3 +123,29 @@ def test_boxes_without_one_mask_each_are_kept(box_count: int) -> None:
     )
 
     np.testing.assert_array_equal(out["bboxes"][0], boxes[0])
+
+
+@pytest.mark.parametrize("with_primary_boxes", [True, False], ids=["with-bboxes", "alias-only"])
+def test_bbox_alias_is_not_refitted_to_the_primary_masks(with_primary_boxes: bool) -> None:
+    shapes = [[0, 10, 40, 50]]
+    pipeline = A.Compose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        additional_targets={"other_bboxes": "bboxes"},
+        seed=137,
+    )
+    other = np.array([[90, 0, 95, 5]], np.float32)
+    data = {
+        "image": np.zeros((*_SHAPE, 3), np.uint8),
+        "masks": _masks(shapes),
+        "other_bboxes": other,
+        "copy_paste_metadata": [_DONOR],
+    }
+    if with_primary_boxes:
+        data["bboxes"] = np.array(shapes, np.float32)
+
+    out = pipeline(**data)
+
+    np.testing.assert_array_equal(out["other_bboxes"][0], other[0])
+    if with_primary_boxes:
+        np.testing.assert_allclose(out["bboxes"][0], _mask_box(out["masks"][0]), atol=1e-4)

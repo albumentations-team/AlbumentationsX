@@ -1435,6 +1435,23 @@ class CopyAndPaste(DualTransform):
         # The pasted footprints are uint8 and must not promote bool or int8 stacks.
         return StackedMasks4D(np.concatenate([surviving, pasted], dtype=existing.dtype, casting="unsafe"))
 
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Register aliases as the base class does, but leave boxes of a `bboxes` alias unfitted to `masks`.
+
+        Args:
+            additional_targets (dict[str, str]): New target names mapped to existing ones.
+
+        """
+        super().add_targets(additional_targets)
+        # `masks` describe the instances of `bboxes` only, so occlusion refits no other box target.
+        for alias, target in additional_targets.items():
+            if target == "bboxes" and alias != target:
+                self._key2func[alias] = self._apply_to_bbox_alias
+
+    def _apply_to_bbox_alias(self, bboxes: np.ndarray, **params: Any) -> np.ndarray:
+        params["paste_occluded_ids"] = np.empty(0, dtype=np.int64)
+        return self.apply_to_bboxes(bboxes, **params)
+
     def apply_to_bboxes(
         self,
         bboxes: np.ndarray,

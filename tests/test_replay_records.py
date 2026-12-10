@@ -76,6 +76,7 @@ def test_replay_record_marks_nested_children_that_ran() -> None:
         np.arange(6, dtype=np.float32).reshape(2, 3),
         np.asfortranarray(np.arange(6, dtype=">i2").reshape(2, 3)),
         np.zeros((0, 4), np.float64),
+        np.zeros((2, 3), "V0"),
         np.array([True, False]),
         np.array([np.nan, np.inf], np.float16),
         np.int64(2**62 + 1),

@@ -368,8 +368,11 @@ def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any])
             as_hashable(decode_replay_value(key, copy_other)): decode_replay_value(item, copy_other)
             for key, item in value["items"]
         }
-    buffer = bytearray(base64.b64decode(value["data"]))
-    array = np.frombuffer(buffer, dtype=value["dtype"]).reshape(value["shape"])
+    dtype = np.dtype(value["dtype"])
+    if dtype.itemsize:
+        array = np.frombuffer(bytearray(base64.b64decode(value["data"])), dtype=dtype).reshape(value["shape"])
+    else:  # np.frombuffer cannot size items of zero bytes
+        array = np.zeros(value["shape"], dtype)
     return array if kind == "ndarray" else array[()]
 
 

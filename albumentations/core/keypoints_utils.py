@@ -145,8 +145,8 @@ class KeypointParams(Params):
 
             The mapping applies to `keypoints` and to every `additional_targets` entry of type "keypoints". These
             targets share the label fields: the returned labels are those of `keypoints`, or of the first declared
-            alias when `keypoints` is not passed. With `frame_binding`, labels are returned per frame, and targets in
-            one frame must keep the same labels.
+            alias when `keypoints` is not passed. With `frame_binding`, the same rule applies in each frame, and a field
+            that `bbox_params` also lists gets the labels of `bboxes` or their aliases when the frame has one.
 
     Note:
         The internal Albumentations format is [x, y, z, angle, scale]. For 2D formats (xy, yx, xya, xys, xyas, xysa),

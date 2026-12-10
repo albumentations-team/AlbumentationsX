@@ -68,7 +68,6 @@ from .transforms_interface import BasicTransform, DualTransform
 from .type_definitions import (
     VECTOR_FIELD_TARGET_INFO_BY_NAME,
     VECTOR_FIELD_TARGET_NAMES,
-    StackedMasks4D,
     Targets,
 )
 from .utils import DataProcessor, coordinate_dtype, format_args, get_shape
@@ -324,24 +323,6 @@ def _describe_annotation(value: Any) -> str:
     return type(value).__name__
 
 
-def _make_stacked_masks(rows: list[np.ndarray]) -> StackedMasks4D:
-    """Sole construction site for stacked instance masks; only place the canonical 4-D
-    `(N, H, W, C)` shape brand is minted from raw per-instance arrays.
-
-    Input rows may be `(H, W)` or `(H, W, C)`; output is always `(N, H, W, C)` with the canonical
-    trailing channel dim added here so every consumer can index `masks.shape[3]` without rank
-    checks.
-
-    Empty `rows` returns a zero-row 4-D placeholder with `C=1` since no per-instance shape is known.
-    """
-    if not rows:
-        return StackedMasks4D(np.empty((0, 0, 0, 1), dtype=np.uint8))
-    arr = np.stack(rows, axis=0)
-    if arr.ndim == 3:
-        arr = arr[..., np.newaxis]
-    return StackedMasks4D(arr)
-
-
 class BaseCompose(InvocationRngOwner, Serializable):
     """Base class for composing multiple transforms. Supports +, __radd__, - for pipeline
     modification; serialization; add_targets, set_deterministic.
@@ -458,6 +439,10 @@ class BaseCompose(InvocationRngOwner, Serializable):
         dispatch metadata, never call-local state or serialized random streams.
         """
         self._compiled_children = tuple(self._compile_child(transform) for transform in self.transforms)
+        self._adds_instances: bool = any(
+            transform._adds_instances  # noqa: SLF001 - compiled graph metadata
+            for transform in self.transforms
+        )
         self._requires_frame_binding_params: bool = any(
             bool(transform._runtime_binding_params)  # noqa: SLF001 - compiled leaf metadata
             if isinstance(transform, BasicTransform)
@@ -1956,9 +1941,18 @@ class Compose(BaseCompose, HubMixin):
         for proc in self.processors.values():
             proc.ensure_transforms_valid(self.transforms)
 
-        if self._frame_binding == ("images", "frame_annotations") and instance_binding:
-            instance_binding = ["masks" if name == "mask" else name for name in instance_binding]
+        # Frame annotations and added instances need one stacked mask per instance, not packed channels.
+        requested_binding = instance_binding
+        stacks_masks = self._frame_binding == ("images", "frame_annotations") or self._adds_instances
+        # With both names present the list stays as given, and validation rejects it.
+        rewrite = stacks_masks and instance_binding is not None and "masks" not in instance_binding
+        if rewrite:
+            instance_binding = ["masks" if name == "mask" else name for name in cast("Sequence[str]", instance_binding)]
+        self._unpacks_instance_masks = (
+            self._adds_instances and self._frame_binding is None and "mask" in (requested_binding or ())
+        )
         self._instance_binding = self._setup_instance_binding(instance_binding)
+        self._requested_instance_binding = None if requested_binding is None else tuple(sorted(set(requested_binding)))
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
 
@@ -3228,7 +3222,15 @@ class Compose(BaseCompose, HubMixin):
         state: FrameBinding,
         frames: list[dict[str, Any]],
     ) -> None:
-        for name in state.frame_columns:
+        # A shared label field takes the labels of the first target present in the frame: `bboxes`, their aliases,
+        # `keypoints`, their aliases.
+        names = [
+            name
+            for processor in self.processors.values()
+            for name in processor.data_fields
+            if name in state.frame_columns
+        ]
+        for name in names:
             owners = state.rows[name].frame_ids
             values = data.pop(name)
             canonical = self._additional_targets.get(name, name)
@@ -3240,22 +3242,17 @@ class Compose(BaseCompose, HubMixin):
                 selected = owners == index
                 frames[index][name] = self._restore_frame_coordinate_layout(values[selected], original[name], canonical)
                 for field, label_values in () if labels is None else labels.items():
-                    selected_labels = [value for value, keep in zip(label_values, selected, strict=True) if keep]
                     if field in frames[index]:
-                        previous_labels = frames[index][field]
-                        if isinstance(previous_labels, np.ndarray):
-                            previous_labels = previous_labels.tolist()
-                        if previous_labels != selected_labels:
-                            raise ValueError(
-                                f"Frame {index} label field `{field}` has conflicting outputs across targets",
-                            )
                         continue
+                    selected_labels = [value for value, keep in zip(label_values, selected, strict=True) if keep]
                     original_labels = original.get(field)
-                    frames[index][field] = (
-                        np.asarray(selected_labels, dtype=original_labels.dtype)
-                        if isinstance(original_labels, np.ndarray)
-                        else selected_labels
-                    )
+                    if not isinstance(original_labels, np.ndarray):
+                        frames[index][field] = selected_labels
+                        continue
+                    dtype = original_labels.dtype
+                    if dtype.kind in "SU" and selected_labels:  # `label_mapping` may give longer strings
+                        dtype = np.promote_types(dtype, np.asarray(selected_labels, dtype=dtype.kind).dtype)
+                    frames[index][field] = np.asarray(selected_labels, dtype=dtype)
 
     @staticmethod
     def _restore_frame_coordinate_layout(
@@ -3512,7 +3509,8 @@ class Compose(BaseCompose, HubMixin):
 
     def _init_empty_instance_data(self, data: dict[str, Any], binding: frozenset[str]) -> None:
         if "masks" in binding:
-            data["masks"] = _make_stacked_masks([])
+            # (N, H, W) like a non-empty stack, so preprocessing records the channel axis to remove from pasted masks.
+            data["masks"] = np.empty((0, 0, 0), dtype=np.uint8)
         if "bboxes" in binding:
             bbox_proc = self.processors["bboxes"]
             if isinstance(bbox_proc, BboxProcessor):
@@ -3771,7 +3769,18 @@ class Compose(BaseCompose, HubMixin):
         if "masks" in binding and "masks" in data:
             mask = data["masks"][original_instance_idx]
             added = "masks" in channel_restorations
-            if added and mask.shape[-1] == 1:
+            # (1, H, W) from `ToTensorV2(transpose_mask=True)`. The configured value decides only when the last
+            # axis has length one too, as it can then be either the width or the channel.
+            channel_first = (
+                isinstance(mask, torch.Tensor)
+                and mask.ndim == 3
+                and mask.shape[0] == 1
+                and (mask.shape[-1] != 1 or self._configured_tensor_mask_instance_axis(self.transforms) == 0)
+            )
+            if channel_first:
+                if self._unpacks_instance_masks:  # packed `mask` gives (H, W) instances
+                    mask = mask[0]
+            elif added and mask.shape[-1] == 1:
                 mask = mask.squeeze(-1)
             inst["mask"] = mask
         elif "mask" in binding and "mask" in data and mask_instance_axis is not None:
@@ -3886,7 +3895,7 @@ class Compose(BaseCompose, HubMixin):
             "seed": self._base_seed,
             "save_applied_params": self.save_applied_params,
             "telemetry": self.telemetry,
-            "instance_binding": sorted(self._instance_binding) if self._instance_binding else None,
+            "instance_binding": list(self._requested_instance_binding) if self._requested_instance_binding else None,
             "frame_binding": None if self._frame_binding is None else list(self._frame_binding),
         }
 

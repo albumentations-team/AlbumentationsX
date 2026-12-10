@@ -941,7 +941,15 @@ def test_sample_points_retains_seeded_component_and_pixel_order(dtype):
     np.testing.assert_array_equal(sizes, np.asarray([np.sqrt(3)] * 6 + [1] * 3, dtype=np.float32))
 
 
-@pytest.mark.parametrize("shape", [(7, 11, 3), (7, 1, 1), (7, 1)])
+def _inpaint_reference(image: np.ndarray, mask: np.ndarray, radius: int, method: int) -> np.ndarray:
+    """OpenCV inpainting of `image`, with an axis of length one doubled so that OpenCV stays inside the array."""
+    height, width = image.shape[:2]
+    repeats = (2 if height == 1 else 1, 2 if width == 1 else 1)
+    doubled = np.tile(image, repeats + (1,) * (image.ndim - 2))
+    return cv2.inpaint(doubled, np.tile(mask, repeats), radius, method)[:height, :width]
+
+
+@pytest.mark.parametrize("shape", [(7, 11, 3), (7, 1, 3), (7, 1, 1), (7, 1), (1, 7, 3), (1, 7, 1)])
 @pytest.mark.parametrize(
     ("mask_dtype", "foreground_value"),
     [(np.bool_, True), (np.uint8, 137), (np.int64, 256)],
@@ -949,26 +957,49 @@ def test_sample_points_retains_seeded_component_and_pixel_order(dtype):
 def test_inpaint_dropout_mask_preserves_dtype_and_spatial_axes(shape, mask_dtype, foreground_value):
     image = np.random.default_rng(137).integers(0, 256, shape, dtype=np.uint8)
     mask = np.zeros(shape[:2], dtype=mask_dtype)
-    mask[3, 0] = foreground_value
+    mask[min(3, shape[0] - 1), min(3, shape[1] - 1)] = foreground_value
     reference_mask = (mask != 0).astype(np.uint8) * 255
     if image.ndim == 3 and image.shape[-1] == 3:
-        expected = cv2.inpaint(image, reference_mask, 3, cv2.INPAINT_TELEA)
+        expected = _inpaint_reference(image, reference_mask, 3, cv2.INPAINT_TELEA)
     else:
-        gray = image.reshape(shape[:2])
-        color = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
-        expected = cv2.cvtColor(
-            cv2.inpaint(color, reference_mask, 3, cv2.INPAINT_TELEA),
-            cv2.COLOR_BGR2GRAY,
-        )[..., None]
+        color = cv2.cvtColor(image.reshape(shape[:2]), cv2.COLOR_GRAY2BGR)
+        inpainted = _inpaint_reference(color, reference_mask, 3, cv2.INPAINT_TELEA)
+        expected = cv2.cvtColor(inpainted, cv2.COLOR_BGR2GRAY).reshape(*shape[:2], 1)
 
     result = fdropout.apply_inpainting_to_mask(image, mask, "inpaint_telea")
 
     assert result.dtype == image.dtype
-    assert result.shape == expected.shape
-    if min(shape[:2]) == 1:
-        filled = reference_mask != 0
-        np.testing.assert_array_equal(result[~filled], image.reshape(result.shape)[~filled])
-        # Separate OpenCV calls differed by one uint8 level on a singleton axis in Windows CI.
-        np.testing.assert_allclose(result[filled], expected[filled], atol=1, rtol=0)
-    else:
-        np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("method", [cv2.INPAINT_TELEA, cv2.INPAINT_NS])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("shape", [(40, 1), (1, 40), (1, 1)])
+def test_inpaint_of_thin_image_stays_inside_the_array(shape, dtype, method):
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 256, shape).astype(dtype)
+    mask = (rng.random(shape) < 0.3).astype(np.uint8)
+
+    result = fdropout.inpaint(image, mask, 3, method)
+
+    np.testing.assert_array_equal(result, _inpaint_reference(image, mask, 3, method))
+    assert result.flags.c_contiguous
+
+
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns"])
+@pytest.mark.parametrize(("dtype", "channels"), [(np.uint8, 3), (np.float32, 1), (np.float32, 3)])
+def test_mask_dropout_inpaints_thin_image(dtype, channels, fill):
+    image = np.random.default_rng(137).random((40, 1, channels), dtype=np.float32)
+    image = (image * 255).astype(np.uint8) if dtype is np.uint8 else image
+    mask = np.zeros((40, 1), dtype=np.uint8)
+    mask[37:] = 1
+    transform = A.Compose([A.MaskDropout(max_objects_range=(1, 1), fill=fill, p=1.0)], seed=137)
+
+    result = transform(image=image, mask=mask)["image"]
+
+    method = cv2.INPAINT_TELEA if fill == "inpaint_telea" else cv2.INPAINT_NS
+    working = image if dtype is np.uint8 or channels == 1 else np.round(image * 255).astype(np.uint8)
+    expected = _inpaint_reference(working, mask * 255, 1, method).reshape(image.shape)
+    if working.dtype != dtype:
+        expected = np.where(mask[..., None] != 0, expected.astype(np.float32) / 255, image)
+    np.testing.assert_allclose(result, expected, atol=1e-6, rtol=0)

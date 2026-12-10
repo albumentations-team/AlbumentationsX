@@ -694,9 +694,12 @@ class InvocationContext:
 
         sessions = {}
         for name, processor in configured_processors.items():
-            # A shallow clone without the copy protocol, which costs three times as much on every call.
-            session = object.__new__(type(processor))
-            session.__dict__.update(processor.__dict__)
+            if hasattr(processor, "__slots__"):  # slot values are not in __dict__
+                session = copy.copy(processor)
+            else:
+                # A shallow clone without the copy protocol, which costs three times as much on every call.
+                session = object.__new__(type(processor))
+                session.__dict__.update(processor.__dict__)
             session.label_manager = LabelManager()
             sessions[name] = session
         self._processor_sessions[configured_id] = sessions

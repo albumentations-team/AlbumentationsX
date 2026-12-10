@@ -945,8 +945,12 @@ class CopyAndPaste(DualTransform):
             # Donor semantic masks may arrive as (H, W); the canvas always carries a channel axis.
             if semantic_mask.ndim == 2:
                 scaled["semantic_mask"] = semantic_mask = semantic_mask[..., np.newaxis]
-            if semantic_canvas_holder[0] is None:
+            canvas = semantic_canvas_holder[0]
+            if canvas is None:
                 semantic_canvas_holder[0] = np.zeros((*target_shape, semantic_mask.shape[-1]), semantic_mask.dtype)
+            elif semantic_mask.shape[-1] > canvas.shape[-1]:
+                # One-channel donors stamped earlier apply to every channel of this one.
+                semantic_canvas_holder[0] = np.repeat(canvas, semantic_mask.shape[-1], axis=-1)
 
         stamped_mask, bbox_target_px, kp_target_alb = self._stamp(
             scaled,

@@ -1124,7 +1124,7 @@ def get_drop_mask(
         np.ndarray: Dropout mask
 
     """
-    if per_channel:
+    if per_channel or len(shape) == MONO_CHANNEL_DIMENSIONS:  # direct calls may pass (H, W)
         return random_generator.random(shape) < dropout_prob
 
     mask = random_generator.random(shape[:-1]) < dropout_prob
@@ -1189,6 +1189,9 @@ def prepare_drop_values(
         return np.full(array.shape, value, dtype=array.dtype)
     else:
         values = np.array(value, dtype=array.dtype).reshape(-1)
+
+    if array.ndim == MONO_CHANNEL_DIMENSIONS:  # direct calls may pass (H, W)
+        return np.full(array.shape, values[0], dtype=array.dtype)
 
     channels = array.shape[-1]
     if len(values) != channels:

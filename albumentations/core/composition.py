@@ -1942,8 +1942,15 @@ class Compose(BaseCompose, HubMixin):
             proc.ensure_transforms_valid(self.transforms)
 
         # Frame annotations and added instances need one stacked mask per instance, not packed channels.
-        if (self._frame_binding == ("images", "frame_annotations") or self._adds_instances) and instance_binding:
-            instance_binding = ["masks" if name == "mask" else name for name in instance_binding]
+        requested_binding = instance_binding
+        stacks_masks = self._frame_binding == ("images", "frame_annotations") or self._adds_instances
+        # With both names present the list stays as given, and validation rejects it.
+        rewrite = stacks_masks and instance_binding is not None and "masks" not in instance_binding
+        if rewrite:
+            instance_binding = ["masks" if name == "mask" else name for name in cast("Sequence[str]", instance_binding)]
+        self._unpacks_instance_masks = (
+            self._adds_instances and self._frame_binding is None and "mask" in (requested_binding or ())
+        )
         self._instance_binding = self._setup_instance_binding(instance_binding)
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
@@ -3763,6 +3770,9 @@ class Compose(BaseCompose, HubMixin):
             added = "masks" in channel_restorations
             if added and mask.shape[-1] == 1:
                 mask = mask.squeeze(-1)
+            # A packed `mask` binding returns (H, W) instances, also after `ToTensorV2(transpose_mask=True)`.
+            if self._unpacks_instance_masks and isinstance(mask, torch.Tensor) and mask.ndim == 3:
+                mask = mask.squeeze(0)
             inst["mask"] = mask
         elif "mask" in binding and "mask" in data and mask_instance_axis is not None:
             inst["mask"] = self._index_axis(data["mask"], original_instance_idx, mask_instance_axis)

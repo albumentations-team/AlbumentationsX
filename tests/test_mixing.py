@@ -187,6 +187,34 @@ def _make_object(
     return {"image": img, "mask": mask}
 
 
+@pytest.mark.parametrize(
+    "donor",
+    [
+        {"bbox": [10, 5, 70, 55]},
+        {"bbox": [0, 0, 80, 60], "mask": np.pad(np.ones((20, 20), dtype=np.uint8), ((20, 20), (20, 40)))},
+    ],
+    ids=["rounded-resize", "bbox-larger-than-mask"],
+)
+def test_copy_and_paste_keeps_pasted_boxes_inside_the_image(donor: dict[str, Any]):
+    item = {"image": np.zeros((60, 80, 3), dtype=np.uint8), "bbox_labels": {"class_id": 3}, **donor}
+    for seed in range(137):
+        transform = A.Compose(
+            [A.CopyAndPaste(scale_range=(0.5, 1.0), p=1.0)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["class_id"]),
+            seed=seed,
+        )
+        result = transform(
+            image=np.zeros((100, 100, 3), dtype=np.uint8),
+            bboxes=np.zeros((0, 4), dtype=np.float32),
+            class_id=[],
+            copy_paste_metadata=[item],
+        )
+
+        assert len(result["bboxes"]) == 1
+        assert result["bboxes"].min() >= 0
+        assert result["bboxes"].max() <= 100
+
+
 def _make_full_cover_object(fill: int, target_shape: tuple[int, int] = (100, 100)) -> dict[str, Any]:
     """Helper: donor whose tight crop equals target dims, so the new transform places it at (0, 0)
     and the paste covers the whole target deterministically. Use for occlusion tests.

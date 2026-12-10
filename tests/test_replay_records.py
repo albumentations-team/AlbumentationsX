@@ -82,6 +82,7 @@ def test_replay_record_marks_nested_children_that_ran() -> None:
         np.int64(2**62 + 1),
         np.float32(0.1),
         np.str_("r90"),
+        b"\x00left",
         [1, [2.5, None], []],
         {(0, 0, 4, 4): {"mask": np.ones((2, 2), np.uint8)}, 3: "three"},
         {"__replay_type__": "ndarray"},
@@ -145,8 +146,16 @@ def test_replay_record_encodes_numpy_constructor_values_and_label_metadata() -> 
         ({(0, "a"): "b"}, [(0, "a"), "c"]),
         ({"__albumentations_escaped_mapping_key____albumentations_escaped_mapping_key__x": "y"}, None),
         ({np.int64(3): np.int64(4)}, [np.int64(3), np.int64(4)]),
+        ({b"left": b"right"}, [b"left", b"nose"]),
     ],
-    ids=["tuple-destination", "tuple-destination-string-keys", "tuple-key", "escape-prefix-key", "numpy-labels"],
+    ids=[
+        "tuple-destination",
+        "tuple-destination-string-keys",
+        "tuple-key",
+        "escape-prefix-key",
+        "numpy-labels",
+        "bytes-labels",
+    ],
 )
 def test_replay_keeps_label_mapping_labels_through_json(mapping: dict[Any, Any], labels: list[Any] | None) -> None:
     labels = [next(iter(mapping)), "other"] if labels is None else labels

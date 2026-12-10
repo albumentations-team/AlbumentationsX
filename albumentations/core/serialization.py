@@ -320,16 +320,12 @@ def deserialize_mapping_keys(obj: Any) -> Any:
 
 def encode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deepcopy) -> Any:
     """Copy a replay value, spelling out what JSON cannot hold: NumPy arrays and scalars with their dtype and shape,
-    and non-string mapping keys. Anything else goes through `copy_other`, so recording never raises.
+    bytes, and non-string mapping keys. Anything else goes through `copy_other`, so recording never raises.
     """
     if type(value) in _JSON_SCALAR_TYPES:
         return value
     if isinstance(value, dict):
-        items = {key: encode_replay_value(item, copy_other) for key, item in value.items()}
-        if _REPLAY_TYPE_KEY not in value and all(isinstance(key, str) for key in value):
-            return items
-        pairs = [[encode_replay_value(key, copy_other), item] for key, item in items.items()]
-        return {_REPLAY_TYPE_KEY: "mapping", "items": pairs}
+        return _encode_replay_dict(value, copy_other)
     if isinstance(value, list) or type(value) is tuple:
         encoded = [encode_replay_value(item, copy_other) for item in value]
         return tuple(encoded) if type(value) is tuple else encoded
@@ -342,7 +338,17 @@ def encode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deep
                 "shape": list(array.shape),
                 "data": base64.b64encode(array.tobytes()).decode("ascii"),
             }
+    if type(value) is bytes:
+        return {_REPLAY_TYPE_KEY: "bytes", "data": base64.b64encode(value).decode("ascii")}
     return copy_other(value)
+
+
+def _encode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any]) -> dict[Any, Any]:
+    items = {key: encode_replay_value(item, copy_other) for key, item in value.items()}
+    if _REPLAY_TYPE_KEY not in value and all(isinstance(key, str) for key in value):
+        return items
+    pairs = [[encode_replay_value(key, copy_other), item] for key, item in items.items()]
+    return {_REPLAY_TYPE_KEY: "mapping", "items": pairs}
 
 
 def decode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deepcopy) -> Any:
@@ -368,6 +374,8 @@ def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any])
             as_hashable(decode_replay_value(key, copy_other)): decode_replay_value(item, copy_other)
             for key, item in value["items"]
         }
+    if kind == "bytes":
+        return base64.b64decode(value["data"])
     dtype = np.dtype(value["dtype"])
     if dtype.itemsize:
         array = np.frombuffer(bytearray(base64.b64decode(value["data"])), dtype=dtype).reshape(value["shape"])

@@ -385,7 +385,7 @@ class InvocationRngOwner:
         self._thread_rng_streams = threading.local()
         self._rng_initialized = True
         # Written last: other threads read it without the lock to skip synchronization.
-        self._rng_process_id = _synced_process_id(runtime_context)
+        self._rng_process_id = os.getpid() if manual else _synced_process_id(runtime_context)
 
     def set_random_seed(self, seed: int | None) -> None:
         """Sets the configured seed for reproducible call-local streams. A DataLoader worker seed is combined when

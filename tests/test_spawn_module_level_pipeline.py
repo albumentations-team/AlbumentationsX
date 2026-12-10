@@ -1,6 +1,10 @@
 """A pipeline built at module level is built in a spawned DataLoader worker before the worker has its seed."""
 
+import multiprocessing
+import random
+
 import numpy as np
+import pytest
 import torch
 
 import albumentations as A
@@ -28,3 +32,15 @@ def test_spawned_workers_do_not_share_a_module_level_stream() -> None:
     crops = [float(crop) for crop in loader]
 
     assert crops[::2] != crops[1::2]
+
+
+def test_manual_random_state_survives_composition_in_a_child_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(multiprocessing.current_process(), "name", "SpawnProcess-1")
+    pipeline = A.Compose([A.RandomCrop(8, 8)])
+    pipeline.set_random_state(np.random.default_rng(137), random.Random(137))
+
+    extended = pipeline + A.NoOp()
+
+    expected = A.Compose([A.RandomCrop(8, 8)])
+    expected.set_random_state(np.random.default_rng(137), random.Random(137))
+    np.testing.assert_array_equal(extended(image=IMAGE)["image"], expected(image=IMAGE)["image"])

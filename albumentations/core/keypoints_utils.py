@@ -124,6 +124,8 @@ class KeypointParams(Params):
         label_fields (list[str]): list of fields that are joined with keypoints, e.g labels.
             Should be same type as keypoints. A field that `BboxParams.label_fields` also lists needs one value per box
             and per keypoint, and returns the labels of the boxes, or of the keypoints when no boxes are passed.
+            An array field whose dtype cannot hold a label that a donor or `label_mapping` adds returns as a float or
+            object array.
         remove_invisible (bool): to remove invisible points after transform or not
         angle_in_degrees (bool): angle in degrees or radians in 'xya', 'xyas', 'xysa' keypoints
         check_each_transform (bool): if `True`, then keypoints will be checked after each dual transform.
@@ -277,6 +279,8 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         # Filled during preprocessing, per keypoint target: with frame binding the targets hold different labels,
         # so their codes differ.
         self.encoded_label_mappings: dict[str, dict[str, dict[str, dict[int, int]]]] = {}
+        # Per keypoint target and label field: codes that stand for the same value as another code.
+        self.equal_label_codes: dict[str, dict[str, dict[int, int]]] = {}
 
     @property
     def default_data_name(self) -> str:
@@ -332,10 +336,16 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
             return
 
         self.encoded_label_mappings = {}
+        self.equal_label_codes = {}
         for data_name, fields in self.label_manager.metadata.items():
             # First, update encoders with all labels from mappings so that every one of them can be encoded
             self._update_encoders_with_mapping_labels(fields)
             self.encoded_label_mappings[data_name] = self._convert_mappings_to_encoded(fields)
+            self.equal_label_codes[data_name] = {
+                label_field: codes
+                for label_field, metadata in fields.items()
+                if metadata.encoder is not None and (codes := metadata.encoder.first_codes_of_equal_labels())
+            }
 
     def _update_encoders_with_mapping_labels(self, fields: dict[str, LabelMetadata]) -> None:
         """Update encoders with all labels from label_mapping so encoding succeeds.
@@ -348,7 +358,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
                     # Collect all labels (both from and to) from the mapping
                     all_mapping_labels = set(mapping.keys()) | set(mapping.values())
                     # Update encoder with all labels that might be needed
-                    metadata.encoder.update(list(all_mapping_labels))
+                    metadata.encoder.add_missing_values(list(all_mapping_labels))
 
     def _convert_mappings_to_encoded(
         self,
@@ -367,45 +377,13 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         }
 
     def _convert_single_mapping(self, mapping: dict[Any, Any], metadata: LabelMetadata) -> dict[int, int]:
-        """Convert one label field mapping to encoded ints (private). Uses metadata.encoder;
-        warns if labels not in encoder. Call from convert_label_mappings_to_encoded.
-        """
+        """Convert one label field mapping to encoded ints (private). Call from convert_label_mappings_to_encoded."""
         encoded_mapping: dict[int, int] = {}
 
         if metadata.encoder is not None:
-            # Pre-filter valid labels to avoid repeated lookups
-            encoder_classes = set(metadata.encoder.classes_)
-            valid_from_labels = set(mapping.keys()) & encoder_classes
-            valid_to_labels = set(mapping.values()) & encoder_classes
-
-            # Filter to only valid mappings where both from and to exist
-            valid_mappings = {k: v for k, v in mapping.items() if k in valid_from_labels and v in valid_to_labels}
-
-            if valid_mappings:
-                from_labels = list(valid_mappings.keys())
-                to_labels = list(valid_mappings.values())
-                from_encoded = metadata.encoder.transform(from_labels)
-                to_encoded = metadata.encoder.transform(to_labels)
-
-                encoded_mapping.update(dict(zip(from_encoded, to_encoded, strict=True)))
-
-            # Track missing labels for warning
-            missing_labels = []
-            for from_label, to_label in mapping.items():
-                if from_label not in encoder_classes:
-                    missing_labels.append(from_label)
-                if to_label not in encoder_classes:
-                    missing_labels.append(to_label)
-
-            # Warn about missing labels
-            if missing_labels:
-                unique_missing = list(set(missing_labels))
-                warnings.warn(
-                    f"Labels {unique_missing} in label_mapping are not found in the dataset. "
-                    "These mappings will be ignored. Check your label_mapping configuration.",
-                    UserWarning,
-                    stacklevel=3,
-                )
+            # The encoder holds every mapping label, so each pair applies. A source that this sample does not have
+            # matches no point, and a target that it does not have is a rename.
+            encoded_mapping.update(metadata.encoder.encode_mapping(mapping))
         else:
             numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):

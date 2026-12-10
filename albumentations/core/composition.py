@@ -43,7 +43,7 @@ from .invocation import (
     get_current_invocation,
 )
 from .keypoints_utils import KeypointParams, KeypointsProcessor
-from .label_manager import LabelReplayRecord
+from .label_manager import LabelReplayRecord, restore_label_array
 from .serialization import (
     Serializable,
     get_shortest_class_fullname,
@@ -3262,10 +3262,10 @@ class Compose(BaseCompose, HubMixin):
                     if not isinstance(original_labels, np.ndarray):
                         frames[index][field] = selected_labels
                         continue
-                    dtype = original_labels.dtype
-                    if dtype.kind in "SU" and selected_labels:  # `label_mapping` may give longer strings
-                        dtype = np.promote_types(dtype, np.asarray(selected_labels, dtype=dtype.kind).dtype)
-                    frames[index][field] = np.asarray(selected_labels, dtype=dtype)
+                    frames[index][field] = restore_label_array(
+                        np.array(selected_labels, dtype=object),
+                        original_labels.dtype,
+                    )
 
     @staticmethod
     def _restore_frame_coordinate_layout(

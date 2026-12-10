@@ -368,6 +368,17 @@ class _RuntimeParamMaterializer(Protocol):
     ) -> Mapping[str, Any] | None: ...
 
 
+def _with_first_codes(keypoints: np.ndarray, equal_codes: Mapping[int, Mapping[int, int]]) -> np.ndarray:
+    """Give equal labels of different types one code per column, so that a label swap groups them together."""
+    if not equal_codes:
+        return keypoints
+    grouped = keypoints.copy()
+    for column, codes in equal_codes.items():
+        for code, first_code in codes.items():
+            grouped[grouped[:, column] == code, column] = first_code
+    return grouped
+
+
 class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     """Base class for all transforms in Albumentations. Provides core functionality for application,
     serialization, and params.
@@ -2087,6 +2098,7 @@ class DualTransform(BasicTransform):
                     data_name,
                     mappings,
                     cast("Sequence[str]", processor.params.label_fields),
+                    processor.equal_label_codes.get(data_name, {}),
                 )
 
     def _apply_label_mapping_to_keypoints(
@@ -2095,6 +2107,7 @@ class DualTransform(BasicTransform):
         data_name: str,
         field_mappings: Mapping[str, Mapping[int, int]],
         label_fields: Sequence[str],
+        equal_label_codes: Mapping[str, Mapping[int, int]],
     ) -> np.ndarray:
         """Rename every mapped keypoint label field and, for 2D transforms, reorder paired rows so consumers that read
         the row index see the same labels as before.
@@ -2104,6 +2117,7 @@ class DualTransform(BasicTransform):
             data_name (str): Name of the keypoint target
             field_mappings (Mapping[str, Mapping[int, int]]): Encoded mapping per label field for this transform
             label_fields (Sequence[str]): Names of the label columns at the end of each row
+            equal_label_codes (Mapping[str, Mapping[int, int]]): Per label field, codes that share a value with another
 
         Returns:
             np.ndarray: Keypoints with mapped labels
@@ -2111,6 +2125,7 @@ class DualTransform(BasicTransform):
         """
         renamed = keypoints.copy()
         columns: list[int] = []
+        equal_codes: dict[int, Mapping[int, int]] = {}
         for column, label_field in enumerate(label_fields, keypoints.shape[1] - len(label_fields)):
             mapping = field_mappings.get(label_field)
             if not mapping:
@@ -2123,10 +2138,12 @@ class DualTransform(BasicTransform):
             matched = sources[nearest] == values
             renamed[matched, column] = targets[nearest[matched]]
             columns.append(column)
+            if codes := equal_label_codes.get(label_field):
+                equal_codes[column] = codes
 
         if not columns:
             return keypoints
-        return self._reorder_renamed_keypoints(keypoints, renamed, data_name, columns, label_fields)
+        return self._reorder_renamed_keypoints(keypoints, renamed, data_name, columns, label_fields, equal_codes)
 
     @staticmethod
     def _remap_semantic_mask_labels(
@@ -2179,6 +2196,7 @@ class DualTransform(BasicTransform):
         data_name: str,
         columns: list[int],
         label_fields: Sequence[str],
+        equal_codes: Mapping[int, Mapping[int, int]],
     ) -> np.ndarray:
         """Move each renamed point to a row that had its new labels, so the mapped fields read the same by row index.
 
@@ -2192,6 +2210,7 @@ class DualTransform(BasicTransform):
             data_name (str): Name of the keypoint target, which has its own frame column
             columns (list[int]): Indices of the mapped label columns
             label_fields (Sequence[str]): Names of the label columns at the end of each row
+            equal_codes (Mapping[int, Mapping[int, int]]): Per column, codes to group with another code of their value
 
         Returns:
             np.ndarray: Renamed keypoints in their new row order
@@ -2206,12 +2225,13 @@ class DualTransform(BasicTransform):
                 owner_column = invocation.frame_state.frame_columns.get(data_name)
 
         key_columns = columns if owner_column is None else [owner_column, *columns]
+        grouped = [_with_first_codes(values, equal_codes) for values in (keypoints, renamed)]
         # Plain floats for a single column: one tuple per row would make the garbage collector run inside this call.
         labels, new_labels = (
             values[:, key_columns[0]].tolist()
             if len(key_columns) == 1
             else list(zip(*values[:, key_columns].T.tolist(), strict=True))
-            for values in (keypoints, renamed)
+            for values in grouped
         )
         successors = dict(zip(labels, new_labels, strict=True))
         rows_by_label: defaultdict[Any, list[int]] = defaultdict(list)
@@ -2553,6 +2573,7 @@ class Transform3D(DualTransform):
         data_name: str,
         columns: list[int],
         label_fields: Sequence[str],
+        equal_codes: Mapping[int, Mapping[int, int]],
     ) -> np.ndarray:
         """Keep row order after 3D geometry so each record matches manual annotation of the transformed volume."""
         return renamed

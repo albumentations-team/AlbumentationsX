@@ -63,8 +63,8 @@ _PAIRS += [
     (_with_per_channel_fill(case), target, 3)
     for case, target, _ in _PAIRS
     if "fill_mask" in inspect.signature(case.transform_cls).parameters
-    # MaskDropout takes a scalar fill, and 3D padding rejects a per-channel one (#819).
-    and case.transform_cls not in {A.MaskDropout, A.Pad3D, A.PadIfNeeded3D}
+    # MaskDropout takes a scalar fill.
+    and case.transform_cls is not A.MaskDropout
 ]
 
 

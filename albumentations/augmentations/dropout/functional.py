@@ -156,6 +156,20 @@ def generate_random_fill(
     raise ValueError(f"Unsupported dtype: {dtype}")
 
 
+def inpaint(image: np.ndarray, mask: np.ndarray, radius: int, method: int) -> np.ndarray:
+    """Run `cv2.inpaint` so that the result depends only on its inputs, also for images one pixel high or wide.
+
+    OpenCV takes gradients from a second row and column, which such images lack, and reads outside the array
+    (https://github.com/opencv/opencv/issues/31514). The thin axis is doubled for the call.
+    """
+    height, width = image.shape[:2]
+    if height > 1 and width > 1:
+        return cv2.inpaint(image, mask, radius, method)
+    padding = ((0, int(height == 1)), (0, int(width == 1)))
+    padded = np.pad(image, padding + ((0, 0),) * (image.ndim - 2), mode="edge")
+    return cv2.inpaint(padded, np.pad(mask, padding, mode="edge"), radius, method)[:height, :width].copy()
+
+
 def restore_inpainted(
     result: ImageUInt8,
     original: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
@@ -202,12 +216,12 @@ def apply_inpainting(
     if num_channels == 1:
         # Remove channel dimension for OpenCV
         img_3ch = cv2.cvtColor(working.squeeze(), cv2.COLOR_GRAY2BGR)
-        result = cv2.inpaint(img_3ch, mask, 3, inpaint_method)
+        result = inpaint(img_3ch, mask, 3, inpaint_method)
         # Always add channel dimension back since all images now have channel dimension
         result = cast("ImageUInt8", cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)[..., None])
         return restore_inpainted(result, img, mask)
 
-    result = cast("ImageUInt8", cv2.inpaint(working, mask, 3, inpaint_method))
+    result = cast("ImageUInt8", inpaint(working, mask, 3, inpaint_method))
     return restore_inpainted(result, img, mask)
 
 
@@ -222,10 +236,10 @@ def apply_inpainting_to_mask(
     inpaint_method = cv2.INPAINT_TELEA if method == "inpaint_telea" else cv2.INPAINT_NS
     if get_num_channels(working) == 1:
         gray = working[..., 0] if working.ndim == 3 else working
-        result = cv2.inpaint(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), mask, 3, inpaint_method)
+        result = inpaint(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), mask, 3, inpaint_method)
         result = cast("ImageUInt8", cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)[..., None])
         return restore_inpainted(result, img, mask)
-    result = cast("ImageUInt8", cv2.inpaint(working, mask, 3, inpaint_method))
+    result = cast("ImageUInt8", inpaint(working, mask, 3, inpaint_method))
     return restore_inpainted(result, img, mask)
 
 

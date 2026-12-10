@@ -111,9 +111,6 @@ for each active image alias. The donor alias must be a non-empty HW/HWC NumPy ar
 H/W as that donor's image, and match the primary alias's dtype and channel count. HW and HWC1 are
 compatible. Supported alias dtypes are uint8 and float32; the canonical image and aliases may have
 different dtypes. Tuple fill must match every active image target's channels; scalar fill is shared.
-Active image aliases with more than 128 channels are rejected before geometry and donor selection,
-including when no resize would be needed. This bound avoids the OpenCV failure in the cell resize
-path; both the primary alias and each canonical-valid donor are checked.
 Missing or incompatible alias data raises ValueError rather than substituting RGB or sampling another
 donor pool. Canonical-invalid metadata retains the existing warn-and-skip behavior. An alias registered
 but absent from the current primary call is inactive and places no requirements on donor records.
@@ -150,9 +147,6 @@ every canonical-valid donor, including surplus candidates and donors unused by a
   are validated too. Different targets may have different dtypes and channels; HW/HWC1 are equivalent.
   Missing or incompatible aliases raise ValueError identifying the target and donor position in
   the canonical-valid pool. There is no alias-specific filtering, replacement, or silent cast.
-- Semantic aliases support 1-128 channels. Wider aliases fail before sampling even for identity
-  geometry. This bounds the existing OpenCV cell resize/pad route; canonical-mask-only behavior
-  is unchanged.
 - Tuple `fill_mask` must match each supplied semantic target, including canonical `mask`.
   Use scalar fill for mixed channel counts. Instance-stack fill policy is unchanged.
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any, Literal
 from warnings import warn
@@ -52,6 +52,13 @@ MULTICHANNEL_LUT_LARGE_IMAGE_PIXELS = 1024 * 1024
 OPENCV_MAX_CHANNELS = get_opencv_max_channels()
 
 
+def apply_cv2_filter(process_fn: Callable[..., np.ndarray], img: np.ndarray, **kwargs: Any) -> np.ndarray:
+    """Call an OpenCV filter on `img`, splitting channels only above OpenCV's channel limit."""
+    if img.ndim > 2 and img.shape[-1] > OPENCV_MAX_CHANNELS:
+        return maybe_process_in_chunks(process_fn, **kwargs)(img)
+    return process_fn(img, **kwargs)
+
+
 def to_uint8_working_image(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
 ) -> tuple[ImageUInt8, np.dtype]:
@@ -89,6 +96,7 @@ __all__ = [
     "Sequence",
     "add",
     "add_weighted",
+    "apply_cv2_filter",
     "apply_hsv_shift",
     "apply_uint8_lut",
     "clip",

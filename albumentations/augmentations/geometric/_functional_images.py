@@ -12,6 +12,7 @@ from albucore import flip_volume, rot90_volume, transpose_volume
 from numpy.typing import NDArray
 
 from albumentations.core.type_definitions import MONO_CHANNEL_DIMENSIONS
+from albumentations.core.utils import call_with_channel_axis
 
 from ._functional_grid import GridElasticGeometry, compose_perspective_output_scale, prepare_grid_elastic_geometry
 from ._functional_shared import (
@@ -722,7 +723,8 @@ def pad_with_params(
             else:
                 value = (val_list[0],) * 4
 
-    return albucore_copy_make_border(
+    return call_with_channel_axis(
+        albucore_copy_make_border,
         img,
         top=h_pad_top,
         bottom=h_pad_bottom,
@@ -1119,7 +1121,7 @@ def erode(
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: The eroded image.
 
     """
-    return albucore.erode(img, kernel)
+    return call_with_channel_axis(albucore.erode, img, kernel)
 
 
 def dilate(
@@ -1138,7 +1140,7 @@ def dilate(
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: The dilated image.
 
     """
-    return albucore.dilate(img, kernel)
+    return call_with_channel_axis(albucore.dilate, img, kernel)
 
 
 def morphology(

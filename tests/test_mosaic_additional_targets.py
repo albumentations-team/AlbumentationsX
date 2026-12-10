@@ -300,17 +300,18 @@ def test_mosaic_alias_variable_donor_sizes_and_multichannel_padding(
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32], ids=["uint8", "float16", "float32"])
 @pytest.mark.parametrize("fit_mode", ["cover", "contain"])
-def test_mosaic_alias_resize_supports_128_channels(
+@pytest.mark.parametrize("num_channels", [128, 129, 130])
+def test_mosaic_alias_resize_supports_many_channels(
     dtype: type[np.uint8] | type[np.float16] | type[np.float32],
     fit_mode: Literal["cover", "contain"],
+    num_channels: int,
 ) -> None:
-    """Preserve the 128-channel alias limit for every supported image dtype."""
-    channels = np.arange(128, dtype=dtype)
+    channels = np.arange(num_channels, dtype=dtype)
     if dtype is np.float16:
-        channels /= np.float16(128)
+        channels /= np.float16(num_channels)
     elif dtype is np.float32:
-        channels /= np.float32(128)
-    thermal = np.broadcast_to(channels, (2, 2, 128)).copy()
+        channels /= np.float32(num_channels)
+    thermal = np.broadcast_to(channels, (2, 2, num_channels)).copy()
     transform = A.Compose(
         [A.Mosaic(grid_yx=(1, 1), cell_shape=(4, 4), target_size=(4, 4), fit_mode=fit_mode, p=1)],
         additional_targets={"thermal": "image"},
@@ -318,9 +319,9 @@ def test_mosaic_alias_resize_supports_128_channels(
     )
 
     result = transform(image=np.full((2, 2, 3), 7, dtype=np.uint8), thermal=thermal, mosaic_metadata=[])
-    assert result["thermal"].shape == (4, 4, 128)
+    assert result["thermal"].shape == (4, 4, num_channels)
     assert result["thermal"].dtype == dtype
-    np.testing.assert_array_equal(result["thermal"], np.broadcast_to(channels, (4, 4, 128)))
+    np.testing.assert_array_equal(result["thermal"], np.broadcast_to(channels, (4, 4, num_channels)))
 
 
 @pytest.mark.parametrize("fit_mode", ["cover", "contain"])
@@ -353,69 +354,6 @@ def test_mosaic_float16_aliases_follow_geometry_for_primary_and_donors(
 
     assert result["thermal"].dtype == np.float16
     np.testing.assert_array_equal(result["thermal"], result["image"][..., 0].astype(np.float16))
-
-
-@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32], ids=["uint8", "float16", "float32"])
-@pytest.mark.parametrize("fit_mode", ["cover", "contain"])
-def test_mosaic_alias_rejects_129_channels_before_geometry(
-    dtype: type[np.uint8] | type[np.float16] | type[np.float32],
-    fit_mode: Literal["cover", "contain"],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reject over-wide aliases before sampling geometry for each supported image dtype."""
-    channels = np.arange(129, dtype=dtype)
-    if dtype is np.float16:
-        channels /= np.float16(129)
-    elif dtype is np.float32:
-        channels /= np.float32(129)
-    mosaic = A.Mosaic(grid_yx=(1, 1), cell_shape=(4, 4), target_size=(4, 4), fit_mode=fit_mode, p=1)
-    transform = A.Compose([mosaic], additional_targets={"thermal": "image"}, seed=137)
-
-    def unexpected_geometry(*_args: Any, **_kwargs: Any) -> None:
-        pytest.fail("Mosaic sampled geometry before validating alias channels")
-
-    with monkeypatch.context() as patcher:
-        patcher.setattr(A.Mosaic, "_calculate_geometry", unexpected_geometry)
-        with pytest.raises(ValueError, match=r"target 'thermal'.*at most 128 channels"):
-            transform(
-                image=np.full((2, 2, 3), 7, dtype=np.uint8),
-                thermal=np.broadcast_to(channels, (2, 2, 129)).copy(),
-                mosaic_metadata=[],
-            )
-
-
-def test_mosaic_alias_rejects_129_channels_without_resize() -> None:
-    transform = A.Compose(
-        [A.Mosaic(grid_yx=(1, 1), cell_shape=(2, 2), target_size=(2, 2), p=1)],
-        additional_targets={"thermal": "image"},
-        seed=137,
-    )
-    with pytest.raises(ValueError, match=r"target 'thermal'.*at most 128 channels"):
-        transform(
-            image=np.zeros((2, 2, 3), dtype=np.uint8),
-            thermal=np.zeros((2, 2, 129), dtype=np.uint8),
-            mosaic_metadata=[],
-        )
-
-
-@pytest.mark.parametrize("fit_mode", ["cover", "contain"])
-def test_mosaic_alias_rejects_129_channel_surplus_donor(fit_mode: Literal["cover", "contain"]) -> None:
-    transform = A.Compose(
-        [A.Mosaic(grid_yx=(1, 1), cell_shape=(4, 4), target_size=(4, 4), fit_mode=fit_mode, p=1)],
-        additional_targets={"thermal": "image"},
-        seed=137,
-    )
-    with pytest.raises(ValueError, match=r"donor 0 target 'thermal'.*at most 128 channels"):
-        transform(
-            image=np.zeros((2, 2, 3), dtype=np.uint8),
-            thermal=np.zeros((2, 2, 128), dtype=np.uint8),
-            mosaic_metadata=[
-                {
-                    "image": np.zeros((2, 2, 3), dtype=np.uint8),
-                    "thermal": np.zeros((2, 2, 129), dtype=np.uint8),
-                }
-            ],
-        )
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -827,8 +765,10 @@ def test_mosaic_semantic_alias_int32_linear_matches_canonical_rejection(alias: b
 
 
 @pytest.mark.parametrize("fit_mode", ["cover", "contain"])
-def test_mosaic_semantic_alias_128_channels(fit_mode: Literal["cover", "contain"]) -> None:
-    source = np.broadcast_to(np.arange(128, dtype=np.uint8), (2, 4, 128)).copy()
+@pytest.mark.parametrize("channels", [128, 129, 130])
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int16, np.int32, np.float32])
+def test_mosaic_semantic_alias_many_channels(dtype: Any, channels: int, fit_mode: Literal["cover", "contain"]) -> None:
+    source = np.broadcast_to(np.arange(channels).astype(dtype), (2, 4, channels)).copy()
     transform = A.Compose(
         [A.Mosaic(grid_yx=(1, 1), cell_shape=(4, 4), target_size=(4, 4), fit_mode=fit_mode, fill_mask=137, p=1)],
         additional_targets={"auxmask": "mask"},
@@ -837,23 +777,10 @@ def test_mosaic_semantic_alias_128_channels(fit_mode: Literal["cover", "contain"
     result = transform(
         image=np.zeros((2, 4, 3), np.uint8), mask=np.ones((2, 4), np.uint8), auxmask=source, mosaic_metadata=[]
     )
-    expected = np.broadcast_to(source[0, 0], (4, 4, 128)).copy()
+    expected = np.broadcast_to(source[0, 0], (4, 4, channels)).copy()
     if fit_mode == "contain":
         expected[[0, 3]] = 137
     np.testing.assert_array_equal(result["auxmask"], expected, strict=True)
-
-
-@pytest.mark.parametrize("donor", [False, True])
-def test_mosaic_semantic_alias_rejects_129_channels_before_sampling(donor: bool, mocker: MockerFixture) -> None:
-    items = [_semantic_item(index) for index in range(2)]
-    items[int(donor)]["auxmask"] = np.zeros((5, 7, 129), dtype=np.uint16)
-    transform = _pipeline((1, 1), "cover", {"auxmask": "mask", "planes": "mask"})
-    geometry = mocker.spy(transform.transforms[0], "_calculate_geometry")
-    selection = mocker.spy(transform.transforms[0], "_select_additional_items")
-    with pytest.raises(ValueError, match=r"target 'auxmask'.*at most 128 channels"):
-        transform(**items[0], mosaic_metadata=items[1:])
-    geometry.assert_not_called()
-    selection.assert_not_called()
 
 
 @pytest.mark.parametrize("fill_mask", [(3, 4), (3,), (3, 4, 5)])

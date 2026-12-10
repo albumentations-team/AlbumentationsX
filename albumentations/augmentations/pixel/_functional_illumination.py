@@ -10,6 +10,8 @@ from albucore import exp as albucore_exp
 from albucore import sqrt as albucore_sqrt
 from numpy.typing import NDArray
 
+from albumentations.core.utils import split_channels
+
 from ._functional_noise import (
     DIAMOND_KERNEL,
     SQUARE_KERNEL,
@@ -47,6 +49,15 @@ _PLASMA_UINT8_BRIGHTNESS_ONLY_PER_IMAGE_MIN_PIXELS = 1024 * 1024
 def _normalize_minmax_float32(src: np.ndarray) -> np.ndarray:
     dst = np.empty(src.shape, dtype=np.float32)
     return cast("np.ndarray", cv2.normalize(src, dst, 0, 1, cv2.NORM_MINMAX, dtype=cv2.CV_32F))
+
+
+def _repeat_channels(plane: np.ndarray, num_channels: int) -> np.ndarray:
+    """Repeat a 2D plane along a new trailing channel axis."""
+    if num_channels == 1:
+        return plane[..., np.newaxis]
+    if num_channels <= OPENCV_MAX_CHANNELS:
+        return cv2.merge([plane] * num_channels)
+    return np.repeat(plane[..., np.newaxis], num_channels, axis=-1)
 
 
 def _multiply_scalar_inplace(dst: np.ndarray, value: float) -> None:
@@ -648,7 +659,7 @@ def apply_linear_illumination(
     # Add channel dimension if needed
     if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
         num_channels = img.shape[-1]
-        if num_channels > 1:
+        if 1 < num_channels <= OPENCV_MAX_CHANNELS:
             gradient = cv2.merge([gradient] * num_channels)
             result = cast("ImageFloat32", cv2.add(img, gradient))
             clip(result, out=result)
@@ -801,8 +812,7 @@ def apply_corner_illumination(
         pattern = create_corner_illumination_gradient(height, width, intensity, corner)
 
         if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-            num_channels = img.shape[-1]
-            pattern = pattern[..., np.newaxis] if num_channels == 1 else cv2.merge([pattern] * num_channels)
+            pattern = _repeat_channels(pattern, img.shape[-1])
 
         result = multiply(img, pattern)
     return result if img.dtype == np.uint8 else clip(result, img.dtype)
@@ -831,8 +841,7 @@ def apply_gaussian_illumination(
         x = create_gaussian_illumination_gradient(height, width, intensity, center, sigma)
 
         if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-            num_channels = img.shape[-1]
-            x = x[..., np.newaxis] if num_channels == 1 else cv2.merge([x] * num_channels)
+            x = _repeat_channels(x, img.shape[-1])
 
         result = multiply(img, x)
     return result if img.dtype == np.uint8 else clip(result, img.dtype)
@@ -852,8 +861,7 @@ def apply_gaussian_illumination_spots(
         x = create_gaussian_illumination_gradient_from_spots(height, width, spots)
 
         if img.ndim == NUM_MULTI_CHANNEL_DIMENSIONS:
-            num_channels = img.shape[-1]
-            x = x[..., np.newaxis] if num_channels == 1 else cv2.merge([x] * num_channels)
+            x = _repeat_channels(x, img.shape[-1])
 
         result = multiply(img, x)
     return result if img.dtype == np.uint8 else clip(result, img.dtype)
@@ -918,7 +926,7 @@ def _auto_contrast_multichannel_hist(
     max_value: int,
 ) -> ImageUInt8:
     result = img.copy()
-    for channel_idx, channel in enumerate(cv2.split(img)):
+    for channel_idx, channel in enumerate(split_channels(img)):
         mask = None if ignore is None else (channel != ignore)
         hist = cv2.calcHist([channel], [0], mask, [256], [0, max_value + 1]).ravel()
         lut = _create_auto_contrast_lut(hist, cutoff, ignore, method, max_value)

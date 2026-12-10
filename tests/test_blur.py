@@ -1,5 +1,6 @@
 import json
 import warnings
+from itertools import product
 from typing import Any
 
 import cv2
@@ -102,6 +103,42 @@ def test_glass_blur_fast_matches_two_axis_swap_reference(dtype: np.dtype, channe
     result = fblur.glass_blur(image, sigma, max_delta, iterations, dxy, "fast")
 
     np.testing.assert_array_equal(result, _glass_blur_fast_reference(image, sigma, max_delta, iterations, dxy))
+
+
+def _glass_blur_exact_reference(image: np.ndarray, sigma: float, max_delta: int, iterations: int, dxy: np.ndarray):
+    blurred = cv2.GaussianBlur(image, ksize=(0, 0), sigmaX=sigma).reshape(image.shape)
+    positions = list(
+        product(
+            range(image.shape[0] - max_delta, max_delta, -1),
+            range(image.shape[1] - max_delta, max_delta, -1),
+        ),
+    )
+    for index, (i, (h, w)) in enumerate(product(range(iterations), positions)):
+        dy, dx = dxy[index % len(dxy), i]
+        blurred[[h, h + dy], [w, w + dx]] = blurred[[h + dy, h], [w + dx, w]]
+    return cv2.GaussianBlur(blurred, ksize=(0, 0), sigmaX=sigma).reshape(image.shape)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 5, 128])
+@pytest.mark.parametrize("dxy_length", [1, None])
+def test_glass_blur_exact_swaps_whole_pixels(dtype: np.dtype, channels: int, dxy_length: int | None) -> None:
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 256, (21, 17, channels), dtype=np.uint8)
+    if dtype is np.float32:
+        image = image.astype(np.float32) / 255
+    sigma, max_delta, iterations = 0.7, 3, 3
+    swap_count = (21 - 2 * max_delta) * (17 - 2 * max_delta)
+    dxy = rng.integers(-max_delta, max_delta, size=(dxy_length or swap_count, iterations, 2))
+
+    result = fblur.glass_blur(image, sigma, max_delta, iterations, dxy, "exact")
+
+    np.testing.assert_array_equal(result, _glass_blur_exact_reference(image, sigma, max_delta, iterations, dxy))
+
+
+def test_glass_blur_rejects_zero_sigma_at_construction() -> None:
+    with pytest.raises(ValueError, match="greater than 0"):
+        A.GlassBlur(sigma=0)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])

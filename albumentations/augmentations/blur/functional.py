@@ -8,7 +8,6 @@ These functions form the foundation for the corresponding transform classes.
 import random
 from collections.abc import Sequence
 from functools import lru_cache
-from itertools import product
 from math import ceil, cos, radians, sin
 from typing import Literal, cast
 from warnings import warn
@@ -88,13 +87,15 @@ def glass_blur(
     x = np.empty_like(working, order="C")
     cv2.GaussianBlur(working, sigmaX=sigma, ksize=(0, 0), dst=x)
 
+    # Each pixel moves as one opaque item, so a swap costs the same for any channel count.
+    width = img.shape[1]
+    pixels = x.reshape(-1).view(np.dtype((np.void, x[0, 0].nbytes)))
+    hs = np.arange(img.shape[0] - max_delta, max_delta, -1, dtype=np.int32)
+    ws = np.arange(width - max_delta, max_delta, -1, dtype=np.int32)
+
     if mode == "fast":
-        # Each pixel moves as one opaque item, so a swap costs the same for any channel count. Flat int32 indices
-        # replace two-axis int64 fancy indexing; the write order, and the result for repeated destinations, match.
-        width = img.shape[1]
-        pixels = x.reshape(-1).view(np.dtype((np.void, x[0, 0].nbytes)))
-        hs = np.arange(img.shape[0] - max_delta, max_delta, -1, dtype=np.int32)
-        ws = np.arange(img.shape[1] - max_delta, max_delta, -1, dtype=np.int32)
+        # Flat int32 indices replace two-axis int64 fancy indexing; the write order, and the result for repeated
+        # destinations, match.
         source = np.tile(hs, ws.shape[0]) * np.int32(width) + np.repeat(ws, hs.shape[0])
 
         for i in range(iterations):
@@ -104,18 +105,16 @@ def glass_blur(
             pixels[target] = source_values
 
     elif mode == "exact":
-        swap_image = x[..., 0] if img.shape[-1] == 1 else x
-        for ind, (i, h, w) in enumerate(
-            product(
-                range(iterations),
-                range(img.shape[0] - max_delta, max_delta, -1),
-                range(img.shape[1] - max_delta, max_delta, -1),
-            ),
-        ):
-            idx = ind if ind < len(dxy) else ind % len(dxy)
-            dy = dxy[idx, i, 0]
-            dx = dxy[idx, i, 1]
-            swap_image[h, w], swap_image[h + dy, w + dx] = swap_image[h + dy, w + dx], swap_image[h, w]
+        # Each swap depends on the previous ones: swap positions in a list, then move the pixels once.
+        source = np.repeat(hs, ws.shape[0]) * np.int32(width) + np.tile(ws, hs.shape[0])
+        source_positions = source.tolist()
+        order = list(range(pixels.size))
+        for i in range(iterations):
+            offsets = dxy[(i * source.size + np.arange(source.size)) % len(dxy), i]
+            target = source + offsets[:, 0] * width + offsets[:, 1]
+            for first, second in zip(source_positions, target.tolist(), strict=True):
+                order[first], order[second] = order[second], order[first]
+        pixels[:] = pixels[np.fromiter(order, np.intp, len(order))]
     else:
         raise ValueError(f"Unsupported mode `{mode}`. Supports only `fast` and `exact`.")
 

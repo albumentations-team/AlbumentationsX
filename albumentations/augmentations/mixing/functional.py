@@ -917,7 +917,7 @@ def _mosaic_cell_geometry_compose(
         left = (round(width * scale) - cell_width) // 2
         top = (round(height * scale) - cell_height) // 2
         x_min, y_min, x_max, y_max = x_min + left, y_min + top, x_max + left, y_max + top
-    elif fit_mode == "contain":
+    else:
         steps = [
             LetterBox(
                 size=cell_shape,
@@ -928,8 +928,6 @@ def _mosaic_cell_geometry_compose(
                 p=1.0,
             )
         ]
-    else:
-        raise ValueError(f"Invalid fit_mode: {fit_mode}. Must be 'cover' or 'contain'.")
 
     steps.append(Crop(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max, p=1.0))
     return Compose(steps, **compose_kwargs)

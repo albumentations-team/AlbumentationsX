@@ -2111,6 +2111,7 @@ class Compose(BaseCompose, HubMixin):
         if not isinstance(bbox_proc, BboxProcessor):
             msg = "expected bbox processor"
             raise TypeError(msg)
+        bbox_proc.binds_instance_masks = "masks" in targets
         bbox_proc.params = copy.deepcopy(bbox_proc.params)
         bbox_params = bbox_proc.params
         user_fields = list(bbox_params.label_fields or [])

@@ -757,3 +757,45 @@ def test_mosaic_empty_instance_binding_keeps_donor_mask_dtype(dtype: type, value
     for instance in result["instances"]:
         assert instance["mask"].dtype == dtype
         assert instance["mask"].max() == value
+
+
+@pytest.mark.parametrize("binding", ["mask", "masks"])
+@pytest.mark.parametrize(
+    "bad_masks",
+    [{}, {"mask": np.ones((64, 64), np.uint8)}, {"masks": np.ones((2, 64, 64), np.uint8)}],
+    ids=["missing", "under_mask_key", "extra_row"],
+)
+def test_mosaic_skips_donor_with_unmatched_instance_masks(binding: str, bad_masks: dict[str, np.ndarray]) -> None:
+    box = np.array([0, 0, 64, 64], np.float32)
+    image = np.zeros((64, 64, 3), np.uint8)
+    good = {"image": image, "masks": np.ones((1, 64, 64), np.uint8), "bboxes": box[None]}
+    bad = {"image": np.full_like(image, 9), "bboxes": box[None], **bad_masks}
+    transform = Compose(
+        [Mosaic(grid_yx=(2, 2), target_size=(64, 64), cell_shape=(64, 64), p=1)],
+        instance_binding=[binding, "bboxes"],
+        bbox_params=BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+    instance = {"mask": np.ones((64, 64), np.uint8), "bbox": box}
+
+    with pytest.warns(UserWarning, match=r"Mosaic skipped a donor with \d instance `masks` for 1 bboxes"):
+        result = transform(image=image, instances=[instance], mosaic_metadata=[bad, good, good])
+
+    assert not result["image"].any()
+    assert result["instances"]
+    assert all(item["mask"].any() for item in result["instances"])
+
+
+def test_mosaic_keeps_donor_without_masks_when_masks_are_not_bound() -> None:
+    box = np.array([0, 0, 64, 64], np.float32)
+    image = np.zeros((64, 64, 3), np.uint8)
+    donor = {"image": np.full_like(image, 9), "bboxes": box[None]}
+    transform = Compose(
+        [Mosaic(grid_yx=(2, 2), target_size=(64, 64), cell_shape=(64, 64), p=1)],
+        bbox_params=BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+
+    result = transform(image=image, bboxes=box[None], mosaic_metadata=[donor] * 3)
+
+    assert result["image"].any()

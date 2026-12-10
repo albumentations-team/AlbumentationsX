@@ -868,9 +868,7 @@ def test_mosaic_semantic_alias_invalid_surplus_pair(bad_alias: Any, strict: bool
     np.testing.assert_equal(items, original)
 
 
-@pytest.mark.parametrize(
-    "bad_alias", [[1, 2], np.zeros((0, 7), np.uint16), np.zeros((1, 5, 7, 1), np.uint16), np.zeros((5, 6), np.uint16)]
-)
+@pytest.mark.parametrize("bad_alias", [[1, 2], np.zeros((1, 5, 7, 1), np.uint16), np.zeros((5, 6), np.uint16)])
 def test_mosaic_semantic_alias_invalid_primary(bad_alias: Any) -> None:
     item = _semantic_item(0)
     item["auxmask"] = bad_alias

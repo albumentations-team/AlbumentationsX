@@ -43,6 +43,13 @@ def _whole_pixel_ceil(value: float, size: int) -> int:
     return math.ceil(value - _EDGE_TOLERANCE * size)
 
 
+def _overlapping_origins(low: float, high: float, crop_size: int, size: int) -> tuple[int, int]:
+    """Return the first and last whole-pixel crop origins that share at least one pixel with `[low, high)`."""
+    first = math.floor(low + _EDGE_TOLERANCE * size) - crop_size + 1
+    last = _whole_pixel_ceil(high, size) - 1
+    return min(max(first, 0), size - crop_size), min(max(last, 0), size - crop_size)
+
+
 def _extents_to_contain(bboxes: np.ndarray, shape: tuple[int, int], params: dict[str, Any]) -> np.ndarray:
     """Return the normalized extents a crop must cover to keep each box: the stored coordinates of an HBB, the rotated
     corners of an OBB, whose stored coordinates describe it before rotation.
@@ -853,27 +860,8 @@ class AtLeastOneBBoxRandomCrop(BaseCropAndPad):
                 )
             else:
                 # Maximum erosion case: crop can be anywhere that intersects the bbox
-                min_crop_x = np.clip(
-                    a=bbox_x1 - self.width,  # leftmost position that still intersects
-                    a_min=0.0,
-                    a_max=image_width - self.width,
-                )
-                max_crop_x = np.clip(
-                    a=bbox_x2,  # rightmost position that still intersects
-                    a_min=0.0,
-                    a_max=image_width - self.width,
-                )
-
-                min_crop_y = np.clip(
-                    a=bbox_y1 - self.height,  # topmost position that still intersects
-                    a_min=0.0,
-                    a_max=image_height - self.height,
-                )
-                max_crop_y = np.clip(
-                    a=bbox_y2,  # bottommost position that still intersects
-                    a_min=0.0,
-                    a_max=image_height - self.height,
-                )
+                min_crop_x, max_crop_x = _overlapping_origins(bbox_x1, bbox_x2, self.width, image_width)
+                min_crop_y, max_crop_y = _overlapping_origins(bbox_y1, bbox_y2, self.height, image_height)
         else:
             # If there are no bboxes, just crop anywhere in the image.
             min_crop_x = 0.0

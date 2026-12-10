@@ -330,3 +330,15 @@ def test_tensor_conversion_still_converts_a_mask_without_pixels() -> None:
     result = _run(A.ToTensorV2(p=1), image=_image(), mask=np.zeros((0, 0, 1), np.uint8))
 
     assert isinstance(result["mask"], torch.Tensor)
+
+
+@pytest.mark.parametrize("box", [(20, 10, 21, 11), (20.5, 10.5, 20.75, 10.75), (0, 0, 1, 1), (39, 31, 40, 32)])
+def test_fully_eroded_crop_always_overlaps_the_box(box: tuple[float, ...]) -> None:
+    pipeline = A.Compose(
+        [A.AtLeastOneBBoxRandomCrop(height=8, width=10, erosion_factor=1.0, p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+
+    for _ in range(300):
+        assert len(pipeline(image=_image(), bboxes=_rows(box))["bboxes"]) == 1

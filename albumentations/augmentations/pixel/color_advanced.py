@@ -718,6 +718,7 @@ class RGBShift(AdditiveNoise):
         sampling: SamplingContext,
     ) -> SampledParams:
         groups: list[TargetParams] = []
+        recorded = False
         for views in targets.group_image_like_by(
             lambda view: (
                 view.descriptor.channels,
@@ -733,7 +734,8 @@ class RGBShift(AdditiveNoise):
             )
 
             noise_map = sampled.get("noise_map")
-            if not groups and noise_map is not None and noise_map.size >= 3:
+            if not recorded and noise_map is not None and noise_map.size >= 3:
+                recorded = True
                 shifts = noise_map.reshape(-1)[:3].tolist()
                 sampling.applied_overrides["r_shift_range"] = float(shifts[0])
                 sampling.applied_overrides["g_shift_range"] = float(shifts[1])

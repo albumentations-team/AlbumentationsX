@@ -578,7 +578,7 @@ class Mosaic(DualTransform):
         if len(channel_counts) == 1:
             return tuple(cycle_to_channels(np.array(fill), channel_counts.pop(), name).tolist())
         warnings.warn(f"{name} does not match every target; its first value is used.", UserWarning, stacklevel=4)
-        return fill[0]
+        return fill[0] if fill else 0
 
     def _fit_fills(self, targets: TargetSet) -> tuple[float | tuple[float, ...], ...]:
         """Return the image fill, the mask canvas fill and the mask padding fill for this call."""
@@ -587,6 +587,7 @@ class Mosaic(DualTransform):
             view.value.shape[-1] if view.value.ndim == ndim else 1
             for canonical, ndim in (("mask", 3), ("masks", 4))
             for view in targets.by_canonical_type(canonical)
+            if len(view.value)  # an empty instance stack does not fix the channels of the donors' stacks
         }
         fill = self._fit_fill(self.fill, image_channels, "Mosaic fill")
         if self.fill_mask is None:

@@ -395,7 +395,8 @@ class Crop(BaseCropAndPad):
         x_max (int): Maximum x-coordinate of the crop region (right edge). Must be > x_min. Default: 1024.
         y_max (int): Maximum y-coordinate of the crop region (bottom edge). Must be > y_min. Default: 1024.
         pad_if_needed (bool): Whether to pad when needed. Crop coordinates beyond the image are padded even when
-            this is False, so the output keeps the requested size. Default: False.
+            this is False; then only the bottom and right are padded, so the requested region of the image stays in
+            place and `pad_position` is not used. Default: False.
         border_mode (OpenCV flag): OpenCV border mode used for padding. Default: cv2.BORDER_CONSTANT.
         fill (tuple[float, ...] | float): Padding value if border_mode is cv2.BORDER_CONSTANT. Default: 0.
         fill_mask (tuple[float, ...] | float): Padding value for masks. Default: 0.
@@ -416,6 +417,7 @@ class Crop(BaseCropAndPad):
     Note:
         - The crop coordinates are applied as follows: x_min <= x < x_max and y_min <= y < y_max.
         - A crop region that extends beyond the image is padded to its full size, whatever `pad_if_needed` is.
+        - With `pad_if_needed=True` the coordinates address the image after padding placed by `pad_position`.
         - For bounding boxes and keypoints, coordinates are adjusted appropriately for both padding and cropping.
 
     Examples:
@@ -601,16 +603,15 @@ class Crop(BaseCropAndPad):
         image_shape = targets.require_aligned_spatial_shape(2)
         image_height, image_width = image_shape
 
-        if not self.pad_if_needed and self.x_max <= image_width and self.y_max <= image_height:
-            return SampledParams(
-                params={"crop_coords": (self.x_min, self.y_min, self.x_max, self.y_max), "pad_params": None}
-            )
-
         pad_top, pad_bottom, pad_left, pad_right = self._compute_min_padding(image_height, image_width)
         pad_params = None
 
         if any([pad_top, pad_bottom, pad_left, pad_right]):
-            pad_params = self._compute_adjusted_padding(pad_top, pad_bottom, pad_left, pad_right, sampling)
+            pad_params = (
+                self._compute_adjusted_padding(pad_top, pad_bottom, pad_left, pad_right, sampling)
+                if self.pad_if_needed
+                else {"pad_top": pad_top, "pad_bottom": pad_bottom, "pad_left": pad_left, "pad_right": pad_right}
+            )
 
         return SampledParams(
             params={"crop_coords": (self.x_min, self.y_min, self.x_max, self.y_max), "pad_params": pad_params}

@@ -105,8 +105,8 @@ def test_channel_dropout_ignores_indices_a_target_does_not_have(dropout_ratio: f
 
     np.testing.assert_array_equal(result["image"][..., 1:4], 1)
     np.testing.assert_array_equal(result["volume"][..., 1:], 1)
-    assert np.count_nonzero(result["image"][0, 0] == 0) == image_drops
-    assert np.count_nonzero(result["volume"][0, 0, 0] == 0) == volume_drops
+    assert np.count_nonzero(result["image"] == 0) == image_drops * 4 * 7
+    assert np.count_nonzero(result["volume"] == 0) == volume_drops * 2 * 4 * 7
 
 
 @pytest.mark.parametrize("channels_to_drop", [None, (4, 0, 2)])

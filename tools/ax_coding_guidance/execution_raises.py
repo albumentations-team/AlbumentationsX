@@ -126,7 +126,7 @@ class _CallGraph:
             if local in self.functions or local in self.modules:
                 return local
             if attribute not in unit.aliases:
-                starred = (self._canonical(f"{source}.{attribute}", seen) for source in unit.star_imports)
+                starred = (self._canonical(f"{source}.{attribute}", seen) for source in reversed(unit.star_imports))
                 return next((target for target in starred if target in self.functions), local)
             name = unit.aliases[attribute]
         return name

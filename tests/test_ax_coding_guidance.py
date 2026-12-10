@@ -745,3 +745,18 @@ def test_execution_errors_follows_a_property_getter_that_has_a_setter() -> None:
         return self.value
 """
     assert len(execution_errors({"albumentations/augmentations/example.py": source})) == 1
+
+
+def test_execution_errors_uses_the_last_star_import_that_binds_a_name() -> None:
+    sources = {
+        "albumentations/augmentations/safe.py": "def check(img):\n    return img\n",
+        "albumentations/augmentations/unsafe.py": "def check(img):\n    raise ValueError(img)\n",
+        "albumentations/augmentations/facade.py": "from .safe import *\nfrom .unsafe import *\n",
+        "albumentations/augmentations/example.py": f"""{TRANSFORM_ROOT}from .facade import check
+class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+    }
+
+    assert execution_errors(sources) == [("albumentations.augmentations.unsafe.check", 2)]

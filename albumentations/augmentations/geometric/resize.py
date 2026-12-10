@@ -428,8 +428,7 @@ class BaseMaxSizeTransform(_ResizeByScale):
         >>> # Apply the custom transform
         >>> transform = A.Compose([
         ...     CustomMaxSize(
-        ...         max_size=None,
-        ...         max_size_hw=(None, None),  # Not used in our custom implementation
+        ...         max_size=300,  # Required by the base class; this example computes its own scale
         ...         interpolation=cv2.INTER_LINEAR,
         ...         mask_interpolation=cv2.INTER_NEAREST,
         ...         area_for_downscale="image",  # Use INTER_AREA when downscaling images

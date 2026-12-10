@@ -435,3 +435,57 @@ def test_mask3d_without_slices_keeps_no_slices(transform: A.BasicTransform, plan
 
     assert result["mask3d"].shape == (0, *plane, 1)
     assert result["masks3d"].shape == (2, 0, *plane, 1)
+
+
+def test_crop_beyond_the_image_keeps_the_requested_region() -> None:
+    image = _image()
+
+    result = _run(A.Crop(x_min=20, y_min=10, x_max=60, y_max=42, p=1), image=image)["image"]
+
+    np.testing.assert_array_equal(result[:22, :20], image[10:, 20:])
+    assert not result[22:].any()
+    assert not result[:, 20:].any()
+
+
+def test_mosaic_accepts_an_empty_fill_for_targets_with_different_channels() -> None:
+    pipeline = A.Compose(
+        [A.Mosaic(grid_yx=(1, 1), cell_shape=(8, 8), target_size=(8, 8), fill=(), p=1)],
+        additional_targets={"gray": "image"},
+        seed=137,
+    )
+
+    with pytest.warns(UserWarning, match="its first value is used"):
+        result = pipeline(image=_image((8, 8, 3)), gray=_image((8, 8, 1)), mosaic_metadata=[])
+
+    assert result["image"].shape == (8, 8, 3)
+
+
+def test_mosaic_instance_fill_follows_the_donor_stack_when_the_primary_one_is_empty() -> None:
+    transform = A.Mosaic(
+        grid_yx=(1, 2),
+        cell_shape=(4, 4),
+        target_size=(4, 8),
+        fit_mode="cover",
+        fill_mask=(1, 2, 3),
+        p=1,
+    )
+    donor = {"image": _image((4, 4, 3)), "masks": np.zeros((1, 4, 4, 3), np.uint8)}
+
+    result = _run(transform, image=_image((4, 4, 3)), masks=np.zeros((0, 4, 4, 1), np.uint8), mosaic_metadata=[donor])
+
+    assert np.unique(result["masks"][0].reshape(-1, 3), axis=0).tolist() == [[0, 0, 0], [1, 2, 3]]
+
+
+def test_rgb_shift_records_the_shifts_of_the_first_supported_target() -> None:
+    pipeline = A.Compose(
+        [A.RGBShift(p=1)],
+        additional_targets={"other": "image"},
+        save_applied_params=True,
+        seed=137,
+    )
+
+    with pytest.warns(UserWarning, match="RGBShift"):
+        result = pipeline(image=_image(dtype=np.uint16), other=_image())
+
+    shifts = result["applied_transforms"][0][1]
+    assert isinstance(shifts["r_shift_range"], float)

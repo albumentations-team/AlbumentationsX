@@ -18,6 +18,7 @@ import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.crops.transforms import Crop
 from albumentations.augmentations.dropout.functional import CV2_MAX_CHANNELS
 from albumentations.augmentations.geometric.resize import LetterBox, SmallestMaxSize
+from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.composition import (
     _BBOX_INSTANCE_ID,
@@ -1118,6 +1119,7 @@ def assemble_mosaic_instance_masks_stack(
             continue
         channels = stack.shape[-1]
         placed_stacks.append((placement_coords, stack))
+    fill_value = cycle_to_channels(fill_value.ravel(), channels, "Mosaic fill_mask")
 
     count = sum(len(stack) for _, stack in placed_stacks)
     canvas = np.zeros((count, canvas_h, canvas_w, channels), dtype=dtype)

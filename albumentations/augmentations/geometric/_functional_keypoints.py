@@ -176,9 +176,9 @@ def keypoints_affine(
     It handles reflection padding if necessary, updates coordinates, angles, and scales.
 
     Args:
-        keypoints (np.ndarray): Array of keypoints with shape (N, 4+) where N is the number of keypoints.
-                                Each keypoint is represented as [x, y, angle, scale, ...].
-        matrix (np.ndarray): The 2x3 or 3x3 affine transformation matrix.
+        keypoints (np.ndarray): Array of keypoints with shape (N, 5+) where N is the number of keypoints.
+                                Each keypoint is represented as [x, y, z, angle, scale, ...].
+        matrix (np.ndarray): The 3x3 affine transformation matrix.
         image_shape (tuple[int, int]): Shape of the image (height, width).
         scale (dict[str, float]): Dictionary containing scale factors for x and y directions.
                                   Expected keys are 'x' and 'y'.
@@ -200,10 +200,14 @@ def keypoints_affine(
         - The @angle_2pi_range decorator ensures angles remain in the [0, 2π] range.
 
     Examples:
-        >>> keypoints = np.array([[100, 100, 0, 1]])
-        >>> matrix = np.array([[1.5, 0, 10], [0, 1.2, 20]])
+        >>> import cv2
+        >>> import numpy as np
+        >>> keypoints = np.array([[100, 100, 0, 0, 1]])
+        >>> matrix = np.array([[1.5, 0, 10], [0, 1.2, 20], [0, 0, 1]])
         >>> scale = {'x': 1.5, 'y': 1.2}
-        >>> transformed_keypoints = keypoints_affine(keypoints, matrix, (480, 640), scale, cv2.BORDER_REFLECT_101)
+        >>> transformed_keypoints = keypoints_affine(keypoints, matrix, (480, 640), scale, cv2.BORDER_CONSTANT)
+        >>> transformed_keypoints.tolist()
+        [[160.0, 140.0, 0.0, 0.0, 1.5]]
 
     """
     keypoints = keypoints.astype(np.float32, order="C")

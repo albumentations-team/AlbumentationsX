@@ -538,10 +538,10 @@ def fourier_domain_adaptation(
 
     Examples:
         >>> import numpy as np
-        >>> import albumentations as A
+        >>> from albumentations.augmentations.mixing.domain_adaptation_functional import fourier_domain_adaptation
         >>> source_img = np.random.rand(100, 100, 3).astype(np.float32)
         >>> target_img = np.random.rand(100, 100, 3).astype(np.float32)
-        >>> adapted_img = A.fourier_domain_adaptation(source_img, target_img, beta=0.5)
+        >>> adapted_img = fourier_domain_adaptation(source_img, target_img, beta=0.5)
         >>> assert adapted_img.shape == source_img.shape
 
     References:

@@ -75,6 +75,7 @@ class BaseCrop(DualTransform):
         >>> import numpy as np
         >>> import albumentations as A
         >>> from albumentations.augmentations.crops.transforms import BaseCrop
+        >>> from albumentations.core.transform_params import SampledParams
         >>>
         >>> # Example of a custom crop transform that inherits from BaseCrop
         >>> class CustomCenterCrop(BaseCrop):
@@ -703,6 +704,8 @@ class _BaseRandomSizedCrop(DualTransform):
         >>> import numpy as np
         >>> import albumentations as A
         >>> import cv2
+        >>> from albumentations.augmentations.crops.base import _BaseRandomSizedCrop
+        >>> from albumentations.core.transform_params import SampledParams
         >>>
         >>> # Example of a custom transform that inherits from _BaseRandomSizedCrop
         >>> class CustomRandomCrop(_BaseRandomSizedCrop):

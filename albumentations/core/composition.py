@@ -1641,6 +1641,8 @@ class BaseCompose(InvocationRngOwner, Serializable):
             TypeError: If other is not a valid transform or sequence of transforms
 
         Examples:
+            >>> import albumentations as A
+            >>> compose = A.Compose([A.RandomBrightnessContrast()])
             >>> new_compose = compose + A.HorizontalFlip()
             >>> new_compose = compose + [A.HorizontalFlip(), A.VerticalFlip()]
 
@@ -1661,6 +1663,8 @@ class BaseCompose(InvocationRngOwner, Serializable):
             TypeError: If other is not a valid transform or sequence of transforms
 
         Examples:
+            >>> import albumentations as A
+            >>> compose = A.Compose([A.RandomBrightnessContrast()])
             >>> new_compose = A.HorizontalFlip() + compose
             >>> new_compose = [A.HorizontalFlip(), A.VerticalFlip()] + compose
 
@@ -1687,13 +1691,16 @@ class BaseCompose(InvocationRngOwner, Serializable):
             only the first occurrence will be removed.
 
         Examples:
+            >>> import albumentations as A
             >>> # Remove by transform class
+            >>> compose = A.Compose([A.HorizontalFlip(), A.VerticalFlip()])
             >>> new_compose = compose - A.HorizontalFlip
             >>>
             >>> # With duplicates - only first occurrence removed
             >>> compose = A.Compose([A.HorizontalFlip(p=0.5), A.VerticalFlip(), A.HorizontalFlip(p=1.0)])
             >>> result = compose - A.HorizontalFlip  # Removes first HorizontalFlip (p=0.5)
-            >>> len(result.transforms)  # 2 (VerticalFlip and second HorizontalFlip remain)
+            >>> len(result.transforms)  # VerticalFlip and the second HorizontalFlip remain
+            2
 
         """
         # Return NotImplemented for unsupported operand types (Python data model convention)

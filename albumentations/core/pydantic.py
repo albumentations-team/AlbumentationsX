@@ -64,9 +64,13 @@ def check_range_bounds(
         (0.1, 0.5)
         >>> validator((0.1, 0.5, 0.7))  # Valid 3D
         (0.1, 0.5, 0.7)
-        >>> validator((1.1, 0.5))  # Raises ValueError - outside range
+        >>> validator((1.1, 0.5))  # 1.1 is outside the range
+        Traceback (most recent call last):
+        ValueError: All values in (1.1, 0.5) must be >= 0 and <= 1
         >>> validator = check_range_bounds(0, 1, max_inclusive=False)  # For [0, 1) range
-        >>> validator((0, 1))  # Raises ValueError - 1 not included
+        >>> validator((0, 1))  # 1 is not included
+        Traceback (most recent call last):
+        ValueError: All values in (0, 1) must be >= 0 and < 1
 
     """
 

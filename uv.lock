@@ -28,7 +28,7 @@ wheels = [
 
 [[package]]
 name = "albucore"
-version = "0.3.14"
+version = "0.3.15"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numkong" },
@@ -36,9 +36,9 @@ dependencies = [
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "stringzilla" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1f/a7/933ef22c83aa536ad88acf72c35869b0d55e30a3ad68585937d20482cbfd/albucore-0.3.14.tar.gz", hash = "sha256:d49feb026e87831daa784605c52ad5891561c26d3afe72ab396508e977d42221", size = 315863, upload-time = "2026-12-10T12:26:58.661Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/4f/ee61e26d06eaa5e986750dd1eeaa3871b69f90e0d9bbac6784440bb30c17/albucore-0.3.15.tar.gz", hash = "sha256:4a233fe285ce0a08938c23d0bfcabe3cea7f3e30b250771fbe872572a8621988", size = 316024, upload-time = "2026-12-10T19:15:42.546Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/ca/885fa3d6d995bd91df436f9f876ad08eefd2dfc219d44de4c7f234b8abe5/albucore-0.3.14-py3-none-any.whl", hash = "sha256:c574a9afb958b8379745f4e6c34217015eef8bf0d3e6bc2bfe16a42e169edd5b", size = 107734, upload-time = "2026-12-10T12:26:57.213Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/8b/8a2a88072799409d93e2e4235eb5f7243cafbd1ca7aaa09bfdb07bb8f9d9/albucore-0.3.15-py3-none-any.whl", hash = "sha256:a289341de7e9647188d2a29631ed51f2303ea716f4a63bb18d889c7d2ce38508", size = 107916, upload-time = "2026-12-10T19:15:40.756Z" },
 ]
 
 [[package]]
@@ -195,7 +195,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "albucore", specifier = "==0.3.14" },
+    { name = "albucore", specifier = "==0.3.15" },
     { name = "huggingface-hub", marker = "extra == 'hub'" },
     { name = "numkong", specifier = ">=7.8.7" },
     { name = "numpy", specifier = ">=2.2.6" },

@@ -458,6 +458,10 @@ class BaseCompose(InvocationRngOwner, Serializable):
         dispatch metadata, never call-local state or serialized random streams.
         """
         self._compiled_children = tuple(self._compile_child(transform) for transform in self.transforms)
+        self._adds_instances: bool = any(
+            transform._adds_instances  # noqa: SLF001 - compiled graph metadata
+            for transform in self.transforms
+        )
         self._requires_frame_binding_params: bool = any(
             bool(transform._runtime_binding_params)  # noqa: SLF001 - compiled leaf metadata
             if isinstance(transform, BasicTransform)
@@ -1956,7 +1960,8 @@ class Compose(BaseCompose, HubMixin):
         for proc in self.processors.values():
             proc.ensure_transforms_valid(self.transforms)
 
-        if self._frame_binding == ("images", "frame_annotations") and instance_binding:
+        # Frame annotations and added instances need one stacked mask per instance, not packed channels.
+        if (self._frame_binding == ("images", "frame_annotations") or self._adds_instances) and instance_binding:
             instance_binding = ["masks" if name == "mask" else name for name in instance_binding]
         self._instance_binding = self._setup_instance_binding(instance_binding)
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:

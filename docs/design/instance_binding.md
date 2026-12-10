@@ -197,6 +197,9 @@ A.Compose(
 Valid binding targets: `"mask"`, `"masks"`, `"bboxes"`, `"keypoints"`. Minimum 2. `"mask"` and
 `"masks"` are mutually exclusive.
 
+`Mosaic` and `CopyAndPaste` add instances. A pipeline with either runs `"mask"` binding as `"masks"`,
+so `Mosaic` donors supply their instance masks under `masks`. `instances` input and output are the same.
+
 `_resync_instance_ids` raises `RuntimeError` on contract violations.
 
 ## Frame Binding

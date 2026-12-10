@@ -438,13 +438,15 @@ class ConstrainedCoarseDropout(BaseDropout):
         >>> mask[20:80, 20:80] = 1
         >>>
         >>> # Using segmentation mask
-        >>> transform = A.ConstrainedCoarseDropout(
-        ...     num_holes_range=(2, 4),        # 2-4 holes per object
-        ...     hole_height_range=(0.2, 0.4),  # 20-40% of sqrt(object area)
-        ...     hole_width_range=(0.2, 0.4),   # 20-40% of sqrt(object area)
-        ...     mask_indices=[1, 2],           # Target objects of class 1 and 2
-        ...     fill=0,                        # Fill holes with black
-        ... )
+        >>> transform = A.Compose([
+        ...     A.ConstrainedCoarseDropout(
+        ...         num_holes_range=(2, 4),        # 2-4 holes per object
+        ...         hole_height_range=(0.2, 0.4),  # 20-40% of sqrt(object area)
+        ...         hole_width_range=(0.2, 0.4),   # 20-40% of sqrt(object area)
+        ...         mask_indices=[1, 2],           # Target objects of class 1 and 2
+        ...         fill=0,                        # Fill holes with black
+        ...     )
+        ... ])
         >>> # Apply to image and its segmentation mask
         >>> transformed = transform(image=image, mask=mask)
 

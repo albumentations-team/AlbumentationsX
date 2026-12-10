@@ -100,7 +100,7 @@ class RandomSnow(ImageOnlyTransform):
 
     Mathematical Formulation:
         For the "bleach" method:
-        Let L be the lightness channel in HLS color space and M the maximum value of the dtype.
+        Let L be the lightness channel in HLS color space and M = 255 for uint8 or 1.0 for float images.
         For each pixel (i, j):
         If L[i, j] < snow_point * M / 2 + M / 3:
             L[i, j] = L[i, j] * brightness_coeff

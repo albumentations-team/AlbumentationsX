@@ -101,10 +101,10 @@ def _column_mapping(mapping: dict[Any, Any], metadata: LabelMetadata) -> dict[An
     """Express a numeric mapping in column values, with reserved codes for labels that float32 cannot hold."""
     targets = metadata.column_values(mapping.values(), register=True)
     column_mapping = dict(zip(metadata.column_values(mapping, register=True), targets, strict=True))
-    # Rows that arrived as float32 hold a fraction rounded.
-    column_mapping.update(
-        {np.float32(source): target for source, target in zip(mapping, targets, strict=True) if source % 1},
-    )
+    # Rows that arrived as float32 hold a fraction rounded. A source that spells the rounded value keeps its target.
+    for source, target in zip(mapping, targets, strict=True):
+        if source % 1:
+            column_mapping.setdefault(np.float32(source), target)
     return column_mapping
 
 

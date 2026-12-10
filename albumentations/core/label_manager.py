@@ -161,7 +161,7 @@ def restore_label_array(labels: np.ndarray, dtype: np.dtype) -> np.ndarray:
                 converted = labels.astype(candidate)
             # NaN equals nothing, itself included. float32 and float16 keep their own precision for fractions.
             if all(
-                new == old or _is_nan(old) or (candidate.itemsize <= 4 and old % 1)
+                new == old or _is_nan(old) or (candidate.itemsize <= 4 and old % 1 and math.isfinite(new))
                 for new, old in zip(converted.tolist(), originals, strict=True)
             ):
                 return converted
@@ -694,8 +694,12 @@ class LabelManager:
                 return encoded_data.astype(metadata.dtype)
             with np.errstate(invalid="ignore", over="ignore"):
                 converted = encoded_data.astype(metadata.dtype)
+                kept = converted == encoded_data
+                if metadata.dtype.kind == "f":
+                    # float16 keeps its own precision for fractions in its range.
+                    kept |= np.isnan(encoded_data) | (np.isfinite(converted) & (encoded_data % 1 != 0))
             # A donor or label_mapping number that an integer or float16 dtype cannot hold widens the array.
-            return converted if (converted == encoded_data).all() else encoded_data.astype(np.float64)
+            return converted if kept.all() else encoded_data.astype(np.float64)
 
         if metadata.encoder is None:
             raise ValueError("Encoder not found for non-numerical data")

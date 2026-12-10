@@ -2360,6 +2360,8 @@ def test_keypoint_integer_labels_above_float32_range_are_exact():
         (np.array([1], np.int32), [900100012345], np.array([1, 900100012345], np.float64)),
         (np.array([1], np.float32), [16777217], np.array([1, 16777217], np.float64)),
         (np.array([1], np.float16), [100000], np.array([1, 100000], np.float64)),
+        (np.array([0.5], np.float16), [0.1, np.nan], np.array([0.5, 0.1, np.nan], np.float16)),
+        (np.array([0.5], np.float16), [70000.5], np.array([0.5, 70000.5], np.float64)),
         ([1], [0.1], [1, 0.1]),
         ([0.5], np.array([900100012345]), [0.5, 900100012345]),
         (np.array([1]), [2**53 + 1], np.array([1, 2**53 + 1])),
@@ -2374,6 +2376,8 @@ def test_keypoint_integer_labels_above_float32_range_are_exact():
         "int32-array",
         "float32-array",
         "float16-array",
+        "float16-array-fraction-and-nan",
+        "float16-array-fraction-out-of-range",
         "fraction",
         "float-list",
         "int64-beyond-float64",
@@ -2403,8 +2407,9 @@ def test_donor_numbers_that_float32_cannot_hold_are_returned_exactly(primary, do
         (np.array([1, 2]), {1: 900100012345}, [900100012345, 2]),
         (np.array([0.1, 0.5], np.float32), {0.1: 2.0}, [2.0, 0.5]),
         ([1, 2], {16777217: 5, 2: 16777217}, [1, 16777217]),
+        ([16777216, 2], {16777216: 7, 16777216.5: 8}, [7, 2]),
     ],
-    ids=["target", "json-strings", "array", "float32-source", "rounded-source-does-not-match"],
+    ids=["target", "json-strings", "array", "float32-source", "rounded-source-does-not-match", "explicit-source-wins"],
 )
 def test_numeric_label_mapping_keeps_values_that_float32_cannot_hold(labels, mapping, expected):
     compose = A.Compose(
@@ -2494,6 +2499,12 @@ def test_float32_label_array_keeps_its_precision_for_added_fractions():
     result = restore_label_array(np.array([np.float32(0.5), 0.1], dtype=object), np.dtype(np.float32))
 
     assert result.dtype == np.float32
+
+
+def test_float16_label_array_widens_for_a_fraction_out_of_its_range():
+    result = restore_label_array(np.array([0.5, 70000.5], dtype=object), np.dtype(np.float16))
+
+    assert result.tolist() == [0.5, 70000.5]
 
 
 @pytest.mark.parametrize("selection", [["cat"], ["cat", np.int64(1)]], ids=["string", "string-and-number"])

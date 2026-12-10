@@ -3921,3 +3921,25 @@ def test_to_gray_compose_returns_explicit_channel_for_float16(method, dtype, con
         if container == "tensor":
             float32_result = tensor_to_numpy_spatial(float32_result, "image")
         np.testing.assert_array_equal(actual, float32_result.astype(np.float16))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize(
+    ("target", "shape"),
+    [("image", (20, 24, 4)), ("images", (2, 20, 24, 4)), ("volume", (2, 20, 24, 4))],
+)
+def test_normalize_names_value_and_channel_counts(dtype: type, target: str, shape: tuple[int, ...]) -> None:
+    transform = A.Compose([A.Normalize()], strict=True)
+
+    with pytest.raises(ValueError, match=r"3 mean and 3 std value\(s\), but the image has 4 channels"):
+        transform(**{target: np.zeros(shape, dtype=dtype)})
+
+
+@pytest.mark.parametrize(
+    ("mean", "std", "counts"), [((0.5, 0.5), 0.5, "2 mean and 1"), (0.5, (0.5, 0.5), "1 mean and 2")]
+)
+def test_normalize_checks_mean_and_std_length_separately(mean: Any, std: Any, counts: str) -> None:
+    transform = A.Compose([A.Normalize(mean=mean, std=std)], strict=True)
+
+    with pytest.raises(ValueError, match=counts):
+        transform(image=np.zeros((20, 24, 3), dtype=np.uint8))

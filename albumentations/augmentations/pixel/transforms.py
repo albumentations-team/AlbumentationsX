@@ -98,6 +98,8 @@ class Normalize(ImageOnlyTransform):
 
     Note:
         - For "standard" normalization, `mean`, `std`, and `max_pixel_value` must be provided.
+        - A single `mean` or `std` value applies to every channel. A tuple needs at least one value per channel
+          (extra values are ignored), so the 3-value defaults raise `ValueError` for 4 or more channels.
         - For other normalization types, these parameters are ignored.
         - `normalization="min_max"` and `normalization="min_max_per_channel"` calculate bounds from the current input.
           Keep `normalization="standard"` when using fixed bounds calculated from the whole dataset.
@@ -215,6 +217,12 @@ class Normalize(ImageOnlyTransform):
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if self.normalization == "standard":
+            channels = img.shape[-1]
+            if 1 < self.mean_np.size < channels or 1 < self.denominator.size < channels:
+                raise ValueError(
+                    f"Normalize has {self.mean_np.size} mean and {self.denominator.size} std value(s), "
+                    f"but the image has {channels} channels. Pass a single value or one value per channel.",
+                )
             normalized = normalize(
                 img,
                 self.mean_np,

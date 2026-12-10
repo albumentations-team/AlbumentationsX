@@ -45,3 +45,30 @@ def test_float32_output_keeps_a_thin_box_positive(coord_format: str) -> None:
     assert result.dtype == np.float32
     assert result[0, 2] > result[0, 0]
     assert result[0, 3] > result[0, 1]
+
+
+def _packed_pipeline(binding: str) -> A.Compose:
+    return A.Compose(
+        [A.CopyAndPaste(p=0), A.ToTensorV2(transpose_mask=True)],
+        instance_binding=[binding, "bboxes"],
+        bbox_params=_PASCAL,
+    )
+
+
+def test_rebuilt_pipeline_keeps_the_requested_mask_binding() -> None:
+    rebuilt = _packed_pipeline("mask") + A.NoOp()
+    instance = {"mask": np.ones((8, 8), np.uint8), "bbox": np.array([0, 0, 4, 4], np.float32)}
+
+    result = rebuilt(image=np.zeros((8, 8, 3), np.uint8), instances=[instance])["instances"]
+
+    assert tuple(result[0]["mask"].shape) == (8, 8)
+    assert A.to_dict(rebuilt)["transform"]["instance_binding"] == ["bboxes", "mask"]
+
+
+@pytest.mark.parametrize(("binding", "shape"), [("mask", (4, 1)), ("masks", (1, 4, 1))])
+def test_one_column_instance_mask_keeps_its_width(binding: str, shape: tuple[int, ...]) -> None:
+    instance = {"mask": np.ones((4, 1), np.uint8), "bbox": np.array([0, 0, 1, 4], np.float32)}
+
+    result = _packed_pipeline(binding)(image=np.zeros((4, 1, 3), np.uint8), instances=[instance])["instances"]
+
+    assert tuple(result[0]["mask"].shape) == shape

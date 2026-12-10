@@ -1952,6 +1952,7 @@ class Compose(BaseCompose, HubMixin):
             self._adds_instances and self._frame_binding is None and "mask" in (requested_binding or ())
         )
         self._instance_binding = self._setup_instance_binding(instance_binding)
+        self._requested_instance_binding = None if requested_binding is None else tuple(sorted(set(requested_binding)))
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
 
@@ -3768,11 +3769,17 @@ class Compose(BaseCompose, HubMixin):
         if "masks" in binding and "masks" in data:
             mask = data["masks"][original_instance_idx]
             added = "masks" in channel_restorations
-            if added and mask.shape[-1] == 1:
+            image = data.get("image")
+            channel_first = (  # `ToTensorV2(transpose_mask=True)` output; compare sizes, since H or W may be 1
+                isinstance(mask, torch.Tensor)
+                and isinstance(image, torch.Tensor)
+                and mask.shape == (1, *image.shape[-2:])
+            )
+            if channel_first:
+                if self._unpacks_instance_masks:  # a packed `mask` binding returns (H, W) instances
+                    mask = mask[0]
+            elif added and mask.shape[-1] == 1:
                 mask = mask.squeeze(-1)
-            # A packed `mask` binding returns (H, W) instances, also after `ToTensorV2(transpose_mask=True)`.
-            if self._unpacks_instance_masks and isinstance(mask, torch.Tensor) and mask.ndim == 3:
-                mask = mask.squeeze(0)
             inst["mask"] = mask
         elif "mask" in binding and "mask" in data and mask_instance_axis is not None:
             inst["mask"] = self._index_axis(data["mask"], original_instance_idx, mask_instance_axis)
@@ -3886,7 +3893,7 @@ class Compose(BaseCompose, HubMixin):
             "seed": self._base_seed,
             "save_applied_params": self.save_applied_params,
             "telemetry": self.telemetry,
-            "instance_binding": sorted(self._instance_binding) if self._instance_binding else None,
+            "instance_binding": list(self._requested_instance_binding) if self._requested_instance_binding else None,
             "frame_binding": None if self._frame_binding is None else list(self._frame_binding),
         }
 

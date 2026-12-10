@@ -2190,8 +2190,8 @@ class DualTransform(BasicTransform):
         mapping: dict[int, int],
         instance_id_col_idx: int | None = None,
     ) -> np.ndarray:
-        """Apply label mapping to a single label column. Swaps rows for paired labels or updates
-        unpaired; used internally by _swap_keypoint_rows_by_labels.
+        """Apply label mapping to a single label column. Swaps rows for paired labels and renames
+        rows without a partner in place; used internally by _swap_keypoint_rows_by_labels.
 
         Args:
             keypoints (np.ndarray): Keypoints array
@@ -2204,32 +2204,47 @@ class DualTransform(BasicTransform):
             np.ndarray: Keypoints array with rows swapped
 
         """
-        labels = keypoints[:, col_idx].astype(int).tolist()
+        values = keypoints[:, col_idx]
+        integers = values.astype(int)
+        # Integer keys hash faster than float keys; other numeric labels must not be truncated.
+        label_mapping: dict[float, float] = dict(mapping.items())
+        if (integers == values).all():
+            labels = integers.tolist()
+        else:
+            labels = values.tolist()
+            # Compare in the precision of the column: a float32 0.1 differs from the Python float 0.1.
+            sources, targets = (np.asarray(list(side), values.dtype).tolist() for side in (mapping, mapping.values()))
+            label_mapping = dict(zip(sources, targets, strict=True))
         owners = [0] * len(labels) if instance_id_col_idx is None else keypoints[:, instance_id_col_idx].tolist()
-        groups: dict[float, dict[int, list[int]]] = {}
+        groups: dict[float, dict[float, list[int]]] = {}
         for row, (owner, label) in enumerate(zip(owners, labels, strict=True)):
             groups.setdefault(owner, {}).setdefault(label, []).append(row)
 
         # Plan every swap on row indices, then move the rows once.
         order = list(range(len(labels)))
         relabelled_rows: list[int] = []
-        new_labels: list[int] = []
+        new_labels: list[float] = []
         for rows_by_label in groups.values():
-            processed_labels: set[int] = set()
-            for from_label, to_label in mapping.items():
+            processed_labels: set[float] = set()
+            for from_label, to_label in label_mapping.items():
                 from_rows = rows_by_label.get(from_label)
                 if from_rows is None or from_label in processed_labels or to_label in processed_labels:
                     continue
-                to_rows = rows_by_label.get(to_label)
-                if to_rows is None:
-                    # Unpaired: only the label changes.
-                    relabelled_rows += from_rows
-                    new_labels += [to_label] * len(from_rows)
-                else:
-                    for first, second in zip(from_rows, to_rows, strict=True):
-                        order[first], order[second] = second, first
-                    processed_labels.add(to_label)
+                to_rows = rows_by_label.get(to_label, [])
+                pair_count = min(len(from_rows), len(to_rows))
+                for first, second in zip(from_rows[:pair_count], to_rows[:pair_count], strict=True):
+                    order[first], order[second] = second, first
+                # A row without a partner stays where it is and only gets its mapped name.
+                if len(from_rows) != len(to_rows):
+                    for rows, new_label in (
+                        (from_rows[pair_count:], to_label),
+                        (to_rows[pair_count:], label_mapping.get(to_label, to_label)),
+                    ):
+                        relabelled_rows += rows
+                        new_labels += [new_label] * len(rows)
                 processed_labels.add(from_label)
+                if to_rows:
+                    processed_labels.add(to_label)
 
         keypoints[:] = keypoints[order]
         keypoints[relabelled_rows, col_idx] = new_labels

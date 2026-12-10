@@ -86,6 +86,12 @@ The augmented output must match a manual annotation of the transformed volume:
 `semantic_mask_label_mappings` and `KeypointParams.label_mapping` are independent configuration surfaces. A transform
 event activates each mapping only when the caller configured it for that target type.
 
+## 2D Orientation Label Mappings
+
+Orientation-reversing 2D transforms pair keypoints whose labels map to each other, in row order and, with
+`instance_binding`, inside each instance. The two rows of a pair change places together with their labels. A row without
+a partner stays in place and receives the mapped label. Unequal label counts in a sample are valid input and never raise.
+
 ## CUDA input normalization
 
 `InputNormalizer` applies fixed statistics and computes per-sample normalization in FP32 and casts to the requested dtype.

@@ -61,8 +61,11 @@ def test_many_channels_match_separately_processed_parts(
 
     parts = [_apply(transform, part.copy()) for part in np.split(image, [OPENCV_MAX_CHANNELS], axis=-1)]
     assert result.dtype == dtype
-    # Float SIMD paths differ in the last bit between channel counts.
-    np.testing.assert_allclose(result, np.concatenate(parts, axis=-1), rtol=0, atol=0 if dtype is np.uint8 else 1e-6)
+    # Float SIMD paths differ in the last bit between channel counts. ZoomBlur averages in float32 also for uint8,
+    # where that bit can move a rounded value by one level.
+    uint8_tolerance = 1 if transform_cls is A.ZoomBlur else 0
+    atol = uint8_tolerance if dtype is np.uint8 else 1e-6
+    np.testing.assert_allclose(result, np.concatenate(parts, axis=-1), rtol=0, atol=atol)
     np.testing.assert_array_equal(image, original)
 
 

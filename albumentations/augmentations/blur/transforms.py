@@ -1258,7 +1258,7 @@ class AdvancedBlur(ImageOnlyTransform):
         >>>
         >>> peaked_result = peaked(image=image)
         >>> peaked_image = peaked_result["image"]
-        >>> # The image will have a more focused, peaked blur with lighter tails
+        >>> # The image will have a more focused, peaked blur with heavier tails
         >>>
         >>> # Example 4: Anisotropic blur (directional)
         >>> directional = A.Compose([

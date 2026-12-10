@@ -225,6 +225,11 @@ class Params(Serializable, ABC):
 ParamsT = TypeVar("ParamsT", bound=Params)
 
 
+def coordinate_dtype(dtype: np.dtype) -> type[np.float32 | np.float64]:
+    """Return the dtype of processed coordinates: float64 for float64 input, float32 for every other input."""
+    return np.float64 if dtype.kind == "f" and dtype.itemsize == 8 else np.float32
+
+
 class DataProcessor(ABC, Generic[ParamsT]):
     """Abstract base for data processors: convert, validate, filter. Subclasses: BboxProcessor,
     KeypointsProcessor. Uses Params.
@@ -243,6 +248,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
         self.data_fields = [self.default_data_name]
         self.label_manager = LabelManager()
         self.label_data: dict[str, dict[str, Any]] | None = None
+        self.coordinate_dtypes: dict[str, type[np.float32 | np.float64]] = {}
         # Cached so get_shape lookups can resolve aliased image/mask/volume keys
         # (e.g. {'custom_image_key': 'image'}). Updated by add_targets.
         self._additional_targets: dict[str, str] = {}
@@ -335,6 +341,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
     ) -> dict[str, Any]:
         for data_name in self._present_data_fields(data):
             data[data_name] = self._process_single_field(
+                data_name,
                 data[data_name],
                 shape,
                 filter_already_applied=filter_already_applied,
@@ -343,6 +350,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
     def _process_single_field(
         self,
+        data_name: str,
         field_data: Any,
         shape: tuple[int, int] | tuple[int, int, int],
         *,
@@ -351,10 +359,15 @@ class DataProcessor(ABC, Generic[ParamsT]):
         if not filter_already_applied:
             field_data = self.filter(field_data, shape)
 
-        if self.default_data_name == "keypoints" and len(field_data) == 0:
-            field_data = self._create_empty_keypoints_array()
+        dtype = self.coordinate_dtypes.get(data_name, field_data.dtype)
+        if self.default_data_name != "keypoints":
+            # Cast after the check: rounding could collapse a thin box and make the check raise.
+            return self.check_and_convert(field_data, shape, direction="from").astype(dtype, copy=False)
 
-        return self.check_and_convert(field_data, shape, direction="from")
+        if len(field_data) == 0:
+            field_data = self._create_empty_keypoints_array()
+        # Cast before the conversion, so that it reduces an angle that rounds up to a full turn.
+        return self.check_and_convert(field_data.astype(dtype, copy=False), shape, direction="from")
 
     def _create_empty_keypoints_array(self) -> np.ndarray:
         return np.array([], dtype=np.float32).reshape(0, len(self.params.coord_format))
@@ -373,7 +386,9 @@ class DataProcessor(ABC, Generic[ParamsT]):
         for data_name in active_fields:
             coordinates = self.prepare_coordinates(data_name, data[data_name])
             self._validate_finite_coordinates(data_name, coordinates)
-            data[data_name] = coordinates
+            # Mixing transforms preprocess donor rows later: the first (primary) input sets the dtype.
+            dtype = self.coordinate_dtypes.setdefault(data_name, coordinate_dtype(coordinates.dtype))
+            data[data_name] = coordinates.astype(dtype, copy=False)
 
         data = self.add_label_fields_to_data(data)
         for data_name in active_fields:
@@ -554,7 +569,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             return data_array
         result = np.empty(
             (data_array.shape[0], data_array.shape[1] + len(encoded_columns)),
-            dtype=np.result_type(data_array, *encoded_columns),
+            dtype=np.result_type(data_array.dtype, np.float32),
         )
         result[:, : data_array.shape[1]] = data_array
         for index, encoded_column in enumerate(encoded_columns, start=data_array.shape[1]):

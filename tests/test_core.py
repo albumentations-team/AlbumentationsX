@@ -22,7 +22,7 @@ from albumentations.core.composition import (
     SomeOf,
 )
 from albumentations.core.invocation import SamplingContext
-from albumentations.core.label_manager import LabelManager, has_integers_beyond_float32
+from albumentations.core.label_manager import LabelManager, has_values_beyond_float32
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import DualTransform, ImageOnlyTransform, NoOp
 from tests.conftest import (
@@ -1904,7 +1904,7 @@ def test_empty_numeric_label_mapping_is_accepted():
 
 
 def test_float32_key_does_not_hide_large_integer_mapping_value():
-    assert has_integers_beyond_float32([np.float32(16777216), 16777217])
+    assert has_values_beyond_float32([np.float32(16777216), 16777217])
 
 
 def test_string_labels():
@@ -3273,3 +3273,116 @@ def test_strict_setter_stores_value_after_construction():
     assert transform.strict is True
     transform.strict = False
     assert transform.strict is False
+
+
+_DTYPE_TARGETS = (
+    ("bboxes", "pascal_voc", [[10, 10, 50, 50], [20, 20, 60, 60]]),
+    ("bboxes", "albumentations", [[0.1, 0.1, 0.5, 0.5], [0.2, 0.2, 0.6, 0.6]]),
+    ("keypoints", "xy", [[10, 10], [20, 20]]),
+)
+
+
+def _annotation_params(target: str, coord_format: str, label_fields: list[str]) -> dict[str, Any]:
+    if target == "bboxes":
+        return {"bbox_params": A.BboxParams(coord_format, label_fields=label_fields)}
+    return {"keypoint_params": A.KeypointParams(coord_format, label_fields=label_fields)}
+
+
+@pytest.mark.parametrize(("target", "coord_format", "rows"), _DTYPE_TARGETS)
+@pytest.mark.parametrize(("input_dtype", "output_dtype"), [(np.float16, np.float32), (np.float64, np.float64)])
+@pytest.mark.parametrize("labels", [None, ["a", "b"], [1, 2], [0.1, 0.7], [2**62 + 1, 3]])
+@pytest.mark.parametrize(
+    "transform",
+    [A.NoOp(), A.Affine(rotate=(10, 10), p=1)],  # Affine computes boxes in float64.
+    ids=["noop", "affine"],
+)
+def test_annotation_dtype_depends_only_on_the_input_dtype(
+    target, coord_format, rows, input_dtype, output_dtype, labels, transform
+):
+    compose = A.Compose([transform], **_annotation_params(target, coord_format, [] if labels is None else ["labels"]))
+    data = {"image": np.zeros((100, 100, 3), np.uint8), target: np.array(rows, input_dtype)}
+    if labels is not None:
+        data["labels"] = labels
+
+    result = compose(**data)
+
+    assert result[target].dtype == output_dtype
+    if labels is not None:
+        assert result["labels"] == labels
+
+
+@pytest.mark.parametrize(("target", "coord_format", "rows"), _DTYPE_TARGETS)
+@pytest.mark.parametrize("labels", [np.array([0.1, np.nan]), np.array([1e300, -0.3]), [float("nan"), 0.1]])
+def test_float_labels_beyond_float32_survive_exactly(target, coord_format, rows, labels):
+    compose = A.Compose([A.HorizontalFlip(p=1)], **_annotation_params(target, coord_format, ["labels"]))
+
+    result = compose(image=np.zeros((100, 100, 3), np.uint8), **{target: np.array(rows, np.float32)}, labels=labels)[
+        "labels"
+    ]
+
+    assert type(result) is type(labels)
+    np.testing.assert_array_equal(result, labels)
+
+
+@pytest.mark.parametrize(("target", "coord_format", "rows"), _DTYPE_TARGETS)
+def test_frame_binding_keeps_the_dtype_of_each_frame(target, coord_format, rows):
+    compose = A.Compose(
+        [A.Affine(rotate=(10, 10), p=1)],
+        frame_binding=["images", "frame_annotations"],
+        **_annotation_params(target, coord_format, []),
+    )
+    frames = [{target: np.array(rows, dtype)} for dtype in (np.float32, np.float64)]
+
+    result = compose(images=np.zeros((2, 100, 100, 3), np.uint8), frame_annotations=frames)["frame_annotations"]
+
+    assert [frame[target].dtype for frame in result] == [np.float32, np.float64]
+
+
+@pytest.mark.parametrize(("primary_dtype", "donor_dtype"), [(np.float32, np.float64), (np.float64, np.float32)])
+def test_donor_annotations_do_not_change_the_output_dtype(primary_dtype, donor_dtype):
+    image = np.zeros((100, 100, 3), np.uint8)
+    compose = A.Compose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(100, 100), cell_shape=(100, 100), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    donor = {"image": image, "bboxes": np.array([[10, 10, 90, 90]], donor_dtype), "labels": ["donor"]}
+
+    result = compose(
+        image=image,
+        bboxes=np.array([[10, 10, 90, 90]], primary_dtype),
+        labels=["primary"],
+        mosaic_metadata=[donor],
+    )
+
+    assert sorted(result["labels"]) == ["donor", "primary"]
+    assert result["bboxes"].dtype == primary_dtype
+
+
+def test_extended_precision_coordinates_return_float32():
+    compose = A.Compose([A.NoOp()], keypoint_params=A.KeypointParams("xy"))
+
+    result = compose(image=np.zeros((9, 9, 3), np.uint8), keypoints=np.array([[1, 1]], np.longdouble))
+
+    # np.longdouble is an alias of float64 precision on Windows and Apple Silicon.
+    assert result["keypoints"].dtype == (np.float64 if np.dtype(np.longdouble).itemsize == 8 else np.float32)
+
+
+def test_donor_replay_accepts_new_nan_label_objects():
+    image = np.zeros((100, 100, 3), np.uint8)
+    boxes = np.array([[10, 10, 90, 90]] * 2, np.float32)
+    donor = {"image": image, "bboxes": boxes[:1], "labels": [0.7]}
+    compose = A.ReplayCompose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(100, 100), cell_shape=(100, 100), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+
+    def data() -> dict[str, Any]:
+        return {"image": image, "bboxes": boxes, "labels": [float("nan"), 0.1], "mosaic_metadata": [donor]}
+
+    first = compose(**data())
+
+    replayed = A.ReplayCompose.replay(first["replay"], **data())
+
+    np.testing.assert_array_equal(replayed["labels"], first["labels"])

@@ -83,6 +83,7 @@ def _assert_bbox_fields(source: dict[str, Any], result: dict[str, Any], geometry
         ("bbox_labels", "bbox_scores"),
     )
     assert bboxes.ndim == 2
+    assert bboxes.dtype == np.float32
     assert bboxes.shape[1] == geometry_columns
     assert np.isfinite(bboxes).all()
 
@@ -120,6 +121,7 @@ def _assert_keypoints(case: TransformContractCase, source: dict[str, Any], resul
     _assert_image_mask(case, source, result)
     keypoints = _as_numpy(result["keypoints"])
     assert keypoints.ndim == 2
+    assert keypoints.dtype == np.float32
     assert keypoints.shape[1] == 2
     assert len(keypoints) == len(result["keypoint_labels"])
     assert set(zip(result["keypoint_labels"])) <= _collect_label_rows(source, ("keypoint_labels",))

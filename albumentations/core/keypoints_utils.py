@@ -14,7 +14,7 @@ from typing import Any, Literal, cast
 import numpy as np
 from pydantic import BaseModel, ConfigDict
 
-from albumentations.core.label_manager import LabelMetadata, has_integers_beyond_float32
+from albumentations.core.label_manager import LabelMetadata, has_values_beyond_float32
 from albumentations.core.type_definitions import NUM_KEYPOINTS_COLUMNS_IN_ALBUMENTATIONS
 
 from .utils import DataProcessor, Params, name_renamed_parameter
@@ -119,6 +119,8 @@ class KeypointParams(Params):
         z coordinate is set to 0. For formats without angle or scale, these values are set to 0.
         Integer spatial coordinates denote pixel centers. A point remains inside an axis of length N while its
         coordinate is in [-0.5, N - 0.5].
+        Returned keypoints are float64 for float64 input and float32 for every other input dtype. Calculations may use
+        float32, so a float64 result does not carry float64 precision.
 
     """
 
@@ -371,10 +373,10 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
                 )
         else:
             # Numerical labels, use mapping as-is
-            if has_integers_beyond_float32([*mapping.keys(), *mapping.values()]):
+            if has_values_beyond_float32([*mapping.keys(), *mapping.values()]):
                 warnings.warn(
-                    "label_mapping contains integer ids that float32 cannot hold exactly. "
-                    "Mapped labels may change; include such ids in the input labels to keep them exact.",
+                    "label_mapping contains values that float32 cannot hold exactly. "
+                    "Mapped labels may change; include such values in the input labels to keep them exact.",
                     UserWarning,
                     stacklevel=3,
                 )

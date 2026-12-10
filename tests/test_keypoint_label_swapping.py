@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import albumentations as A
+from albumentations.core.type_definitions import Targets
 
 
 class TestKeypointLabelSwapping:
@@ -643,3 +644,164 @@ def test_label_mapping_contract_on_random_samples() -> None:
             balanced_samples += 1
             assert (result["names"], result["levels"]) == (names, levels)
     assert balanced_samples > 10
+
+
+def _compose_with_alias_targets(aliases: list[str], transform: A.BasicTransform, **compose_kwargs) -> A.Compose:
+    return A.Compose(
+        [transform],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["names"],
+            label_mapping={"HorizontalFlip": {"names": SIDES}},
+        ),
+        additional_targets=dict.fromkeys(aliases, "keypoints"),
+        **compose_kwargs,
+    )
+
+
+@pytest.mark.parametrize("targets", [["keypoints", "other"], ["other"]])
+def test_label_mapping_applies_to_additional_keypoint_targets(targets: list[str]) -> None:
+    transform = _compose_with_alias_targets(["other"], A.HorizontalFlip(p=1.0))
+    points = np.array([[10, 5], [80, 5]], dtype=np.float32)
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        names=["left", "right"],
+        **{target: points.copy() for target in targets},
+    )
+
+    for target in targets:
+        np.testing.assert_array_equal(result[target], [[19, 5], [89, 5]])
+    assert result["names"] == ["left", "right"]
+
+
+@pytest.mark.parametrize("targets", [["keypoints", "other"], ["other"]])
+def test_label_mapping_applies_to_additional_3d_keypoint_targets(targets: list[str]) -> None:
+    transform = A.Compose(
+        [A.CubicSymmetry(p=1.0)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xyz",
+            label_fields=["names"],
+            label_mapping={"CubicSymmetry": {"names": SIDES}},
+        ),
+        additional_targets={"other": "keypoints"},
+        seed=137,
+    )
+    volume = np.zeros((8, 8, 8, 1), dtype=np.uint8)
+    points = np.array([[1, 2, 3]], dtype=np.float32)
+
+    renamed = 0
+    for _ in range(40):
+        result = transform(volume=volume, names=["left"], **{target: points.copy() for target in targets})
+
+        np.testing.assert_array_equal(result["other"], result[targets[0]])
+        renamed += result["names"] == ["right"]
+    assert renamed > 0
+
+
+@pytest.mark.parametrize(
+    ("canonical_x", "alias_x", "expected_names"),
+    [([10, 20], [10, 80], ["left", "right"]), ([10, 80], [10, 20], ["left"]), ([80, 90], [10, 20], [])],
+)
+def test_shared_label_fields_come_from_keypoints(
+    canonical_x: list[int],
+    alias_x: list[int],
+    expected_names: list[str],
+) -> None:
+    """Aliases filtered differently from `keypoints` never decide the labels, whatever the hash seed is."""
+    aliases = [f"other{index}" for index in range(8)]
+    transform = _compose_with_alias_targets(aliases, A.Crop(x_min=0, y_min=0, x_max=50, y_max=20, p=1.0))
+    canonical, other = (np.array([[x, 5] for x in xs], dtype=np.float32) for xs in (canonical_x, alias_x))
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        keypoints=canonical,
+        names=["left", "right"],
+        **dict.fromkeys(aliases, other),
+    )
+
+    assert result["names"] == expected_names
+    assert len(result["keypoints"]) == len(expected_names)
+
+
+def test_shared_bbox_label_fields_come_from_bboxes() -> None:
+    aliases = [f"other{index}" for index in range(8)]
+    transform = A.Compose(
+        [A.Crop(x_min=0, y_min=0, x_max=50, y_max=20, p=1.0)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["names"]),
+        additional_targets=dict.fromkeys(aliases, "bboxes"),
+    )
+    inside = np.array([[0, 0, 10, 10], [20, 0, 30, 10]], dtype=np.float32)
+    one_outside = np.array([[0, 0, 10, 10], [70, 0, 80, 10]], dtype=np.float32)
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        bboxes=inside,
+        names=["first", "second"],
+        **dict.fromkeys(aliases, one_outside),
+    )
+
+    assert result["names"] == ["first", "second"]
+
+
+def test_label_mapping_with_instance_binding_applies_to_additional_keypoint_targets() -> None:
+    transform = _compose_with_alias_targets(
+        ["other"],
+        A.HorizontalFlip(p=1.0),
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        instance_binding=["bboxes", "keypoints"],
+    )
+    points = np.array([[10, 5], [80, 5]], dtype=np.float32)
+    instances = [
+        {"bbox": np.array([0, 0, 99, 19]), "keypoints": points, "keypoint_labels": {"names": names}}
+        for names in (["left", "right"], ["right", "left"])
+    ]
+
+    result = transform(image=np.zeros((20, 100, 3), dtype=np.uint8), instances=instances, other=np.tile(points, (2, 1)))
+
+    np.testing.assert_array_equal(result["other"], np.concatenate([item["keypoints"] for item in result["instances"]]))
+    assert [item["keypoint_labels"]["names"] for item in result["instances"]] == [["left", "right"], ["right", "left"]]
+
+
+def test_label_mapping_with_frame_binding_encodes_each_target_separately() -> None:
+    """Frames give each target its own labels, so one code means different names in different targets."""
+    transform = _compose_with_alias_targets(
+        ["other"],
+        A.HorizontalFlip(p=1.0),
+        frame_binding=["images", "frame_annotations"],
+    )
+    points = np.array([[10, 5], [80, 5]], dtype=np.float32)
+
+    result = transform(
+        images=np.zeros((2, 20, 100, 3), dtype=np.uint8),
+        frame_annotations=[
+            {"keypoints": points, "names": ["nose", "right"]},
+            {"other": points, "names": ["left", "right"]},
+        ],
+    )
+
+    first, second = result["frame_annotations"]
+    np.testing.assert_array_equal(first["keypoints"], [[89, 5], [19, 5]])
+    assert first["names"] == ["nose", "left"]
+    np.testing.assert_array_equal(second["other"], [[19, 5], [89, 5]])
+    assert second["names"] == ["left", "right"]
+
+
+class _ImageOnlyHorizontalFlip(A.HorizontalFlip):
+    _targets = (Targets.IMAGE,)
+
+
+def test_label_mapping_skips_keypoint_targets_the_transform_does_not_handle() -> None:
+    transform = _compose_with_alias_targets(["other"], _ImageOnlyHorizontalFlip(p=1.0))
+    points = np.array([[10, 5], [80, 5]], dtype=np.float32)
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        keypoints=points,
+        other=points.copy(),
+        names=["left", "right"],
+    )
+
+    np.testing.assert_array_equal(result["keypoints"], points)
+    np.testing.assert_array_equal(result["other"], points)
+    assert result["names"] == ["left", "right"]

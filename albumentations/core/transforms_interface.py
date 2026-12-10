@@ -983,15 +983,16 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         transform_cls = type(self)
         target_names = tuple(self._key2func)
         cached = transform_cls.__dict__.get("_required_parameters_by_target_cache")
-        if cached is None or cached[0] != target_names:
+        # The same alias name can mean another target type in another instance.
+        if cached is None or cached[0] != target_names or cached[1] != self._additional_targets:
             required_by_target: dict[str, frozenset[str]] = {}
             for name, function in self._key2func.items():
                 required = required_parameter_names(function) - self._runtime_generated_params
                 if required:
                     required_by_target[name] = required
-            cached = (target_names, required_by_target)
+            cached = (target_names, dict(self._additional_targets), required_by_target)
             type.__setattr__(transform_cls, "_required_parameters_by_target_cache", cached)
-        return cached[1]
+        return cached[2]
 
     def _should_apply_in_invocation(self, invocation: InvocationContext, *, force_apply: bool) -> bool:
         """Evaluates this leaf's probability against the root Python stream, avoiding configured mutable generators
@@ -2063,33 +2064,50 @@ class DualTransform(BasicTransform):
             None,
         )
 
-    def _apply_label_mapping_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+    def _apply_label_mapping_to_keypoint_targets(
+        self,
+        data: dict[str, Any],
+        params_for: Callable[[str], Mapping[str, Any]],
+    ) -> None:
+        """Apply the configured label mapping to every keypoint target this transform handles, including additional
+        targets.
+        """
+        processor = self.get_processor("keypoints")
+        if not isinstance(processor, KeypointsProcessor):
+            return
+        for data_name, field_mappings in processor.encoded_label_mappings.items():
+            keypoints = data.get(data_name)
+            if keypoints is None or not keypoints.size or data_name not in self._dispatch_functions():
+                continue
+            transform_name = self._get_label_transform_name(**params_for(data_name))
+            if transform_name is not None and (mappings := field_mappings.get(transform_name)):
+                data[data_name] = self._apply_label_mapping_to_keypoints(
+                    keypoints,
+                    data_name,
+                    mappings,
+                    cast("Sequence[str]", processor.params.label_fields),
+                )
+
+    def _apply_label_mapping_to_keypoints(
+        self,
+        keypoints: np.ndarray,
+        data_name: str,
+        field_mappings: Mapping[str, Mapping[int, int]],
+        label_fields: Sequence[str],
+    ) -> np.ndarray:
         """Rename every mapped keypoint label field and, for 2D transforms, reorder paired rows so consumers that read
         the row index see the same labels as before.
 
         Args:
-            keypoints (np.ndarray): Keypoints array with potential label columns attached
-            **params (Any): Transform parameters
+            keypoints (np.ndarray): Non-empty keypoints with label columns attached
+            data_name (str): Name of the keypoint target
+            field_mappings (Mapping[str, Mapping[int, int]]): Encoded mapping per label field for this transform
+            label_fields (Sequence[str]): Names of the label columns at the end of each row
 
         Returns:
             np.ndarray: Keypoints with mapped labels
 
         """
-        processor = self.get_processor("keypoints")
-        transform_name = self._get_label_transform_name(**params)
-        if (
-            not isinstance(processor, KeypointsProcessor)
-            or not processor.params.label_fields
-            or keypoints.size == 0
-            or transform_name is None
-        ):
-            return keypoints
-
-        field_mappings = processor.encoded_label_mappings.get(transform_name)
-        if not field_mappings:
-            return keypoints
-
-        label_fields = processor.params.label_fields
         renamed = keypoints.copy()
         columns: list[int] = []
         for column, label_field in enumerate(label_fields, keypoints.shape[1] - len(label_fields)):
@@ -2105,7 +2123,9 @@ class DualTransform(BasicTransform):
             renamed[matched, column] = targets[nearest[matched]]
             columns.append(column)
 
-        return self._reorder_renamed_keypoints(keypoints, renamed, columns, label_fields) if columns else keypoints
+        if not columns:
+            return keypoints
+        return self._reorder_renamed_keypoints(keypoints, renamed, data_name, columns, label_fields)
 
     @staticmethod
     def _remap_semantic_mask_labels(
@@ -2155,6 +2175,7 @@ class DualTransform(BasicTransform):
         self,
         keypoints: np.ndarray,
         renamed: np.ndarray,
+        data_name: str,
         columns: list[int],
         label_fields: Sequence[str],
     ) -> np.ndarray:
@@ -2167,6 +2188,7 @@ class DualTransform(BasicTransform):
         Args:
             keypoints (np.ndarray): Keypoints with the input labels
             renamed (np.ndarray): The same rows with mapped labels
+            data_name (str): Name of the keypoint target, which has its own frame column
             columns (list[int]): Indices of the mapped label columns
             label_fields (Sequence[str]): Names of the label columns at the end of each row
 
@@ -2180,7 +2202,7 @@ class DualTransform(BasicTransform):
         else:
             invocation = get_current_invocation()
             if invocation is not None and invocation.frame_state is not None:
-                owner_column = invocation.frame_state.frame_columns.get("keypoints")
+                owner_column = invocation.frame_state.frame_columns.get(data_name)
 
         key_columns = columns if owner_column is None else [owner_column, *columns]
         # Plain floats for a single column: one tuple per row would make the garbage collector run inside this call.
@@ -2237,11 +2259,8 @@ class DualTransform(BasicTransform):
         try:
             res = super()._apply_with_params(sampled_params, targets, **kwargs)
 
-            if "keypoints" in res and res["keypoints"] is not None:
-                res["keypoints"] = self._apply_label_mapping_to_keypoints(
-                    res["keypoints"],
-                    **sampled_params.params_for("keypoints"),
-                )
+            if "keypoints" in res or self._additional_targets:
+                self._apply_label_mapping_to_keypoint_targets(res, sampled_params.params_for)
 
             if self._semantic_mask_label_mappings:
                 res = self._apply_label_mapping_to_semantic_masks(res, **sampled_params.params)
@@ -2259,8 +2278,8 @@ class DualTransform(BasicTransform):
         """Apply one parameter mapping to every target while preserving dual-target label mappings."""
         zero_channel_masks = self._add_mask_channel(kwargs)
         res = super().apply_with_uniform_params(params, *args, **kwargs)
-        if "keypoints" in res and res["keypoints"] is not None:
-            res["keypoints"] = self._apply_label_mapping_to_keypoints(res["keypoints"], **params)
+        if "keypoints" in res or self._additional_targets:
+            self._apply_label_mapping_to_keypoint_targets(res, lambda _: params)
         if self._semantic_mask_label_mappings:
             res = self._apply_label_mapping_to_semantic_masks(res, **params)
         self._remove_mask_channel(res, zero_channel_masks)
@@ -2530,6 +2549,7 @@ class Transform3D(DualTransform):
         self,
         keypoints: np.ndarray,
         renamed: np.ndarray,
+        data_name: str,
         columns: list[int],
         label_fields: Sequence[str],
     ) -> np.ndarray:

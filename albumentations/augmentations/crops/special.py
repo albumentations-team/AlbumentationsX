@@ -185,7 +185,10 @@ class CropNonEmptyMaskIfExists(BaseCrop):
             mask = np.where(np.isin(mask, ignore_values_np), 0, mask)
 
         if mask.ndim == NUM_MULTI_CHANNEL_DIMENSIONS and self.ignore_channels is not None:
-            target_channels = np.array([ch for ch in range(mask.shape[-1]) if ch not in self.ignore_channels])
+            target_channels = np.array(
+                [ch for ch in range(mask.shape[-1]) if ch not in self.ignore_channels],
+                dtype=np.intp,
+            )
             mask = np.take(mask, target_channels, axis=-1)
 
         if self.height > mask_height or self.width > mask_width:

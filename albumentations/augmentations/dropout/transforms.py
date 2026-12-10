@@ -54,9 +54,7 @@ def _pixel_dropout_reference(view: TargetView) -> np.ndarray:
 
 
 def _pixel_dropout_is_empty(view: TargetView) -> bool:
-    if view.canonical_type in {"volumes", "masks3d"}:
-        return view.value.shape[0] == 0 or view.value.shape[1] == 0
-    return view.canonical_type in {"images", "volume", "masks", "mask3d"} and view.value.shape[0] == 0
+    return 0 in view.value.shape
 
 
 def _pixel_dropout_group_key(view: TargetView) -> tuple[Any, ...]:

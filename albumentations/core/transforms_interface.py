@@ -446,10 +446,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         """Collect visible Tensor targets and declared Tensor metadata for one leaf."""
         is_tensor_terminal = getattr(self, "_is_tensor_terminal", False)
         functions = self._dispatch_functions()
-        invocation = get_current_invocation()
-        aliases = self._additional_targets
-        if invocation is not None and invocation.frame_state is not None:
-            aliases = {**aliases, **invocation.frame_state.routes}
+        aliases = self._target_aliases()
         targets = tuple(
             (data_name, aliases.get(data_name, data_name))
             for data_name, value in data.items()
@@ -1194,6 +1191,13 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             return self._key2func
         return invocation.frame_state.functions(self.invocation_key, self._key2func)
 
+    def _target_aliases(self) -> Mapping[str, str]:
+        """Map data names to canonical targets, including the active call's flattened collections."""
+        invocation = get_current_invocation()
+        if invocation is None or invocation.frame_state is None:
+            return self._additional_targets
+        return {**self._additional_targets, **invocation.frame_state.routes}
+
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Apply one parameter mapping to every target without target-specific values."""
         return {
@@ -1508,10 +1512,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
     def _build_target_set(self, data: Mapping[str, Any]) -> TargetSet:
         functions = self._dispatch_functions()
-        aliases = self._additional_targets
-        invocation = get_current_invocation()
-        if invocation is not None and invocation.frame_state is not None:
-            aliases = {**aliases, **invocation.frame_state.routes}
+        aliases = self._target_aliases()
         return TargetSet.from_data(data, {name: aliases.get(name, name) for name in data if name in functions})
 
     def _validate_spatial_targets(self, targets: TargetSet) -> None:
@@ -1909,11 +1910,16 @@ class DualTransform(BasicTransform):
 
         Violating this contract surfaces as a `RuntimeError` from `_resync_instance_ids`.
         """
-        if masks.size == 0:
+        # A stack without pixel extent, such as the zero-instance placeholder, has no output size to derive.
+        if masks.ndim == 1 or 0 in masks.shape[1:3]:
             return masks
         return cast(
             "StackedMasks4D",
-            self._apply_to_batch(masks, lambda mask: self.apply_to_mask(mask, *args, **params)),
+            self._apply_to_batch(
+                masks,
+                lambda mask: self.apply_to_mask(mask, *args, **params),
+                transform_empty_batch=True,
+            ),
         )
 
     def apply_to_mask3d(self, mask3d: VolumeType, *args: Any, **params: Any) -> VolumeType:
@@ -2245,6 +2251,7 @@ class DualTransform(BasicTransform):
         """Apply a dual transform with its parameters, including configured keypoint and transform-aware
         semantic-mask label mappings.
         """
+        zero_channel_masks = self._add_mask_channel(kwargs)
         split_copies = self._start_border_copies(kwargs["bboxes"]) if "bboxes" in kwargs else None
         try:
             res = super()._apply_with_params(sampled_params, targets, **kwargs)
@@ -2264,16 +2271,52 @@ class DualTransform(BasicTransform):
 
         if split_copies is not None:
             split_copies(res, sampled_params.params)
+        self._remove_mask_channel(res, zero_channel_masks)
         return res
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Apply one parameter mapping to every target while preserving dual-target label mappings."""
+        zero_channel_masks = self._add_mask_channel(kwargs)
         res = super().apply_with_uniform_params(params, *args, **kwargs)
         if "keypoints" in res and res["keypoints"] is not None:
             res["keypoints"] = self._apply_label_mapping_to_keypoints(res["keypoints"], **params)
         if self._semantic_mask_label_mappings:
             res = self._apply_label_mapping_to_semantic_masks(res, **params)
+        self._remove_mask_channel(res, zero_channel_masks)
         return res
+
+    def _add_mask_channel(self, data: dict[str, Any]) -> list[tuple[str, int]]:
+        """Give every zero-channel mask in `data` placeholder channels before dispatch and return their channel axes.
+
+        OpenCV rejects zero channels, while placeholders let each mask handler produce the output layout. A
+        per-channel `fill_mask` sets their number.
+        """
+        added: list[tuple[str, int]] = []
+        for name, value in data.items():
+            if not isinstance(value, (np.ndarray, torch.Tensor)) or 0 not in value.shape:
+                continue
+            target = self._target_aliases().get(name, name)
+            if target not in {"mask", "masks", "mask3d", "masks3d"}:
+                continue
+            axis = -1 if isinstance(value, np.ndarray) else int(target in {"masks", "masks3d"})
+            # A bare `(0,)` array is an empty collection without a channel axis.
+            if value.ndim == 1 or value.shape[axis] != 0:
+                continue
+            fill = getattr(self, "fill_mask", None)
+            shape = list(value.shape)
+            shape[axis] = len(fill) if isinstance(fill, tuple) else 1
+            data[name] = np.zeros(shape, dtype=value.dtype) if isinstance(value, np.ndarray) else value.new_zeros(shape)
+            added.append((name, axis))
+        return added
+
+    @staticmethod
+    def _remove_mask_channel(data: dict[str, Any], added: list[tuple[str, int]]) -> None:
+        """Drop the placeholder channels from transformed masks without keeping their buffers alive."""
+        for name, axis in added:
+            index = [slice(None)] * data[name].ndim
+            index[axis] = slice(0)
+            empty = data[name][tuple(index)]
+            data[name] = empty.copy() if isinstance(empty, np.ndarray) else empty.clone()
 
 
 class ImageOnlyTransform(BasicTransform):

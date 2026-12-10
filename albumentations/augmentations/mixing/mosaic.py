@@ -675,7 +675,7 @@ class Mosaic(DualTransform):
         out: dict[tuple[int, int, int, int], fmixing.ProcessedMosaicItem] = {}
         for placement, cell in processed_cells.items():
             masks = cell.get("masks")
-            if masks is None or not isinstance(masks, np.ndarray) or masks.size == 0:
+            if masks is None or not isinstance(masks, np.ndarray) or len(masks) == 0:
                 out[placement] = cell
                 continue
             bboxes = cell.get("bboxes")
@@ -836,6 +836,7 @@ class Mosaic(DualTransform):
             canvas_hw=canvas_hw,
             dtype=masks.dtype,
             fill=self.fill_mask,
+            channels=masks.shape[-1],
         )
         # Mirror the bbox survival decision onto masks so `len(masks) == len(bboxes)` going
         # into the next transform. Without instance binding, each cell keeps its input mask rows.

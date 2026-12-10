@@ -1095,8 +1095,8 @@ def get_holes_from_mask(
         np.ndarray: Holes (n, 4) [x1,y1,x2,y2].
 
     """
-    binary_mask = np.isin(mask[..., 0], np.array(mask_indices))
-    if not np.any(binary_mask):  # If no target objects found
+    binary_mask = np.isin(mask[..., 0], np.array(mask_indices)) if mask.shape[-1] else None
+    if binary_mask is None or not np.any(binary_mask):  # If no target objects found
         return np.array([], dtype=np.int32).reshape((0, 4))
 
     result = sample_points_from_components(binary_mask, num_holes_per_obj, random_generator)

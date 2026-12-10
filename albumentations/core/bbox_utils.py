@@ -347,6 +347,8 @@ class BboxProcessor(DataProcessor[BboxParams]):
 
     """
 
+    binds_instance_masks: bool = False  # `instance_binding` keeps one `masks` row per box
+
     def __init__(self, params: BboxParams, additional_targets: dict[str, str] | None = None):
         super().__init__(params, additional_targets)
 

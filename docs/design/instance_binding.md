@@ -195,6 +195,7 @@ Valid binding targets: `"mask"`, `"masks"`, `"bboxes"`, `"keypoints"`. Minimum 2
 
 `Mosaic` and `CopyAndPaste` add instances. A pipeline with either runs `"mask"` binding as `"masks"`,
 so `Mosaic` donors supply their instance masks under `masks`. `instances` input and output are the same.
+A donor without one `masks` row per bbox is skipped with a `UserWarning`.
 
 `_resync_instance_ids` raises `RuntimeError` on contract violations.
 

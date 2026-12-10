@@ -1025,3 +1025,22 @@ def test_frame_bound_instances_require_numpy_annotations(key: str, value: Any) -
 
     with pytest.raises(TypeError, match=rf"instances\[0\]\['{key}'\]"):
         compose(images=_clip(frame_count=1, height=16, width=20), frame_annotations=[{"instances": [instance]}])
+
+
+def test_frame_labels_longer_than_the_input_strings_are_not_cut() -> None:
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy",
+            label_fields=["label"],
+            label_mapping={"HorizontalFlip": {"label": {"L": "right_eye"}}},
+        ),
+        frame_binding=["images", "frame_annotations"],
+    )
+
+    result = compose(
+        images=np.zeros((1, 8, 8, 3), np.uint8),
+        frame_annotations=[{"keypoints": np.array([[1, 1]], np.float32), "label": np.array(["L"])}],
+    )
+
+    assert result["frame_annotations"][0]["label"].tolist() == ["right_eye"]

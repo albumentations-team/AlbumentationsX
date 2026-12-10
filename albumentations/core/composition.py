@@ -3252,11 +3252,13 @@ class Compose(BaseCompose, HubMixin):
                         continue
                     selected_labels = [value for value, keep in zip(label_values, selected, strict=True) if keep]
                     original_labels = original.get(field)
-                    frames[index][field] = (
-                        np.asarray(selected_labels, dtype=original_labels.dtype)
-                        if isinstance(original_labels, np.ndarray)
-                        else selected_labels
-                    )
+                    if not isinstance(original_labels, np.ndarray):
+                        frames[index][field] = selected_labels
+                        continue
+                    dtype = original_labels.dtype
+                    if dtype.kind in "SU" and selected_labels:  # `label_mapping` may give longer strings
+                        dtype = np.promote_types(dtype, np.asarray(selected_labels, dtype=dtype.kind).dtype)
+                    frames[index][field] = np.asarray(selected_labels, dtype=dtype)
 
     @staticmethod
     def _restore_frame_coordinate_layout(

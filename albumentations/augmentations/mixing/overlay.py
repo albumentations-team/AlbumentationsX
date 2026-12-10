@@ -33,11 +33,9 @@ class OverlayElements(DualTransform):
     Possible Metadata Fields:
         - image (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): The overlay image to be applied. This
             is a required field.
-        - bbox (list[int]): The bounding box specifying the region where the overlay should be applied. It should
-                            contain four floats: [y_min, x_min, y_max, x_max]. If `label_id` is provided, it should
-                            be appended as the fifth element in the bbox. BBox should be in Albumentations format,
-                            that is the same as normalized Pascal VOC format
-                            [x_min / width, y_min / height, x_max / width, y_max / height]
+        - bbox (list[float]): Optional region for the overlay, normalized [x_min, y_min, x_max, y_max] (the
+            Albumentations format). Without it the overlay is placed at a random position.
+        - bbox_id (int): Optional identifier kept with the box as its fifth element.
         - mask (np.ndarray): An optional mask that defines the non-rectangular region of the overlay image. If not
                              provided, the entire overlay image is used.
         - mask_id (int): An optional identifier for the mask. If provided, the regions specified by the mask will

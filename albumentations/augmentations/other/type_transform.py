@@ -67,7 +67,7 @@ class ToFloat(ImageOnlyTransform):
         >>> float_image = transform(image=image)['image']
         >>> assert float_image.dtype == np.float32
         >>> assert 0 <= float_image.min() <= float_image.max() <= 1.0
-        >>>
+
     See Also:
         FromFloat: The inverse operation, converting from float back to the original data type.
 

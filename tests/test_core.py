@@ -1998,6 +1998,7 @@ def test_dropout_selects_boxes_of_every_type_of_an_equal_label(transform):
     [
         (np.empty(0, np.int64), 3, np.array([3], np.int64)),
         (np.empty(0, np.float64), 3, np.array([3], np.float64)),
+        (np.empty(0, np.int64), 2.5, np.array([2.5], np.float64)),
         (np.empty(0, np.int64), 900100012345, np.array([900100012345], np.int64)),
         (np.empty(0, np.uint8), 900100012345, np.array([900100012345], object)),
         (np.empty(0, bool), True, np.array([True])),
@@ -2007,7 +2008,19 @@ def test_dropout_selects_boxes_of_every_type_of_an_equal_label(transform):
         (np.empty(0, object), 3, np.array([3], object)),
         ([], 3, [3]),
     ],
-    ids=["int64", "float64", "large-id", "out-of-range", "bool", "not-bool", "str-donor", "str", "object", "list"],
+    ids=[
+        "int64",
+        "float64",
+        "fraction",
+        "large-id",
+        "out-of-range",
+        "bool",
+        "not-bool",
+        "str-donor",
+        "str",
+        "object",
+        "list",
+    ],
 )
 def test_empty_primary_label_container_takes_donor_labels(primary, donor, expected):
     image = np.zeros((100, 100, 3), np.uint8)
@@ -2091,6 +2104,106 @@ def test_dropout_ignores_requested_labels_that_the_sample_lacks(transform, selec
 
     assert (result[:, :10] == selected_value).all()
     assert (result[:, 10:] == other_value).any()
+
+
+@pytest.mark.parametrize(
+    ("primary", "donor", "expected"),
+    [
+        (np.array([1]), 2.5, np.array([1, 2.5], np.float64)),
+        (np.array([1], np.uint8), 300, np.array([1, 300], np.float64)),
+        (np.array([1], np.uint8), -1, np.array([1, -1], np.float64)),
+        (np.array([1]), "cat", np.array([1, "cat"], object)),
+        (np.array([1.5], np.float32), "cat", np.array([1.5, "cat"], object)),
+        (np.array([1], np.uint8), np.int64(2), np.array([1, 2], np.uint8)),
+        ([1], 2.5, [1, 2.5]),
+        ([1], "cat", [1, "cat"]),
+        ([1], "3", [1, "3"]),
+        ([True], "cat", [True, "cat"]),
+        ([1.5], None, [1.5, None]),
+        (np.array([900100012345]), 2.5, np.array([900100012345, 2.5], object)),
+    ],
+    ids=[
+        "fraction",
+        "above-uint8",
+        "below-uint8",
+        "str-into-int",
+        "str-into-float",
+        "fits",
+        "list-fraction",
+        "list-str",
+        "list-numeric-str",
+        "list-bool",
+        "list-none",
+        "large-id-field",
+    ],
+)
+def test_donor_labels_that_the_field_type_cannot_hold_keep_their_values(primary, donor, expected):
+    image = np.zeros((100, 100, 3), np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    compose = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    data = {
+        "image": image,
+        "bboxes": np.array([[70, 70, 90, 90]], np.float32),
+        "labels": primary,
+        "copy_paste_metadata": [{"image": image, "mask": mask, "bbox_labels": {"labels": donor}}],
+    }
+
+    first = compose(**data)
+    replayed = A.ReplayCompose.replay(first["replay"], **data)
+
+    for result in (first["labels"], replayed["labels"]):
+        assert type(result) is type(expected)
+        if isinstance(expected, np.ndarray):
+            assert result.dtype == expected.dtype
+            assert result.tolist() == expected.tolist()
+        else:
+            assert _typed(result) == _typed(expected)
+
+
+@pytest.mark.parametrize("keep_donor", [True, False], ids=["kept", "cropped-out"])
+def test_numeric_label_array_with_a_string_donor_label_depends_on_the_remaining_rows(keep_donor):
+    image = np.zeros((100, 100, 3), np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    transforms = [A.CopyAndPaste(p=1)]
+    if not keep_donor:
+        transforms.append(A.Crop(x_min=60, y_min=60, x_max=100, y_max=100))
+    compose = A.Compose(transforms, bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]), seed=137)
+
+    result = compose(
+        image=image,
+        bboxes=np.array([[70, 70, 90, 90]], np.float32),
+        labels=np.array([1]),
+        copy_paste_metadata=[{"image": image, "mask": mask, "bbox_labels": {"labels": "cat"}}],
+    )["labels"]
+
+    assert result.tolist() == ([1, "cat"] if keep_donor else [1])
+    assert result.dtype == (object if keep_donor else np.int64)
+
+
+@pytest.mark.parametrize("frame_binding", [None, ["images", "frame_annotations"]], ids=["single", "frames"])
+def test_label_mapping_value_that_an_integer_label_array_cannot_hold_is_kept(frame_binding):
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["labels"], label_mapping={"HorizontalFlip": {"labels": {1: 2.5}}}
+        ),
+        frame_binding=frame_binding,
+    )
+    image = np.zeros((9, 9, 3), np.uint8)
+    annotations = {"keypoints": np.array([[1, 1]], np.float32), "labels": np.array([1])}
+
+    if frame_binding is None:
+        result = compose(image=image, **annotations)["labels"]
+    else:
+        result = compose(images=image[None], frame_annotations=[annotations])["frame_annotations"][0]["labels"]
+
+    assert result.tolist() == [2.5]
 
 
 LARGE_IDS = [16777216, 16777217, 900100012345]

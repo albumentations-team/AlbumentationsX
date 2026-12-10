@@ -124,6 +124,8 @@ class KeypointParams(Params):
         label_fields (list[str]): list of fields that are joined with keypoints, e.g labels.
             Should be same type as keypoints. A field that `BboxParams.label_fields` also lists needs one value per box
             and per keypoint, and returns the labels of the boxes, or of the keypoints when no boxes are passed.
+            An array field whose dtype cannot hold a label that a donor or `label_mapping` adds returns as a float or
+            object array.
         remove_invisible (bool): to remove invisible points after transform or not
         angle_in_degrees (bool): angle in degrees or radians in 'xya', 'xyas', 'xysa' keypoints
         check_each_transform (bool): if `True`, then keypoints will be checked after each dual transform.

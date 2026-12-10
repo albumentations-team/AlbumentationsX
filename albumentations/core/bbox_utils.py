@@ -60,7 +60,8 @@ class BboxParams(Params):
 
         label_fields (Sequence[str] | None): List of fields that are joined with boxes,
             e.g., ['class_labels', 'scores']. Default: None. A field that `KeypointParams.label_fields` also lists needs
-            one value per box and per keypoint, and returns the labels of the boxes.
+            one value per box and per keypoint, and returns the labels of the boxes. An array field whose dtype cannot
+            hold a label that a donor or `label_mapping` adds returns as a float or object array.
 
         min_area (float): Minimum area of a bounding box. All bounding boxes whose visible area in pixels is less than
             this value will be removed. Default: 0.0.

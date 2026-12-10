@@ -8,6 +8,7 @@ and serialization capabilities that are inherited by concrete transform implemen
 """
 
 import inspect
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -2063,38 +2064,48 @@ class DualTransform(BasicTransform):
         )
 
     def _apply_label_mapping_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
-        """Apply label mapping by reordering entire keypoint rows. For keypoint regression, row
-        index encodes semantics; flip/transpose swap rows via mapping.
-
-        For keypoint regression tasks, the row index encodes semantic meaning
-        (e.g., row 0 = left eye heatmap). On transforms like HorizontalFlip,
-        we need to swap entire rows, not just relabel them.
+        """Rename every mapped keypoint label field and, for 2D transforms, reorder paired rows so consumers that read
+        the row index see the same labels as before.
 
         Args:
             keypoints (np.ndarray): Keypoints array with potential label columns attached
             **params (Any): Transform parameters
 
         Returns:
-            np.ndarray: Keypoints array with rows reordered based on label mapping
+            np.ndarray: Keypoints with mapped labels
 
         """
         processor = self.get_processor("keypoints")
-        if not processor or not hasattr(processor, "encoded_label_mappings"):
-            return keypoints
-
-        if not processor.params.label_fields or keypoints.size == 0 or keypoints.shape[1] <= 5:
-            return keypoints
-
         transform_name = self._get_label_transform_name(**params)
-        if transform_name is None or transform_name not in processor.encoded_label_mappings:
+        if (
+            not isinstance(processor, KeypointsProcessor)
+            or not processor.params.label_fields
+            or keypoints.size == 0
+            or transform_name is None
+        ):
             return keypoints
 
-        # Only copy if we actually have mappings to apply
-        field_mappings = processor.encoded_label_mappings[transform_name]
+        field_mappings = processor.encoded_label_mappings.get(transform_name)
         if not field_mappings:
             return keypoints
 
-        return self._swap_keypoint_rows_by_labels(keypoints, processor.params.label_fields, field_mappings)
+        label_fields = processor.params.label_fields
+        renamed = keypoints.copy()
+        columns: list[int] = []
+        for column, label_field in enumerate(label_fields, keypoints.shape[1] - len(label_fields)):
+            mapping = field_mappings.get(label_field)
+            if not mapping:
+                continue
+            # Compare in the precision of the column: a float32 0.1 differs from the Python float 0.1.
+            sources, targets = (np.asarray(list(side), keypoints.dtype) for side in (mapping, mapping.values()))
+            by_source = sources.argsort()
+            values = keypoints[:, column]
+            nearest = by_source.take(sources.searchsorted(values, sorter=by_source), mode="clip")
+            matched = sources[nearest] == values
+            renamed[matched, column] = targets[nearest[matched]]
+            columns.append(column)
+
+        return self._reorder_renamed_keypoints(keypoints, renamed, columns, label_fields) if columns else keypoints
 
     @staticmethod
     def _remap_semantic_mask_labels(
@@ -2140,115 +2151,70 @@ class DualTransform(BasicTransform):
                 data[data_name] = self._remap_semantic_mask_labels(value, mapping, uint8_lut)
         return data
 
-    def _swap_keypoint_rows_by_labels(
+    def _reorder_renamed_keypoints(
         self,
         keypoints: np.ndarray,
+        renamed: np.ndarray,
+        columns: list[int],
         label_fields: Sequence[str],
-        field_mappings: dict[str, dict[int, int]],
     ) -> np.ndarray:
-        """Swap keypoint rows based on label mappings. Used when transform changes left/right or
-        similar; swaps entire rows so coords and labels stay consistent.
+        """Move each renamed point to a row that had its new labels, so the mapped fields read the same by row index.
+
+        A row's labels are the values of all mapped fields together. Points move only as complete sets: the n-th point
+        of each label combination in a mapping cycle (left to right to left) trades rows with the others. A point
+        without such partners stays in its row. With instance or frame binding, sets are formed inside each owner.
 
         Args:
-            keypoints (np.ndarray): Keypoints array with label columns
-            label_fields (Sequence[str]): List of label field names
-            field_mappings (dict[str, dict[int, int]]): Mapping of field names to label swaps
+            keypoints (np.ndarray): Keypoints with the input labels
+            renamed (np.ndarray): The same rows with mapped labels
+            columns (list[int]): Indices of the mapped label columns
+            label_fields (Sequence[str]): Names of the label columns at the end of each row
 
         Returns:
-            np.ndarray: Keypoints array with rows swapped
+            np.ndarray: Renamed keypoints in their new row order
 
         """
-        result = keypoints.copy()
-        label_col_start = keypoints.shape[1] - len(label_fields)
-        instance_id_col_idx = None
+        owner_column = None
         if "_kp_instance_id" in label_fields:
-            candidate_col_idx = label_col_start + label_fields.index("_kp_instance_id")
-            if candidate_col_idx < keypoints.shape[1]:
-                instance_id_col_idx = candidate_col_idx
-
-        invocation = get_current_invocation()
-        if instance_id_col_idx is None and invocation is not None and invocation.frame_state is not None:
-            instance_id_col_idx = invocation.frame_state.frame_columns.get("keypoints")
-
-        # For each label field with mapping, perform row swapping
-        for i, label_field in enumerate(label_fields):
-            if label_field in field_mappings:
-                col_idx = label_col_start + i
-                if col_idx < keypoints.shape[1]:
-                    mapping = field_mappings[label_field]
-                    if mapping:  # Only process if mapping is not empty
-                        result = self._apply_single_field_mapping(result, col_idx, mapping, instance_id_col_idx)
-                        # Only apply mapping for the first label field that has mappings
-                        break
-
-        return result
-
-    def _apply_single_field_mapping(
-        self,
-        keypoints: np.ndarray,
-        col_idx: int,
-        mapping: dict[int, int],
-        instance_id_col_idx: int | None = None,
-    ) -> np.ndarray:
-        """Apply label mapping to a single label column. Swaps rows for paired labels and renames
-        rows without a partner in place; used internally by _swap_keypoint_rows_by_labels.
-
-        Args:
-            keypoints (np.ndarray): Keypoints array
-            col_idx (int): Column index of the label field
-            mapping (dict[int, int]): Label swap mapping
-            instance_id_col_idx (int | None): Optional column that keeps bound instance ids. When provided,
-                row swaps are constrained to each instance-id group.
-
-        Returns:
-            np.ndarray: Keypoints array with rows swapped
-
-        """
-        values = keypoints[:, col_idx]
-        integers = values.astype(int)
-        # Integer keys hash faster than float keys; other numeric labels must not be truncated.
-        label_mapping: dict[float, float] = dict(mapping.items())
-        if (integers == values).all():
-            labels = integers.tolist()
+            owner_column = keypoints.shape[1] - len(label_fields) + label_fields.index("_kp_instance_id")
         else:
-            labels = values.tolist()
-            # Compare in the precision of the column: a float32 0.1 differs from the Python float 0.1.
-            sources, targets = (np.asarray(list(side), values.dtype).tolist() for side in (mapping, mapping.values()))
-            label_mapping = dict(zip(sources, targets, strict=True))
-        owners = [0] * len(labels) if instance_id_col_idx is None else keypoints[:, instance_id_col_idx].tolist()
-        groups: dict[float, dict[float, list[int]]] = {}
-        for row, (owner, label) in enumerate(zip(owners, labels, strict=True)):
-            groups.setdefault(owner, {}).setdefault(label, []).append(row)
+            invocation = get_current_invocation()
+            if invocation is not None and invocation.frame_state is not None:
+                owner_column = invocation.frame_state.frame_columns.get("keypoints")
 
-        # Plan every swap on row indices, then move the rows once.
-        order = list(range(len(labels)))
-        relabelled_rows: list[int] = []
-        new_labels: list[float] = []
-        for rows_by_label in groups.values():
-            processed_labels: set[float] = set()
-            for from_label, to_label in label_mapping.items():
-                from_rows = rows_by_label.get(from_label)
-                if from_rows is None or from_label in processed_labels or to_label in processed_labels:
-                    continue
-                to_rows = rows_by_label.get(to_label, [])
-                pair_count = min(len(from_rows), len(to_rows))
-                for first, second in zip(from_rows[:pair_count], to_rows[:pair_count], strict=True):
-                    order[first], order[second] = second, first
-                # A row without a partner stays where it is and only gets its mapped name.
-                if len(from_rows) != len(to_rows):
-                    for rows, new_label in (
-                        (from_rows[pair_count:], to_label),
-                        (to_rows[pair_count:], label_mapping.get(to_label, to_label)),
-                    ):
-                        relabelled_rows += rows
-                        new_labels += [new_label] * len(rows)
-                processed_labels.add(from_label)
-                if to_rows:
-                    processed_labels.add(to_label)
+        key_columns = columns if owner_column is None else [owner_column, *columns]
+        # Plain floats for a single column: one tuple per row would make the garbage collector run inside this call.
+        labels, new_labels = (
+            values[:, key_columns[0]].tolist()
+            if len(key_columns) == 1
+            else list(zip(*values[:, key_columns].T.tolist(), strict=True))
+            for values in (keypoints, renamed)
+        )
+        successors = dict(zip(labels, new_labels, strict=True))
+        rows_by_label: defaultdict[Any, list[int]] = defaultdict(list)
+        for row, label in enumerate(labels):
+            rows_by_label[label].append(row)
 
-        keypoints[:] = keypoints[order]
-        keypoints[relabelled_rows, col_idx] = new_labels
-        return keypoints
+        order = list(range(len(keypoints)))
+        visited: set[Any] = set()
+        for start in rows_by_label:
+            if start in visited:
+                continue
+            path: list[Any] = []
+            label = start
+            while label in rows_by_label and label not in visited:
+                visited.add(label)
+                path.append(label)
+                label = successors[label]
+            if label not in path:
+                continue
+            cycle = path[path.index(label) :]
+            set_count = min([len(rows_by_label[member]) for member in cycle])
+            for member in cycle:
+                partners = zip(rows_by_label[member][:set_count], rows_by_label[successors[member]], strict=False)
+                for source, destination in partners:
+                    order[destination] = source
+        return renamed[order]
 
     def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any] | None, Mapping[str, Any]], None] | None:
         """Return the step that splits the copies of bound instances; only borders that copy annotations have one.
@@ -2560,34 +2526,15 @@ class Transform3D(DualTransform):
         """
         return self.apply_to_volume(mask3d, *args, **params)
 
-    def _apply_label_mapping_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
-        """Remap keypoint label fields after 3D geometry while retaining transformed coordinates and row order so each
-        record matches manual annotation.
-        """
-        processor = self.get_processor("keypoints")
-        transform_name = self._get_label_transform_name(**params)
-        if (
-            not isinstance(processor, KeypointsProcessor)
-            or not processor.params.label_fields
-            or keypoints.size == 0
-            or transform_name is None
-        ):
-            return keypoints
-
-        field_mappings = processor.encoded_label_mappings.get(transform_name)
-        if not field_mappings:
-            return keypoints
-
-        result = keypoints.copy()
-        for label_offset, label_field in enumerate(processor.params.label_fields):
-            mapping = field_mappings.get(label_field)
-            column_index = keypoints.shape[1] - len(processor.params.label_fields) + label_offset
-            if not mapping or column_index >= keypoints.shape[1]:
-                continue
-            source_values = keypoints[:, column_index]
-            for source_label, target_label in mapping.items():
-                result[source_values == source_label, column_index] = target_label
-        return result
+    def _reorder_renamed_keypoints(
+        self,
+        keypoints: np.ndarray,
+        renamed: np.ndarray,
+        columns: list[int],
+        label_fields: Sequence[str],
+    ) -> np.ndarray:
+        """Keep row order after 3D geometry so each record matches manual annotation of the transformed volume."""
+        return renamed
 
 
 class VolumeOnlyTransform(BasicTransform):

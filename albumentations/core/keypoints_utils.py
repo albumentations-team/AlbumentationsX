@@ -99,10 +99,15 @@ class KeypointParams(Params):
             or {'HorizontalFlip': {'keypoint_labels': {0: 1, 1: 0}}}. Works with any hashable label type.
             Can map multiple label fields per transform. Default: None.
 
-            For 2D transforms, points whose labels map to each other are paired in row order, and the two rows of a
-            pair change places together with their labels. A point without a partner, for example a second left eye
-            when there is one right eye, keeps its row and gets the mapped label. With instance binding, pairs are
-            formed inside each instance. 3D transforms only rename labels and never move rows.
+            Every point is renamed: for each mapped field it gets the mapped value of its own label, in 2D and 3D.
+
+            2D transforms also reorder rows, so that code which reads the row index (row 0 is the left eye) keeps
+            working: points whose mapped labels replace each other trade rows, and the mapped fields then read the
+            same by row index as in the input. Other columns move with their point. With several mapped fields, a
+            row's label is the combination of all of them. Points are paired in row order; a point without a partner,
+            for example a second left eye when there is one right eye, stays in its row. List both directions of a
+            swap: a one-way mapping only renames. With instance or frame binding, pairs are formed inside each
+            instance or frame. 3D transforms never move rows.
 
     Note:
         The internal Albumentations format is [x, y, z, angle, scale]. For 2D formats (xy, yx, xya, xys, xyas, xysa),

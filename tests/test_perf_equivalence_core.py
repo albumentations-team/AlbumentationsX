@@ -202,47 +202,6 @@ def test_filter_keypoints_returns_a_detached_array_when_all_visible(rows):
     assert rows == 0 or not np.shares_memory(result, keypoints)
 
 
-def reference_label_swap(keypoints, column, mapping, owner_column):
-    if owner_column is not None:
-        for owner in np.unique(keypoints[:, owner_column]):
-            rows = np.where(keypoints[:, owner_column] == owner)[0]
-            keypoints[rows] = reference_label_swap(keypoints[rows].copy(), column, mapping, None)
-        return keypoints
-    labels = keypoints[:, column].astype(int)
-    processed = set()
-    for source, target in mapping.items():
-        if source in processed or target in processed:
-            continue
-        source_rows = np.where(labels == source)[0]
-        target_rows = np.where(labels == target)[0]
-        if len(source_rows) == 0:
-            continue
-        pairs = min(len(source_rows), len(target_rows))
-        saved = keypoints[source_rows[:pairs]].copy()
-        keypoints[source_rows[:pairs]] = keypoints[target_rows[:pairs]]
-        keypoints[target_rows[:pairs]] = saved
-        keypoints[source_rows[pairs:], column] = target
-        keypoints[target_rows[pairs:], column] = mapping.get(target, target)
-        processed.add(source)
-        if len(target_rows):
-            processed.add(target)
-    return keypoints
-
-
-@pytest.mark.parametrize("owner_column", [None, 6])
-def test_keypoint_label_swap_matches_reference(owner_column):
-    transform = A.HorizontalFlip()
-    rng = np.random.default_rng(137)
-    for _ in range(600):
-        keypoints = rng.uniform(0, 60, (int(rng.integers(1, 20)), 7)).astype(np.float32)
-        keypoints[:, 5] = rng.integers(0, 6, len(keypoints))
-        keypoints[:, 6] = rng.integers(0, 4, len(keypoints))
-        mapping = dict(zip(rng.permutation(6)[:4].tolist(), rng.integers(0, 6, 4).tolist(), strict=True))
-        expected = reference_label_swap(keypoints.copy(), 5, mapping, owner_column)
-
-        assert_same(transform._apply_single_field_mapping(keypoints, 5, mapping, owner_column), expected)
-
-
 def make_instances(count, mask_dtype=np.uint8):
     rng = np.random.default_rng(137)
     instances = []

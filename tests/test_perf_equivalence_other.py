@@ -208,9 +208,13 @@ def test_copy_and_paste_erases_existing_masks_without_mutating_them(mask_dtype: 
     survivors[:, region] = 0
     assert result["masks"].dtype == masks.dtype
     np.testing.assert_array_equal(result["masks"][: len(survivors)], survivors)
-    pasted = result["masks"][len(survivors) :]
-    assert len(pasted) == 2
-    np.testing.assert_array_equal(pasted.max(axis=0) > 0, region)
+    pasted = result["masks"][len(survivors) :] > 0
+    # The second donor covers most of the first, which keeps only its visible part or, below the threshold, nothing.
+    assert len(pasted) == (2 if min_visibility == 0.0 else 1)
+    assert pasted.sum(axis=0).max() == 1
+    assert not (pasted.any(axis=0) & ~region).any()
+    if min_visibility == 0.0:
+        np.testing.assert_array_equal(pasted.any(axis=0), region)
     np.testing.assert_array_equal(masks, original)
 
 

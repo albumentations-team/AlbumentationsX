@@ -983,15 +983,16 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         transform_cls = type(self)
         target_names = tuple(self._key2func)
         cached = transform_cls.__dict__.get("_required_parameters_by_target_cache")
-        if cached is None or cached[0] != target_names:
+        # The same alias name can mean another target type in another instance.
+        if cached is None or cached[0] != target_names or cached[1] != self._additional_targets:
             required_by_target: dict[str, frozenset[str]] = {}
             for name, function in self._key2func.items():
                 required = required_parameter_names(function) - self._runtime_generated_params
                 if required:
                     required_by_target[name] = required
-            cached = (target_names, required_by_target)
+            cached = (target_names, dict(self._additional_targets), required_by_target)
             type.__setattr__(transform_cls, "_required_parameters_by_target_cache", cached)
-        return cached[1]
+        return cached[2]
 
     def _should_apply_in_invocation(self, invocation: InvocationContext, *, force_apply: bool) -> bool:
         """Evaluates this leaf's probability against the root Python stream, avoiding configured mutable generators

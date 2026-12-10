@@ -84,3 +84,23 @@ def test_grayscale_additional_image_restores_its_original_shape() -> None:
 
     assert result["image2"].shape == image2.shape
     np.testing.assert_array_equal(result["image2"], image2[:, ::-1])
+
+
+def test_alias_name_can_mean_another_target_type_in_another_compose() -> None:
+    image = np.zeros((20, 100, 3), dtype=np.uint8)
+    crop = A.Crop(x_min=0, y_min=0, x_max=50, y_max=20, p=1.0)
+    boxes = np.array([[0, 0, 10, 10]], dtype=np.float32)
+    points = np.array([[10, 5]], dtype=np.float32)
+    with_boxes = A.Compose(
+        [crop],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        additional_targets={"other": "bboxes"},
+    )
+    with_points = A.Compose(
+        [A.Crop(x_min=0, y_min=0, x_max=50, y_max=20, p=1.0)],
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        additional_targets={"other": "keypoints"},
+    )
+
+    np.testing.assert_array_equal(with_boxes(image=image, bboxes=boxes, other=boxes)["other"], boxes)
+    np.testing.assert_array_equal(with_points(image=image, keypoints=points, other=points)["other"], points)

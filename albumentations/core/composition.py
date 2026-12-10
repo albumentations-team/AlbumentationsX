@@ -3950,16 +3950,6 @@ class Compose(BaseCompose, HubMixin):
             "frame_binding": None if self._frame_binding is None else list(self._frame_binding),
         }
 
-    def get_dict_with_id(self) -> dict[str, Any]:
-        """Get dict with object IDs for replay. Extends super with bbox_params,
-        keypoint_params, additional_targets, params, is_check_shapes.
-
-        Returns:
-            dict[str, Any]: Dictionary with composition data and object IDs.
-
-        """
-        return super().get_dict_with_id()
-
     @staticmethod
     def _check_shape_consistency(
         shapes: list[tuple[str, tuple[int, ...]]],

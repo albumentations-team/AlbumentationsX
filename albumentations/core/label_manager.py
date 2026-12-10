@@ -8,6 +8,7 @@ values and restoration of original data types after processing.
 """
 
 import math
+import warnings
 from array import array
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -463,6 +464,23 @@ class LabelMetadata:
         return values
 
 
+def numeric_selection(labels: Sequence[Any], metadata: LabelMetadata | None) -> np.ndarray:
+    """Return the column values that a label selection matches in a numeric label column. Whether a field is numeric
+    depends on the sample, so requested labels that are not numbers select nothing instead of raising.
+    """
+    numbers = [label for label in labels if isinstance(label, (Real, np.bool_))]
+    if len(numbers) < len(labels):
+        warnings.warn(
+            f"Selected labels {list(labels)} include labels that are not numbers, but the boxes have numeric labels. "
+            "Only the numbers select boxes.",
+            UserWarning,
+            stacklevel=3,
+        )
+    if metadata is not None and metadata.other_labels:
+        return np.array(metadata.column_values(numbers, register=False))
+    return np.array(numbers)
+
+
 class LabelReplayMetadata(TypedDict):
     """Recorded interpretation of one encoded annotation field."""
 
@@ -756,6 +774,9 @@ class LabelManager:
                     )
                     self.metadata[data_name][label_field] = metadata
                 if (labels := saved["labels"]) is not None:
+                    if actual is not None and (primary := actual["labels"]) is not None:
+                        # This call's primary rows are already encoded, so their codes keep this call's labels.
+                        labels = [*primary, *labels[len(primary) :]]
                     metadata.encoder = LabelEncoder.from_labels(labels)
                 metadata.other_labels = list(saved["other_labels"])
 
@@ -768,13 +789,8 @@ class LabelManager:
         labels, recorded = actual["labels"], initial["labels"]
         if labels is None or recorded is None:
             return labels is recorded
-        if len(labels) != len(recorded):
-            return False
-        # Codes of equal labels, such as 1 and True, differ only by type, so their types must match too.
-        if len(set(recorded)) < len(recorded) and list(map(type, labels)) != list(map(type, recorded)):
-            return False
         # Each call can bring its own NaN object, which equals no other.
-        return all(
+        return len(labels) == len(recorded) and all(
             label == saved or (_is_nan(label) and _is_nan(saved)) for label, saved in zip(labels, recorded, strict=True)
         )
 

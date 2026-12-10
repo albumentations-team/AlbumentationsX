@@ -2277,7 +2277,7 @@ def test_label_swap_groups_equal_labels_of_different_types():
     assert typed["labels"] == plain["labels"]
 
 
-def test_replay_rejects_equal_primary_labels_in_another_type_order():
+def test_replay_keeps_the_types_of_equal_primary_labels_of_the_replayed_call():
     image = np.zeros((100, 100, 3), np.uint8)
     mask = np.zeros((100, 100), np.uint8)
     mask[20:60, 20:60] = 1
@@ -2294,8 +2294,9 @@ def test_replay_rejects_equal_primary_labels_in_another_type_order():
     }
     record = compose(**data)["replay"]
 
-    with pytest.raises(ValueError, match="recorded primary label encoding"):
-        A.ReplayCompose.replay(record, **{**data, "labels": ["a", True, 1]})
+    replayed = A.ReplayCompose.replay(record, **{**data, "labels": ["a", True, 1]})["labels"]
+
+    assert _typed(replayed) == _typed(["a", True, 1, "b"])
 
 
 def test_repeated_donor_strings_share_one_reserved_code():
@@ -2493,6 +2494,27 @@ def test_float32_label_array_keeps_its_precision_for_added_fractions():
     result = restore_label_array(np.array([np.float32(0.5), 0.1], dtype=object), np.dtype(np.float32))
 
     assert result.dtype == np.float32
+
+
+@pytest.mark.parametrize("selection", [["cat"], ["cat", np.int64(1)]], ids=["string", "string-and-number"])
+@pytest.mark.parametrize("label_fields", [["labels"], None], ids=["numeric-field", "label-column"])
+@pytest.mark.parametrize("transform_cls", [A.ConstrainedCoarseDropout, A.GuidedCoarseDropout])
+def test_dropout_string_selection_of_numeric_labels_does_not_raise(transform_cls, label_fields, selection):
+    image = np.zeros((100, 100, 3), np.uint8)
+    argument = "bbox_labels" if transform_cls is A.ConstrainedCoarseDropout else "protected_bbox_labels"
+    compose = A.Compose(
+        [transform_cls(**{argument: selection}, num_holes_range=(1, 1), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=label_fields),
+        seed=137,
+    )
+    data = {"image": image, "bboxes": np.array([[10, 10, 90, 90, 1]], np.float32)}
+    if label_fields:
+        data = {"image": image, "bboxes": data["bboxes"][:, :4], "labels": [1]}
+
+    with pytest.warns(UserWarning, match="not numbers"):
+        result = compose(**data, dropout_region=np.ones((100, 100), np.uint8))
+
+    assert len(result["bboxes"]) == 1
 
 
 def test_replay_restores_large_donor_ids():

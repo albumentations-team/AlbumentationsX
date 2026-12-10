@@ -1274,3 +1274,20 @@ def test_copy_and_paste_empty_binding_takes_channels_from_first_multi_channel_do
         instances = _copy_paste_bound([], donors)
 
     assert [instance["mask"].shape for instance in instances] == [(64, 64, 3)]
+
+
+def test_copy_and_paste_skips_incompatible_donor_before_resizing_it() -> None:
+    masks = np.zeros((1, 64, 64, 3), np.uint8)
+
+    with pytest.warns(UserWarning, match="skipped a donor whose `mask` has 129 channels"):
+        result = _copy_paste(masks, [_donor(np.ones((128, 128, 129), np.uint8))])
+
+    np.testing.assert_array_equal(result["masks"], masks)
+
+
+def test_copy_and_paste_empty_binding_ignores_channels_of_a_dropped_donor() -> None:
+    dropped = {**_donor(np.zeros((8, 8, 3), np.uint8)), "bbox": [0, 0, 8, 8]}
+
+    instances = _copy_paste_bound([], [dropped, _donor(_channel_donor_mask(5, np.uint8, 8))])
+
+    assert [instance["mask"].shape for instance in instances] == [(64, 64, 5)]

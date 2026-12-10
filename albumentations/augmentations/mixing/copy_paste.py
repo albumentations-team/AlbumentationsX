@@ -940,13 +940,19 @@ class CopyAndPaste(DualTransform):
     _NO_FOOTPRINT: ClassVar[object] = object()
 
     @staticmethod
-    def _instance_channels_match(scaled: dict[str, Any], instance_channels: set[int] | None) -> bool:
-        """False skips a donor whose multi-channel `mask` the `masks` targets cannot take."""
-        instance_mask = scaled["instance_mask"]
-        if instance_mask is None or not instance_channels or instance_channels == {instance_mask.shape[-1]}:
+    def _accepts_donor(item: Any, instance_channels: set[int] | None) -> bool:
+        """False drops a malformed donor, or one whose multi-channel `mask` the `masks` targets cannot take.
+
+        Runs before any resize: OpenCV cannot resize the widest donor masks, and a skipped donor must not raise.
+        """
+        if not isinstance(item, dict) or "image" not in item:
+            return False
+        mask = item.get("mask")
+        channels = 1 if mask is None or mask.ndim == 2 else mask.shape[-1]
+        if channels == 1 or not instance_channels or instance_channels == {channels}:
             return True
         warnings.warn(
-            f"CopyAndPaste skipped a donor whose `mask` has {instance_mask.shape[-1]} channels, "
+            f"CopyAndPaste skipped a donor whose `mask` has {channels} channels, "
             f"`masks` targets have {sorted(instance_channels)}.",
             UserWarning,
             stacklevel=5,
@@ -1004,7 +1010,7 @@ class CopyAndPaste(DualTransform):
         `_NO_FOOTPRINT` sentinel when the donor has neither a usable mask nor a bbox (caller counts it for
         the UserWarning), or `None` when the donor is dropped (incompatible channels, below `min_paste_area`, etc.).
         """
-        if not isinstance(item, dict) or "image" not in item:
+        if not self._accepts_donor(item, instance_channels):
             return None
 
         donor_image = item["image"]
@@ -1029,15 +1035,13 @@ class CopyAndPaste(DualTransform):
         scaled = self._resize_cropped(cropped, scale)
 
         h_s, w_s = scaled["shape"]
-        if (
-            h_s * w_s < self.min_paste_area
-            or not self._instance_channels_match(scaled, instance_channels)
-            or not self._prepare_semantic_canvas(scaled, target_shape, semantic_canvas_holder, mask_channels)
+        if h_s * w_s < self.min_paste_area or not self._prepare_semantic_canvas(
+            scaled,
+            target_shape,
+            semantic_canvas_holder,
+            mask_channels,
         ):
             return None
-        # An empty instance binding has no channel count yet: the first multi-channel donor sets it.
-        if scaled["instance_mask"] is not None:
-            cast("set[int]", instance_channels).add(scaled["instance_mask"].shape[-1])
 
         y0, x0 = self._sample_placement(h_s, w_s, target_shape, sampling)
 
@@ -1051,6 +1055,9 @@ class CopyAndPaste(DualTransform):
         )
         if not np.any(stamped_mask > 0):
             return None
+        # An empty instance binding has no channel count yet: the first pasted multi-channel donor sets it.
+        if instance_mask is not None:
+            cast("set[int]", instance_channels).add(instance_mask.shape[-1])
 
         stamped_item = self._build_stamped_item(
             item,

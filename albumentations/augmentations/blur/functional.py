@@ -105,16 +105,17 @@ def glass_blur(
             pixels[target] = source_values
 
     elif mode == "exact":
-        # Each swap depends on the previous ones: swap positions in a list, then move the pixels once.
+        # Each swap depends on the previous ones: swap pixel positions, then move the pixels once. Memoryviews
+        # read and write Python integers without holding one object per pixel.
         source = np.repeat(hs, ws.shape[0]) * np.int32(width) + np.tile(ws, hs.shape[0])
-        source_positions = source.tolist()
-        order = list(range(pixels.size))
+        order = np.arange(pixels.size, dtype=np.intp)
+        positions = memoryview(order)
         for i in range(iterations):
             offsets = dxy[(i * source.size + np.arange(source.size)) % len(dxy), i]
-            target = source + offsets[:, 0] * width + offsets[:, 1]
-            for first, second in zip(source_positions, target.tolist(), strict=True):
-                order[first], order[second] = order[second], order[first]
-        pixels[:] = pixels[np.fromiter(order, np.intp, len(order))]
+            target = (source + offsets[:, 0] * width + offsets[:, 1]).astype(np.int32, copy=False)
+            for first, second in zip(memoryview(source), memoryview(target), strict=True):
+                positions[first], positions[second] = positions[second], positions[first]
+        pixels[:] = pixels[order]
     else:
         raise ValueError(f"Unsupported mode `{mode}`. Supports only `fast` and `exact`.")
 

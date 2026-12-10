@@ -729,6 +729,9 @@ class CopyAndPaste(DualTransform):
             bbox_target_px[1] += y0
             bbox_target_px[2] += x0
             bbox_target_px[3] += y0
+            # Resize rounds the donor size, and a donor bbox can be larger than its mask crop.
+            np.clip(bbox_target_px[0:4:2], 0, target_shape[1], out=bbox_target_px[0:4:2])
+            np.clip(bbox_target_px[1:4:2], 0, target_shape[0], out=bbox_target_px[1:4:2])
 
         kp_target_alb = None
         if scaled["kp_alb"] is not None:

@@ -11,9 +11,11 @@ import math
 import warnings
 from array import array
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import compress
 from numbers import Real
+from operator import is_not
 from typing import Any, TypedDict
 
 import numpy as np
@@ -127,7 +129,7 @@ def custom_sort(item: Any) -> tuple[int, Real | str]:
     return (0, item) if isinstance(item, Real) else (1, str(item))
 
 
-def _categorize_labels(labels: set[Any]) -> tuple[list[Any], list[str]]:
+def _categorize_labels(labels: Iterable[Any]) -> tuple[list[Any], list[str]]:
     """Split labels into sorted numbers, with NaN last, and unsorted strings."""
     numeric_labels: list[Any] = []
     nan_labels: list[Any] = []
@@ -144,6 +146,12 @@ def _categorize_labels(labels: set[Any]) -> tuple[list[Any], list[str]]:
             numeric_labels.append(label)
     numeric_labels.sort()
     return numeric_labels + nan_labels, string_labels
+
+
+def _can_hold_equal_labels(label_types: set[type]) -> bool:
+    """Return True when labels of two of these types can be equal. A str equals no label that is not a str."""
+    string_types = sum(issubclass(label_type, str) for label_type in label_types)
+    return string_types > 1 or len(label_types) - string_types > 1
 
 
 class LabelEncoder:
@@ -166,6 +174,22 @@ class LabelEncoder:
         self.inverse_classes_: dict[int, str | Real] = {}
         self.num_classes: int = 0
         self.is_numerical: bool = True
+        self._types: set[type] = set()
+        # `classes_` has one code per value, and 1, 1.0 and True are one value. Further types of it get codes here.
+        self._other_type_codes: dict[tuple[type, Any], int] = {}
+
+    @classmethod
+    def from_labels(cls, labels: Sequence[Any]) -> "LabelEncoder":
+        """Rebuild a categorical encoder from its labels in code order."""
+        encoder = cls()
+        encoder.is_numerical = False
+        encoder._types = set(map(type, labels))
+        for label in labels:
+            if label in encoder.classes_:
+                encoder._other_type_codes[type(label), label] = encoder._append(label)
+            else:
+                encoder.classes_[label] = encoder._append(label)
+        return encoder
 
     def fit(self, y: Sequence[Any] | np.ndarray) -> "LabelEncoder":
         """Fit the encoder to the input labels (sequence or array). Builds the label-to-index
@@ -188,16 +212,7 @@ class LabelEncoder:
 
         self.is_numerical = all(isinstance(label, Real) for label in y)
 
-        if self.is_numerical:
-            return self
-
-        unique_labels = sorted(set(y), key=custom_sort)
-        for label in unique_labels:
-            if label not in self.classes_:
-                self.classes_[label] = self.num_classes
-                self.inverse_classes_[self.num_classes] = label
-                self.num_classes += 1
-        return self
+        return self.update(y)
 
     def transform(self, y: Sequence[Any] | np.ndarray) -> np.ndarray:
         """Transform labels to encoded integer indices using the fitted encoder. Input: sequence
@@ -216,6 +231,9 @@ class LabelEncoder:
         if self.is_numerical:
             return np.array(y)
 
+        if self._other_type_codes:
+            codes = self._other_type_codes
+            return np.array([codes.get((type(label), label), self.classes_[label]) for label in y])
         return np.array([self.classes_[label] for label in y])
 
     def fit_transform(self, y: Sequence[Any] | np.ndarray) -> np.ndarray:
@@ -251,7 +269,7 @@ class LabelEncoder:
 
         return np.array([self.inverse_classes_[label] for label in y], dtype=object)
 
-    def update(self, y: Sequence[Any] | np.ndarray) -> "LabelEncoder":
+    def update(self, y: Sequence[Any] | np.ndarray, *, types: set[type] | None = None) -> "LabelEncoder":
         """Update the encoder with new labels not seen during fit. Adds new mappings only; does
         not change existing encodings. Idempotent for existing labels.
 
@@ -261,6 +279,7 @@ class LabelEncoder:
 
         Args:
             y (Sequence[Any] | np.ndarray): A sequence or array of potentially new labels.
+            types (set[type] | None): The types of the items of `y`, if the caller already has them.
 
         Returns:
             LabelEncoder: The updated encoder instance.
@@ -273,6 +292,8 @@ class LabelEncoder:
         # Standardize input type to list for easier processing
         if isinstance(y, np.ndarray):
             input_labels = _array_labels(y)
+            if y.dtype != object:
+                types = set(map(type, input_labels[:1]))
         elif isinstance(y, Sequence) and not isinstance(y, str):
             input_labels = list(y)
         elif y is None:
@@ -282,25 +303,55 @@ class LabelEncoder:
             # Handle single item case or string (treat string as single label)
             input_labels = [y]
 
-        # Find labels not already in the encoder efficiently using sets
-        current_labels_set = set(self.classes_.keys())
-        new_unique_labels = set(input_labels) - current_labels_set
+        self.add_missing_values(input_labels)
+        self._types.update(map(type, input_labels) if types is None else types)
+        if len(self._types) > 1 and _can_hold_equal_labels(self._types):
+            self._add_other_types(input_labels)
+        return self
 
+    def add_missing_values(self, labels: Sequence[Any]) -> None:
+        """Add the labels that equal no known one, as `label_mapping` needs: its 1 means every label equal to 1."""
+        # Find labels not already in the encoder efficiently using sets
+        new_unique_labels = set(labels) - set(self.classes_.keys())
         if not new_unique_labels:
-            # No new labels to add
-            return self
+            return
 
         # Separate and sort new labels for deterministic encoding order
         numeric_labels, string_labels = _categorize_labels(new_unique_labels)
-        sorted_new_labels = numeric_labels + sorted(string_labels, key=str)
+        new_labels = numeric_labels + sorted(string_labels, key=str)
+        codes = range(self.num_classes, self.num_classes + len(new_labels))
+        self.classes_.update(zip(new_labels, codes, strict=True))
+        self.inverse_classes_.update(zip(codes, new_labels, strict=True))
+        self.num_classes = codes.stop
+        self._types.update(map(type, new_labels))
 
-        for label in sorted_new_labels:
-            new_id = self.num_classes
-            self.classes_[label] = new_id
-            self.inverse_classes_[new_id] = label
-            self.num_classes += 1
+    def _add_other_types(self, labels: Sequence[Any]) -> None:
+        """Give a label its own code when an equal label of another type holds the code of its value."""
+        holders = map(self.inverse_classes_.__getitem__, map(self.classes_.__getitem__, labels))
+        for label in compress(labels, map(is_not, map(type, labels), map(type, holders))):
+            if (type(label), label) not in self._other_type_codes:
+                self._other_type_codes[type(label), label] = self._append(label)
 
-        return self
+    def _append(self, label: Any) -> int:
+        code = self.num_classes
+        self.inverse_classes_[code] = label
+        self.num_classes += 1
+        return code
+
+    def codes_equal_to(self, labels: Iterable[Any]) -> np.ndarray:
+        """Return the codes of all known labels that equal one of `labels`."""
+        wanted = set(labels)
+        return np.array([code for code, label in self.inverse_classes_.items() if label in wanted])
+
+    def encode_mapping(self, mapping: dict[Any, Any]) -> dict[int, int]:
+        """Encode a label mapping whose labels are all known. A source applies to every label equal to it, and a target
+        is the label of its own type when there is one.
+        """
+        encoded = dict(zip(self.transform(list(mapping.keys())), self.transform(list(mapping.values())), strict=True))
+        for (_, label), code in self._other_type_codes.items():
+            if label in mapping:
+                encoded[code] = encoded[self.classes_[label]] = self.transform([mapping[label]])[0]
+        return encoded
 
 
 @dataclass
@@ -404,6 +455,7 @@ class LabelManager:
         dtype = field_data.dtype if isinstance(field_data, np.ndarray) else None
 
         element_type = None
+        element_types = None
 
         # Determine if input is numerical. Handle empty case explicitly.
         if isinstance(field_data, np.ndarray) and field_data.size > 0:
@@ -414,7 +466,7 @@ class LabelManager:
             element_types = set(map(type, field_data))
             is_numerical = len(element_types) == 1 and element_types <= _COLUMN_NUMBER_TYPES
             if is_numerical:
-                element_type = _RESTORED_ELEMENT_TYPES.get(element_types.pop().__name__)
+                element_type = _RESTORED_ELEMENT_TYPES.get(next(iter(element_types)).__name__)
         elif isinstance(field_data, (int, float)):
             is_numerical = True  # Handle single numeric item
         else:
@@ -435,7 +487,7 @@ class LabelManager:
         if not is_numerical:
             # A categorical field keeps one index space even when another source contains only numbers.
             metadata.encoder = LabelEncoder().fit([])
-            metadata.encoder.update(field_data)
+            metadata.encoder.update(field_data, types=element_types)
 
         return metadata
 
@@ -563,11 +615,7 @@ class LabelManager:
                     )
                     self.metadata[data_name][label_field] = metadata
                 if (labels := saved["labels"]) is not None:
-                    encoder = LabelEncoder().fit([])
-                    encoder.classes_ = {label: index for index, label in enumerate(labels)}
-                    encoder.inverse_classes_ = dict(enumerate(labels))
-                    encoder.num_classes = len(labels)
-                    metadata.encoder = encoder
+                    metadata.encoder = LabelEncoder.from_labels(labels)
 
     @staticmethod
     def _compatible_replay_labels(actual: LabelReplayMetadata | None, initial: LabelReplayMetadata | None) -> bool:

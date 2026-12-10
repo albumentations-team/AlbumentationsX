@@ -542,8 +542,7 @@ class ConstrainedCoarseDropout(BaseDropout):
 
         if is_numeric_request and encoder is not None:
             # Integer ids beyond float32 range are stored as encoder indices.
-            known = [label for label in self.bbox_labels if label in encoder.classes_]
-            target_labels = encoder.transform(known)
+            target_labels = encoder.codes_equal_to(self.bbox_labels)
         elif not is_numeric_request:
             if label_fields is None:
                 raise ValueError("BboxParams.label_fields must be specified when using string labels")

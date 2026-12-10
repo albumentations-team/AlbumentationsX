@@ -175,10 +175,7 @@ class GuidedCoarseDropout(BaseDropout):
         if all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
             if first_metadata is not None and first_metadata.encoder is not None:
                 # Integer ids beyond float32 range are stored as encoder indices.
-                encoder = first_metadata.encoder
-                protected_labels = encoder.transform(
-                    [label for label in self.protected_bbox_labels if label in encoder.classes_]
-                )
+                protected_labels = first_metadata.encoder.codes_equal_to(self.protected_bbox_labels)
             else:
                 protected_labels = np.asarray(self.protected_bbox_labels)
         else:

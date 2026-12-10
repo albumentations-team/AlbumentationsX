@@ -1894,6 +1894,105 @@ def test_replay_keeps_the_element_type_of_donor_only_labels(donor):
         assert [(type(label), label) for label in labels] == [(type(donor), donor)]
 
 
+def _typed(labels):
+    return [(type(label), label) for label in labels]
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        ["a", 1, True],
+        ["a", 1.0, 1],
+        [np.int64(1), 1],
+        [True, 1, 1.0],
+        ["a", np.str_("a")],
+        np.array(["a", 0, False, 0.0], dtype=object),
+    ],
+    ids=["str-int-bool", "str-float-int", "int64-int", "numbers", "str-subclass", "object-array"],
+)
+def test_equal_labels_of_different_types_keep_their_types(labels):
+    compose = A.Compose([A.NoOp()], keypoint_params=A.KeypointParams("xy", label_fields=["labels"]))
+
+    result = compose(
+        image=np.zeros((9, 9, 3), np.uint8),
+        keypoints=np.zeros((len(labels), 2), np.float32),
+        labels=labels,
+    )["labels"]
+
+    assert _typed(result) == _typed(labels)
+
+
+def test_donor_label_equal_to_a_primary_label_keeps_its_type():
+    image = np.zeros((100, 100, 3), np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    compose = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    data = {
+        "image": image,
+        "bboxes": np.array([[70, 70, 90, 90]] * 2, np.float32),
+        "labels": ["a", 1],
+        "copy_paste_metadata": [{"image": image, "mask": mask, "bbox_labels": {"labels": True}}],
+    }
+
+    first = compose(**data)
+    replayed = A.ReplayCompose.replay(first["replay"], **data)
+
+    for result in (first, replayed):
+        assert _typed(result["labels"]) == _typed(["a", 1, True])
+
+
+def test_label_mapping_applies_to_every_type_of_an_equal_label():
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["labels"], label_mapping={"HorizontalFlip": {"labels": {1: "one", "a": 1.0}}}
+        ),
+    )
+
+    result = compose(
+        image=np.zeros((9, 9, 3), np.uint8),
+        keypoints=np.zeros((4, 2), np.float32),
+        labels=[1, True, 1.0, "a"],
+    )["labels"]
+
+    assert _typed(result) == _typed(["one", "one", "one", 1.0])
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.ConstrainedCoarseDropout(
+            bbox_labels=[1], num_holes_range=(1, 1), hole_height_range=(1.0, 1.0), hole_width_range=(1.0, 1.0), p=1
+        ),
+        A.GuidedCoarseDropout(
+            protected_bbox_labels=[1],
+            num_holes_range=(50, 50),
+            hole_height_range=(0.25, 0.25),
+            hole_width_range=(0.125, 0.125),
+            p=1,
+        ),
+    ],
+    ids=["constrained", "guided"],
+)
+def test_dropout_selects_boxes_of_every_type_of_an_equal_label(transform):
+    compose = A.Compose([transform], bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]), seed=137)
+
+    result = compose(
+        image=np.full((20, 40, 3), 255, np.uint8),
+        bboxes=np.array([[0, 0, 10, 20], [20, 0, 30, 20], [30, 0, 40, 20]], np.float32),
+        labels=[True, 1.0, "a"],
+        dropout_region=np.ones((20, 40), np.uint8),
+    )["image"]
+
+    selected = result[:, np.r_[0:10, 20:30]]
+    assert (selected == (0 if isinstance(transform, A.ConstrainedCoarseDropout) else 255)).all()
+    assert (result[:, 30:] == (255 if isinstance(transform, A.ConstrainedCoarseDropout) else 0)).any()
+
+
 LARGE_IDS = [16777216, 16777217, 900100012345]
 
 

@@ -348,7 +348,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
                     # Collect all labels (both from and to) from the mapping
                     all_mapping_labels = set(mapping.keys()) | set(mapping.values())
                     # Update encoder with all labels that might be needed
-                    metadata.encoder.update(list(all_mapping_labels))
+                    metadata.encoder.add_missing_values(list(all_mapping_labels))
 
     def _convert_mappings_to_encoded(
         self,
@@ -373,9 +373,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         if metadata.encoder is not None:
             # The encoder holds every mapping label, so each pair applies. A source that this sample does not have
             # matches no point, and a target that it does not have is a rename.
-            from_encoded = metadata.encoder.transform(list(mapping.keys()))
-            to_encoded = metadata.encoder.transform(list(mapping.values()))
-            encoded_mapping.update(dict(zip(from_encoded, to_encoded, strict=True)))
+            encoded_mapping.update(metadata.encoder.encode_mapping(mapping))
         else:
             numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):

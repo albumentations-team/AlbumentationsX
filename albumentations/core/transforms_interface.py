@@ -2311,11 +2311,12 @@ class DualTransform(BasicTransform):
 
     @staticmethod
     def _remove_mask_channel(data: dict[str, Any], added: list[tuple[str, int]]) -> None:
-        """Drop the placeholder channels from transformed masks."""
+        """Drop the placeholder channels from transformed masks without keeping their buffers alive."""
         for name, axis in added:
             index = [slice(None)] * data[name].ndim
             index[axis] = slice(0)
-            data[name] = data[name][tuple(index)]
+            empty = data[name][tuple(index)]
+            data[name] = empty.copy() if isinstance(empty, np.ndarray) else empty.clone()
 
 
 class ImageOnlyTransform(BasicTransform):

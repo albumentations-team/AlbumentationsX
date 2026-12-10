@@ -93,3 +93,16 @@ def test_empty_mask_gets_the_non_empty_output_layout(
             # Output rows are linear in input rows: Mosaic repeats them and CopyAndPaste adds pasted instances.
             expected[0] = 2 * _run(case, target, 1, channels, as_tensor).shape[0] - reference.shape[0]
         assert (result.shape, result.dtype) == (tuple(expected), reference.dtype), (rows, empty_channels)
+
+
+@pytest.mark.parametrize("as_tensor", [False, True], ids=["numpy", "tensor"])
+def test_zero_channel_result_does_not_keep_the_placeholder_alive(as_tensor: bool) -> None:
+    masks = np.zeros((_ROWS, 8, 12, 0), dtype=np.uint8)
+    data = {"masks": numpy_to_tensor_spatial(masks, "masks") if as_tensor else masks}
+
+    result = A.NoOp(p=1)(**data)["masks"]
+
+    if as_tensor:
+        assert result.untyped_storage().nbytes() == 0
+    else:
+        assert result.base is None

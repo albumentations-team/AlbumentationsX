@@ -1357,3 +1357,20 @@ def test_overlay_elements_writes_mask_id_without_bbox(overlay_shape: tuple[int, 
     pasted = result["image"].any(axis=-1)
     assert pasted.sum() == min(height, 100) * min(width, 100)
     np.testing.assert_array_equal(result["mask"], np.where(pasted, 7, 0).astype(np.uint8))
+
+
+def test_overlay_elements_resizes_the_given_mask_with_an_oversize_overlay() -> None:
+    overlay_mask = np.zeros((200, 200), dtype=np.uint8)
+    overlay_mask[:, :100] = 1
+    transform = A.Compose([A.OverlayElements(p=1)], seed=137)
+
+    result = transform(
+        image=np.zeros((100, 100, 3), dtype=np.uint8),
+        mask=np.zeros((100, 100), dtype=np.uint8),
+        overlay_metadata=[{"image": np.full((200, 200, 3), 200, dtype=np.uint8), "mask": overlay_mask, "mask_id": 7}],
+    )
+
+    expected = np.zeros((100, 100), dtype=np.uint8)
+    expected[:, :50] = 7
+    np.testing.assert_array_equal(result["mask"], expected)
+    np.testing.assert_array_equal(result["image"][..., 0], np.where(expected, 200, 0))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import Any
 
 import cv2
@@ -618,3 +619,23 @@ def test_temporal_subsample_selects_frame_masks_without_pixels() -> None:
     )
 
     assert [frame["mask"].shape for frame in result["frame_annotations"]] == [(8, 0)] * 5
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Normalize(mean=(0, 0, 0), std=(1, 1, 1), p=1),
+        A.PadIfNeeded(min_height=8, min_width=8, border_mode=cv2.BORDER_CONSTANT, fill=(1, 2, 3), p=1),
+        A.Rotate(limit=(45, 45), border_mode=cv2.BORDER_CONSTANT, fill=(1, 2, 3), p=1),
+        A.CoarseDropout(fill=(1, 2, 3), p=1),
+        A.PixelDropout(dropout_prob=0.5, drop_value=(1, 2, 3), p=1),
+    ],
+    ids=lambda transform: type(transform).__name__,
+)
+def test_extra_per_channel_values_are_dropped_without_a_warning(transform: A.BasicTransform) -> None:
+    pipeline = A.Compose([transform], seed=137)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        result = pipeline(image=np.zeros((4, 4, 1), np.uint8))
+
+    assert result["image"].shape[-1] == 1

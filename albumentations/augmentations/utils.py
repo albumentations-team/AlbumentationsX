@@ -74,11 +74,11 @@ def has_supported_channels(name: str, img: NDArray[Any], supported: tuple[int, .
 def cycle_to_channels(values: np.ndarray, channels: int, name: str) -> np.ndarray:
     """Return one value per channel, repeating `values` cyclically (or dropping the tail).
 
-    A count other than one or `channels` is reported with a `UserWarning`.
+    Extra values are dropped silently. Fewer values than channels, other than a single one, raise a `UserWarning`.
     """
     if values.size == channels:
         return values
-    if values.size != 1:
+    if values.size != 1 and values.size < channels:
         warnings.warn(
             f"{name} has {values.size} values for {channels} channels; they are repeated cyclically.",
             UserWarning,

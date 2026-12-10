@@ -1,6 +1,6 @@
 """Issues #68/#533: paired image and semantic mask aliases retain their own pixels."""
 
-from contextlib import nullcontext
+import warnings
 from copy import deepcopy
 from typing import Any, Literal
 
@@ -807,9 +807,9 @@ def test_mosaic_semantic_alias_tuple_fill(fill_mask: tuple[int, ...]) -> None:
         seed=137,
     )
     data = dict(image=np.zeros((2, 4, 3), np.uint8), mask=source + 1, auxmask=source, mosaic_metadata=[])
-    # One value broadcasts to any channel count; a longer mismatched tuple is truncated.
-    expects_warning = pytest.warns(UserWarning, match="Mosaic fill") if len(fill_mask) == 3 else nullcontext()
-    with expects_warning:
+    # One value broadcasts to any channel count; extra values are dropped without a warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
         result = transform(**data)
     expected = np.empty((4, 4, 2), dtype=np.int16)
     expected[:] = np.resize(fill_mask, 2)

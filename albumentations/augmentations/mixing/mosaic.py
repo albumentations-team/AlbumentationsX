@@ -136,8 +136,8 @@ class Mosaic(DualTransform):
         before geometry and donor selection, including surplus donors and donors unused by a 1x1 mosaic.
         Registered aliases absent or None in the primary call impose no donor requirement.
         Without active semantic mask aliases, a missing donor mask keeps the usual fill_mask behavior.
-        A tuple fill or fill_mask that does not match the targets' shared channel count is repeated cyclically
-        or truncated with a UserWarning. When targets differ in channel count, its first value is used.
+        A tuple fill or fill_mask shorter than the targets' shared channel count is repeated cyclically with a
+        UserWarning; extra values are dropped. When targets differ in channel count, its first value is used.
         Instance 'masks' aliases are outside this paired-target contract.
 
         If fewer additional images are provided than needed to fill the grid, the primary image

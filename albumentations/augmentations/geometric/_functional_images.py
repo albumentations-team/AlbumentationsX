@@ -11,7 +11,7 @@ import torch
 from albucore import flip_volume, rot90_volume, transpose_volume
 from numpy.typing import NDArray
 
-from albumentations.augmentations.utils import fit_fill
+from albumentations.augmentations.utils import fit_fill, round_fill
 from albumentations.core.type_definitions import MONO_CHANNEL_DIMENSIONS
 from albumentations.core.utils import call_with_channel_axis
 
@@ -777,7 +777,7 @@ def pad_images_with_params(
             (count, height + h_pad_top + h_pad_bottom, width + w_pad_left + w_pad_right, channels),
             dtype=images.dtype,
         )
-        padded[...] = fit_fill(value, channels)
+        padded[...] = round_fill(np.asarray(fit_fill(value, channels)), images.dtype)
         padded[:, h_pad_top : h_pad_top + height, w_pad_left : w_pad_left + width] = images
         return padded[..., 0] if no_channel_dim else padded
     if mode == "constant":

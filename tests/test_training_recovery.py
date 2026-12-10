@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import albumentations as A
+from albumentations.augmentations.transforms3d import functional as f3d
 
 
 def _image(shape: tuple[int, ...] = (32, 40, 3), dtype: type[np.generic] = np.uint8) -> np.ndarray:
@@ -489,3 +490,39 @@ def test_rgb_shift_records_the_shifts_of_the_first_supported_target() -> None:
 
     shifts = result["applied_transforms"][0][1]
     assert isinstance(shifts["r_shift_range"], float)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Pad(padding=2, fill=(0.4, 1.6, 254.6, -0.3, 127.5), p=1),
+        A.RandomCrop(8, 8, pad_if_needed=True, fill=(0.4, 1.6, 254.6, -0.3, 127.5), p=1),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_batch_padding_rounds_a_fractional_fill_like_image_padding(transform: A.BasicTransform) -> None:
+    image = _image((4, 4, 5))
+
+    result = A.Compose([transform], seed=137)(image=image, images=np.stack([image]))
+
+    np.testing.assert_array_equal(result["images"][0], result["image"], strict=True)
+
+
+def test_cutout3d_fills_a_volume_without_a_channel_axis() -> None:
+    result = f3d.cutout3d(np.zeros((2, 3, 6), np.uint8), np.array([[0, 0, 1, 1, 2, 3]]), (7,))
+
+    assert result.sum() == 7 * 4
+
+
+@pytest.mark.parametrize(
+    ("target", "shape", "expected"),
+    [("mask3d", (1, 0, 8, 9), (1, 0, 9, 8)), ("mask", (1, 8, 0), (1, 8, 0))],
+)
+def test_tensor_mask_is_passed_through_only_for_an_empty_plane(
+    target: str,
+    shape: tuple[int, ...],
+    expected: tuple[int, ...],
+) -> None:
+    result = A.Transpose(p=1)(**{target: torch.empty(shape, dtype=torch.uint8)})
+
+    assert tuple(result[target].shape) == expected

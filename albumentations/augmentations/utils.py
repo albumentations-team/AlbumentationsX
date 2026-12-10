@@ -87,6 +87,14 @@ def cycle_to_channels(values: np.ndarray, channels: int, name: str) -> np.ndarra
     return np.resize(values, channels)
 
 
+def round_fill(values: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """Round and clip fill values for an integer target, as OpenCV does for a border value."""
+    if not np.issubdtype(dtype, np.integer):
+        return values
+    limits = np.iinfo(dtype)
+    return np.clip(np.rint(values), limits.min, limits.max)
+
+
 def fit_fill(
     fill: float | tuple[float, ...] | np.ndarray | None,
     channels: int,

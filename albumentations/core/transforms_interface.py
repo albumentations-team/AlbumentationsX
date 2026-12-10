@@ -1220,7 +1220,10 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if value is None:
             return True
         plane_axes = self._mask_plane_axes.get(self._additional_targets.get(key, key))
-        return plane_axes is not None and 0 in value.shape[plane_axes]
+        if plane_axes is None:
+            return False
+        # A native Tensor is channel-first, so its plane is always the last two axes.
+        return 0 in (value.shape[-2:] if isinstance(value, torch.Tensor) else value.shape[plane_axes])
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Apply one parameter mapping to every target without target-specific values."""

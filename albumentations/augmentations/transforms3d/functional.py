@@ -16,11 +16,11 @@ import cv2
 import numpy as np
 import torch
 from albucore import clip, pad3d, remap3d, resize3d, warp_affine3d
-from albucore.tensor_bridge import numpy_to_tensor_storage
+from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
-from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array
+from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array, round_fill
 from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
 from albumentations.core.utils import get_volume_shape
 
@@ -718,6 +718,8 @@ def _pad_3d_per_channel(
     channels = _volume_channels(volume)
     depth, height, width = volume.shape[1:] if isinstance(volume, torch.Tensor) else volume.shape[:3]
     fill = cycle_to_channels(np.asarray(value).ravel(), channels, "fill")
+    dtype = tensor_to_numpy_storage(volume).dtype if isinstance(volume, torch.Tensor) else volume.dtype
+    fill = round_fill(fill, dtype)
     spatial = (depth + front + back, height + top + bottom, width + left + right)
     inside = (slice(front, front + depth), slice(top, top + height), slice(left, left + width))
     if isinstance(volume, torch.Tensor):
@@ -800,7 +802,9 @@ def cutout3d(
 
     """
     volume = volume.copy()
-    value = cast("float | tuple[float, ...]", fit_fill(fill, volume.shape[-1]))
+    value = cast(
+        "float | tuple[float, ...]", fit_fill(fill, volume.shape[-1] if volume.ndim == NUM_VOLUME_DIMENSIONS else 1)
+    )
     for z1, y1, x1, z2, y2, x2 in holes:
         volume[z1:z2, y1:y2, x1:x2] = value
     return volume

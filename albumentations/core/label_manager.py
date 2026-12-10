@@ -650,7 +650,7 @@ class LabelManager:
             if from_donor and (
                 has_values_beyond_float32(field_data) or np.asarray(field_data).dtype.kind not in "biuf"
             ):
-                labels = field_data.tolist() if isinstance(field_data, np.ndarray) else field_data
+                labels = field_data.reshape(-1).tolist() if isinstance(field_data, np.ndarray) else field_data
                 return np.array(metadata.column_values(labels, register=True), dtype=np.float32).reshape(-1, 1)
             # For numerical values, convert to float32 for processing
             if isinstance(field_data, np.ndarray):

@@ -1,12 +1,13 @@
 """Specialized crop transforms."""
 
-from typing import Annotated, Any, Self, TypeVar
+from typing import Annotated, Any, Self, TypeVar, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import warn_unchanged
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetSet
-from albumentations.core.type_definitions import VECTOR_FIELD_TARGETS, Targets
+from albumentations.core.type_definitions import VECTOR_FIELD_TARGETS, BorderModeType, Targets
 
 from ._transforms_shared import (
     ALL_GEOMETRIC_TARGETS,
@@ -24,12 +25,13 @@ from ._transforms_shared import (
 )
 from .base import (
     BaseCrop,
+    BaseCropAndPad,
 )
 
 _MaskDType = TypeVar("_MaskDType", np.uint8, np.float32)
 
 
-class CropNonEmptyMaskIfExists(BaseCrop):
+class CropNonEmptyMaskIfExists(BaseCropAndPad):
     """Crop a region containing non-empty mask pixels; if mask empty or missing, fall back to
     random crop. Good for segmentation to focus on labeled regions.
 
@@ -57,13 +59,10 @@ class CropNonEmptyMaskIfExists(BaseCrop):
     Supported bboxes:
         hbb, obb
     Note:
+        - Inputs smaller than the crop are first padded to it with zeros, centered.
         - If a mask is provided, the transform will try to crop an area containing non-zero (or non-ignored) pixels.
         - If no suitable area is found in the mask or no mask is provided, it will perform a random crop.
-        - The crop size (height, width) must not exceed the original image dimensions.
         - Bounding boxes and keypoints are also cropped along with the image and mask.
-
-    Raises:
-        ValueError: If the specified crop size is larger than the input image dimensions.
 
     Example:
         >>> import numpy as np
@@ -77,10 +76,8 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         >>> transformed = transform(image=image, mask=mask)
         >>> transformed_image = transformed['image']
         >>> transformed_mask = transformed['mask']
-        # The resulting crop will likely include part of the non-zero region in the mask
+        >>> # The resulting crop will likely include part of the non-zero region in the mask
 
-    Raises:
-        ValueError: If the specified crop size is larger than the input image dimensions.
 
     Examples:
         >>> import numpy as np
@@ -156,7 +153,7 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         *VECTOR_FIELD_TARGETS,
     )
 
-    class InitSchema(BaseTransformInitSchema):
+    class InitSchema(BaseTransformInitSchema):  # pyrefly: ignore[bad-override]
         ignore_values: list[int] | None
         ignore_channels: list[int] | None
         height: Annotated[int, Field(ge=1)]
@@ -170,7 +167,14 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         ignore_channels: list[int] | None = None,
         p: float = 1.0,
     ):
-        super().__init__(p=p)
+        super().__init__(
+            pad_if_needed=False,
+            border_mode=cast("BorderModeType", cv2.BORDER_CONSTANT),
+            fill=0,
+            fill_mask=0,
+            pad_position="center",
+            p=p,
+        )
 
         self.height = height
         self.width = width
@@ -178,8 +182,6 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         self.ignore_channels = ignore_channels
 
     def _preprocess_mask(self, mask: NDArray[_MaskDType]) -> NDArray[_MaskDType]:
-        mask_height, mask_width = mask.shape[:2]
-
         if self.ignore_values is not None:
             ignore_values_np = np.array(self.ignore_values)
             mask = np.where(np.isin(mask, ignore_values_np), 0, mask)
@@ -191,11 +193,6 @@ class CropNonEmptyMaskIfExists(BaseCrop):
             )
             mask = np.take(mask, target_channels, axis=-1)
 
-        if self.height > mask_height or self.width > mask_width:
-            raise ValueError(
-                f"Crop size ({self.height},{self.width}) is larger than image ({mask_height},{mask_width})",
-            )
-
         return mask
 
     def sample_parameters(
@@ -205,7 +202,7 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
-        if "mask" in data:
+        if "mask" in data and 0 not in data["mask"].shape[:2]:
             mask = self._preprocess_mask(data["mask"])
         elif "masks" in data and len(data["masks"]):
             masks = data["masks"]
@@ -213,8 +210,17 @@ class CropNonEmptyMaskIfExists(BaseCrop):
             for m in masks[1:]:
                 mask = np.logical_or(mask, self._preprocess_mask(m))
         else:
-            msg = "Can not find mask for CropNonEmptyMaskIfExists"
-            raise RuntimeError(msg)
+            mask = np.zeros(targets.require_aligned_spatial_shape(2), dtype=np.uint8)
+
+        pad_params = self._get_pad_params(
+            cast("tuple[int, int]", mask.shape[:2]),
+            (self.height, self.width),
+            sampling,
+        )
+        if pad_params:
+            rows = (pad_params["pad_top"], pad_params["pad_bottom"])
+            columns = (pad_params["pad_left"], pad_params["pad_right"])
+            mask = np.pad(mask, (rows, columns, *[(0, 0)] * (mask.ndim - 2)))
 
         mask_height, mask_width = mask.shape[:2]
 
@@ -238,7 +244,7 @@ class CropNonEmptyMaskIfExists(BaseCrop):
         x_max = x_min + self.width
         y_max = y_min + self.height
 
-        return SampledParams(params={"crop_coords": (x_min, y_min, x_max, y_max)})
+        return SampledParams(params={"crop_coords": (x_min, y_min, x_max, y_max), "pad_params": pad_params})
 
 
 class RandomCropNearBBox(BaseCrop):
@@ -318,9 +324,13 @@ class RandomCropNearBBox(BaseCrop):
 
         crop_coords = self._clip_bbox((x_min, y_min, x_max, y_max), image_shape)
 
-        if crop_coords[0] == crop_coords[2] or crop_coords[1] == crop_coords[3]:
+        if crop_coords[0] >= crop_coords[2] or crop_coords[1] >= crop_coords[3]:
             crop_shape = (bbox[3] - bbox[1], bbox[2] - bbox[0])
-            crop_coords = fcrops.get_center_crop_coords(image_shape, crop_shape)
+            if min(crop_shape) > 0:
+                crop_coords = fcrops.get_center_crop_coords(image_shape, crop_shape)
+            else:
+                warn_unchanged("RandomCropNearBBox", "the cropping box does not overlap the image")
+                crop_coords = (0, 0, image_shape[1], image_shape[0])
 
         return SampledParams(params={"crop_coords": crop_coords})
 

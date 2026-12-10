@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal, Self, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetParams, TargetSet, requirements_for_views
 
@@ -120,8 +121,8 @@ class Mosaic(DualTransform):
         and match its primary target's dtype and channel count. HW and HWC1 donor arrays are compatible.
         uint8, float16, and float32 targets can be combined; use a scalar fill for targets with different
         channel counts.
-        Incomplete or mismatched pairs raise ValueError before geometry and donor selection,
-        including surplus donors.
+        A donor with an incomplete or mismatched pair is skipped with a UserWarning before geometry and
+        donor selection; an unusable primary alias raises ValueError.
         An alias absent from the primary call does not require corresponding donor fields.
 
         Semantic mask aliases registered as 'mask' also retain their own pixels, dtype and channels
@@ -131,12 +132,13 @@ class Mosaic(DualTransform):
         HW and HWC1 are compatible. Mask dtypes follow the canonical mask operations; for example,
         int32 supports nearest resizing but not linear resizing. No dtype conversion is added.
         Every valid donor must also provide a non-None canonical mask when a semantic mask alias
-        is active. Missing canonical masks or incompatible pairs raise ValueError before geometry
-        and donor selection, including surplus donors and donors unused by a 1x1 mosaic.
+        is active. Donors with a missing canonical mask or an incompatible pair are skipped with a UserWarning
+        before geometry and donor selection, including surplus donors and donors unused by a 1x1 mosaic.
         Registered aliases absent or None in the primary call impose no donor requirement.
         Without active semantic mask aliases, a missing donor mask keeps the usual fill_mask behavior.
-        Tuple fill_mask must match the channels of every supplied semantic mask target; a scalar
-        supports mixed channel counts. Instance 'masks' aliases are outside this paired-target contract.
+        A tuple fill or fill_mask shorter than the targets' shared channel count is repeated cyclically with a
+        UserWarning; extra values are dropped. When targets differ in channel count, its first value is used.
+        Instance 'masks' aliases are outside this paired-target contract.
 
         If fewer additional images are provided than needed to fill the grid, the primary image
         will be replicated to fill the remaining cells. For example, with a 2x2 grid, if only
@@ -169,6 +171,7 @@ class Mosaic(DualTransform):
             - masks (np.ndarray): Stacked instance masks (N, H, W) for the additional image.
               Optional; same geometry as image. Use with instance_binding / pipeline masks target. With
               bound instance masks, a donor needs one mask per bbox, otherwise it is skipped with a `UserWarning`.
+              A donor whose label fields are missing or do not have one value per annotation is skipped the same way.
             - bboxes (np.ndarray): Bounding boxes in the **same coordinate format** as
               `BboxParams.coord_format` declared in `Compose`. Optional.
             - keypoints (np.ndarray): Keypoints in the **same format** as
@@ -458,45 +461,22 @@ class Mosaic(DualTransform):
         return self._prepare_final_items(primary, preprocessed, num_needed)
 
     @staticmethod
-    def _validate_additional_image(
-        value: Any,
-        reference: np.ndarray,
-        image_shape: tuple[int, ...],
-        context: str,
-    ) -> None:
+    def _additional_image_defect(value: Any, reference: np.ndarray, image_shape: tuple[int, ...]) -> str | None:
         if not isinstance(value, np.ndarray) or value.ndim not in (2, 3) or any(size == 0 for size in value.shape):
-            raise ValueError(f"Mosaic {context} must be a non-empty HW or HWC NumPy image")
+            return "must be a non-empty HW or HWC NumPy image"
         if value.dtype not in (np.uint8, np.float16, np.float32) or value.dtype != reference.dtype:
-            raise ValueError(f"Mosaic {context} must have dtype {reference.dtype} (uint8, float16, or float32)")
+            return f"must have dtype {reference.dtype} (uint8, float16, or float32)"
         channels = value.shape[-1] if value.ndim == 3 else 1
         reference_channels = reference.shape[-1] if reference.ndim == 3 else 1
         if value.shape[:2] != image_shape[:2] or channels != reference_channels:
-            raise ValueError(f"Mosaic {context} must match its paired image H/W and primary target channels")
+            return "must match its paired image H/W and primary target channels"
+        return None
 
-    def _validate_additional_images(
-        self,
-        data: dict[str, Any],
-        valid_items: list[dict[str, Any]],
-        aliases: tuple[str, ...],
-    ) -> None:
+    def _validate_additional_images(self, data: dict[str, Any], aliases: tuple[str, ...]) -> None:
         for name in aliases:
-            reference = data[name]
-            self._validate_additional_image(reference, reference, data["image"].shape, f"target {name!r}")
-            for index, item in enumerate(valid_items):
-                self._validate_additional_image(
-                    item.get(name),
-                    reference,
-                    item["image"].shape,
-                    f"donor {index} target {name!r}",
-                )
-        if isinstance(self.fill, tuple):
-            for name in ("image", *aliases):
-                image = data[name]
-                channels = image.shape[-1] if image.ndim == 3 else 1
-                if len(self.fill) != channels:
-                    raise ValueError(
-                        f"Mosaic fill must match channels of target {name!r}; use a scalar for mixed channels"
-                    )
+            defect = self._additional_image_defect(data[name], data[name], data["image"].shape)
+            if defect:
+                raise ValueError(f"Mosaic target {name!r} {defect}")
 
     def _image_target_params(self, targets: TargetSet) -> tuple[TargetParams, ...]:
         return tuple(
@@ -512,52 +492,69 @@ class Mosaic(DualTransform):
         )
 
     @staticmethod
-    def _validate_additional_mask(
-        value: Any,
-        reference: np.ndarray,
-        image_shape: tuple[int, ...],
-        context: str,
-    ) -> None:
+    def _additional_mask_defect(value: Any, reference: np.ndarray, image_shape: tuple[int, ...]) -> str | None:
         if not isinstance(value, np.ndarray) or value.ndim not in (2, 3) or any(size == 0 for size in value.shape):
-            raise ValueError(f"Mosaic {context} must be a non-empty HW or HWC NumPy mask")
+            return "must be a non-empty HW or HWC NumPy mask"
         if value.dtype != reference.dtype:
-            raise ValueError(f"Mosaic {context} must have dtype {reference.dtype}")
+            return f"must have dtype {reference.dtype}"
         channels = value.shape[-1] if value.ndim == 3 else 1
         reference_channels = reference.shape[-1] if reference.ndim == 3 else 1
         if value.shape[:2] != image_shape[:2] or channels != reference_channels:
-            raise ValueError(f"Mosaic {context} must match its paired image H/W and primary target channels")
+            return "must match its paired image H/W and primary target channels"
+        return None
 
-    def _validate_additional_masks(
-        self,
-        data: dict[str, Any],
-        valid_items: list[dict[str, Any]],
-        aliases: tuple[str, ...],
-    ) -> None:
+    def _validate_additional_masks(self, data: dict[str, Any], aliases: tuple[str, ...]) -> None:
         if data.get("mask") is None:
             raise ValueError(
                 f"Mosaic primary sample requires a non-None canonical mask for active semantic mask aliases {aliases}"
             )
-        for index, item in enumerate(valid_items):
-            if item.get("mask") is None:
-                raise ValueError(
-                    f"Mosaic donor {index} requires a non-None canonical mask "
-                    f"for active semantic mask aliases {aliases}"
-                )
         for name in aliases:
-            reference = data[name]
-            self._validate_additional_mask(reference, reference, data["image"].shape, f"target {name!r}")
-            for index, item in enumerate(valid_items):
-                self._validate_additional_mask(
-                    item.get(name), reference, item["image"].shape, f"donor {index} target {name!r}"
-                )
-        if isinstance(self.fill_mask, tuple):
-            for name in ("mask", *aliases):
-                mask = data[name]
-                channels = mask.shape[-1] if mask.ndim == 3 else 1
-                if len(self.fill_mask) != channels:
-                    raise ValueError(
-                        f"Mosaic fill_mask must match channels of target {name!r}; use a scalar for mixed channels"
-                    )
+            defect = self._additional_mask_defect(data[name], data[name], data["image"].shape)
+            if defect:
+                raise ValueError(f"Mosaic target {name!r} {defect}")
+
+    def _donor_defect(
+        self,
+        item: dict[str, Any],
+        data: dict[str, Any],
+        aliases: tuple[str, ...],
+        mask_aliases: tuple[str, ...],
+    ) -> str | None:
+        """Say why a donor cannot join this mosaic, or return None."""
+        for name in aliases:
+            defect = self._additional_image_defect(item.get(name), data[name], item["image"].shape)
+            if defect:
+                return f"target {name!r} {defect}"
+        if mask_aliases and item.get("mask") is None:
+            return f"requires a non-None canonical mask for active semantic mask aliases {mask_aliases}"
+        for name in mask_aliases:
+            defect = self._additional_mask_defect(item.get(name), data[name], item["image"].shape)
+            if defect:
+                return f"target {name!r} {defect}"
+        if "bboxes" not in data and "keypoints" not in data:
+            return None
+        for data_key, wrapper in (("bboxes", "bbox_labels"), ("keypoints", "keypoint_labels")):
+            processor = self.get_processor(data_key)
+            defect = fmixing.mosaic_label_defect(fmixing.unpack_label_wrappers(item, wrapper), processor, data_key)
+            if defect:
+                return defect
+        return None
+
+    def _skip_unusable_donors(
+        self,
+        items: list[dict[str, Any]],
+        data: dict[str, Any],
+        aliases: tuple[str, ...],
+        mask_aliases: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        usable = []
+        for item in items:
+            defect = self._donor_defect(item, data, aliases, mask_aliases)
+            if defect is None:
+                usable.append(item)
+            else:
+                warnings.warn(f"Mosaic skipped a donor: {defect}.", UserWarning, stacklevel=4)
+        return usable
 
     def _mask_target_params(self, targets: TargetSet) -> tuple[TargetParams, ...]:
         return tuple(
@@ -572,6 +569,32 @@ class Mosaic(DualTransform):
             for view in targets.by_canonical_type("mask")
         )
 
+    @staticmethod
+    def _fit_fill(fill: float | tuple[float, ...], channel_counts: set[int], name: str) -> float | tuple[float, ...]:
+        """Make a tuple fill usable by every target, which share one cell geometry."""
+        channel_counts = channel_counts - {0}
+        if not isinstance(fill, tuple) or len(fill) == 1 or channel_counts <= {len(fill)}:
+            return fill
+        if len(channel_counts) == 1:
+            return tuple(cycle_to_channels(np.array(fill), channel_counts.pop(), name).tolist())
+        warnings.warn(f"{name} does not match every target; its first value is used.", UserWarning, stacklevel=4)
+        return fill[0] if fill else 0
+
+    def _fit_fills(self, targets: TargetSet) -> tuple[float | tuple[float, ...], ...]:
+        """Return the image fill, the mask canvas fill and the mask padding fill for this call."""
+        image_channels = {view.descriptor.channels or 1 for view in targets.by_canonical_type("image")}
+        mask_channels = {
+            view.value.shape[-1] if view.value.ndim == ndim else 1
+            for canonical, ndim in (("mask", 3), ("masks", 4))
+            for view in targets.by_canonical_type(canonical)
+            if view.value.size  # an empty mask or instance stack does not fix the channels of the donors' stacks
+        }
+        fill = self._fit_fill(self.fill, image_channels, "Mosaic fill")
+        if self.fill_mask is None:
+            return fill, 0, self._fit_fill(self.fill, mask_channels, "Mosaic fill")
+        fill_mask = self._fit_fill(self.fill_mask, mask_channels, "Mosaic fill_mask")
+        return fill, fill_mask, fill_mask
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -580,13 +603,18 @@ class Mosaic(DualTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         aliases = tuple(view.name for view in targets.by_canonical_type("image") if view.name != "image")
-        mask_aliases = tuple(view.name for view in targets.by_canonical_type("mask") if view.name != "mask")
+        mask_aliases = tuple(
+            view.name
+            for view in targets.by_canonical_type("mask")
+            if view.name != "mask" and 0 not in view.value.shape[:2]  # one without pixels is passed through
+        )
         valid_items = fmixing.filter_valid_metadata(data.get(self.metadata_key), self.metadata_key, data)
         valid_items = self._skip_items_with_unmatched_instance_masks(valid_items)
         if aliases:
-            self._validate_additional_images(data, valid_items, aliases)
+            self._validate_additional_images(data, aliases)
         if mask_aliases:
-            self._validate_additional_masks(data, valid_items, mask_aliases)
+            self._validate_additional_masks(data, mask_aliases)
+        valid_items = self._skip_unusable_donors(valid_items, data, aliases, mask_aliases)
         cell_placements = self._calculate_geometry(data, sampling)
 
         num_cells = len(cell_placements)
@@ -602,14 +630,15 @@ class Mosaic(DualTransform):
             py_random=sampling.py_random,
         )
 
+        fill, fill_mask, padding_fill_mask = self._fit_fills(targets)
         bbox_proc = self.get_processor("bboxes")
         processed_cells = fmixing.process_all_mosaic_geometries(
             canvas_shape=self.target_size,
             cell_shape=self.cell_shape,
             placement_to_item_index=placement_to_item_index,
             final_items_for_grid=final_items,
-            fill=self.fill,
-            fill_mask=self.fill_mask if self.fill_mask is not None else self.fill,
+            fill=fill,
+            fill_mask=padding_fill_mask,
             fit_mode=self.fit_mode,
             interpolation=_as_full_interpolation_type(self.interpolation),
             mask_interpolation=_as_full_interpolation_type(self.mask_interpolation),
@@ -636,6 +665,8 @@ class Mosaic(DualTransform):
 
         result: dict[str, Any] = {
             "processed_cells": processed_cells,
+            "fill": fill,
+            "fill_mask": fill_mask,
             "target_shape": self._get_target_shape(data["image"].shape),
             "additional_image": None,
         }
@@ -819,6 +850,7 @@ class Mosaic(DualTransform):
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         target_shape: tuple[int, int],
         additional_image: str | None,
+        fill: float | tuple[float, ...],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return fmixing.assemble_mosaic_from_processed_cells(
@@ -826,7 +858,7 @@ class Mosaic(DualTransform):
             target_shape=target_shape,
             dtype=img.dtype,
             data_key="image",
-            fill=self.fill,
+            fill=fill,
             additional_image=additional_image,
         )
 
@@ -836,6 +868,7 @@ class Mosaic(DualTransform):
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         target_mask_shape: tuple[int, int],
         additional_mask: str | None,
+        fill_mask: float | tuple[float, ...],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return fmixing.assemble_mosaic_from_processed_cells(
@@ -843,7 +876,7 @@ class Mosaic(DualTransform):
             target_shape=target_mask_shape,
             dtype=mask.dtype,
             data_key="mask",
-            fill=self.fill_mask,
+            fill=fill_mask,
             additional_mask=additional_mask,
         )
 
@@ -853,6 +886,7 @@ class Mosaic(DualTransform):
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         target_masks_shape: tuple[int, ...],
         mosaic_survival: dict[str, Any] | None,
+        fill_mask: float | tuple[float, ...],
         **params: Any,
     ) -> StackedMasks4D:
         height, width = target_masks_shape[1:3]
@@ -867,7 +901,7 @@ class Mosaic(DualTransform):
             processed_cells=processed_cells,
             canvas_hw=canvas_hw,
             dtype=dtype,
-            fill=self.fill_mask,
+            fill=fill_mask,
             channels=masks.shape[-1],
         )
         # Mirror the bbox survival decision onto masks so `len(masks) == len(bboxes)` going

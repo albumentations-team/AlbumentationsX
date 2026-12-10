@@ -1,5 +1,6 @@
 """Issues #68/#533: paired image and semantic mask aliases retain their own pixels."""
 
+import warnings
 from copy import deepcopy
 from typing import Any, Literal
 
@@ -369,30 +370,37 @@ def test_mosaic_float16_aliases_follow_geometry_for_primary_and_donors(
         np.zeros((5, 7, 0), dtype=np.uint8),
     ],
 )
-def test_mosaic_rejects_incomplete_or_incompatible_surplus_alias(bad_alias: Any, strict: bool) -> None:
+def test_mosaic_skips_donor_with_incomplete_or_incompatible_alias(bad_alias: Any, strict: bool) -> None:
     primary = _paired_item(0, np.uint8, "hw")
     donors = [_paired_item(index, np.uint8, "hw") for index in range(1, 6)]
     donors[-1]["thermal"] = bad_alias
-    transform = A.Compose(
-        [A.Mosaic(cell_shape=(5, 7), target_size=(10, 14), p=1)],
-        additional_targets={"thermal": "image"},
-        seed=137,
-        strict=strict,
+    transform, without_bad = (
+        A.Compose(
+            [A.Mosaic(cell_shape=(5, 7), target_size=(10, 14), p=1)],
+            additional_targets={"thermal": "image"},
+            seed=137,
+            strict=strict,
+        )
+        for _ in range(2)
     )
     original = deepcopy(donors)
-    with pytest.raises(ValueError, match="Mosaic donor 4 target 'thermal'"):
-        transform(**primary, mosaic_metadata=donors)
+    with pytest.warns(UserWarning, match="Mosaic skipped a donor: target 'thermal'"):
+        result = transform(**primary, mosaic_metadata=donors)
+    expected = without_bad(**primary, mosaic_metadata=donors[:-1])
+    for name in ("image", "thermal"):
+        np.testing.assert_array_equal(result[name], expected[name], strict=True)
     np.testing.assert_equal(donors, original)
 
 
-def test_mosaic_rejects_fill_incompatible_with_alias_channels() -> None:
+def test_mosaic_fits_fill_to_alias_channels() -> None:
     transform = A.Compose(
-        [A.Mosaic(cell_shape=(5, 7), target_size=(10, 14), fill=(1, 2, 3), p=1)],
+        [A.Mosaic(grid_yx=(1, 1), cell_shape=(9, 7), target_size=(9, 7), fit_mode="contain", fill=(1, 2, 3), p=1)],
         additional_targets={"thermal": "image"},
         seed=137,
     )
-    with pytest.raises(ValueError, match="fill must match channels of target 'thermal'"):
-        transform(**_paired_item(0, np.uint8, "hw"), mosaic_metadata=[])
+    with pytest.warns(UserWarning, match="Mosaic fill"):
+        result = transform(**_paired_item(0, np.uint8, "hw"), mosaic_metadata=[])
+    np.testing.assert_array_equal(result["thermal"][0], 1)
 
 
 @pytest.mark.parametrize("alias", ["unused", "additional_images"])
@@ -586,16 +594,14 @@ def test_mosaic_alias_tensor_bridge_matches_numpy_pairing() -> None:
 
 
 @pytest.mark.parametrize("explicit_seed", [False, True])
-def test_mosaic_alias_validation_before_sampling_preserves_retry(explicit_seed: bool) -> None:
+def test_mosaic_skipped_donor_leaves_sampling_unchanged(explicit_seed: bool) -> None:
     items = [_paired_item(index, np.uint8, "hw") for index in range(6)]
     transform = _pipeline((2, 2), "cover", {"thermal": "image"})
     fresh = _pipeline((2, 2), "cover", {"thermal": "image"})
     seed_kwargs = {"invocation_seed": 137} if explicit_seed else {}
-    with pytest.raises(ValueError, match="donor 0 target 'thermal'"):
-        transform(**items[0], mosaic_metadata=[{"image": items[1]["image"]}], **seed_kwargs)
-    # With p=1 throughout, no generator is consumed before the alias validation failure.
+    with pytest.warns(UserWarning, match="Mosaic skipped a donor: target 'thermal'"):
+        actual = transform(**items[0], mosaic_metadata=[{"image": items[1]["image"]}, *items[1:]], **seed_kwargs)
     expected = fresh(**items[0], mosaic_metadata=items[1:], **seed_kwargs)
-    actual = transform(**items[0], mosaic_metadata=items[1:], **seed_kwargs)
     for name in ("image", "thermal"):
         np.testing.assert_array_equal(actual[name], expected[name])
 
@@ -801,25 +807,26 @@ def test_mosaic_semantic_alias_tuple_fill(fill_mask: tuple[int, ...]) -> None:
         seed=137,
     )
     data = dict(image=np.zeros((2, 4, 3), np.uint8), mask=source + 1, auxmask=source, mosaic_metadata=[])
-    if len(fill_mask) != 2:
-        with pytest.raises(ValueError, match="fill_mask must match channels"):
-            transform(**data)
-        return
-    result = transform(**data)
+    # One value broadcasts to any channel count; extra values are dropped without a warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        result = transform(**data)
     expected = np.empty((4, 4, 2), dtype=np.int16)
-    expected[:] = fill_mask
+    expected[:] = np.resize(fill_mask, 2)
     expected[1:3] = source
     np.testing.assert_array_equal(result["auxmask"], expected, strict=True)
 
 
-def test_mosaic_semantic_alias_tuple_fill_checks_each_target() -> None:
+def test_mosaic_semantic_alias_single_value_fill_mask_fits_each_target() -> None:
     transform = A.Compose(
         [A.Mosaic(grid_yx=(1, 1), cell_shape=(5, 7), target_size=(5, 7), fill_mask=(3,), p=1)],
         additional_targets={"auxmask": "mask", "planes": "mask"},
         seed=137,
     )
-    with pytest.raises(ValueError, match="fill_mask must match channels of target 'planes'"):
-        transform(**_semantic_item(0), mosaic_metadata=[])
+    data = _semantic_item(0)
+    result = transform(**data, mosaic_metadata=[])
+    for name in data:
+        assert result[name].shape == data[name].shape
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -837,31 +844,31 @@ def test_mosaic_semantic_alias_tuple_fill_checks_each_target() -> None:
         np.zeros((5, 7, 2), np.uint16),
     ],
 )
-def test_mosaic_semantic_alias_invalid_surplus_pair(bad_alias: Any, strict: bool, mocker: MockerFixture) -> None:
+def test_mosaic_semantic_alias_invalid_surplus_pair(bad_alias: Any, strict: bool) -> None:
     items: list[dict[str, Any]] = [_semantic_item(index) for index in range(6)]
     if isinstance(bad_alias, str):
         del items[-1]["auxmask"]
     else:
         items[-1]["auxmask"] = bad_alias
     original = deepcopy(items)
-    transform = A.Compose(
-        [A.Mosaic(cell_shape=(5, 7), target_size=(10, 14), p=1)],
-        additional_targets={"auxmask": "mask", "planes": "mask"},
-        seed=137,
-        strict=strict,
+    transform, without_bad = (
+        A.Compose(
+            [A.Mosaic(cell_shape=(5, 7), target_size=(10, 14), p=1)],
+            additional_targets={"auxmask": "mask", "planes": "mask"},
+            seed=137,
+            strict=strict,
+        )
+        for _ in range(2)
     )
-    geometry = mocker.spy(transform.transforms[0], "_calculate_geometry")
-    selection = mocker.spy(transform.transforms[0], "_select_additional_items")
-    with pytest.raises(ValueError, match="Mosaic donor 4 target 'auxmask'"):
-        transform(**items[0], mosaic_metadata=items[1:])
-    geometry.assert_not_called()
-    selection.assert_not_called()
+    with pytest.warns(UserWarning, match="Mosaic skipped a donor: target 'auxmask'"):
+        result = transform(**items[0], mosaic_metadata=items[1:])
+    expected = without_bad(**items[0], mosaic_metadata=items[1:-1])
+    for name in items[0]:
+        np.testing.assert_array_equal(result[name], expected[name], strict=True)
     np.testing.assert_equal(items, original)
 
 
-@pytest.mark.parametrize(
-    "bad_alias", [[1, 2], np.zeros((0, 7), np.uint16), np.zeros((1, 5, 7, 1), np.uint16), np.zeros((5, 6), np.uint16)]
-)
+@pytest.mark.parametrize("bad_alias", [[1, 2], np.zeros((1, 5, 7, 1), np.uint16), np.zeros((5, 6), np.uint16)])
 def test_mosaic_semantic_alias_invalid_primary(bad_alias: Any) -> None:
     item = _semantic_item(0)
     item["auxmask"] = bad_alias
@@ -905,12 +912,11 @@ def test_mosaic_semantic_alias_requires_canonical_primary_before_sampling(
 @pytest.mark.parametrize(("grid", "donor_count"), [((2, 2), 3), ((2, 2), 5), ((1, 1), 2)])
 @pytest.mark.parametrize("missing", [False, True])
 @pytest.mark.parametrize("explicit_seed", [False, True])
-def test_mosaic_semantic_alias_requires_canonical_donor_before_sampling(
+def test_mosaic_semantic_alias_skips_donor_without_canonical_mask(
     grid: tuple[int, int],
     donor_count: int,
     missing: bool,
     explicit_seed: bool,
-    mocker: MockerFixture,
 ) -> None:
     items: list[dict[str, Any]] = [_semantic_item(index) for index in range(donor_count + 1)]
     invalid = deepcopy(items)
@@ -921,38 +927,13 @@ def test_mosaic_semantic_alias_requires_canonical_donor_before_sampling(
     original = deepcopy(invalid)
     transform = _pipeline(grid, "cover", {"auxmask": "mask", "planes": "mask"})
     fresh = _pipeline(grid, "cover", {"auxmask": "mask", "planes": "mask"})
-    geometry = mocker.spy(transform.transforms[0], "_calculate_geometry")
-    selection = mocker.spy(transform.transforms[0], "_select_additional_items")
     seed_kwargs = {"invocation_seed": 137} if explicit_seed else {}
-    with pytest.raises(ValueError, match=rf"donor {donor_count - 1} requires a non-None canonical mask.*auxmask"):
-        transform(**invalid[0], mosaic_metadata=invalid[1:], **seed_kwargs)
-    geometry.assert_not_called()
-    selection.assert_not_called()
+    with pytest.warns(UserWarning, match="requires a non-None canonical mask.*auxmask"):
+        actual = transform(**invalid[0], mosaic_metadata=invalid[1:], **seed_kwargs)
+    expected = fresh(**items[0], mosaic_metadata=items[1:-1], **seed_kwargs)
+    for name in items[0]:
+        np.testing.assert_array_equal(actual[name], expected[name], strict=True)
     np.testing.assert_equal(invalid, original)
-    expected = fresh(**items[0], mosaic_metadata=items[1:], **seed_kwargs)
-    actual = transform(**items[0], mosaic_metadata=items[1:], **seed_kwargs)
-    for name in items[0]:
-        np.testing.assert_array_equal(actual[name], expected[name], strict=True)
-
-
-@pytest.mark.parametrize("explicit_seed", [False, True])
-@pytest.mark.parametrize("grid", [(1, 1), (2, 2)])
-def test_mosaic_semantic_alias_unused_invalid_pair_preserves_retry(
-    explicit_seed: bool,
-    grid: tuple[int, int],
-) -> None:
-    items = [_semantic_item(index) for index in range(6)]
-    invalid = deepcopy(items)
-    del invalid[-1]["auxmask"]
-    transform = _pipeline(grid, "cover", {"auxmask": "mask", "planes": "mask"})
-    fresh = _pipeline(grid, "cover", {"auxmask": "mask", "planes": "mask"})
-    seed_kwargs = {"invocation_seed": 137} if explicit_seed else {}
-    with pytest.raises(ValueError, match="donor 4 target 'auxmask'"):
-        transform(**invalid[0], mosaic_metadata=invalid[1:], **seed_kwargs)
-    actual = transform(**items[0], mosaic_metadata=items[1:], **seed_kwargs)
-    expected = fresh(**items[0], mosaic_metadata=items[1:], **seed_kwargs)
-    for name in items[0]:
-        np.testing.assert_array_equal(actual[name], expected[name], strict=True)
 
 
 @pytest.mark.parametrize("mode", ["canonical", "absent", "none", "image"])
@@ -1111,7 +1092,7 @@ def test_mosaic_semantic_alias_readonly_views_and_output_ownership() -> None:
             item[name].setflags(write=False)
     original = deepcopy(items)
     transform = _pipeline((2, 2), "contain", {"auxmask": "mask", "planes": "mask"})
-    with pytest.raises(ValueError, match="canonical mask"):
+    with pytest.warns(UserWarning, match="canonical mask"):
         transform(**items[0], mosaic_metadata=[{name: value for name, value in items[1].items() if name != "mask"}])
     first = transform(**items[0], mosaic_metadata=items[1:], invocation_seed=137)
     second = transform(**items[0], mosaic_metadata=items[1:], invocation_seed=137)

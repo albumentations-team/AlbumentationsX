@@ -273,22 +273,34 @@ def test_extreme_motion_clips_finite_output(dtype: type[np.generic]) -> None:
 
 
 @pytest.mark.parametrize("shape", [(1, 7, 9, 1), (5, 1, 9, 1), (5, 7, 1, 1)])
-def test_singleton_spatial_axis_is_rejected(shape: tuple[int, ...]) -> None:
-    with pytest.raises(ValueError, match="at least two voxels"):
-        A.Compose([A.MotionArtifact(p=1)], strict=True)(volume=np.zeros(shape, dtype=np.float32))
+def test_singleton_spatial_axis_gets_no_motion(shape: tuple[int, ...]) -> None:
+    volume = np.full(shape, 0.5, dtype=np.float32)
+
+    with pytest.warns(UserWarning, match="MotionArtifact"):
+        result = A.Compose([A.MotionArtifact(p=1)], strict=True)(volume=volume)["volume"]
+
+    np.testing.assert_array_equal(result, volume, strict=True)
 
 
-def test_event_count_must_fit_acquisition_axis() -> None:
-    pipeline = A.Compose([A.MotionArtifact(num_events_range=(3, 5), axis=0, p=1)], strict=True)
-    with pytest.raises(ValueError, match="acquisition-axis length"):
-        pipeline(volume=np.zeros((5, 7, 9, 1), dtype=np.float32))
+def test_event_count_is_clamped_to_the_acquisition_axis() -> None:
+    pipeline = A.Compose([A.MotionArtifact(num_events_range=(7, 7), axis=0, p=1)], seed=137, strict=True)
+    volume = np.random.default_rng(137).random((5, 7, 9, 1), dtype=np.float32)
+
+    with pytest.warns(UserWarning, match="MotionArtifact"):
+        result = pipeline(volume=volume)["volume"]
+
+    assert result.shape == volume.shape
+    assert not np.array_equal(result, volume)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128, np.float64, np.int16])
-def test_unsupported_magnitude_dtype_is_rejected(dtype: type[np.generic]) -> None:
-    pipeline = A.Compose([A.MotionArtifact(p=1)], strict=True)
-    with pytest.raises(ValueError, match="real magnitude volumes"):
-        pipeline(volume=np.ones((5, 7, 9, 1), dtype=dtype))
+def test_unsupported_magnitude_dtype_is_returned_unchanged(dtype: type[np.generic]) -> None:
+    volume = np.ones((5, 7, 9, 1), dtype=dtype)
+
+    with pytest.warns(UserWarning, match="MotionArtifact"):
+        result = A.Compose([A.MotionArtifact(p=1)], strict=True)(volume=volume)["volume"]
+
+    np.testing.assert_array_equal(result, volume, strict=True)
 
 
 @pytest.mark.parametrize(

@@ -15,12 +15,12 @@ from typing import Any, Literal, cast
 import cv2
 import numpy as np
 import torch
-from albucore import clip, pad3d, remap3d, warp_affine3d
-from albucore.tensor_bridge import numpy_to_tensor_storage
+from albucore import clip, pad3d, remap3d, resize3d, warp_affine3d
+from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
-from albumentations.augmentations.utils import handle_empty_array
+from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array, round_fill
 from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
 from albumentations.core.utils import get_volume_shape
 
@@ -125,6 +125,33 @@ def _prepare_tensor_resampled_volume(
     return working_volume, original_dtype, is_channel_less, needs_mask_promotion
 
 
+def _volume_channels(volume: np.ndarray | torch.Tensor) -> int:
+    """Return the channel count of a DHWC array or a CDHW Tensor."""
+    return volume.shape[0] if isinstance(volume, torch.Tensor) else volume.shape[-1]
+
+
+def resize_3d(
+    volume: VolumeType | torch.Tensor,
+    size: tuple[int, int, int],
+    interpolation: int,
+) -> VolumeType | torch.Tensor:
+    """Resize a volume or mask to `size`; a mask without slices gets the output plane and stays without slices."""
+    if _has_no_slices(volume):
+        return _without_slices(volume, size[1:])
+    return resize3d(volume, size, interpolation)
+
+
+def _has_no_slices(volume: np.ndarray | torch.Tensor) -> bool:
+    return (volume.shape[-3] if isinstance(volume, torch.Tensor) else volume.shape[0]) == 0
+
+
+def _without_slices(volume: VolumeType | torch.Tensor, plane: tuple[int, ...]) -> VolumeType | torch.Tensor:
+    """Return a depth-0 mask with the `(H, W)` plane of the output."""
+    if isinstance(volume, torch.Tensor):
+        return volume.new_empty((*volume.shape[:-2], *plane))
+    return cast("VolumeType", np.empty((0, *plane, *volume.shape[3:]), dtype=volume.dtype))
+
+
 def affine_3d(
     volume: VolumeType | torch.Tensor,
     matrix: np.ndarray,
@@ -141,6 +168,8 @@ def affine_3d(
     Albucore owns CPU Torch sampling and its matrix, interpolation, and border semantics. This adapter adds or removes
     the implicit channel required by channel-less masks and temporarily promotes non-native integer masks when needed.
     """
+    if _has_no_slices(volume):
+        return _without_slices(volume, output_shape[1:])
     working_volume: VolumeType | torch.Tensor
     if isinstance(volume, np.ndarray):
         (
@@ -176,7 +205,7 @@ def affine_3d(
         output_shape,
         interpolation=interpolation,
         border_mode=border_mode,
-        border_value=fill,
+        border_value=fit_fill(fill, _volume_channels(working_volume)),
     )
     if needs_mask_promotion:
         if isinstance(result, np.ndarray):
@@ -208,6 +237,10 @@ def affine_3d_batch(
     is_mask: bool = False,
 ) -> np.ndarray | torch.Tensor:
     """Resample a collection with one shared affine matrix."""
+    if (volumes.shape[-3] if isinstance(volumes, torch.Tensor) else volumes.shape[1]) == 0:
+        if isinstance(volumes, torch.Tensor):
+            return volumes.new_empty((*volumes.shape[:-2], *output_shape[1:]))
+        return np.empty((len(volumes), 0, *output_shape[1:], *volumes.shape[4:]), dtype=volumes.dtype)
     if isinstance(volumes, torch.Tensor):
         is_channel_less = volumes.ndim == 4
         working_tensor = volumes.unsqueeze(1) if is_channel_less else volumes
@@ -221,7 +254,7 @@ def affine_3d_batch(
             output_shape,
             interpolation=interpolation,
             border_mode=border_mode,
-            border_value=fill,
+            border_value=fit_fill(fill, working_tensor.shape[1]),
         )
         if needs_mask_promotion:
             tensor_result = torch.round(tensor_result).to(original_tensor_dtype)
@@ -243,7 +276,7 @@ def affine_3d_batch(
         output_shape,
         interpolation=interpolation,
         border_mode=border_mode,
-        border_value=fill,
+        border_value=fit_fill(fill, working_numpy.shape[-1]),
     )
     if needs_mask_promotion:
         numpy_result = np.rint(numpy_result).astype(original_numpy_dtype, copy=False)
@@ -370,6 +403,8 @@ def elastic_transform_3d(
     is_mask: bool = False,
 ) -> VolumeType | torch.Tensor:
     """Build and apply a compact elastic pull field to one volume or mask."""
+    if _has_no_slices(volume):
+        return volume
     source_shape = get_volume_shape(volume)
     recorded_shape = tuple(sampler["volume_shape"])
     if source_shape != recorded_shape:
@@ -452,7 +487,7 @@ def remap_3d(
         sampling_grid,
         interpolation=interpolation,
         border_mode=border_mode,
-        border_value=fill,
+        border_value=fit_fill(fill, _volume_channels(working_volume)),
     )
     result = _clip_interpolated_float_volume(
         result,
@@ -680,9 +715,11 @@ def _pad_3d_per_channel(
     value: tuple[float, ...],
 ) -> VolumeType | torch.Tensor:
     front, back, top, bottom, left, right = padding
-    channels = volume.shape[0] if isinstance(volume, torch.Tensor) else volume.shape[-1]
+    channels = _volume_channels(volume)
     depth, height, width = volume.shape[1:] if isinstance(volume, torch.Tensor) else volume.shape[:3]
-    fill = np.resize(np.asarray(value), channels)
+    fill = cycle_to_channels(np.asarray(value).ravel(), channels, "fill")
+    dtype = tensor_to_numpy_storage(volume).dtype if isinstance(volume, torch.Tensor) else volume.dtype
+    fill = round_fill(fill, dtype)
     spatial = (depth + front + back, height + top + bottom, width + left + right)
     inside = (slice(front, front + depth), slice(top, top + height), slice(left, left + width))
     if isinstance(volume, torch.Tensor):
@@ -765,8 +802,11 @@ def cutout3d(
 
     """
     volume = volume.copy()
+    value = cast(
+        "float | tuple[float, ...]", fit_fill(fill, volume.shape[-1] if volume.ndim == NUM_VOLUME_DIMENSIONS else 1)
+    )
     for z1, y1, x1, z2, y2, x2 in holes:
-        volume[z1:z2, y1:y2, x1:x2] = fill
+        volume[z1:z2, y1:y2, x1:x2] = value
     return volume
 
 

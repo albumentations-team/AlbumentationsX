@@ -306,9 +306,7 @@ class AnnotationArtifacts(ImageOnlyTransform):
                 view.descriptor.channels,
             ),
         ):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("AnnotationArtifacts requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             image_height, image_width = spatial_shape[-2:]
             artifacts = self._generate_artifacts(
                 image_height,

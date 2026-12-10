@@ -6,7 +6,7 @@ import inspect
 from collections.abc import Callable, Hashable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Literal, overload
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 import torch
@@ -89,6 +89,11 @@ class TargetView:
     @property
     def canonical_type(self) -> str:
         return self.descriptor.canonical_type
+
+    @property
+    def raster_shape(self) -> tuple[int, ...]:
+        """Spatial shape of an image-like target, whose descriptor always records one."""
+        return cast("tuple[int, ...]", self.descriptor.spatial_shape)
 
 
 @dataclass(frozen=True, slots=True)

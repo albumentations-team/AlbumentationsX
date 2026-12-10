@@ -1,7 +1,8 @@
 """Transforms for temporal image sequences."""
 
-from collections.abc import Sequence
-from typing import Annotated, Any
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Annotated, Any, ClassVar
 
 import numpy as np
 import torch
@@ -73,6 +74,8 @@ class UniformTemporalSubsample(BasicTransform):
     """
 
     _targets = (Targets.IMAGES, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
+    # Selecting frames never samples pixels, and masks without pixels must follow their frames.
+    _mask_plane_axes: ClassVar[Mapping[str, slice]] = MappingProxyType({})
     _runtime_generated_params = frozenset(
         {"frame_ids", "instance_ids", "instance_frame_ids", "frame_id_column", "source_frame_ids"}
     )
@@ -92,11 +95,10 @@ class UniformTemporalSubsample(BasicTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         last_index = len(targets.primary_image_like().value) - 1
-        if last_index < 0:
-            raise ValueError("Cannot sample frame_indices from an empty video")
         denominator = max(self.num_frames - 1, 1)
+        num_frames = self.num_frames if last_index >= 0 else 0  # an empty video has no frame to repeat
         return SampledParams(
-            params={"frame_indices": tuple(index * last_index // denominator for index in range(self.num_frames))},
+            params={"frame_indices": tuple(index * last_index // denominator for index in range(num_frames))},
         )
 
     def apply_to_images(

@@ -558,11 +558,13 @@ class TestLensFlare:
         result = aug(image=img)["image"]
         assert result.shape == img.shape
 
-    def test_non_rgb_raises(self):
+    def test_non_rgb_returned_unchanged(self) -> None:
         img = _make_image(shape=(50, 50, 1), seed=44)
-        aug = A.LensFlare(p=1.0)
-        with pytest.raises(ValueError, match="3-channel"):
-            aug(image=img)
+
+        with pytest.warns(UserWarning, match="LensFlare"):
+            result = A.LensFlare(p=1.0)(image=img)["image"]
+
+        np.testing.assert_array_equal(result, img, strict=True)
 
 
 # ===========================================================================

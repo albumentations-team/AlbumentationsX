@@ -14,6 +14,7 @@ import tokenize
 from collections.abc import Iterable
 
 from .diagnostics import Diagnostic
+from .execution_raises import rule_execution_errors
 from .source_index import (
     COMPOSE_ROOTS,
     FRAMEWORK_ROOTS,
@@ -1443,7 +1444,7 @@ def _own_schema(index: SourceIndex, info: ClassInfo) -> ast.ClassDef | None:
             continue
         value = member.value
         if isinstance(value, ast.Name):
-            candidate = index.classes.get(f"{index._module_name(info.file.key)}.{value.id}")
+            candidate = index.classes.get(f"{index.module_name(info.file.key)}.{value.id}")
             if candidate is not None:
                 return candidate.node
     expected = f"{info.name}InitSchema"
@@ -1582,6 +1583,7 @@ def run_all(index: SourceIndex) -> list[Diagnostic]:
         rule_apply_docstrings,
         rule_constructor_schema,
         rule_target_routing_parameters,
+        rule_execution_errors,
     )
     diagnostics: list[Diagnostic] = []
     for check in checks:

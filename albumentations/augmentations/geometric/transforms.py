@@ -11,7 +11,7 @@ from typing import Annotated, Any, ClassVar, Literal, Self, TypeVar, cast
 
 import cv2
 import numpy as np
-from albucore import is_grayscale_image, is_rgb_image, warp_affine
+from albucore import warp_affine
 from numpy.typing import NDArray
 from pydantic import (
     Field,
@@ -21,7 +21,7 @@ from pydantic import (
 )
 from pydantic.functional_validators import AfterValidator
 
-from albumentations.augmentations.utils import check_range
+from albumentations.augmentations.utils import check_range, fit_fill
 from albumentations.core.bbox_utils import (
     BboxProcessor,
     denormalize_bboxes,
@@ -814,7 +814,7 @@ class Affine(BorderCopyInstances, DualTransform):
             dsize=(width, height),
             flags=self.interpolation,
             border_mode=self.border_mode,
-            border_value=self.fill,
+            border_value=fit_fill(self.fill, img.shape[-1], "fill"),
         )
         return fgeometric.clip_if_interpolation_can_overshoot(result, self.interpolation, source=img)
 
@@ -834,7 +834,7 @@ class Affine(BorderCopyInstances, DualTransform):
                 dsize=(width, height),
                 flags=self.interpolation,
                 border_mode=self.border_mode,
-                border_value=self.fill,
+                border_value=fit_fill(self.fill, image.shape[-1], "fill"),
             )
         return fgeometric.clip_if_interpolation_can_overshoot(
             cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result),
@@ -855,7 +855,7 @@ class Affine(BorderCopyInstances, DualTransform):
             matrix,
             flags=self.mask_interpolation,
             border_mode=self.border_mode,
-            border_value=self.fill_mask,
+            border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
             dsize=(width, height),
         )
 
@@ -869,14 +869,15 @@ class Affine(BorderCopyInstances, DualTransform):
         if masks.shape == (0,):
             return masks
         height, width = output_shape
-        result = np.empty((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
-        for i, mask in enumerate(masks):
+        result = np.zeros((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
+        # OpenCV cannot sample a plane without pixels; such masks stay background.
+        for i, mask in enumerate(masks if masks.size else ()):
             result[i] = warp_affine(
                 mask,
                 matrix,
                 flags=self.mask_interpolation,
                 border_mode=self.border_mode,
-                border_value=self.fill_mask,
+                border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
                 dsize=(width, height),
             )
         return StackedMasks4D(result)
@@ -934,30 +935,25 @@ class Affine(BorderCopyInstances, DualTransform):
         for key, value in scale.items():
             if isinstance(value, (int, float)):
                 result_scale[key] = float(value)
-            elif isinstance(value, tuple):
-                if balanced_scale:
-                    lower_interval = (value[0], min(value[1], 1.0)) if value[0] < 1 else None
-                    upper_interval = (max(value[0], 1.0), value[1]) if value[1] > 1 else None
+            elif balanced_scale:
+                lower_interval = (value[0], min(value[1], 1.0)) if value[0] < 1 else None
+                upper_interval = (max(value[0], 1.0), value[1]) if value[1] > 1 else None
 
-                    if lower_interval is not None and upper_interval is not None:
-                        selected_interval = random_state.choice(
-                            [lower_interval, upper_interval],
-                        )
-                    elif lower_interval is not None:
-                        selected_interval = lower_interval
-                    elif upper_interval is not None:
-                        selected_interval = upper_interval
-                    else:
-                        result_scale[key] = 1.0
-                        continue
-
-                    result_scale[key] = random_state.uniform(*selected_interval)
+                if lower_interval is not None and upper_interval is not None:
+                    selected_interval = random_state.choice(
+                        [lower_interval, upper_interval],
+                    )
+                elif lower_interval is not None:
+                    selected_interval = lower_interval
+                elif upper_interval is not None:
+                    selected_interval = upper_interval
                 else:
-                    result_scale[key] = random_state.uniform(*value)
+                    result_scale[key] = 1.0
+                    continue
+
+                result_scale[key] = random_state.uniform(*selected_interval)
             else:
-                raise TypeError(
-                    f"Invalid scale value for key {key}: {value}. Expected a float or a tuple of two floats.",
-                )
+                result_scale[key] = random_state.uniform(*value)
 
         if keep_ratio:
             result_scale["y"] = result_scale["x"]
@@ -1299,7 +1295,7 @@ class GridElasticDeform(DualTransform):
     Supported bboxes:
         hbb
     Number of channels:
-        1, 3
+        Any
 
     Examples:
         >>> import numpy as np
@@ -1352,8 +1348,6 @@ class GridElasticDeform(DualTransform):
 
     _targets = ALL_GEOMETRIC_TARGETS
     _runtime_param_materializer = staticmethod(_materialize_grid_elastic_params)
-
-    _supported_channel_counts: frozenset[int] = frozenset({1, 3})
 
     class InitSchema(BaseTransformInitSchema):
         num_grid_xy: Annotated[tuple[int, int], AfterValidator(check_range_bounds(1, None))]
@@ -1425,8 +1419,6 @@ class GridElasticDeform(DualTransform):
         generated_mesh: GridElasticGeometry,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if not is_rgb_image(img) and not is_grayscale_image(img):
-            raise ValueError("GridElasticDeform transform is only supported for RGB and grayscale images.")
         result = fgeometric.distort_image(img, generated_mesh, self.interpolation)
         return fgeometric.clip_if_interpolation_can_overshoot(result, self.interpolation, source=img)
 

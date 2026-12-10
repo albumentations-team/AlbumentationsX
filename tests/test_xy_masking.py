@@ -374,68 +374,41 @@ def test_mask_length_range_rejects_invalid_values(field_name: str, value: object
 
 
 @pytest.mark.parametrize(
-    ("field_name", "range_value", "shape"),
+    ("field_name", "range_value", "axis_size", "hole_columns"),
     [
-        ("mask_x_length_range", (0, 18), (11, 17, 1)),
-        ("mask_y_length_range", (0, 12), (11, 17, 1)),
+        ("mask_x_length_range", (18, 18), 17, (0, 2)),
+        ("mask_y_length_range", (12, 12), 11, (1, 3)),
     ],
 )
-def test_integer_ranges_retain_runtime_dimension_validation(
+def test_integer_ranges_are_clamped_to_the_image(
     field_name: str,
     range_value: tuple[int, int],
-    shape: tuple[int, int, int],
+    axis_size: int,
+    hole_columns: tuple[int, int],
 ) -> None:
-    transform = A.XYMasking(**{field_name: range_value}, p=1)
-    pipeline = A.Compose([transform], seed=137, strict=True)
+    counts = {field_name.replace("mask_", "num_masks_").replace("_length", ""): (1, 1)}
 
-    with pytest.raises(ValueError, match="out of valid range"):
-        pipeline(image=np.ones(shape, dtype=np.uint8))
+    with pytest.warns(UserWarning, match=f"{field_name} exceeds the image size"):
+        holes = _sample_holes(A.XYMasking(**{field_name: range_value}, **counts, p=1), (11, 17, 1))
+
+    start, end = hole_columns
+    np.testing.assert_array_equal(holes[:, end] - holes[:, start], [axis_size])
 
 
-@pytest.mark.parametrize("invalid_axis", ["x", "y"])
-def test_integer_dimension_error_does_not_advance_rng(invalid_axis: str) -> None:
-    invalid_kwargs = {
+@pytest.mark.parametrize("oversized_axis", ["x", "y"])
+def test_clamped_integer_range_samples_like_the_range_that_fits(oversized_axis: str) -> None:
+    kwargs = {
         "num_masks_x_range": (1, 2),
         "num_masks_y_range": (1, 2),
-        "mask_x_length_range": (2, 18) if invalid_axis == "x" else (2, 5),
-        "mask_y_length_range": (2, 12) if invalid_axis == "y" else (2, 5),
-        "fill": 0,
-        "p": 1,
+        "mask_x_length_range": (2, 17),
+        "mask_y_length_range": (2, 11),
     }
-    retried = A.XYMasking(**invalid_kwargs)
-    fresh = A.XYMasking(**invalid_kwargs)
-    retried.set_random_seed(137)
-    fresh.set_random_seed(137)
-    invalid_image = np.ones((11, 17, 1), dtype=np.uint8)
-    valid_image = np.ones((13, 19, 1), dtype=np.uint8)
+    oversized = kwargs | {f"mask_{oversized_axis}_length_range": (2, 30)}
 
-    with pytest.raises(ValueError, match=f"mask_{invalid_axis}_length_range"):
-        retried(image=invalid_image)
+    with pytest.warns(UserWarning, match=f"mask_{oversized_axis}_length_range"):
+        clamped = _sample_holes(A.XYMasking(**oversized, p=1), (11, 17, 1))
 
-    retried_result = retried(image=valid_image)
-    retried_holes = _applied_shared(retried)["holes"]
-    fresh_result = fresh(image=valid_image)
-    fresh_holes = _applied_shared(fresh)["holes"]
-    np.testing.assert_array_equal(retried_holes, fresh_holes)
-    np.testing.assert_array_equal(retried_result["image"], fresh_result["image"])
-
-    retried(image=valid_image)
-    retried_holes = _applied_shared(retried)["holes"]
-    fresh(image=valid_image)
-    np.testing.assert_array_equal(retried_holes, _applied_shared(fresh)["holes"])
-
-
-def test_integer_dimension_preflight_checks_x_before_y() -> None:
-    transform = A.XYMasking(
-        num_masks_x_range=(1, 1),
-        num_masks_y_range=(1, 1),
-        mask_x_length_range=(2, 18),
-        mask_y_length_range=(2, 12),
-        p=1,
-    )
-
-    with pytest.raises(ValueError, match="mask_x_length_range"):
-        transform(image=np.ones((11, 17, 1), dtype=np.uint8))
+    np.testing.assert_array_equal(clamped, _sample_holes(A.XYMasking(**kwargs, p=1), (11, 17, 1)))
 
 
 def test_integer_length_equal_to_dimension_is_valid() -> None:

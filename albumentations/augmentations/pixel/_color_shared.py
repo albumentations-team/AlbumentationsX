@@ -19,7 +19,6 @@ from pydantic.functional_validators import AfterValidator
 
 from albumentations.augmentations.pixel import functional as fpixel
 from albumentations.augmentations.pixel.noise import AdditiveNoise
-from albumentations.augmentations.utils import non_rgb_error
 from albumentations.core.pydantic import (
     check_range_bounds,
     nondecreasing,
@@ -67,7 +66,6 @@ __all__ = [
     "is_rgb_image",
     "mean",
     "model_validator",
-    "non_rgb_error",
     "nondecreasing",
     "np",
     "warnings",

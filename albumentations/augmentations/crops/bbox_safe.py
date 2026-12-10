@@ -1,6 +1,6 @@
 """Bounding-box-aware safe crop transforms."""
 
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, cast
 
 from numpy.typing import NDArray
 
@@ -15,9 +15,11 @@ from ._transforms_shared import (
     CV2_INTER_NEAREST,
     AfterValidator,
     BaseTransformInitSchema,
+    BorderModeType,
     Field,
     FullInterpolationType,
     check_range_bounds,
+    cv2,
     denormalize_bboxes,
     fcrops,
     fgeometric,
@@ -28,7 +30,7 @@ from ._transforms_shared import (
 )
 from .base import (
     BaseCrop,
-    CropSizeError,
+    BaseCropAndPad,
 )
 
 # Normalized overshoot that float32 coordinates can add to a box edge lying on a whole pixel. It stays below the
@@ -39,6 +41,13 @@ _EDGE_TOLERANCE = 5e-7
 def _whole_pixel_ceil(value: float, size: int) -> int:
     """Round a pixel coordinate up to a whole pixel, ignoring float32 noise above a whole pixel."""
     return math.ceil(value - _EDGE_TOLERANCE * size)
+
+
+def _overlapping_origins(low: float, high: float, crop_size: int, size: int) -> tuple[int, int]:
+    """Return the first and last whole-pixel crop origins that share at least one pixel with `[low, high)`."""
+    first = math.floor(low + _EDGE_TOLERANCE * size) - crop_size + 1
+    last = _whole_pixel_ceil(high, size) - 1
+    return min(max(first, 0), size - crop_size), min(max(last, 0), size - crop_size)
 
 
 def _extents_to_contain(bboxes: np.ndarray, shape: tuple[int, int], params: dict[str, Any]) -> np.ndarray:
@@ -638,7 +647,7 @@ class BBoxSubsetSafeRandomCrop(BBoxSafeRandomCrop):
         )
 
 
-class AtLeastOneBBoxRandomCrop(BaseCrop):
+class AtLeastOneBBoxRandomCrop(BaseCropAndPad):
     """Random crop of fixed size that contains at least one bbox. erosion_factor controls
     overlap with reference box. Use when some object loss is acceptable.
 
@@ -681,9 +690,6 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
 
     Supported bboxes:
         hbb, obb
-    Raises:
-        CropSizeError: If requested crop size exceeds image dimensions
-
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
@@ -759,7 +765,7 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
         ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['bbox_labels']))
 
     Note:
-        - Uses fixed crop dimensions (height and width)
+        - Uses fixed crop dimensions (height and width); smaller images are first padded to them with zeros, centered
         - Bounding boxes that end up partially outside the crop will be adjusted
         - Bounding boxes that end up completely outside the crop will be removed
         - If no bounding boxes are provided, acts as a regular random crop
@@ -768,7 +774,7 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
 
     _targets = ALL_GEOMETRIC_TARGETS
 
-    class InitSchema(BaseTransformInitSchema):
+    class InitSchema(BaseTransformInitSchema):  # pyrefly: ignore[bad-override]
         height: Annotated[int, Field(ge=1)]
         width: Annotated[int, Field(ge=1)]
         erosion_factor: Annotated[float, Field(ge=0.0, le=1.0)]
@@ -780,7 +786,14 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
         erosion_factor: float = 0.0,
         p: float = 1.0,
     ):
-        super().__init__(p=p)
+        super().__init__(
+            pad_if_needed=False,
+            border_mode=cast("BorderModeType", cv2.BORDER_CONSTANT),
+            fill=0,
+            fill_mask=0,
+            pad_position="center",
+            p=p,
+        )
         self.height = height
         self.width = width
         self.erosion_factor = erosion_factor
@@ -795,19 +808,20 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
         image_height, image_width = targets.require_aligned_spatial_shape(2)
         bboxes = data.get("bboxes", [])
 
-        if self.height > image_height or self.width > image_width:
-            raise CropSizeError(
-                f"Crop size (height, width) exceeds image dimensions (height, width):"
-                f" {(self.height, self.width)} vs {image_height, image_width}",
-            )
+        pad_params = self._get_pad_params((image_height, image_width), (self.height, self.width), sampling)
+        pad_left, pad_top = (pad_params["pad_left"], pad_params["pad_top"]) if pad_params else (0, 0)
+        source_shape = (image_height, image_width)
+        if pad_params:
+            image_height += pad_top + pad_params["pad_bottom"]
+            image_width += pad_left + pad_params["pad_right"]
 
         if len(bboxes) > 0:
             # Pick a bbox amongst all possible as our reference bbox.
             idx = sampling.random_generator.integers(0, len(bboxes))
-            extents = _extents_to_contain(bboxes[idx : idx + 1], (image_height, image_width), params)
-            reference_bbox = denormalize_bboxes(extents, shape=(image_height, image_width))[0]
+            extents = _extents_to_contain(bboxes[idx : idx + 1], source_shape, params)
+            reference_bbox = denormalize_bboxes(extents, shape=source_shape)[0]
 
-            bbox_x1, bbox_y1, bbox_x2, bbox_y2 = reference_bbox[:4]
+            bbox_x1, bbox_y1, bbox_x2, bbox_y2 = reference_bbox[:4] + np.array([pad_left, pad_top, pad_left, pad_top])
 
             # Compute valid crop bounds:
             # erosion_factor = 0.0: crop must fully contain the bbox
@@ -842,27 +856,8 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
                 )
             else:
                 # Maximum erosion case: crop can be anywhere that intersects the bbox
-                min_crop_x = np.clip(
-                    a=bbox_x1 - self.width,  # leftmost position that still intersects
-                    a_min=0.0,
-                    a_max=image_width - self.width,
-                )
-                max_crop_x = np.clip(
-                    a=bbox_x2,  # rightmost position that still intersects
-                    a_min=0.0,
-                    a_max=image_width - self.width,
-                )
-
-                min_crop_y = np.clip(
-                    a=bbox_y1 - self.height,  # topmost position that still intersects
-                    a_min=0.0,
-                    a_max=image_height - self.height,
-                )
-                max_crop_y = np.clip(
-                    a=bbox_y2,  # bottommost position that still intersects
-                    a_min=0.0,
-                    a_max=image_height - self.height,
-                )
+                min_crop_x, max_crop_x = _overlapping_origins(bbox_x1, bbox_x2, self.width, image_width)
+                min_crop_y, max_crop_y = _overlapping_origins(bbox_y1, bbox_y2, self.height, image_height)
         else:
             # If there are no bboxes, just crop anywhere in the image.
             min_crop_x = 0.0
@@ -884,7 +879,7 @@ class AtLeastOneBBoxRandomCrop(BaseCrop):
         crop_x2 = crop_x1 + self.width
         crop_y2 = crop_y1 + self.height
 
-        return SampledParams(params={"crop_coords": (crop_x1, crop_y1, crop_x2, crop_y2)})
+        return SampledParams(params={"crop_coords": (crop_x1, crop_y1, crop_x2, crop_y2), "pad_params": pad_params})
 
 
 __all__ = [

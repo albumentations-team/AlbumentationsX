@@ -40,6 +40,7 @@ class FileUnit:
     source: str
     tree: ast.Module
     aliases: dict[str, str] = field(default_factory=dict)
+    star_imports: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -99,31 +100,39 @@ class SourceIndex:
         return cls(units)
 
     @staticmethod
-    def _module_name(key: str) -> str:
+    def module_name(key: str) -> str:
         if key.endswith("/__init__.py"):
             return key[: -len("/__init__.py")].replace("/", ".")
         if key.endswith(".py"):
             return key[:-3].replace("/", ".")
         return key.replace("/", ".")
 
+    def import_base(self, key: str, node: ast.ImportFrom) -> str:
+        """Return the absolute module an ``from ... import`` statement in the file ``key`` names."""
+        base = node.module or ""
+        if not node.level:
+            return base
+        package = self.module_name(key).split(".")
+        if not key.endswith("/__init__.py"):
+            package.pop()
+        prefix = ".".join(package[: len(package) - node.level + 1])
+        return f"{prefix}.{base}" if base else prefix
+
     def _collect_aliases(self, unit: FileUnit) -> None:
-        module = self._module_name(unit.key)
         for node in unit.tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     unit.aliases[alias.asname or alias.name.split(".")[0]] = alias.name
             elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    prefix = module.rsplit(".", node.level)[0] if "." in module else ""
-                    base = f"{prefix}.{base}" if base else prefix
+                base = self.import_base(unit.key, node)
                 for alias in node.names:
                     if alias.name == "*":
+                        unit.star_imports.append(base)
                         continue
                     unit.aliases[alias.asname or alias.name] = f"{base}.{alias.name}" if base else alias.name
 
     def _collect_classes(self, unit: FileUnit) -> None:
-        module = self._module_name(unit.key)
+        module = self.module_name(unit.key)
 
         def visit(body: list[ast.stmt], prefix: str) -> None:
             for node in body:
@@ -154,7 +163,7 @@ class SourceIndex:
         candidate = ".".join([root, *parts[1:]]) if parts[1:] else root
         if candidate in self.classes:
             return candidate
-        local = f"{self._module_name(unit.key)}.{name}"
+        local = f"{self.module_name(unit.key)}.{name}"
         if local in self.classes:
             return local
         matches = self.simple_classes.get(parts[-1], ())

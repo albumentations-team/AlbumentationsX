@@ -7,6 +7,7 @@ keypoints, with support for different filling methods and hole generation strate
 """
 
 import math
+import warnings
 from typing import Literal, cast
 
 import cv2
@@ -27,7 +28,7 @@ from albumentations.augmentations.pixel._functional_shared import (
     to_uint8_working_image,
 )
 from albumentations.augmentations.pixel.functional import grayscale_to_multichannel, to_gray_average
-from albumentations.augmentations.utils import handle_empty_array
+from albumentations.augmentations.utils import cycle_to_channels, handle_empty_array
 from albumentations.core.type_definitions import ImageUInt8
 
 # OpenCV 5 matrices hold at most this many channels.
@@ -160,6 +161,9 @@ def inpaint(image: np.ndarray, mask: np.ndarray, radius: int, method: int) -> np
     OpenCV takes gradients from a second row and column, which such images lack, and reads outside the array
     (https://github.com/opencv/opencv/issues/31514). The thin axis is doubled for the call.
     """
+    if image.ndim == 3 and image.shape[-1] not in (1, 3):  # OpenCV takes only these channel counts
+        planes = [inpaint(image[..., channel], mask, radius, method) for channel in range(image.shape[-1])]
+        return np.stack(planes, axis=-1)
     height, width = image.shape[:2]
     if height > 1 and width > 1:
         return cv2.inpaint(image, mask, radius, method)
@@ -251,7 +255,7 @@ def fill_masked_pixels(
     fill_array = np.asarray(fill, dtype=img.dtype)
     num_channels = get_num_channels(img)
     if fill_array.size not in {1, num_channels}:
-        raise ValueError(f"Fill value must have 1 or {num_channels} values, got {fill_array.size}")
+        fill_array = cycle_to_channels(fill_array.ravel(), num_channels, "Dropout fill")
     # OpenCV copies one HWC image of its own dtypes much faster than NumPy boolean assignment.
     if (
         img.ndim == 3
@@ -494,9 +498,6 @@ def cutout(
             - "grayscale": Convert holes to grayscale while preserving image shape and dtype
         random_generator (np.random.Generator): Random number generator for random fills
 
-    Raises:
-        ValueError: If fill length doesn't match number of channels
-
     """
     img = img.copy()
 
@@ -519,12 +520,7 @@ def cutout(
     # Handle sequence fill values
     fill_array = np.array(fill, dtype=img.dtype)
 
-    # For images (which all have channel dimension), verify fill matches number of channels
-    fill_array = fill_array.ravel()
-    if fill_array.size != img.shape[-1]:
-        raise ValueError(
-            f"Fill value must have same number of channels as image. Got {fill_array.size}, expected {img.shape[-1]}",
-        )
+    fill_array = cycle_to_channels(fill_array.ravel(), img.shape[-1], "Dropout fill")
 
     return fill_holes_with_value(img, holes, fill_array)
 
@@ -551,9 +547,6 @@ def cutout_on_volume(
             - "grayscale": Convert holes to grayscale while preserving image shape and dtype
         random_generator (np.random.Generator): Random number generator for random fills
 
-    Raises:
-        ValueError: If fill length doesn't match number of channels
-
     """
     volume = volume.copy()
 
@@ -578,14 +571,8 @@ def cutout_on_volume(
     # Handle sequence fill values
     fill_array = np.array(fill, dtype=volume.dtype)
 
-    # For multi-channel images, verify fill matches number of channels
     if volume.ndim == 4:
-        fill_array = fill_array.ravel()
-        if fill_array.size != volume.shape[-1]:
-            raise ValueError(
-                f"Fill value must have same number of channels as image. "
-                f"Got {fill_array.size}, expected {volume.shape[-1]}",
-            )
+        fill_array = cycle_to_channels(fill_array.ravel(), volume.shape[-1], "Dropout fill")
 
     return fill_volume_holes_with_value(volume, holes, fill_array)
 
@@ -723,10 +710,8 @@ def calculate_grid_dimensions(
     Returns:
         tuple[int, int]: The calculated grid unit dimensions as (unit_height, unit_width).
 
-    Raises:
-        ValueError: If the upper limit of unit_size_range is greater than the shortest image edge.
-
     Notes:
+        - A `unit_size_range` beyond the shortest image edge is clamped to it with a `UserWarning`.
         - If both unit_size_range and holes_number_xy are None, the function falls back to a default calculation,
           where the grid unit size is set to max(2, image_dimension // 10) for both height and width.
         - The function prioritizes unit_size_range over holes_number_xy if both are provided.
@@ -753,9 +738,16 @@ def calculate_grid_dimensions(
     height, width = image_shape[:2]
 
     if unit_size_range is not None:
-        if unit_size_range[1] > min(image_shape[:2]):
-            raise ValueError("Grid size limits must be within the shortest image edge.")
-        unit_size = int(random_generator.integers(unit_size_range[0], unit_size_range[1] + 1))
+        low, high = unit_size_range
+        shortest_edge = min(image_shape[:2])
+        if high > shortest_edge:
+            warnings.warn(
+                "unit_size_range exceeds the shortest image edge; it is clamped to the edge.",
+                UserWarning,
+                stacklevel=2,
+            )
+            low, high = min(low, shortest_edge), shortest_edge
+        unit_size = int(random_generator.integers(low, high + 1))
         return unit_size, unit_size
 
     if holes_number_xy:

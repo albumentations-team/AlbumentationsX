@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import has_supported_channels
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import (
     SampledParams,
@@ -203,16 +204,8 @@ class ToGray(ImageOnlyTransform):
             warnings.warn("The image is already gray.", stacklevel=2)
             return img
 
-        num_channels = get_num_channels(img)
-
-        if num_channels != NUM_RGB_CHANNELS and self.method not in {
-            "desaturation",
-            "average",
-            "max",
-            "pca",
-        }:
-            msg = "ToGray transformation expects 3-channel images."
-            raise TypeError(msg)
+        if not self._can_convert(img):
+            return img
 
         return fpixel.to_gray(img, self.num_output_channels, self.method)
 
@@ -222,8 +215,15 @@ class ToGray(ImageOnlyTransform):
         if images.shape[-1] == 1:
             warnings.warn("The image is already gray.", stacklevel=2)
             return images
+        if not self._can_convert(images):
+            return images
 
         return fpixel.to_gray(images, self.num_output_channels, self.method)
+
+    def _can_convert(self, img: np.ndarray) -> bool:
+        if self.method in {"desaturation", "average", "max", "pca"}:
+            return True
+        return has_supported_channels("ToGray", img, (NUM_RGB_CHANNELS,))
 
 
 class ToRGB(ImageOnlyTransform):
@@ -247,9 +247,6 @@ class ToRGB(ImageOnlyTransform):
         - For single-channel (grayscale) images, the channel is replicated to create an RGB image.
         - If the input is already a 3-channel RGB image, it is returned unchanged.
         - This transform does not change the data type of the image (e.g., uint8 remains uint8).
-
-    Raises:
-        TypeError: If the input image has more than 1 channel.
 
     Examples:
         >>> import numpy as np
@@ -281,9 +278,8 @@ class ToRGB(ImageOnlyTransform):
         if is_rgb_image(img):
             warnings.warn("The image is already an RGB.", stacklevel=2)
             return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", np.ascontiguousarray(img))
-        if not is_grayscale_image(img):
-            msg = "ToRGB transformation expects images with the number of channels equal to 1."
-            raise TypeError(msg)
+        if not has_supported_channels("ToRGB", img, (1,)):
+            return img
 
         return fpixel.grayscale_to_multichannel(
             img,
@@ -556,9 +552,8 @@ class ToSepia(ImageOnlyTransform):
         if is_grayscale_image(img):
             return img
 
-        if not is_rgb_image(img):
-            msg = "ToSepia transformation expects 1 or 3-channel images."
-            raise TypeError(msg)
+        if not has_supported_channels("ToSepia", img, (NUM_RGB_CHANNELS,)):
+            return img
         return fpixel.linear_transformation_rgb(img, self.sepia_transformation_matrix)
 
     def apply_to_images(

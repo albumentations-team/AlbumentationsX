@@ -239,13 +239,20 @@ def test_invalid_retained_fraction_is_rejected(bounds: tuple[float, float]) -> N
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
 @pytest.mark.parametrize("dtype", [np.float16, np.float32])
-def test_nonfinite_input_is_rejected(value: float, dtype: type[np.generic]) -> None:
+def test_nonfinite_input_is_returned_unchanged(value: float, dtype: type[np.generic]) -> None:
     image = np.full((9, 13, 1), value, dtype=dtype)
-    with pytest.raises(ValueError, match="finite inputs"):
-        A.Compose([A.GibbsRinging(p=1)], strict=True)(image=image)
+
+    with pytest.warns(UserWarning, match="finite"):
+        result = A.Compose([A.GibbsRinging(p=1)], strict=True)(image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.float64, np.int16])
-def test_unsupported_dtype_is_rejected(dtype: type[np.generic]) -> None:
-    with pytest.raises(ValueError, match="real inputs"):
-        A.Compose([A.GibbsRinging(p=1)], strict=True)(image=np.ones((9, 13, 1), dtype=dtype))
+def test_unsupported_dtype_is_returned_unchanged(dtype: type[np.generic]) -> None:
+    image = np.ones((9, 13, 1), dtype=dtype)
+
+    with pytest.warns(UserWarning, match="GibbsRinging"):
+        result = A.Compose([A.GibbsRinging(p=1)], strict=True)(image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)

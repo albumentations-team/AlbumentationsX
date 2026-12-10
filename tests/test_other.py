@@ -3,7 +3,7 @@ import pytest
 from albucore.utils import get_max_value
 
 from albumentations import Compose
-from albumentations.augmentations import FromFloat, Normalize, ToFloat, ToGray, ToRGB
+from albumentations.augmentations import FromFloat, ToFloat, ToGray, ToRGB
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "float16", "float32"])
@@ -52,15 +52,21 @@ def test_to_float_preserves_half_bits_through_compose(target):
 @pytest.mark.parametrize("dtype", [np.uint16, np.int16, np.float64])
 @pytest.mark.parametrize("max_value", [None, 65535.0])
 @pytest.mark.parametrize("target", ["image", "images", "volume", "volumes"])
-def test_to_float_rejects_unsupported_dtypes_before_normalize(
+def test_to_float_handles_dtypes_without_a_default_maximum(
     dtype: type[np.generic], max_value: float | None, target: str
 ) -> None:
     shape = {"image": (3, 7, 1), "images": (2, 3, 7, 1), "volume": (2, 3, 7, 1), "volumes": (2, 2, 3, 7, 1)}[target]
     image = np.full(shape, 137, dtype=dtype)
-    pipeline = Compose([ToFloat(max_value=max_value), Normalize()], strict=True)
+    pipeline = Compose([ToFloat(max_value=max_value)], strict=True)
 
-    with pytest.raises(TypeError, match="ToFloat does not support dtype"):
-        pipeline(**{target: image})
+    if max_value is None:
+        with pytest.warns(UserWarning, match="ToFloat: needs max_value"):
+            result = pipeline(**{target: image})[target]
+        np.testing.assert_array_equal(result, image, strict=True)
+    else:
+        result = pipeline(**{target: image})[target]
+        np.testing.assert_allclose(result, np.full(shape, 137 / max_value, dtype=np.float32), rtol=1e-6)
+        assert result.dtype == np.float32
 
 
 @pytest.mark.parametrize("dtype", ["uint8"])

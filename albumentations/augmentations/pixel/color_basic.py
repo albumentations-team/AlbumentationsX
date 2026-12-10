@@ -7,6 +7,7 @@ import torch
 from albucore import ImageInputT
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import has_supported_channels, warn_unchanged
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import (
     SampledParams,
@@ -30,14 +31,10 @@ from ._color_shared import (
     check_range_bounds,
     field_validator,
     fpixel,
-    is_grayscale_image,
-    is_rgb_image,
     model_validator,
     nondecreasing,
     np,
 )
-
-_HSV_CHANNELS_ERROR = "HueSaturationValue transformation expects 1-channel or 3-channel images."
 
 
 def _equalize_mask_input(view: TargetView) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
@@ -48,7 +45,7 @@ def _equalize_mask_input(view: TargetView) -> NDArray[np.uint8] | NDArray[np.flo
         if view.value.shape[0] == 0:
             return np.empty(view.value.shape[2:], dtype=view.value.dtype)
         if view.value.shape[1] == 0:
-            raise ValueError("Equalize cannot sample a mask from a zero-depth volume collection")
+            return np.empty(view.value.shape[2:], dtype=view.value.dtype)
         return view.value[0, 0]
     if view.value.shape[0] == 0:
         return np.empty(view.value.shape[1:], dtype=view.value.dtype)
@@ -291,8 +288,8 @@ class HueSaturationValue(ImageOnlyTransform):
         val_shift: int,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if not is_rgb_image(img) and not is_grayscale_image(img):
-            raise TypeError(_HSV_CHANNELS_ERROR)
+        if not has_supported_channels("HueSaturationValue", img, (1, NUM_RGB_CHANNELS)):
+            return img
         return fpixel.shift_hsv(img, hue_shift, sat_shift, val_shift)
 
     def apply_to_images(
@@ -303,8 +300,8 @@ class HueSaturationValue(ImageOnlyTransform):
         val_shift: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if images.shape[-1] not in (1, NUM_RGB_CHANNELS):
-            raise TypeError(_HSV_CHANNELS_ERROR)
+        if not has_supported_channels("HueSaturationValue", images, (1, NUM_RGB_CHANNELS)):
+            return images
         return fpixel.shift_hsv_images(images, hue_shift, sat_shift, val_shift)
 
     def sample_parameters(
@@ -696,8 +693,14 @@ class Equalize(ImageOnlyTransform):
     def apply(
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], mask: np.ndarray, **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if not is_rgb_image(img) and not is_grayscale_image(img):
-            raise ValueError("Equalize transform is only supported for RGB and grayscale images.")
+        if not has_supported_channels("Equalize", img, (1, NUM_RGB_CHANNELS)):
+            return img
+        if mask is not None:
+            mask_channels = mask.shape[-1] if mask.ndim == img.ndim else 1
+            allowed_channels = (1, img.shape[-1]) if self.by_channels else (1,)
+            if mask.shape[:2] != img.shape[:2] or mask_channels not in allowed_channels:
+                warn_unchanged("Equalize", f"mask shape {mask.shape} does not fit the image")
+                return img
         return fpixel.equalize(
             img,
             mode=self.mode,
@@ -1102,9 +1105,6 @@ class ExposureMatching(ImageOnlyTransform):
                     ),
                 ),
             )
-        if not groups:
-            raise RuntimeError("Expected image, images, volume, or volumes data for exposure matching")
-
         return SampledParams(params={"target_mean": target_mean}, target_params=tuple(groups))
 
 
@@ -1181,9 +1181,8 @@ class CLAHE(ImageOnlyTransform):
     def apply(
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], clip_limit: float, **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if not is_rgb_image(img) and not is_grayscale_image(img):
-            msg = "CLAHE transformation expects 1-channel or 3-channel images."
-            raise TypeError(msg)
+        if not has_supported_channels("CLAHE", img, (1, NUM_RGB_CHANNELS)):
+            return img
 
         return fpixel.clahe(img, clip_limit, self.tile_grid_size)
 

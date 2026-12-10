@@ -13,7 +13,6 @@ from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
 import torch
-from albucore import resize3d
 from pydantic import AfterValidator, field_validator, model_validator
 
 from albumentations.augmentations.crops._sampling import SamplingMethod, sample_3d_crop_shape
@@ -812,10 +811,10 @@ class Resize3D(Transform3D):
         return SampledParams(params={"source_shape": _reference_volume_shape(targets)})
 
     def apply_to_volume(self, volume: VolumeType | torch.Tensor, **params: Any) -> VolumeType:
-        return cast("VolumeType", resize3d(volume, self.size, self.interpolation))
+        return cast("VolumeType", f3d.resize_3d(volume, self.size, self.interpolation))
 
     def apply_to_mask3d(self, mask3d: VolumeType, **params: Any) -> VolumeType:
-        return resize3d(mask3d, self.size, self.mask_interpolation)
+        return cast("VolumeType", f3d.resize_3d(mask3d, self.size, self.mask_interpolation))
 
     def apply_to_keypoints(
         self,
@@ -975,7 +974,7 @@ class RandomResizedCrop3D(Transform3D):
         crop_coords: tuple[int, int, int, int, int, int],
         **params: Any,
     ) -> VolumeType:
-        return cast("VolumeType", resize3d(_crop_3d(volume, crop_coords), self.size, self.interpolation))
+        return cast("VolumeType", f3d.resize_3d(_crop_3d(volume, crop_coords), self.size, self.interpolation))
 
     def apply_to_mask3d(
         self,
@@ -983,7 +982,7 @@ class RandomResizedCrop3D(Transform3D):
         crop_coords: tuple[int, int, int, int, int, int],
         **params: Any,
     ) -> VolumeType:
-        return cast("VolumeType", resize3d(_crop_3d(mask3d, crop_coords), self.size, self.mask_interpolation))
+        return cast("VolumeType", f3d.resize_3d(_crop_3d(mask3d, crop_coords), self.size, self.mask_interpolation))
 
     def apply_to_keypoints(
         self,
@@ -1426,7 +1425,8 @@ class BaseCropAndPad3D(Transform3D):
     applying crop and pad operations to volume data, masks, and handling keypoint coordinate shifts.
 
     Args:
-        pad_if_needed (bool): Whether to pad if the volume is smaller than target dimensions
+        pad_if_needed (bool): Whether to pad when needed. Volumes smaller than the target are padded even when this
+            is False
         fill (tuple[float, ...] | float): Value to fill the padded voxels for volume
         fill_mask (tuple[float, ...] | float): Value to fill the padded voxels for mask
         pad_position (Literal['center', 'random']): How to distribute padding when needed
@@ -1575,8 +1575,8 @@ class BaseCropAndPad3D(Transform3D):
         target_shape: tuple[int, int, int],
         sampling: SamplingContext,
     ) -> dict[str, int] | None:
-        """Calculate padding to reach target shape from image_shape. Returns dict or None. For
-        BaseCropAndPad3D when pad_if_needed True.
+        """Calculate padding to reach target shape from image_shape. Returns dict or None. A volume smaller than the
+        target is always padded, so the output keeps the requested size.
 
         Args:
             image_shape (tuple[int, int, int]): Current shape (depth, height, width)
@@ -1587,9 +1587,6 @@ class BaseCropAndPad3D(Transform3D):
             dict[str, int] | None: Padding parameters or None if no padding needed
 
         """
-        if not self.pad_if_needed:
-            return None
-
         z, h, w = image_shape
         target_z, target_h, target_w = target_shape
 
@@ -1718,11 +1715,12 @@ class CenterCrop3D(BaseCropAndPad3D):
 
     Args:
         size (tuple[int, int, int]): Desired output size of the crop in format (depth, height, width)
-        pad_if_needed (bool): Whether to pad if the volume is smaller than desired crop size. Default: False
-        fill (tuple[float, ...] | float): Padding value, scalar or per channel, for image if
-            pad_if_needed is True. Default: 0
-        fill_mask (tuple[float, ...] | float): Padding value, scalar or per channel, for mask if
-            pad_if_needed is True. Default: 0
+        pad_if_needed (bool): Whether to pad when needed. Volumes smaller than the crop are padded even when this is
+            False, so the output keeps the requested size. Default: False
+        fill (tuple[float, ...] | float): Padding value, scalar or per channel, for image when padding is
+            needed. Default: 0
+        fill_mask (tuple[float, ...] | float): Padding value, scalar or per channel, for mask when padding is
+            needed. Default: 0
         p (float): probability of applying the transform. Default: 1.0
 
     Targets:
@@ -1844,14 +1842,6 @@ class CenterCrop3D(BaseCropAndPad3D):
             h = h + pad_params["pad_top"] + pad_params["pad_bottom"]
             w = w + pad_params["pad_left"] + pad_params["pad_right"]
 
-        # Validate dimensions after padding
-        if z < target_z or h < target_h or w < target_w:
-            msg = (
-                f"Crop size {self.size} is larger than padded image size ({z}, {h}, {w}). "
-                f"This should not happen - please report this as a bug."
-            )
-            raise ValueError(msg)
-
         # For CenterCrop3D:
         z_start = (z - target_z) // 2
         h_start = (h - target_h) // 2
@@ -1880,11 +1870,12 @@ class RandomCrop3D(BaseCropAndPad3D):
 
     Args:
         size (tuple[int, int, int]): Desired output size of the crop in format (depth, height, width)
-        pad_if_needed (bool): Whether to pad if the volume is smaller than desired crop size. Default: False
-        fill (tuple[float, ...] | float): Padding value, scalar or per channel, for image if
-            pad_if_needed is True. Default: 0
-        fill_mask (tuple[float, ...] | float): Padding value, scalar or per channel, for mask if
-            pad_if_needed is True. Default: 0
+        pad_if_needed (bool): Whether to pad when needed. Volumes smaller than the crop are padded even when this is
+            False, so the output keeps the requested size. Default: False
+        fill (tuple[float, ...] | float): Padding value, scalar or per channel, for image when padding is
+            needed. Default: 0
+        fill_mask (tuple[float, ...] | float): Padding value, scalar or per channel, for mask when padding is
+            needed. Default: 0
         p (float): probability of applying the transform. Default: 1.0
 
     Targets:

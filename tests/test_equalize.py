@@ -171,11 +171,14 @@ def test_equalize_pil_per_channel_mask() -> None:
 
 
 @pytest.mark.parametrize("channels,by_channels", [(1, True), (3, False)])
-def test_equalize_rejects_incompatible_masks(channels: int, by_channels: bool) -> None:
-    with pytest.raises(ValueError, match="mask"):
-        A.Compose([A.Equalize(mask=np.ones((16, 16, 3), dtype=np.uint8), by_channels=by_channels, p=1)])(
-            image=issue_image(channels),
-        )
+def test_equalize_returns_input_unchanged_for_incompatible_masks(channels: int, by_channels: bool) -> None:
+    image = issue_image(channels)
+    transform = A.Compose([A.Equalize(mask=np.ones((16, 16, 3), dtype=np.uint8), by_channels=by_channels, p=1)])
+
+    with pytest.warns(UserWarning, match="Equalize"):
+        result = transform(image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 @pytest.mark.parametrize("channels", [1, 3])
@@ -384,9 +387,13 @@ def test_equalize_cpu_tensor_fallback(target: str) -> None:
 
 
 @pytest.mark.parametrize("channels", [2, 4])
-def test_equalize_transform_rejects_unsupported_channels(channels: int) -> None:
-    with pytest.raises(ValueError, match="only supported for RGB and grayscale"):
-        run_equalize(issue_image(channels), "compose")
+def test_equalize_transform_returns_unsupported_channels_unchanged(channels: int) -> None:
+    image = issue_image(channels)
+
+    with pytest.warns(UserWarning, match="Equalize"):
+        result = run_equalize(image, "compose")
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 def test_equalize_functional_five_channels() -> None:

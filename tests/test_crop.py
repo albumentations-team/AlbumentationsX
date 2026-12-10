@@ -1,4 +1,6 @@
 import math
+from collections.abc import Callable
+from functools import partial
 from typing import Literal
 
 import cv2
@@ -613,3 +615,31 @@ def test_bbox_subset_safe_random_crop_returns_full_image_when_aspect_ratio_is_in
     result = transform.sample_parameters(*make_sampling_args(transform, data), sampling).params
 
     assert result == {"crop_coords": (0, 0, 200, 100), "bbox_indices": (0,)}
+
+
+@pytest.mark.parametrize(
+    ("image_shape", "erosion_rate", "bboxes"),
+    [
+        ((10, 10), 1.0, np.array([[1, 1, 5, 5]], dtype=np.float32)),
+        ((10, 10), 1.0, np.empty((0, 4), dtype=np.float32)),
+        ((100, 4), 0.9, np.empty((0, 4), dtype=np.float32)),
+    ],
+)
+@pytest.mark.parametrize(
+    "transform",
+    [A.BBoxSafeRandomCrop, partial(A.RandomSizedBBoxSafeCrop, height=8, width=8)],
+)
+def test_bbox_safe_crop_never_samples_an_empty_crop(
+    transform: Callable[..., A.BasicTransform],
+    image_shape: tuple[int, int],
+    erosion_rate: float,
+    bboxes: np.ndarray,
+) -> None:
+    pipeline = A.Compose(
+        [transform(erosion_rate=erosion_rate)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+
+    for _ in range(200):
+        assert pipeline(image=np.zeros((*image_shape, 3), dtype=np.uint8), bboxes=bboxes)["image"].size

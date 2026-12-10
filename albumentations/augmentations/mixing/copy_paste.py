@@ -43,7 +43,9 @@ class CopyAndPaste(DualTransform):
     optionally expanded to include `keypoints`), shrunk to fit the target image with aspect
     preserved (no upscaling), optionally jittered by `scale_range`, and stamped at a uniformly
     random location inside the target. Existing instances that become sufficiently occluded by
-    pasted objects are removed from annotations.
+    pasted objects are removed from annotations. An existing instance that stays but loses some
+    pixels gets the box of its remaining mask, as in the Simple Copy-Paste paper. Donors are pasted in list order,
+    and a donor is treated the same way under the donors pasted after it.
 
     All per-object **content** augmentation (rotation, flip, color jitter, scale-up beyond fit)
     is the user's responsibility — the transform only does crop -> shrink-fit -> optional scale
@@ -59,8 +61,11 @@ class CopyAndPaste(DualTransform):
 
     Args:
         min_visibility_after_paste (float): Minimum mask area ratio (area_after / area_before) for
-            an existing instance to survive after occlusion by pasted objects. Instances whose
-            remaining visible area falls below this threshold are removed from masks and bboxes.
+            an existing instance to survive after occlusion by pasted objects, and for a donor under later
+            donors. Instances whose remaining visible area falls below this threshold are removed from masks and
+            bboxes; a removed donor also takes its labels and keypoints with it. Its visible pixels stay.
+            A kept instance that lost pixels gets the tight box of its remaining mask; boxes of untouched
+            instances stay as given. An instance with no pixel left, kept by a threshold of 0.0, keeps its box.
             With `instance_binding`, a primary instance is dropped if its mask becomes fully occluded
             (empty) after pasting, regardless of `min_visibility_after_paste=0.0`.
             Default: 0.05.
@@ -117,6 +122,13 @@ class CopyAndPaste(DualTransform):
 
     Targets:
         image, mask, masks, bboxes, keypoints
+
+    Boxes vs instance masks:
+        Boxes are recomputed from `masks`, so a pipeline without `masks` keeps primary boxes as given.
+        Without `instance_binding`, box `i` belongs to mask `i`, and boxes are recomputed only when there is
+        one box per mask. `BboxParams` filters such as `min_area` then apply to the recomputed boxes.
+        Keypoints of a partly occluded instance are not moved or removed. Donor boxes need no `masks`
+        target: they follow the donors' own footprints.
 
     Keypoints vs instance masks:
         When the pipeline supplies instance masks as `masks` (N, H, W) or (N, H, W, C) and
@@ -255,20 +267,22 @@ class CopyAndPaste(DualTransform):
         self,
         masks_3d: np.ndarray | None,
         paste_union_mask: np.ndarray,
-    ) -> tuple[np.ndarray | None, int | None]:
-        """Return surviving indices and n_instances from stacked masks vs paste visibility,
-        or (None, None) without instance masks.
+    ) -> tuple[np.ndarray | None, int | None, np.ndarray]:
+        """Return surviving indices, n_instances and the partly occluded survivors from stacked masks vs paste
+        visibility, or (None, None, empty) without instance masks.
 
         Compares each instance mask to the opaque paste footprint for visibility ratios.
         n_instances is the stacked `masks` axis length and matches keypoint row count when filtering survivors.
+        Partly occluded survivors lost some pixels but not all of them.
         """
         if masks_3d is None:
-            return None, None
+            return None, None, np.empty(0, dtype=np.int64)
 
         n_instances = int(masks_3d.shape[0])
         visibility = fmixing.compute_instance_visibility(masks_3d, paste_union_mask)
-        surviving = np.where(visibility >= self.min_visibility_after_paste)[0]
-        return surviving, n_instances
+        survives = visibility >= self.min_visibility_after_paste
+        occluded = np.where(survives & (visibility > 0) & (visibility < 1))[0]
+        return np.where(survives)[0], n_instances, occluded
 
     def _bbox_instance_id_column(self, data: dict[str, Any]) -> np.ndarray | None:
         """Return the per-row `_bbox_instance_id` integer values from `data["bboxes"]`
@@ -1074,6 +1088,7 @@ class CopyAndPaste(DualTransform):
             bbox_processor,
             kp_processor,
         )
+        stamped_item["window"] = slice(y0, y0 + h_s), slice(x0, x0 + w_s)
         return stamped_item, stamped_mask, instance_mask
 
     def _build_stamped_item(
@@ -1204,6 +1219,36 @@ class CopyAndPaste(DualTransform):
             ],
         )
 
+    def _occlude_earlier_donors(
+        self,
+        items: list[dict[str, Any]],
+        footprints: np.ndarray,
+        instance_values: list[np.ndarray | None],
+    ) -> tuple[list[dict[str, Any]], np.ndarray, list[np.ndarray | None]]:
+        """Treat each donor like an existing instance under the donors pasted after it: cut its mask, refit its box to
+        what stays visible, and drop it with its labels and keypoints below `min_visibility_after_paste`.
+        """
+        bbox_processor = cast("BboxProcessor | None", self.get_processor("bboxes"))
+        windows = [item["window"] for item in items]
+        kept, hidden_by_index = fmixing.compute_hidden_by_later_donors(
+            footprints,
+            windows,
+            self.min_visibility_after_paste,
+        )
+        for index, (hidden, visible) in hidden_by_index.items():
+            footprint, item, window = footprints[index], items[index], windows[index]
+            if visible:
+                item.pop("bbox", None)  # `_prepare_pasted_bboxes` derives it from the cut footprint
+            elif "bbox" not in item and bbox_processor is not None:
+                item["bbox"] = self._derive_bbox_from_mask(footprint, bbox_processor)  # nothing visible: keep the box
+            inside = footprint[window]
+            cv2.bitwise_xor(inside, hidden, dst=inside)  # numpy's `^=` is 10x slower on uint8
+            if (values := instance_values[index]) is not None:
+                values[window][hidden > 0] = 0
+        if len(kept) == len(items):
+            return items, footprints, instance_values
+        return [items[index] for index in kept], footprints[kept], [instance_values[index] for index in kept]
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -1234,13 +1279,29 @@ class CopyAndPaste(DualTransform):
         alpha = fmixing.create_copy_paste_alpha(paste_union_mask[np.newaxis], self.blend_mode, blend_sigma)
 
         masks_3d = self._instance_masks_to_3d(data.get("masks"))
-        surviving_indices, paste_primary_instance_count = self._compute_surviving_indices(masks_3d, paste_union_mask)
+        surviving_indices, paste_primary_instance_count, occluded_ids = self._compute_surviving_indices(
+            masks_3d,
+            paste_union_mask,
+        )
+        occluded_bboxes = np.empty((0, 4), dtype=np.float32)
+        if "bboxes" in data and occluded_ids.size:
+            occluded_bboxes = fmixing.compute_visible_bboxes(
+                cast("np.ndarray", masks_3d),
+                paste_union_mask,
+                occluded_ids,
+            )
 
         paste_surviving_ids_ordered, next_paste_instance_id = self._resolve_paste_surviving_ids(
             data,
             masks_3d,
             surviving_indices,
             paste_primary_instance_count,
+        )
+        # The union, alpha and semantic canvas above keep every stamped pixel; only annotations change here.
+        valid_items, pasted_footprints, instance_values = self._occlude_earlier_donors(
+            valid_items,
+            pasted_footprints,
+            instance_values,
         )
         paste_instance_ids = [next_paste_instance_id + k for k in range(len(valid_items))]
 
@@ -1275,6 +1336,8 @@ class CopyAndPaste(DualTransform):
                 "paste_surviving_indices": surviving_indices,
                 "paste_surviving_ids_ordered": paste_surviving_ids_ordered,
                 "paste_primary_instance_count": paste_primary_instance_count,
+                "paste_occluded_ids": occluded_ids,
+                "paste_occluded_bboxes": occluded_bboxes,
                 "paste_bboxes": pasted_bboxes,
                 "paste_keypoints": pasted_keypoints,
                 "paste_donor_mask": donor_mask,
@@ -1293,6 +1356,8 @@ class CopyAndPaste(DualTransform):
             "paste_surviving_indices": None,
             "paste_surviving_ids_ordered": None,
             "paste_primary_instance_count": None,
+            "paste_occluded_ids": None,
+            "paste_occluded_bboxes": None,
             "paste_bboxes": None,
             "paste_keypoints": None,
             "paste_donor_mask": None,
@@ -1404,6 +1469,23 @@ class CopyAndPaste(DualTransform):
         # The pasted footprints are uint8 and must not promote bool or int8 stacks.
         return StackedMasks4D(np.concatenate([surviving, pasted], dtype=existing.dtype, casting="unsafe"))
 
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Register aliases as the base class does, but leave boxes of a `bboxes` alias unfitted to `masks`.
+
+        Args:
+            additional_targets (dict[str, str]): New target names mapped to existing ones.
+
+        """
+        super().add_targets(additional_targets)
+        # `masks` describe the instances of `bboxes` only, so occlusion refits no other box target.
+        for alias, target in additional_targets.items():
+            if target == "bboxes" and alias != target:
+                self._key2func[alias] = self._apply_to_bbox_alias
+
+    def _apply_to_bbox_alias(self, bboxes: np.ndarray, **params: Any) -> np.ndarray:
+        params["paste_occluded_ids"] = np.empty(0, dtype=np.int64)
+        return self.apply_to_bboxes(bboxes, **params)
+
     def apply_to_bboxes(
         self,
         bboxes: np.ndarray,
@@ -1411,6 +1493,9 @@ class CopyAndPaste(DualTransform):
         paste_surviving_ids_ordered: list[int] | None,
         paste_bboxes: np.ndarray | None,
         paste_alpha: np.ndarray | None,
+        paste_occluded_ids: np.ndarray,
+        paste_occluded_bboxes: np.ndarray,
+        paste_primary_instance_count: int | None,
         **params: Any,
     ) -> np.ndarray:
         if paste_alpha is None:
@@ -1423,6 +1508,9 @@ class CopyAndPaste(DualTransform):
             paste_surviving_ids_ordered,
             paste_bboxes,
             bbox_processor.params.label_fields or [],
+            paste_occluded_ids,
+            paste_occluded_bboxes,
+            paste_primary_instance_count,
         )
 
     def apply_to_keypoints(

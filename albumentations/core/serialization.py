@@ -7,6 +7,7 @@ over a network. This is particularly useful for saving augmentation pipelines an
 restoring them later with the exact same configuration.
 """
 
+import base64
 import importlib.util
 import json
 import warnings
@@ -15,6 +16,8 @@ from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, TextIO
+
+import numpy as np
 
 try:
     import yaml
@@ -39,6 +42,8 @@ _MAPPING_VERSION_KEY = "__albumentations_serialized_mapping_version__"
 _MAPPING_VERSION = 1
 _MAPPING_KEY_ESCAPE_PREFIX = "__albumentations_escaped_mapping_key__"
 _ESCAPED_MAPPING_TYPE_KEY = _MAPPING_KEY_ESCAPE_PREFIX + _MAPPING_TYPE_KEY
+_REPLAY_TYPE_KEY = "__replay_type__"
+_JSON_SCALAR_TYPES = frozenset({bool, float, int, str, type(None)})
 
 
 def shorten_class_name(class_fullname: str) -> str:
@@ -310,6 +315,66 @@ def deserialize_mapping_keys(obj: Any) -> Any:
     if isinstance(obj, list):
         return [deserialize_mapping_keys(value) for value in obj]
     return obj
+
+
+def encode_replay_value(value: Any) -> Any:
+    """Spell out what JSON cannot hold: NumPy arrays and scalars with their dtype and shape, tuples, bytes, and
+    non-string mapping keys. Other values are returned as they are, so encoding never raises on them.
+    """
+    if type(value) in _JSON_SCALAR_TYPES:
+        return value
+    if isinstance(value, dict):
+        return _encode_replay_dict(value)
+    if isinstance(value, list) or type(value) is tuple:
+        items = [encode_replay_value(item) for item in value]
+        return {_REPLAY_TYPE_KEY: "tuple", "items": items} if type(value) is tuple else items
+    if isinstance(value, (np.ndarray, np.generic)):
+        array = np.asarray(value)
+        if not array.dtype.hasobject and array.dtype.names is None:
+            return {
+                _REPLAY_TYPE_KEY: "ndarray" if isinstance(value, np.ndarray) else "scalar",
+                "dtype": array.dtype.str,
+                "shape": list(array.shape),
+                "data": base64.b64encode(array.tobytes()).decode("ascii"),
+            }
+    if type(value) is bytes:
+        return {_REPLAY_TYPE_KEY: "bytes", "data": base64.b64encode(value).decode("ascii")}
+    return value
+
+
+def _encode_replay_dict(value: dict[Any, Any]) -> dict[Any, Any]:
+    items = {key: encode_replay_value(item) for key, item in value.items()}
+    if _REPLAY_TYPE_KEY not in value and all(isinstance(key, str) for key in value):
+        return items
+    pairs = [[encode_replay_value(key), item] for key, item in items.items()]
+    return {_REPLAY_TYPE_KEY: "mapping", "items": pairs}
+
+
+def decode_replay_value(value: Any) -> Any:
+    """Return new containers holding the values that `encode_replay_value` spelled out."""
+    if isinstance(value, dict):
+        return _decode_replay_dict(value)
+    if isinstance(value, list):
+        return [decode_replay_value(item) for item in value]
+    return value
+
+
+def _decode_replay_dict(value: dict[Any, Any]) -> Any:
+    kind = value.get(_REPLAY_TYPE_KEY)
+    if kind is None:
+        return {key: decode_replay_value(item) for key, item in value.items()}
+    if kind == "tuple":
+        return tuple(decode_replay_value(item) for item in value["items"])
+    if kind == "mapping":
+        return {decode_replay_value(key): decode_replay_value(item) for key, item in value["items"]}
+    if kind == "bytes":
+        return base64.b64decode(value["data"])
+    dtype = np.dtype(value["dtype"])
+    if dtype.itemsize:
+        array = np.frombuffer(bytearray(base64.b64decode(value["data"])), dtype=dtype).reshape(value["shape"])
+    else:  # np.frombuffer cannot size items of zero bytes
+        array = np.zeros(value["shape"], dtype)
+    return array if kind == "ndarray" else array[()]
 
 
 def _is_encoded_mapping(mapping: Mapping[str, Any]) -> bool:

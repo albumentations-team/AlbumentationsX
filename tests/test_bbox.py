@@ -1087,7 +1087,7 @@ def test_union_of_bboxes(bboxes, erosion_rate, expected):
 def test_union_of_bboxes_single_bbox():
     bbox = np.array([[0.1, 0.1, 0.5, 0.5]])
     result = union_of_bboxes(bbox, 0.5)
-    expected = np.array([0.1, 0.1, 0.5, 0.5])
+    expected = np.array([0.2, 0.2, 0.4, 0.4])
     np.testing.assert_allclose(result, expected, rtol=1e-5)
 
 

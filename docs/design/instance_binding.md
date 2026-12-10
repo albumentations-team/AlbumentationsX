@@ -110,6 +110,10 @@ bound target aligned when a transform removes bbox rows.
 - `CopyAndPaste.apply_to_bboxes` re-stamps `_bbox_instance_id = arange(N)` at output;
   `apply_to_keypoints` calls `_restamp_keypoint_ids` with the matching old→new table. The
   outputs use one dense positional id namespace.
+- An instance that CopyAndPaste partly covers gets the box of its remaining mask before the processor filters, so
+  `min_area` and the other bbox filters judge the visible part. Its keypoints are left as they are.
+- Donors follow the same rule under the donors pasted after them; a donor dropped by `min_visibility_after_paste`
+  leaves no mask, box or keypoint rows.
 
 ##### Layer 2 — mirror-drop in the processor layer
 

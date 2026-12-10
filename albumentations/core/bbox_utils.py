@@ -1345,8 +1345,8 @@ def union_of_bboxes(bboxes: np.ndarray, erosion_rate: float) -> np.ndarray | Non
 
     Args:
         bboxes (np.ndarray): List of bounding boxes
-        erosion_rate (float): How much each bounding box can be shrunk, useful for erosive cropping.
-            Set this in range [0, 1]. 0 will not be erosive at all, 1.0 can make any bbox lose its volume.
+        erosion_rate (float): Fraction of the union's width and height removed around its center, useful for
+            erosive cropping. One box is its own union. In [0, 1]: 0 keeps the union, 1.0 leaves nothing.
 
     Returns:
         np.ndarray | None: A bounding box `(x_min, y_min, x_max, y_max)` or None if no bboxes are given or if
@@ -1359,8 +1359,8 @@ def union_of_bboxes(bboxes: np.ndarray, erosion_rate: float) -> np.ndarray | Non
     if erosion_rate == 1:
         return None
 
-    if bboxes.shape[0] == 1:
-        return bboxes[0][:4]
+    if erosion_rate == 0 and bboxes.shape[0] == 1:
+        return bboxes[0][:4]  # nothing to erode: keep the box at its own precision
 
     epsilon = 1e-6
 

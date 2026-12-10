@@ -325,7 +325,8 @@ class LabelEncoder:
         if self.is_numerical:
             return np.array(y)
 
-        return np.array([self.inverse_classes_[label] for label in y], dtype=object)
+        # np.array() would spread tuple labels of one length over a second axis.
+        return np.fromiter((self.inverse_classes_[label] for label in y), dtype=object, count=len(y))
 
     def update(self, y: Sequence[Any] | np.ndarray, *, types: set[type] | None = None) -> "LabelEncoder":
         """Update the encoder with new labels not seen during fit. Adds new mappings only; does

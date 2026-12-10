@@ -3539,7 +3539,8 @@ def test_mosaic_clips_rotated_corners_at_cell_edge():
         seed=0,
     )
     wide = np.zeros((100, 300, 3), np.uint8)
-    crossing = np.array([[90.0, 45.0, 110.0, 55.0, 45.0]], np.float32)
+    # The center crop keeps source columns 100-200, so this box crosses the right edge of the cell.
+    crossing = np.array([[190.0, 45.0, 210.0, 55.0, 45.0]], np.float32)
 
     result = transform(image=wide, bboxes=crossing, mosaic_metadata=[{"image": wide, "bboxes": crossing}])
 

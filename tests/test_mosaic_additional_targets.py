@@ -248,7 +248,7 @@ def test_mosaic_alias_uses_resize_crop_and_padding(fit_mode: Literal["cover", "c
     )
     result = transform(image=np.repeat(pattern[..., None], 3, axis=-1), thermal=thermal, mosaic_metadata=[])
     if fit_mode == "cover":
-        expected = np.repeat(np.repeat(thermal, 2, axis=0), 2, axis=1)[:, :4]
+        expected = np.repeat(np.repeat(thermal, 2, axis=0), 2, axis=1)[:, 2:6]
     else:
         expected = np.zeros((4, 4), dtype=np.float32)
         expected[1:3] = thermal
@@ -710,7 +710,7 @@ def test_mosaic_semantic_alias_real_geometry(fit_mode: Literal["cover", "contain
     if downscale:
         expected = pattern
     elif fit_mode == "cover":
-        expected = np.repeat(np.repeat(pattern, 2, axis=0), 2, axis=1)[:, :4]
+        expected = np.repeat(np.repeat(pattern, 2, axis=0), 2, axis=1)[:, 2:6]
     else:
         expected = np.full((4, 4), 13, dtype=np.int16)
         expected[1:3] = pattern

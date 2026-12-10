@@ -164,7 +164,7 @@ def restore_inpainted(
     """Return the uint8 inpainting `result` in the dtype of `original`, keeping unmasked pixels exact."""
     if original.dtype == np.uint8:
         return result
-    output = original.copy()
+    output = original.reshape(result.shape).copy()  # an (H, 1) input gains a channel axis on the way
     inside = mask != 0
     output[inside] = restore_uint8_working_image(result, original.dtype)[inside]
     return output

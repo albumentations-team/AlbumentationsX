@@ -742,15 +742,16 @@ def add_shadow_batch(
     else:
         result = convert_dtype(images, dtype=np.dtype(np.uint8))
     max_value = MAX_VALUES_BY_DTYPE[np.uint8]
-    poly_mask = np.zeros((*images.shape[1:3], 1), dtype=np.uint8)
-    shadowed_indices = np.empty(images.shape[1:3], dtype=bool)
+    image_height, image_width = images.shape[1:3]
+    poly_mask = np.zeros((image_height, image_width, 1), dtype=np.uint8)
+    shadowed_indices = np.empty((image_height, image_width), dtype=bool)
 
     for vertices, shadow_intensity in zip(vertices_list, intensities, strict=True):
         poly_mask.fill(0)
         cv2.fillPoly(poly_mask, [vertices], (max_value,))
         x, y, width, height = cv2.boundingRect(vertices)
-        x_min, x_max = max(x, 0), min(x + width, images.shape[-2])
-        y_min, y_max = max(y, 0), min(y + height, images.shape[1])
+        x_min, x_max = max(x, 0), min(x + width, image_width)
+        y_min, y_max = max(y, 0), min(y + height, image_height)
         if x_min >= x_max or y_min >= y_max:
             continue
         result_region = result[:, y_min:y_max, x_min:x_max, ...]

@@ -355,13 +355,14 @@ def test_copy_and_paste_writes_multi_channel_semantic_masks(channels: int, donor
     np.testing.assert_array_equal(result["mask"], np.repeat(pasted[..., None] * np.uint8(7), channels, axis=-1))
 
 
-def test_copy_and_paste_direct_call_keeps_an_hw_semantic_mask() -> None:
+def test_copy_and_paste_keeps_an_hw_semantic_mask() -> None:
     image = np.zeros((40, 60, 3), np.uint8)
     donor_mask = np.zeros((40, 60), np.uint8)
     donor_mask[:10, :10] = 1
     donor = {"image": image + 200, "mask": donor_mask, "semantic_mask": np.full((40, 60), 7, np.uint8)}
 
-    result = A.CopyAndPaste(p=1)(image=image, mask=np.zeros((40, 60), np.uint8), copy_paste_metadata=[donor])["mask"]
+    pipeline = A.Compose([A.CopyAndPaste(p=1)], seed=0)
+    result = pipeline(image=image, mask=np.zeros((40, 60), np.uint8), copy_paste_metadata=[donor])["mask"]
 
     assert result.shape == (40, 60)
     assert (result == 7).sum() == 100

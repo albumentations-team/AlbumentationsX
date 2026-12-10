@@ -108,8 +108,6 @@ class BBoxSafeRandomCrop(BaseCrop):
 
     Supported bboxes:
         hbb, obb
-    Raises:
-        CropSizeError: If requested crop size exceeds image dimensions
 
     Examples:
         >>> import numpy as np

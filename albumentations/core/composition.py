@@ -46,7 +46,6 @@ from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
 from .serialization import (
     Serializable,
-    as_hashable,
     decode_replay_value,
     encode_replay_value,
     get_shortest_class_fullname,
@@ -157,26 +156,14 @@ def _normalize_semantic_mask_label_mappings(mappings: Any) -> dict[str, dict[int
     return normalized
 
 
-def _keep_value(value: Any) -> Any:
-    return value
+# Marks a record that `ReplayCompose.to_json_ready` encoded.
+_JSON_RECORD_KEY = "__replay_json__"
 
 
-# Labels are hashable, so a list in a label's place is a tuple that JSON respelled.
-def _restore_label_mapping_tuples(keypoint_params: dict[str, Any] | None) -> None:
-    for fields in ((keypoint_params or {}).get("label_mapping") or {}).values():
-        for field_name, pairs in fields.items():
-            fields[field_name] = {source: as_hashable(target) for source, target in pairs.items()}
-
-
-def _restore_replay_label_state(recorded: Any) -> dict[str, LabelReplayState] | None:
-    state = decode_replay_value(recorded)
-    for processor_state in (state or {}).values():
-        for fields in processor_state.values():
-            for metadata in fields.values():
-                if metadata["labels"] is not None:
-                    metadata["labels"] = [as_hashable(label) for label in metadata["labels"]]
-                metadata["other_labels"] = [as_hashable(label) for label in metadata["other_labels"]]
-    return state
+def _plain_replay_record(record: Any) -> Any:
+    if not isinstance(record, Mapping) or _JSON_RECORD_KEY not in record:
+        return record
+    return decode_replay_value({key: value for key, value in record.items() if key != _JSON_RECORD_KEY})
 
 
 def _get_replay_param_annotations(cls: type) -> dict[str, Any]:
@@ -3950,6 +3937,21 @@ class Compose(BaseCompose, HubMixin):
             "frame_binding": None if self._frame_binding is None else list(self._frame_binding),
         }
 
+    def get_dict_with_id(self) -> dict[str, Any]:
+        """Get dict with object IDs for replay. Extends super with bbox_params,
+        keypoint_params, additional_targets, params, is_check_shapes.
+
+        Returns:
+            dict[str, Any]: Dictionary with composition data and object IDs.
+
+        """
+        serialized = super().get_dict_with_id()
+        keypoint_params = serialized["keypoint_params"]
+        if keypoint_params and keypoint_params.get("label_mapping"):
+            # label_mapping keeps its key and tuple types even through a plain json.dumps of the record.
+            keypoint_params["label_mapping"] = encode_replay_value(keypoint_params["label_mapping"])
+        return serialized
+
     @staticmethod
     def _check_shape_consistency(
         shapes: list[tuple[str, tuple[int, ...]]],
@@ -4536,8 +4538,6 @@ class ReplayCompose(Compose):
         Parameter replay, constructor serialization, and applied-configuration replay have distinct guarantees.
         See https://github.com/albumentations-team/AlbumentationsX/blob/main/docs/determinism.md.
 
-        The record is JSON serializable: NumPy arrays and scalars are stored with their dtype and shape.
-
     """
 
     def __init__(
@@ -4628,7 +4628,7 @@ class ReplayCompose(Compose):
                 if changed:
                     recorded[name] = changed
             if recorded:
-                data[self.save_key].setdefault(id(self), {})["label_metadata"] = encode_replay_value(recorded)
+                data[self.save_key].setdefault(id(self), {})["label_metadata"] = recorded
         return super().postprocess(data)
 
     def _new_invocation_context(
@@ -4679,16 +4679,11 @@ class ReplayCompose(Compose):
         )
         if self.replay_mode:
             return result
-        result[self.save_key] = self._build_replay_record(result[self.save_key])
-        return result
-
-    def _build_replay_record(self, all_params: Any) -> dict[str, Any]:
-        """Combine the configured graph with one call's parameters, which were encoded when they were recorded."""
-        # Constructor values are only borrowed here, so objects without a JSON spelling are not copied.
-        serialized = encode_replay_value(self.get_dict_with_id(), copy_other=_keep_value)
-        self.fill_with_params(serialized, all_params)
+        serialized = self.get_dict_with_id()
+        self.fill_with_params(serialized, result[self.save_key])
         self.fill_applied(serialized)
-        return serialized
+        result[self.save_key] = serialized
+        return result
 
     def apply_in_invocation(
         self,
@@ -4709,7 +4704,10 @@ class ReplayCompose(Compose):
             return result
         if invocation.replay_params is not None:
             result[self.save_key].setdefault(id(self), {})["_execution"] = self._replay_snapshot(self, invocation)
-        result[self.save_key] = self._build_replay_record(result[self.save_key])
+        serialized = self.get_dict_with_id()
+        self.fill_with_params(serialized, result[self.save_key])
+        self.fill_applied(serialized)
+        result[self.save_key] = serialized
         return result
 
     def run_with_trace(
@@ -4733,8 +4731,41 @@ class ReplayCompose(Compose):
         )
         if self.replay_mode:
             return trace_result
-        trace_result.data[self.save_key] = self._build_replay_record(trace_result.data[self.save_key])
+        serialized = self.get_dict_with_id()
+        self.fill_with_params(serialized, trace_result.data[self.save_key])
+        self.fill_applied(serialized)
+        trace_result.data[self.save_key] = serialized
         return trace_result
+
+    @staticmethod
+    def to_json_ready(replay: dict[str, Any]) -> dict[str, Any]:
+        """Convert a replay record into a copy that `json.dumps` accepts. `replay` and `replay_with_trace` take
+        either form.
+
+        NumPy arrays and scalars keep their dtype and shape, and tuples, `bytes` and non-string mapping keys keep
+        their types. A value of any other type, such as a tensor or a custom object, is kept as is, and such a record
+        needs `pickle`.
+
+        Args:
+            replay (dict[str, Any]): The record a `ReplayCompose` call returned under its `save_key`.
+
+        Returns:
+            dict[str, Any]: The JSON-ready record. The given record is not changed.
+
+        Examples:
+            >>> import json
+            >>> import numpy as np
+            >>> import albumentations as A
+            >>> image = np.random.randint(0, 256, (64, 64, 3), dtype=np.uint8)
+            >>> transform = A.ReplayCompose([A.GaussNoise(p=1.0)], seed=137)
+            >>> result = transform(image=image)
+            >>> text = json.dumps(A.ReplayCompose.to_json_ready(result["replay"]))
+            >>> replayed = A.ReplayCompose.replay(json.loads(text), image=image)
+            >>> bool(np.array_equal(result["image"], replayed["image"]))
+            True
+
+        """
+        return {**encode_replay_value(_plain_replay_record(replay)), _JSON_RECORD_KEY: True}
 
     @staticmethod
     def replay(saved_augmentations: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -4742,13 +4773,14 @@ class ReplayCompose(Compose):
         _restore_for_replay; runs with force_apply=True. Use for TTA or reproducibility.
 
         Args:
-            saved_augmentations (dict[str, Any]): Previously saved augmentation parameters.
+            saved_augmentations (dict[str, Any]): A replay record, plain or from `to_json_ready`.
             **kwargs (Any): Dict with data to transform.
 
         Returns:
             dict[str, Any]: Dictionary with transformed data using saved parameters.
 
         """
+        saved_augmentations = _plain_replay_record(saved_augmentations)
         augs = ReplayCompose._restore_for_replay(saved_augmentations)
         result = augs(force_apply=True, **kwargs)
         if isinstance(augs, ReplayCompose):
@@ -4766,6 +4798,7 @@ class ReplayCompose(Compose):
         probabilities or storing observation configuration.
 
         """
+        saved_augmentations = _plain_replay_record(saved_augmentations)
         augs = ReplayCompose._restore_for_replay(saved_augmentations)
         if not isinstance(augs, Compose):
             msg = "A replay trace requires a serialized Compose or ReplayCompose pipeline"
@@ -4803,11 +4836,10 @@ class ReplayCompose(Compose):
         else:
             name = transform_dict["__class_fullname__"]
             args = {
-                k: v if k == "transforms" else decode_replay_value(v, copy_other=_keep_value)
+                k: decode_replay_value(v) if k == "keypoint_params" else v
                 for k, v in transform_dict.items()
                 if k not in ["__class_fullname__", "applied", "params"]
             }
-            _restore_label_mapping_tuples(args.get("keypoint_params"))
             cls = resolve_serialized_class(name, "replay")
             if "transforms" in args:
                 if not isinstance(args["transforms"], (list, tuple)):
@@ -4820,7 +4852,7 @@ class ReplayCompose(Compose):
             transform = cls(**args)
 
         if isinstance(transform, ReplayCompose) and params is not None:
-            transform._replay_label_state = _restore_replay_label_state(params.get("label_metadata"))
+            transform._replay_label_state = params.get("label_metadata")
         if isinstance(transform, (OneOf, SomeOf, OneOrOther)) and params is not None and "visits" in params:
             transform._replay_visits = ReplayCompose._restore_replay_visits(transform, params["visits"])
         transform = cast("BasicTransform", transform)

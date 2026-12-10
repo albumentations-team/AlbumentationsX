@@ -10,7 +10,6 @@ from albumentations.augmentations.pixel import _functional_weather as fweather
 from albumentations.augmentations.pixel import functional as fpixel
 from albumentations.augmentations.pixel import weather
 from albumentations.core.invocation import SamplingContext
-from albumentations.core.serialization import decode_replay_value
 from albumentations.core.tensor import numpy_to_tensor_spatial, tensor_to_numpy_spatial
 from albumentations.core.transforms_interface import ImageOnlyTransform
 from tests.conftest import (
@@ -2104,7 +2103,7 @@ def test_salt_and_pepper_replay_matches_mask_reference(dtype, amount, channels):
         telemetry=False,
     )
     result = pipeline(**data)
-    replay = decode_replay_value(result["replay"])
+    replay = result["replay"]
     groups = replay["transforms"][0]["params"]["target_params"]
     replayed = A.ReplayCompose.replay(replay, **data)
     for group in groups:

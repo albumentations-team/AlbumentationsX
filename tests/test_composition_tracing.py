@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 import albumentations as A
-from albumentations.core.serialization import decode_replay_value
 from tests.helpers.contract_assertions import assert_contract_values_equal
 
 
@@ -252,7 +251,7 @@ def test_repeated_replay_stores_each_sampled_noise_field_once() -> None:
     image = np.full((12, 14, 3), 137, dtype=np.uint8)
     pipeline = A.ReplayCompose([A.SomeOf([A.GaussNoise(p=1)], n=3, replace=True)], seed=137)
     original = pipeline(image=image)
-    assert len(arrays(decode_replay_value(original["replay"]))) == 3
+    assert len(arrays(original["replay"])) == 3
     replayed = A.ReplayCompose.replay(original["replay"], image=image)
     np.testing.assert_array_equal(replayed["image"], original["image"])
 

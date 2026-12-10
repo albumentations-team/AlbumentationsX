@@ -7,7 +7,6 @@ import torch
 
 import albumentations as A
 from albumentations.augmentations.geometric import _functional_images
-from albumentations.core.serialization import decode_replay_value
 from albumentations.core.transform_params import SampledParams, SampledParamsError
 from tests.helpers import obb_corners_equivalent
 
@@ -133,7 +132,7 @@ def test_crop_resize_refits_obb_in_output_pixels(transform, input_shape, output_
     result = pipeline(image=image, bboxes=_rows([[*bbox, 23]]), labels=[137])
 
     assert result["image"].shape == output_shape
-    recorded = decode_replay_value(result["replay"]["transforms"][0]["params"]["params"])
+    recorded = result["replay"]["transforms"][0]["params"]["params"]
     if isinstance(transform, A.CropAndPad):
         offset = (3, -4)
         intermediate_height, intermediate_width = 64, 76
@@ -162,7 +161,7 @@ def test_perspective_refits_obb_in_pixels_on_rectangular_frame(keep_size, fit_ou
 
     result = pipeline(image=image, bboxes=_rows([[*bbox, 23]]), labels=[137])
 
-    recorded = decode_replay_value(result["replay"]["transforms"][0]["params"]["params"])
+    recorded = result["replay"]["transforms"][0]["params"]["params"]
     height, width = result["image"].shape[:2]
     assert (height, width) == (image.shape[:2] if keep_size else (recorded["max_height"], recorded["max_width"]))
     corners = cv2.boxPoints((bbox[:2], bbox[2:4], bbox[4]))
@@ -209,7 +208,7 @@ def test_perspective_keep_size_shares_output_matrix(mocker, recorded_shape):
         sample.assert_not_called()
     else:
         result = pipeline(**data)
-        recorded = decode_replay_value(result["replay"]["transforms"][0]["params"]["params"])
+        recorded = result["replay"]["transforms"][0]["params"]["params"]
 
     assert result["image"].shape == image.shape
     np.testing.assert_array_equal(result["images"], np.stack((result["image"], result["image"])))
@@ -507,7 +506,7 @@ def test_grid_elastic_shares_cell_matrices_across_targets(mocker, legacy_replay)
         sample.assert_not_called()
     else:
         result = pipeline(**data)
-        saved_params = decode_replay_value(result["replay"]["transforms"][0]["params"]["params"])
+        saved_params = result["replay"]["transforms"][0]["params"]["params"]
         assert saved_params["generated_mesh"].shape == (4, 12)
 
     np.testing.assert_array_equal(result["images"], np.stack((result["image"], result["image"])))

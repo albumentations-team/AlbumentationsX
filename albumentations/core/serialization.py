@@ -8,12 +8,11 @@ restoring them later with the exact same configuration.
 """
 
 import base64
-import copy
 import importlib.util
 import json
 import warnings
 from abc import ABC, ABCMeta, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, TextIO
@@ -318,17 +317,17 @@ def deserialize_mapping_keys(obj: Any) -> Any:
     return obj
 
 
-def encode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deepcopy) -> Any:
-    """Copy a replay value, spelling out what JSON cannot hold: NumPy arrays and scalars with their dtype and shape,
-    bytes, and non-string mapping keys. Anything else goes through `copy_other`, so recording never raises.
+def encode_replay_value(value: Any) -> Any:
+    """Spell out what JSON cannot hold: NumPy arrays and scalars with their dtype and shape, tuples, bytes, and
+    non-string mapping keys. Other values are returned as they are, so encoding never raises on them.
     """
     if type(value) in _JSON_SCALAR_TYPES:
         return value
     if isinstance(value, dict):
-        return _encode_replay_dict(value, copy_other)
+        return _encode_replay_dict(value)
     if isinstance(value, list) or type(value) is tuple:
-        encoded = [encode_replay_value(item, copy_other) for item in value]
-        return tuple(encoded) if type(value) is tuple else encoded
+        items = [encode_replay_value(item) for item in value]
+        return {_REPLAY_TYPE_KEY: "tuple", "items": items} if type(value) is tuple else items
     if isinstance(value, (np.ndarray, np.generic)):
         array = np.asarray(value)
         if not array.dtype.hasobject and array.dtype.names is None:
@@ -340,40 +339,34 @@ def encode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deep
             }
     if type(value) is bytes:
         return {_REPLAY_TYPE_KEY: "bytes", "data": base64.b64encode(value).decode("ascii")}
-    return copy_other(value)
+    return value
 
 
-def _encode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any]) -> dict[Any, Any]:
-    items = {key: encode_replay_value(item, copy_other) for key, item in value.items()}
+def _encode_replay_dict(value: dict[Any, Any]) -> dict[Any, Any]:
+    items = {key: encode_replay_value(item) for key, item in value.items()}
     if _REPLAY_TYPE_KEY not in value and all(isinstance(key, str) for key in value):
         return items
-    pairs = [[encode_replay_value(key, copy_other), item] for key, item in items.items()]
+    pairs = [[encode_replay_value(key), item] for key, item in items.items()]
     return {_REPLAY_TYPE_KEY: "mapping", "items": pairs}
 
 
-def decode_replay_value(value: Any, copy_other: Callable[[Any], Any] = copy.deepcopy) -> Any:
-    """Return a fresh copy of a recorded replay value with the NumPy values and mapping keys that
-    `encode_replay_value` spelled out restored. Values that were never encoded are copied through `copy_other`.
-    """
-    if type(value) in _JSON_SCALAR_TYPES:
-        return value
+def decode_replay_value(value: Any) -> Any:
+    """Return new containers holding the values that `encode_replay_value` spelled out."""
     if isinstance(value, dict):
-        return _decode_replay_dict(value, copy_other)
-    if isinstance(value, list) or type(value) is tuple:
-        decoded = [decode_replay_value(item, copy_other) for item in value]
-        return tuple(decoded) if type(value) is tuple else decoded
-    return copy_other(value)
+        return _decode_replay_dict(value)
+    if isinstance(value, list):
+        return [decode_replay_value(item) for item in value]
+    return value
 
 
-def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any]) -> Any:
+def _decode_replay_dict(value: dict[Any, Any]) -> Any:
     kind = value.get(_REPLAY_TYPE_KEY)
     if kind is None:
-        return {key: decode_replay_value(item, copy_other) for key, item in value.items()}
+        return {key: decode_replay_value(item) for key, item in value.items()}
+    if kind == "tuple":
+        return tuple(decode_replay_value(item) for item in value["items"])
     if kind == "mapping":
-        return {
-            as_hashable(decode_replay_value(key, copy_other)): decode_replay_value(item, copy_other)
-            for key, item in value["items"]
-        }
+        return {decode_replay_value(key): decode_replay_value(item) for key, item in value["items"]}
     if kind == "bytes":
         return base64.b64decode(value["data"])
     dtype = np.dtype(value["dtype"])
@@ -382,11 +375,6 @@ def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any])
     else:  # np.frombuffer cannot size items of zero bytes
         array = np.zeros(value["shape"], dtype)
     return array if kind == "ndarray" else array[()]
-
-
-def as_hashable(value: Any) -> Any:
-    """Turn the lists that JSON makes of tuples back into tuples, for values that must be hashable."""
-    return tuple(as_hashable(item) for item in value) if isinstance(value, list) else value
 
 
 def _is_encoded_mapping(mapping: Mapping[str, Any]) -> bool:

@@ -17,7 +17,6 @@ import albumentations.augmentations.geometric.functional as fgeometric
 import albumentations.augmentations.pixel.functional as fpixel
 from albumentations.augmentations.pixel import _functional_noise as fnoise
 from albumentations.core.invocation import SamplingContext
-from albumentations.core.serialization import decode_replay_value
 from albumentations.core.tensor import numpy_to_tensor_spatial, tensor_to_numpy_spatial
 from albumentations.core.transform_params import SampledParams
 from albumentations.core.transforms_interface import BasicTransform
@@ -2613,7 +2612,7 @@ def test_additive_noise_patch_changes_only_sampled_rectangle() -> None:
     )
 
     result = transform(image=image)
-    patch = decode_replay_value(result["replay"]["transforms"][0]["params"]["target_params"][0]["params"]["patches"])[0]
+    patch = result["replay"]["transforms"][0]["params"]["target_params"][0]["params"]["patches"][0]
     x_min, y_min, x_max, y_max = patch
     expected_changed = np.zeros(image.shape[:2], dtype=bool)
     expected_changed[y_min:y_max, x_min:x_max] = True
@@ -2781,7 +2780,7 @@ def test_additive_noise_patch_handles_single_pixel_grayscale() -> None:
     result = transform(image=image)
 
     np.testing.assert_array_equal(
-        decode_replay_value(result["replay"]["transforms"][0]["params"]["target_params"][0]["params"]["patches"]),
+        result["replay"]["transforms"][0]["params"]["target_params"][0]["params"]["patches"],
         [[0, 0, 1, 1]],
     )
     np.testing.assert_equal(result["image"].shape, image.shape)
@@ -2824,7 +2823,7 @@ def test_additive_noise_patch_distributions_preserve_outside_pixels(
     )
 
     result = transform(image=image)
-    patches = decode_replay_value(result["replay"]["transforms"][0]["params"]["target_params"][0]["params"]["patches"])
+    patches = result["replay"]["transforms"][0]["params"]["target_params"][0]["params"]["patches"]
     patch_mask = np.zeros(image.shape[:2], dtype=bool)
     for x_min, y_min, x_max, y_max in patches:
         patch_mask[y_min:y_max, x_min:x_max] = True

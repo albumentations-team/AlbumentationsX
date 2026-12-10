@@ -6,7 +6,6 @@ from scipy import ndimage
 
 import albumentations as A
 from albumentations.augmentations.medical import functional as fmedical
-from albumentations.core.serialization import decode_replay_value
 
 
 def _reference_bias_gain(coarse: np.ndarray, spatial_shape: tuple[int, ...]) -> np.ndarray:
@@ -141,7 +140,7 @@ def test_replay_seed_and_annotations_preserve_the_realized_coarse_field(target: 
 
     first = pipeline(**inputs)
     replay = A.ReplayCompose.replay(first["replay"], **inputs)
-    groups = decode_replay_value(first["replay"]["transforms"][0]["params"]["target_params"])
+    groups = first["replay"]["transforms"][0]["params"]["target_params"]
     assert len(groups) == 1
     coarse = groups[0]["params"]["coarse_field"]
     assert coarse.size < data.size / 10
@@ -183,7 +182,7 @@ def test_channel_count_controls_coefficient_sharing_between_targets(per_channel:
     pipeline.set_random_seed(137)
 
     result = pipeline(**inputs)
-    groups = decode_replay_value(result["replay"]["transforms"][0]["params"]["target_params"])
+    groups = result["replay"]["transforms"][0]["params"]["target_params"]
     if per_channel:
         assert len(groups) == 2
         assert sorted(group["params"]["coarse_field"].shape[-1] for group in groups) == [1, 3]
@@ -208,7 +207,7 @@ def test_coarse_resolution_preserves_singleton_depth(per_channel: bool) -> None:
 
     result = pipeline(volume=np.full((1, 9, 13, 5), 0.25, dtype=np.float32))
 
-    groups = decode_replay_value(result["replay"]["transforms"][0]["params"]["target_params"])
+    groups = result["replay"]["transforms"][0]["params"]["target_params"]
     assert groups[0]["params"]["coarse_field"].shape == (1, 4, 6, 5 if per_channel else 1)
 
 

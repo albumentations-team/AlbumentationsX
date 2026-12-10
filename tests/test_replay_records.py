@@ -1,4 +1,4 @@
-"""ReplayCompose records: selector flags and JSON transport (#857)."""
+"""ReplayCompose records: selector flags (#857) and their JSON-ready form (#857, #892)."""
 
 import json
 from typing import Any
@@ -12,6 +12,10 @@ from albumentations.core.serialization import decode_replay_value, encode_replay
 
 def _image() -> np.ndarray:
     return np.random.default_rng(137).integers(0, 256, (48, 64, 3), np.uint8)
+
+
+def _through_json(record: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(A.ReplayCompose.to_json_ready(record)))
 
 
 def _applied_tree(record: dict[str, Any]) -> list[Any]:
@@ -40,8 +44,8 @@ def test_replay_record_marks_the_child_a_selector_ran(selector: A.BaseCompose) -
         record = result["replay"]["transforms"][0]
         ran = {visit["index"] for visit in record["params"]["visits"]}
         assert [child["applied"] for child in record["transforms"]] == [index in ran for index in range(2)]
-        replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), image=image)
-        np.testing.assert_array_equal(replayed["image"], result["image"])
+        for form in (result["replay"], _through_json(result["replay"])):
+            np.testing.assert_array_equal(A.ReplayCompose.replay(form, image=image)["image"], result["image"])
 
 
 def test_replay_record_marks_nested_children_that_ran() -> None:
@@ -66,7 +70,7 @@ def test_replay_record_marks_nested_children_that_ran() -> None:
         (True, [(True, [True, False]), (False, [False])]),
         (True, [(True, [True])]),
     ]
-    replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), image=image)
+    replayed = A.ReplayCompose.replay(_through_json(result["replay"]), image=image)
     np.testing.assert_array_equal(replayed["image"], result["image"])
 
 
@@ -82,6 +86,7 @@ def test_replay_record_marks_nested_children_that_ran() -> None:
         np.int64(2**62 + 1),
         np.float32(0.1),
         np.str_("r90"),
+        (1, [(2.5,), ()]),
         b"\x00left",
         [1, [2.5, None], []],
         {(0, 0, 4, 4): {"mask": np.ones((2, 2), np.uint8)}, 3: "three"},
@@ -98,29 +103,39 @@ def test_replay_values_survive_json(value: Any) -> None:
         assert restored.dtype == value.dtype
 
 
-def test_replay_record_stores_arrays_with_dtype_and_shape() -> None:
-    result = A.ReplayCompose([A.Affine(rotate=(30, 30), p=1)], seed=137)(image=_image())
-    record = result["replay"]
-    sampled = record["transforms"][0]["params"]["params"]
-    matrix = sampled["matrix"]
+def test_replay_record_holds_plain_values_and_to_json_ready_leaves_it_unchanged() -> None:
+    record = A.ReplayCompose([A.Affine(rotate=(30, 30), p=1)], seed=137)(image=_image())["replay"]
+    matrix = record["transforms"][0]["params"]["params"]["matrix"]
 
-    assert type(sampled["shape"]) is tuple
-    assert matrix["dtype"] == "<f8"
-    assert matrix["shape"] == [3, 3]
-    assert decode_replay_value(matrix).flags.writeable
+    ready = A.ReplayCompose.to_json_ready(record)
+
+    assert isinstance(matrix, np.ndarray)
+    assert record["transforms"][0]["params"]["params"]["matrix"] is matrix
+    assert ready["transforms"][0]["params"]["params"]["matrix"]["shape"] == [3, 3]
+    assert A.ReplayCompose.to_json_ready(ready) == ready
 
 
-def test_replay_accepts_a_record_with_raw_values_and_unmarked_selector_children() -> None:
+def test_replay_of_a_json_ready_record_returns_the_plain_record() -> None:
+    image = _image()
+    result = A.ReplayCompose([A.GaussNoise(p=1)], seed=137)(image=image)
+    ready = _through_json(result["replay"])
+
+    replayed = A.ReplayCompose.replay(ready, image=image)
+    traced = A.ReplayCompose.replay_with_trace(ready, image=image)
+
+    np.testing.assert_array_equal(replayed["image"], result["image"])
+    np.testing.assert_array_equal(traced.data["image"], result["image"])
+    np.testing.assert_equal(replayed["replay"], result["replay"])
+    np.testing.assert_equal(traced.data["replay"], result["replay"])
+
+
+def test_replay_accepts_a_record_with_unmarked_selector_children() -> None:
     pipeline = A.ReplayCompose([A.OneOf([A.Affine(rotate=(10, 30), p=1)], p=1)], seed=137)
     image = _image()
     result = pipeline(image=image)
-    record = result["replay"]
-    selector = record["transforms"][0]
-    selector["transforms"][0]["applied"] = False
-    execution = selector["params"]["visits"][0]["execution"]
-    execution["params"] = decode_replay_value(execution["params"])
+    result["replay"]["transforms"][0]["transforms"][0]["applied"] = False
 
-    np.testing.assert_array_equal(A.ReplayCompose.replay(record, image=image)["image"], result["image"])
+    np.testing.assert_array_equal(A.ReplayCompose.replay(result["replay"], image=image)["image"], result["image"])
 
 
 def test_replay_record_encodes_numpy_constructor_values_and_label_metadata() -> None:
@@ -132,7 +147,7 @@ def test_replay_record_encodes_numpy_constructor_values_and_label_metadata() -> 
     data = {"image": _image(), "bboxes": np.array([[1, 1, 30, 30]], np.float32), "labels": ["cat"]}
     result = pipeline(**data)
 
-    replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), **data)
+    replayed = A.ReplayCompose.replay(_through_json(result["replay"]), **data)
 
     np.testing.assert_array_equal(replayed["image"], result["image"])
     assert replayed["labels"] == result["labels"]
@@ -174,7 +189,7 @@ def test_replay_keeps_label_mapping_labels_through_json(mapping: dict[Any, Any],
     }
     recorded = pipeline(**data)
 
-    replayed = A.ReplayCompose.replay(json.loads(json.dumps(recorded["replay"])), **data)
+    replayed = A.ReplayCompose.replay(_through_json(recorded["replay"]), **data)
 
     assert recorded["labels"] != labels
     assert replayed["labels"] == recorded["labels"]
@@ -196,6 +211,6 @@ def test_replay_keeps_tuple_donor_labels_through_json(primary: Any) -> None:
     }
     result = pipeline(**data)
 
-    replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), **data)
+    replayed = A.ReplayCompose.replay(_through_json(result["replay"]), **data)
 
     assert replayed["labels"] == result["labels"] == [primary, (2, 3)]

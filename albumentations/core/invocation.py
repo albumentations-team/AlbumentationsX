@@ -701,6 +701,7 @@ class InvocationContext:
                 session = object.__new__(type(processor))
                 session.__dict__.update(processor.__dict__)
             session.label_manager = LabelManager()
+            session.coordinate_dtypes = {}
             sessions[name] = session
         self._processor_sessions[configured_id] = sessions
         return sessions

@@ -71,7 +71,7 @@ from .type_definitions import (
     StackedMasks4D,
     Targets,
 )
-from .utils import DataProcessor, format_args, get_shape
+from .utils import DataProcessor, coordinate_dtype, format_args, get_shape
 
 __all__ = [
     "BaseCompose",
@@ -3263,6 +3263,9 @@ class Compose(BaseCompose, HubMixin):
         original: Any,
         canonical: str,
     ) -> np.ndarray | torch.Tensor:
+        # Frames are flattened as float32, so each one gets the dtype of its own input back here.
+        if isinstance(original, np.ndarray):
+            value = value.astype(coordinate_dtype(original.dtype), copy=False)
         if not len(value):
             if isinstance(original, (np.ndarray, torch.Tensor)) and original.ndim == 2:
                 width = original.shape[1]

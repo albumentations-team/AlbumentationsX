@@ -7,7 +7,9 @@ mixed label types. The module supports automatic encoding of string labels to nu
 values and restoration of original data types after processing.
 """
 
+import math
 import warnings
+from array import array
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,8 +41,29 @@ def _sequence_has_integers_beyond_float32(labels: Sequence[Any]) -> bool:
     return any(isinstance(label, (int, np.integer)) and abs(int(label)) > MAX_FLOAT32_EXACT_INT for label in labels)
 
 
-def has_integers_beyond_float32(field_data: Any) -> bool:
-    """Return True when integer labels include a value that float32 cannot hold exactly."""
+def has_values_beyond_float32(field_data: Any) -> bool:
+    """Return True when numeric labels include a value that float32 cannot hold exactly."""
+    return _has_integers_beyond_float32(field_data) or _has_floats_beyond_float32(field_data)
+
+
+def _has_floats_beyond_float32(field_data: Any) -> bool:
+    if isinstance(field_data, Sequence) and not isinstance(field_data, str):
+        if {int}.issuperset(map(type, field_data)):
+            return False
+        try:
+            # Faster than NumPy for lists. NaN never compares equal, so a field with NaN takes the check below.
+            if array("f", field_data).tolist() == list(field_data):
+                return False
+        except TypeError:
+            return False  # label_mapping of a numerical field can hold strings.
+    values = np.asarray(field_data)
+    if values.dtype.kind != "f" or values.dtype.itemsize <= 4:
+        return False
+    with np.errstate(over="ignore"):
+        return not np.array_equal(values.astype(np.float32), values, equal_nan=True)
+
+
+def _has_integers_beyond_float32(field_data: Any) -> bool:
     if isinstance(field_data, np.ndarray):
         if field_data.dtype.kind not in "iu" or not field_data.size:
             return False
@@ -50,6 +73,14 @@ def has_integers_beyond_float32(field_data: Any) -> bool:
     if isinstance(field_data, Sequence) and not isinstance(field_data, str):
         return _sequence_has_integers_beyond_float32(field_data)
     return False
+
+
+def _array_labels(labels: np.ndarray) -> list[Any]:
+    """Return array items as a flat list, with one NaN object so that NaN labels can be looked up."""
+    items = labels.flatten().tolist()
+    if labels.dtype.kind != "f":
+        return items
+    return [np.nan if math.isnan(item) else item for item in items]
 
 
 def custom_sort(item: Any) -> tuple[int, Real | str]:
@@ -71,13 +102,23 @@ def custom_sort(item: Any) -> tuple[int, Real | str]:
     return (0, item) if isinstance(item, Real) else (1, str(item))
 
 
-def _categorize_labels(labels: set[Any]) -> tuple[list[Real], list[str]]:
-    numeric_labels: list[Real] = []
+def _categorize_labels(labels: set[Any]) -> tuple[list[Any], list[str]]:
+    """Split labels into sorted numbers, with NaN last, and unsorted strings."""
+    numeric_labels: list[Any] = []
+    nan_labels: list[Any] = []
     string_labels: list[str] = []
 
     for label in labels:
-        (numeric_labels if isinstance(label, Real) else string_labels).append(label)
-    return numeric_labels, string_labels
+        # float and int come first: they skip the slow abstract base class check.
+        if not isinstance(label, (float, int, Real)):
+            string_labels.append(label)
+        elif isinstance(label, (float, np.floating)) and math.isnan(label):
+            # NaN compares false with every number, so sorting it with them gives no deterministic order.
+            nan_labels.append(label)
+        else:
+            numeric_labels.append(label)
+    numeric_labels.sort()
+    return numeric_labels + nan_labels, string_labels
 
 
 class LabelEncoder:
@@ -145,7 +186,7 @@ class LabelEncoder:
 
         """
         if isinstance(y, np.ndarray):
-            y = y.flatten().tolist()
+            y = _array_labels(y)
 
         if self.is_numerical:
             return np.array(y)
@@ -206,7 +247,7 @@ class LabelEncoder:
 
         # Standardize input type to list for easier processing
         if isinstance(y, np.ndarray):
-            input_labels = y.flatten().tolist()
+            input_labels = _array_labels(y)
         elif isinstance(y, Sequence) and not isinstance(y, str):
             input_labels = list(y)
         elif y is None:
@@ -226,7 +267,7 @@ class LabelEncoder:
 
         # Separate and sort new labels for deterministic encoding order
         numeric_labels, string_labels = _categorize_labels(new_unique_labels)
-        sorted_new_labels = sorted(numeric_labels) + sorted(string_labels, key=str)
+        sorted_new_labels = numeric_labels + sorted(string_labels, key=str)
 
         for label in sorted_new_labels:
             new_id = self.num_classes
@@ -346,8 +387,8 @@ class LabelManager:
             # Default to non-numerical for empty sequences, single strings, or other types
             is_numerical = False
 
-        # Annotation columns are float32, so large integer ids travel as indices into an encoder table.
-        if is_numerical and has_integers_beyond_float32(field_data):
+        # Annotation columns are float32, so values it cannot hold travel as indices into an encoder table.
+        if is_numerical and has_values_beyond_float32(field_data):
             is_numerical = False
 
         metadata = LabelMetadata(
@@ -370,14 +411,14 @@ class LabelManager:
         *,
         check_float32_range: bool = True,
     ) -> np.ndarray:
-        """Encode field data for processing: numeric to float32, categorical and large integer ids via LabelEncoder.
-        Returns ndarray. Used before applying transforms.
+        """Encode field data for processing: numeric to float32, categorical labels and numbers that float32 cannot hold
+        via LabelEncoder. Returns ndarray. Used before applying transforms.
         """
         if metadata.is_numerical:
-            if check_float32_range and has_integers_beyond_float32(field_data):
+            if check_float32_range and has_values_beyond_float32(field_data):
                 warnings.warn(
-                    f"Integer labels above {MAX_FLOAT32_EXACT_INT} were added to a label field that started with "
-                    "smaller integers. They are stored as float32 and may change. Put the large ids in the "
+                    "Labels that float32 cannot hold exactly were added to a label field that started with "
+                    "labels it can hold. They are stored as float32 and may change. Put such labels in the "
                     "first annotation source to keep them exact.",
                     UserWarning,
                     stacklevel=2,

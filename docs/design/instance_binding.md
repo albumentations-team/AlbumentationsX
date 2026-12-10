@@ -36,22 +36,18 @@ StackedMasks4D = NewType("StackedMasks4D", np.ndarray)
 ```
 
 `NewType` is identity at runtime (zero overhead). Static checkers treat it as distinct from
-`np.ndarray`, so any function annotated `-> StackedMasks4D` cannot return a raw ndarray
-without going through the single construction site:
+`np.ndarray`, so a function annotated `-> StackedMasks4D` cannot return a raw ndarray without
+branding it.
 
-- `albumentations.core.composition._make_stacked_masks(rows: list[np.ndarray]) -> StackedMasks4D`
-
-This factory normalizes per-instance `(H, W)` or `(H, W, C)` arrays into a single
-`(N, H, W, C)` stack and brands the result. It is the **only** place the trailing channel
-dimension is added or the brand is minted.
-
-Constructed at:
-- `Compose._unpack_masks` (preprocess) — turns the user's instance dicts into `data["masks"]`.
-- `Compose._init_empty_instance_data` — supplies a zero-row 4-D placeholder when no instances
+The trailing channel dimension comes from preprocessing:
+- `Compose._unpack_masks` stacks the user's instance dicts into `data["masks"]`.
+- `Compose._init_empty_instance_data` supplies a zero-row `(0, 0, 0)` placeholder when no instances
   are provided.
-- `Mosaic.apply_to_masks` and `CopyAndPaste.apply_to_masks` — preserve the brand on output.
+- `Compose._add_grayscale_channels` turns a `(N, H, W)` stack into `(N, H, W, 1)` and records the
+  added axis, which the output drops again. `Mosaic.apply_to_masks` and
+  `CopyAndPaste.apply_to_masks` preserve the brand on output.
 
-Because no other code can construct a `StackedMasks4D`, **`data["masks"]` cannot be 3-D**.
+Inside the pipeline, **`data["masks"]` is never 3-D**.
 Every `apply_to_masks` override (Affine, Crop, Flip, Rotate, Perspective, ToTensorV2, …) takes
 `StackedMasks4D` and returns `StackedMasks4D`. Their bodies index `masks.shape[3]`
 unconditionally — there is no `ndim == 4` branch to forget.
@@ -197,6 +193,9 @@ A.Compose(
 Valid binding targets: `"mask"`, `"masks"`, `"bboxes"`, `"keypoints"`. Minimum 2. `"mask"` and
 `"masks"` are mutually exclusive.
 
+`Mosaic` and `CopyAndPaste` add instances. A pipeline with either runs `"mask"` binding as `"masks"`,
+so `Mosaic` donors supply their instance masks under `masks`. `instances` input and output are the same.
+
 `_resync_instance_ids` raises `RuntimeError` on contract violations.
 
 ## Frame Binding
@@ -278,8 +277,8 @@ collection's frame count and follows its frame selection. `frame_annotations` ha
 ## Preprocessing (Unpack)
 
 1. Pop `data["instances"]` list.
-2. Build `data["masks"]` via `_make_stacked_masks([inst["mask"] for inst in instances])` →
-   shape `(N, H, W, C)` (canonical), or concat as channels → `data["mask"]` `(H, W, C)`.
+2. Stack the instance masks → `data["masks"]`, expanded to the canonical `(N, H, W, C)`, or concat as
+   channels → `data["mask"]` `(H, W, C)`.
 3. Stack bboxes → `data["bboxes"]` `(N, 4+)`.
 4. Concatenate keypoints → `data["keypoints"]` `(M, C)`.
 5. Flatten `bbox_labels` → `data[field_name]` as list of N scalars.
@@ -345,12 +344,11 @@ their own shared keep-mask plumbing; otherwise `_resync_instance_ids` raises.
 | Concern                                  | File                                                                          |
 |------------------------------------------|-------------------------------------------------------------------------------|
 | `StackedMasks4D` brand                   | `albumentations/core/type_definitions.py`                                     |
-| `_make_stacked_masks` factory            | `albumentations/core/composition.py`                                          |
 | Resync + assert hook                     | `albumentations/core/composition.py` (`Compose._resync_instance_ids`)         |
 | Bbox-processor mirror                    | `albumentations/core/composition.py` (`Compose._bbox_filter_with_mirror`)     |
 | `filter_bboxes_with_mask` primitive      | `albumentations/core/bbox_utils.py`                                           |
-| Mosaic shared keep-mask                  | `albumentations/augmentations/mixing/transforms.py` (`Mosaic._compute_mosaic_survival`) |
-| CopyAndPaste dense-id output             | `albumentations/augmentations/mixing/transforms.py` (`CopyAndPaste.apply_to_bboxes`)    |
+| Mosaic shared keep-mask                  | `albumentations/augmentations/mixing/mosaic.py` (`Mosaic._compute_mosaic_survival`)     |
+| CopyAndPaste dense-id output             | `albumentations/augmentations/mixing/copy_paste.py` (`CopyAndPaste.apply_to_bboxes`)    |
 | `apply_to_masks` row-alignment contract  | `albumentations/core/transforms_interface.py` (`BasicTransform.apply_to_masks`)         |
 | Property-based invariant fuzz            | `tests/test_instance_binding.py` (`TestPipelineInvariantsHypothesis`)         |
 | Contract test for broken transforms      | `tests/test_instance_binding.py` (`TestStructuralInvariantContract`)          |

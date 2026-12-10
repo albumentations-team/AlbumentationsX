@@ -1134,6 +1134,23 @@ def _donor(mask: np.ndarray) -> dict[str, Any]:
     return {"image": np.full((*mask.shape[:2], 3), 9, np.uint8), "mask": mask}
 
 
+@pytest.mark.parametrize("labelled_first", [True, False])
+def test_copy_and_paste_unlabelled_donor_keeps_semantic_classes_below(labelled_first: bool) -> None:
+    mask = np.full((64, 64), 3, np.uint8)
+    labelled = {**_donor(np.ones((20, 20), np.uint8)), "semantic_mask": np.full((20, 20), 5, np.uint8)}
+    donors = [labelled, _donor(np.ones((64, 64), np.uint8))]  # the unlabelled donor covers the whole image
+    transform = A.Compose([A.CopyAndPaste(p=1)], seed=137)
+
+    result = transform(
+        image=np.zeros((64, 64, 3), np.uint8),
+        mask=mask,
+        copy_paste_metadata=donors if labelled_first else donors[::-1],
+    )["mask"]
+
+    assert np.count_nonzero(result == 5) == 20 * 20
+    assert np.count_nonzero(result == 3) == 64 * 64 - 20 * 20
+
+
 @pytest.mark.parametrize("masks_shape", [(1, 64, 64), (1, 64, 64, 1)])
 @pytest.mark.parametrize("donor_size", [10, 128])
 def test_copy_and_paste_donor_mask_with_one_channel_axis(masks_shape: tuple[int, ...], donor_size: int) -> None:
@@ -1290,3 +1307,32 @@ def test_copy_and_paste_empty_binding_ignores_channels_of_a_dropped_donor() -> N
     instances = _copy_paste_bound([], [dropped, _donor(_channel_donor_mask(5, np.uint8, 8))])
 
     assert [instance["mask"].shape for instance in instances] == [(64, 64, 5)]
+
+
+@pytest.mark.parametrize("dtype", [bool, np.int8, np.int32, np.float32])
+@pytest.mark.parametrize("primary_count", [0, 1])
+@pytest.mark.parametrize("donor_size", [8, 64], ids=["primary_kept", "primary_removed"])
+def test_copy_and_paste_keeps_masks_dtype_and_layout(dtype: type, primary_count: int, donor_size: int) -> None:
+    masks = np.ones((primary_count, 64, 64), dtype)
+    donor = _donor(np.ones((donor_size, donor_size), np.uint8))
+
+    result = _copy_paste(masks, [donor])["masks"]
+
+    assert result.dtype == masks.dtype
+    assert result.shape == (1 + (primary_count if donor_size == 8 else 0), 64, 64)
+    assert np.count_nonzero(result[-1]) == donor_size**2
+
+
+@pytest.mark.parametrize("primary_count", [0, 1])
+def test_copy_and_paste_bound_mask_layout_does_not_depend_on_primary_count(primary_count: int) -> None:
+    primary = {"mask": np.ones((64, 64), np.uint8), "bbox": np.array([0, 0, 64, 64], np.float32)}
+
+    instances = _copy_paste_bound([primary] * primary_count, [_donor(np.ones((8, 8), np.uint8))])
+
+    assert [instance["mask"].shape for instance in instances] == [(64, 64)] * (primary_count + 1)
+
+
+def test_copy_and_paste_empty_binding_keeps_multi_channel_donor_dtype() -> None:
+    instances = _copy_paste_bound([], [_donor(_channel_donor_mask(3, np.float32, 8))])
+
+    assert [instance["mask"].dtype for instance in instances] == [np.float32]

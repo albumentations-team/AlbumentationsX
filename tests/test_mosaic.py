@@ -737,3 +737,23 @@ def test_mosaic_rejects_python_sequence_annotations(target: str) -> None:
     data[target] = []
     with pytest.raises(TypeError, match=r"np\.ndarray"):
         pipeline(**data)
+
+
+@pytest.mark.parametrize(("dtype", "value"), [(bool, True), (np.uint8, 255), (np.int32, 300), (np.float32, 0.5)])
+def test_mosaic_empty_instance_binding_keeps_donor_mask_dtype(dtype: type, value: float) -> None:
+    box = np.array([0, 0, 64, 64], np.float32)
+    image = np.zeros((64, 64, 3), np.uint8)
+    donor = {"image": image, "masks": np.full((1, 64, 64), value, dtype), "bboxes": box[None]}
+    transform = Compose(
+        [Mosaic(grid_yx=(2, 2), target_size=(64, 64), cell_shape=(64, 64), p=1)],
+        instance_binding=["masks", "bboxes"],
+        bbox_params=BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+
+    result = transform(image=image, instances=[], mosaic_metadata=[donor] * 3)
+
+    assert result["instances"]
+    for instance in result["instances"]:
+        assert instance["mask"].dtype == dtype
+        assert instance["mask"].max() == value

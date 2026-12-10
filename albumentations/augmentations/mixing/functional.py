@@ -414,8 +414,11 @@ def compute_visible_bboxes(
         if instance_mask.dtype != np.uint8:
             instance_mask = instance_mask > 0
         cv2.bitwise_and(np.ascontiguousarray(instance_mask, dtype=np.uint8), outside, dst=visible)
-        x, y, box_width, box_height = cv2.boundingRect(visible)
-        bboxes[row] = x, y, x + box_width, y + box_height
+        # Objects span few rows, so boxing that band is faster than cv2.boundingRect on the whole mask.
+        rows = np.flatnonzero(visible.max(axis=1))
+        y_min, y_max = rows[0], rows[-1] + 1
+        x_min, _, box_width, _ = cv2.boundingRect(visible[y_min:y_max])
+        bboxes[row] = x_min, y_min, x_min + box_width, y_max
 
     bboxes /= (width, height, width, height)
     return bboxes

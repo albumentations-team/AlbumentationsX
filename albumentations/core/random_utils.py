@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import multiprocessing
+import os
 import random
 from dataclasses import dataclass
 from typing import Any, Final
@@ -74,6 +76,17 @@ def _get_runtime_rng_context(base_seed: int | None) -> _RuntimeRngContext | None
             effective_seed = _mix_seed(worker_seed, stream_index)
 
     return _RuntimeRngContext(worker_seed=worker_seed, effective_seed=effective_seed)
+
+
+def _synced_process_id(runtime_context: _RuntimeRngContext | None) -> int | None:
+    """Return the process whose random sources are final, or None when the first call must check again.
+
+    A spawned DataLoader worker imports user modules before PyTorch assigns its worker seed, so sources built at that
+    point do not include the seed yet.
+    """
+    if runtime_context is None and multiprocessing.current_process().name != "MainProcess":
+        return None
+    return os.getpid()
 
 
 def _should_sync_runtime_rng(

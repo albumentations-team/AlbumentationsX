@@ -1735,6 +1735,8 @@ class BaseCompose(InvocationRngOwner, Serializable):
                 runtime_context=self._rng_context,
                 manual=self._manual_random_state,
             )
+            # The handed-over sources are as final as this instance's, which a child process may not confirm yet.
+            new_instance._rng_process_id = self._rng_process_id  # noqa: SLF001 - same configured-graph class
 
         return new_instance
 

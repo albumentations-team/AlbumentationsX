@@ -109,6 +109,9 @@ class KeypointParams(Params):
             swap: a one-way mapping only renames. With instance or frame binding, pairs are formed inside each
             instance or frame. 3D transforms never move rows.
 
+            The mapping applies to `keypoints` and to every `additional_targets` entry of type "keypoints". These
+            targets share the label fields, so the returned labels are those of `keypoints`.
+
     Note:
         The internal Albumentations format is [x, y, z, angle, scale]. For 2D formats (xy, yx, xya, xys, xyas, xysa),
         z coordinate is set to 0. For formats without angle or scale, these values are set to 0.
@@ -232,8 +235,9 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
 
     def __init__(self, params: KeypointParams, additional_targets: dict[str, str] | None = None):
         super().__init__(params, additional_targets)
-        # Store encoded mappings for transforms - will be populated during preprocessing
-        self.encoded_label_mappings: dict[str, dict[str, dict[int, int]]] = {}
+        # Filled during preprocessing, per keypoint target: with frame binding the targets hold different labels,
+        # so their codes differ.
+        self.encoded_label_mappings: dict[str, dict[str, dict[str, dict[int, int]]]] = {}
 
     @property
     def default_data_name(self) -> str:
@@ -280,7 +284,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         check_keypoints(data, shape)
 
     def convert_label_mappings_to_encoded(self) -> None:
-        """Convert label_mapping to encoded ints per transform. Call after preprocessing.
+        """Convert label_mapping to encoded ints per keypoint target and transform. Call after preprocessing.
         Fills encoded_label_mappings for label swap.
 
         This should be called after labels are encoded during preprocessing.
@@ -289,39 +293,39 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
             return
 
         self.encoded_label_mappings = {}
+        for data_name, fields in self.label_manager.metadata.items():
+            # First, update encoders with all labels from mappings so that every one of them can be encoded
+            self._update_encoders_with_mapping_labels(fields)
+            self.encoded_label_mappings[data_name] = self._convert_mappings_to_encoded(fields)
 
-        # First, update encoders with all labels from mappings
-        self._update_encoders_with_mapping_labels()
-
-        # Then convert mappings to encoded integers
-        self._convert_mappings_to_encoded()
-
-    def _update_encoders_with_mapping_labels(self) -> None:
+    def _update_encoders_with_mapping_labels(self, fields: dict[str, LabelMetadata]) -> None:
         """Update encoders with all labels from label_mapping so encoding succeeds.
         Private. Called before _convert_mappings_to_encoded.
         """
         for field_mappings in self.params.label_mapping.values():
             for label_field, mapping in field_mappings.items():
-                metadata = self.label_manager.metadata.get("keypoints", {}).get(label_field)
+                metadata = fields.get(label_field)
                 if metadata and metadata.encoder is not None:
                     # Collect all labels (both from and to) from the mapping
                     all_mapping_labels = set(mapping.keys()) | set(mapping.values())
                     # Update encoder with all labels that might be needed
                     metadata.encoder.update(list(all_mapping_labels))
 
-    def _convert_mappings_to_encoded(self) -> None:
-        """Build encoded_label_mappings (transform_name -> {field -> {from_encoded:
-        to_encoded}}). Private. Called after _update_encoders.
+    def _convert_mappings_to_encoded(
+        self,
+        fields: dict[str, LabelMetadata],
+    ) -> dict[str, dict[str, dict[int, int]]]:
+        """Build transform_name -> {field -> {from_encoded: to_encoded}} for one target's encoders.
+        Private. Called after _update_encoders.
         """
-        for transform_name, field_mappings in self.params.label_mapping.items():
-            encoded_mappings = {}
-
-            for label_field, mapping in field_mappings.items():
-                if metadata := self.label_manager.metadata.get("keypoints", {}).get(label_field):
-                    encoded_mapping = self._convert_single_mapping(mapping, metadata)
-                    encoded_mappings[label_field] = encoded_mapping
-
-            self.encoded_label_mappings[transform_name] = encoded_mappings
+        return {
+            transform_name: {
+                label_field: self._convert_single_mapping(mapping, metadata)
+                for label_field, mapping in field_mappings.items()
+                if (metadata := fields.get(label_field))
+            }
+            for transform_name, field_mappings in self.params.label_mapping.items()
+        }
 
     def _convert_single_mapping(self, mapping: dict[Any, Any], metadata: LabelMetadata) -> dict[int, int]:
         """Convert one label field mapping to encoded ints (private). Uses metadata.encoder;

@@ -1,3 +1,4 @@
+import enum
 import warnings
 from typing import Any
 from unittest import mock
@@ -1806,6 +1807,91 @@ def test_label_type_preservation(labels, expected_type, expected_dtype):
         assert result_labels == labels
     else:
         np.testing.assert_array_equal(result_labels, labels)
+
+
+class _Visibility(enum.IntEnum):
+    HIDDEN = 1
+    SHOWN = 2
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        [1, 2],
+        (True, False),
+        [1, 2.5],
+        [True, 2],
+        [_Visibility.HIDDEN, _Visibility.SHOWN],
+        [np.float64(1), np.float64(2)],
+    ],
+    ids=["int", "bool-tuple", "int-float", "bool-int", "int-enum", "float64"],
+)
+@pytest.mark.parametrize("target", ["bboxes", "keypoints"])
+def test_label_sequences_keep_their_element_types(target, labels):
+    coord_format = "pascal_voc" if target == "bboxes" else "xy"
+    rows = [[0, 0, 5, 5], [1, 1, 6, 6]]
+    compose = A.Compose([A.HorizontalFlip(p=1)], **_annotation_params(target, coord_format, ["labels"]))
+    columns = 4 if target == "bboxes" else 2
+
+    result = compose(
+        image=np.zeros((9, 9, 3), np.uint8),
+        **{target: np.array(rows, np.float32)[:, :columns]},
+        labels=labels,
+    )["labels"]
+
+    assert [(type(label), label) for label in result] == [(type(label), label) for label in labels]
+
+
+@pytest.mark.parametrize(
+    ("primary", "donor", "expected"),
+    [
+        ([1, 2], [3.0], [1, 2, 3]),
+        ([1, 2], [2.5], [1, 2, 2.5]),
+        ([1, 2], [float("nan")], [1, 2, float("nan")]),
+        ([True, False], [1], [True, False, True]),
+        ([True, False], [2], [True, False, 2]),
+    ],
+)
+def test_donor_labels_follow_the_primary_element_type(primary, donor, expected):
+    image = np.zeros((100, 100, 3), np.uint8)
+    boxes = np.array([[10, 10, 90, 90]] * 2, np.float32)
+    compose = A.ReplayCompose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(100, 100), cell_shape=(100, 100), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    metadata = [{"image": image, "bboxes": boxes[:1], "labels": donor}]
+    data = {"image": image, "bboxes": boxes, "labels": primary, "mosaic_metadata": metadata}
+
+    first = compose(**data)
+    replayed = A.ReplayCompose.replay(first["replay"], **data)
+
+    for labels in (first["labels"], replayed["labels"]):
+        assert sorted(map(repr, labels)) == sorted(map(repr, expected))
+
+
+@pytest.mark.parametrize("donor", [3, True], ids=["int", "bool"])
+def test_replay_keeps_the_element_type_of_donor_only_labels(donor):
+    image = np.zeros((100, 100, 3), np.uint8)
+    compose = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    data = {
+        "image": image,
+        "bboxes": np.empty((0, 4), np.float32),
+        "labels": [],
+        "copy_paste_metadata": [{"image": image, "mask": mask, "bbox_labels": {"labels": donor}}],
+    }
+
+    first = compose(**data)
+    replayed = A.ReplayCompose.replay(first["replay"], **data)
+
+    for labels in (first["labels"], replayed["labels"]):
+        assert [(type(label), label) for label in labels] == [(type(donor), donor)]
 
 
 LARGE_IDS = [16777216, 16777217, 900100012345]

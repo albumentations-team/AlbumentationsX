@@ -34,6 +34,7 @@ REGRESSION_CONTRACTS: tuple[TransformContract, ...] = (
         {"height": 16, "width": 20},
         ("bboxes", "bbox_labels", "keypoints", "keypoint_labels"),
         "tolerance",
+        behavior_epoch="2.7.4",
         input_recipe="hbb_keypoints",
     ),
     TransformContract(

@@ -19,7 +19,6 @@ from albumentations.core.keypoints_utils import (
     convert_keypoints_to_albumentations,
     filter_keypoints,
 )
-from albumentations.core.label_manager import LabelManager
 
 FORMATS = ["coco", "pascal_voc", "yolo", "cxcywh"]
 
@@ -251,16 +250,6 @@ def test_instance_binding_groups_rows_per_instance(mask_target, mask_dtype, coun
         assert actual["mask"].dtype == mask_dtype
         np.testing.assert_array_equal(actual["mask"], np.flip(source["mask"], axis=int(flip is A.HorizontalFlip)))
         assert actual["keypoint_labels"]["joint"] == source["keypoint_labels"]["joint"]
-
-
-@pytest.mark.parametrize(
-    "labels",
-    [[1], [1.5, True], [np.float64(1)], [np.float32(1)], [np.int64(1)], ["a", 1], [1, "a"], (1, 2), range(3)],
-)
-def test_label_numeric_detection_matches_per_item_check(labels):
-    metadata = LabelManager()._analyze_input(labels)
-
-    assert metadata.is_numerical == all(isinstance(label, (int, float)) for label in labels)
 
 
 def test_opted_out_compose_collects_no_telemetry_data():

@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 import torch
 from albucore import clip, pad3d, remap3d, warp_affine3d
+from albucore.tensor_bridge import numpy_to_tensor_storage
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
@@ -673,6 +674,27 @@ def adjust_padding_by_position3d(
     )
 
 
+def _pad_3d_per_channel(
+    volume: VolumeType | torch.Tensor,
+    padding: tuple[int, int, int, int, int, int],
+    value: tuple[float, ...],
+) -> VolumeType | torch.Tensor:
+    front, back, top, bottom, left, right = padding
+    channels = volume.shape[0] if isinstance(volume, torch.Tensor) else volume.shape[-1]
+    depth, height, width = volume.shape[1:] if isinstance(volume, torch.Tensor) else volume.shape[:3]
+    fill = np.resize(np.asarray(value), channels)
+    spatial = (depth + front + back, height + top + bottom, width + left + right)
+    inside = (slice(front, front + depth), slice(top, top + height), slice(left, left + width))
+    if isinstance(volume, torch.Tensor):
+        padded = volume.new_empty((channels, *spatial))
+        padded[:] = numpy_to_tensor_storage(fill).to(volume.dtype)[:, None, None, None]
+        padded[(slice(None), *inside)] = volume
+        return padded
+    result = np.full((*spatial, channels), fill, dtype=volume.dtype)
+    result[inside] = volume
+    return cast("VolumeType", result)
+
+
 def pad_3d_with_params(
     volume: VolumeType | torch.Tensor,
     padding: tuple[int, int, int, int, int, int],
@@ -683,7 +705,7 @@ def pad_3d_with_params(
     Args:
         volume (VolumeType | torch.Tensor): Input volume or mask.
         padding (tuple[int, int, int, int, int, int]): Front, back, top, bottom, left, and right padding.
-        value (tuple[float, ...] | float): Scalar fill or before/after fill values shared by spatial axes.
+        value (tuple[float, ...] | float): Scalar fill, or per-channel values repeated or cut to the channel count.
 
     Returns:
         VolumeType | torch.Tensor: Padded volume with the input dtype and channel count.
@@ -691,6 +713,8 @@ def pad_3d_with_params(
     """
     if not any(padding):
         return volume
+    if isinstance(value, tuple):
+        return _pad_3d_per_channel(volume, padding, value)
     # NumPy masks may use dtypes outside Albucore's uint8/float32/int16 contract.
     if isinstance(volume, np.ndarray) and volume.dtype not in (np.uint8, np.float32, np.int16):
         pad_width = [*zip(padding[::2], padding[1::2], strict=True), (0, 0)]

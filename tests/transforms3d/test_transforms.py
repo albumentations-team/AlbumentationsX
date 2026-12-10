@@ -222,8 +222,8 @@ def test_pad_if_needed_3d_preserves_large_integer_mask_labels(dtype):
 
 @pytest.mark.parametrize("tensor_volume", [False, True])
 @pytest.mark.parametrize("tensor_mask", [False, True])
-@pytest.mark.parametrize("fill", [-1.0, (3.0, 7.0)])
-def test_pad_if_needed_3d_albucore_dispatch(monkeypatch, tensor_volume, tensor_mask, fill):
+def test_pad_if_needed_3d_albucore_dispatch(monkeypatch, tensor_volume, tensor_mask):
+    fill = -1.0
     volume = np.arange(72, dtype=np.uint8).reshape(2, 3, 4, 3)
     mask = np.arange(24, dtype=np.int16).reshape(2, 3, 4, 1)
     source = torch.from_numpy(volume).permute(3, 0, 1, 2).contiguous() if tensor_volume else volume

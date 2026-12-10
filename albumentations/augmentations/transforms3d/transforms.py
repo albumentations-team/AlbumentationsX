@@ -1716,8 +1716,10 @@ class CenterCrop3D(BaseCropAndPad3D):
     Args:
         size (tuple[int, int, int]): Desired output size of the crop in format (depth, height, width)
         pad_if_needed (bool): Whether to pad if the volume is smaller than desired crop size. Default: False
-        fill (tuple[float, float] | float): Padding value for image if pad_if_needed is True. Default: 0
-        fill_mask (tuple[float, float] | float): Padding value for mask if pad_if_needed is True. Default: 0
+        fill (tuple[float, ...] | float): Padding value, scalar or per channel, for image if
+            pad_if_needed is True. Default: 0
+        fill_mask (tuple[float, ...] | float): Padding value, scalar or per channel, for mask if
+            pad_if_needed is True. Default: 0
         p (float): probability of applying the transform. Default: 1.0
 
     Targets:
@@ -1876,8 +1878,10 @@ class RandomCrop3D(BaseCropAndPad3D):
     Args:
         size (tuple[int, int, int]): Desired output size of the crop in format (depth, height, width)
         pad_if_needed (bool): Whether to pad if the volume is smaller than desired crop size. Default: False
-        fill (tuple[float, float] | float): Padding value for image if pad_if_needed is True. Default: 0
-        fill_mask (tuple[float, float] | float): Padding value for mask if pad_if_needed is True. Default: 0
+        fill (tuple[float, ...] | float): Padding value, scalar or per channel, for image if
+            pad_if_needed is True. Default: 0
+        fill_mask (tuple[float, ...] | float): Padding value, scalar or per channel, for mask if
+            pad_if_needed is True. Default: 0
         p (float): probability of applying the transform. Default: 1.0
 
     Targets:

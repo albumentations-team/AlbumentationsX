@@ -604,3 +604,17 @@ def test_mosaic_passes_through_a_semantic_alias_without_pixels() -> None:
 
     np.testing.assert_array_equal(result["aux"], aux, strict=True)
     assert result["mask"].shape == (8, 16, 1)
+
+
+def test_temporal_subsample_selects_frame_masks_without_pixels() -> None:
+    pipeline = A.Compose(
+        [A.UniformTemporalSubsample(num_frames=5, p=1)],
+        frame_binding=["images", "frame_annotations"],
+    )
+
+    result = pipeline(
+        images=np.zeros((3, 8, 9, 3), np.uint8),
+        frame_annotations=[{"mask": np.zeros((8, 0), np.uint8)} for _ in range(3)],
+    )
+
+    assert [frame["mask"].shape for frame in result["frame_annotations"]] == [(8, 0)] * 5

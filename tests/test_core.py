@@ -2000,7 +2000,7 @@ def test_dropout_selects_boxes_of_every_type_of_an_equal_label(transform):
         (np.empty(0, np.float64), 3, np.array([3], np.float64)),
         (np.empty(0, np.int64), 2.5, np.array([2.5], np.float64)),
         (np.empty(0, np.int64), 900100012345, np.array([900100012345], np.int64)),
-        (np.empty(0, np.uint8), 900100012345, np.array([900100012345], object)),
+        (np.empty(0, np.uint8), 900100012345, np.array([900100012345], np.float64)),
         (np.empty(0, bool), True, np.array([True])),
         (np.empty(0, bool), 3, np.array([3], object)),
         (np.empty(0, np.float64), "cat", np.array(["cat"], object)),
@@ -2120,7 +2120,8 @@ def test_dropout_ignores_requested_labels_that_the_sample_lacks(transform, selec
         ([1], "3", [1, "3"]),
         ([True], "cat", [True, "cat"]),
         ([1.5], None, [1.5, None]),
-        (np.array([900100012345]), 2.5, np.array([900100012345, 2.5], object)),
+        (np.array([900100012345]), 2.5, np.array([900100012345, 2.5], np.float64)),
+        (np.array([2**53 + 1]), 2.5, np.array([2**53 + 1, 2.5], object)),
     ],
     ids=[
         "fraction",
@@ -2135,6 +2136,7 @@ def test_dropout_ignores_requested_labels_that_the_sample_lacks(transform, selec
         "list-bool",
         "list-none",
         "large-id-field",
+        "beyond-float64",
     ],
 )
 def test_donor_labels_that_the_field_type_cannot_hold_keep_their_values(primary, donor, expected):
@@ -2203,7 +2205,77 @@ def test_label_mapping_value_that_an_integer_label_array_cannot_hold_is_kept(fra
     else:
         result = compose(images=image[None], frame_annotations=[annotations])["frame_annotations"][0]["labels"]
 
+    assert result.dtype == np.float64
     assert result.tolist() == [2.5]
+
+
+@pytest.mark.parametrize("remaining_rows", [True, False], ids=["kept", "cropped-out"])
+def test_empty_primary_label_list_stays_a_list_with_array_donor_labels(remaining_rows):
+    image = np.zeros((100, 100, 3), np.uint8)
+    transforms = [A.Mosaic(grid_yx=(1, 2), target_size=(100, 200), cell_shape=(100, 100), center_range=(0.5, 0.5), p=1)]
+    if not remaining_rows:
+        transforms.append(A.Crop(x_min=0, y_min=0, x_max=5, y_max=5))
+    compose = A.Compose(transforms, bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]), seed=137)
+    box = np.array([[10, 10, 90, 90]], np.float32)
+
+    result = compose(
+        image=image,
+        bboxes=np.empty((0, 4), np.float32),
+        labels=[],
+        mosaic_metadata=[{"image": image, "bboxes": box, "bbox_labels": {"labels": np.array([3], np.int16)}}],
+    )["labels"]
+
+    assert _typed(result) == _typed([3] if remaining_rows else [])
+
+
+def test_label_swap_groups_equal_labels_of_different_types():
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["labels"], label_mapping={"HorizontalFlip": {"labels": {1: "a", "a": 1}}}
+        ),
+    )
+    data = {
+        "image": np.zeros((9, 9, 3), np.uint8),
+        "keypoints": np.array([[0, 0], [1, 0], [2, 0], [3, 0]], np.float32),
+    }
+
+    typed = compose(**data, labels=[True, 1, "a", "a"])
+    plain = compose(**data, labels=[1, 1, "a", "a"])
+
+    np.testing.assert_array_equal(typed["keypoints"], plain["keypoints"])
+    assert typed["labels"] == plain["labels"]
+
+
+def test_replay_rejects_equal_primary_labels_in_another_type_order():
+    image = np.zeros((100, 100, 3), np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    compose = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    data = {
+        "image": image,
+        "bboxes": np.array([[70, 70, 90, 90]] * 3, np.float32),
+        "labels": ["a", 1, True],
+        "copy_paste_metadata": [{"image": image, "mask": mask, "bbox_labels": {"labels": "b"}}],
+    }
+    record = compose(**data)["replay"]
+
+    with pytest.raises(ValueError, match="recorded primary label encoding"):
+        A.ReplayCompose.replay(record, **{**data, "labels": ["a", True, 1]})
+
+
+def test_repeated_donor_strings_share_one_reserved_code():
+    manager = LabelManager()
+    manager.process_field("bboxes", "labels", [1, 2])
+
+    column = manager.process_field("bboxes", "labels", ["cat", "dog", "cat"])
+
+    assert column[0] == column[2] != column[1]
+    assert manager.restore_field("bboxes", "labels", column[:, 0]) == ["cat", "dog", "cat"]
 
 
 LARGE_IDS = [16777216, 16777217, 900100012345]

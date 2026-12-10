@@ -279,6 +279,8 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         # Filled during preprocessing, per keypoint target: with frame binding the targets hold different labels,
         # so their codes differ.
         self.encoded_label_mappings: dict[str, dict[str, dict[str, dict[int, int]]]] = {}
+        # Per keypoint target and label field: codes that stand for the same value as another code.
+        self.equal_label_codes: dict[str, dict[str, dict[int, int]]] = {}
 
     @property
     def default_data_name(self) -> str:
@@ -334,10 +336,16 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
             return
 
         self.encoded_label_mappings = {}
+        self.equal_label_codes = {}
         for data_name, fields in self.label_manager.metadata.items():
             # First, update encoders with all labels from mappings so that every one of them can be encoded
             self._update_encoders_with_mapping_labels(fields)
             self.encoded_label_mappings[data_name] = self._convert_mappings_to_encoded(fields)
+            self.equal_label_codes[data_name] = {
+                label_field: codes
+                for label_field, metadata in fields.items()
+                if metadata.encoder is not None and (codes := metadata.encoder.first_codes_of_equal_labels())
+            }
 
     def _update_encoders_with_mapping_labels(self, fields: dict[str, LabelMetadata]) -> None:
         """Update encoders with all labels from label_mapping so encoding succeeds.

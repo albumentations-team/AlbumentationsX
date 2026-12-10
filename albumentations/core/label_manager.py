@@ -22,9 +22,9 @@ import numpy as np
 
 # float32 represents every integer up to 2**24 exactly; larger ids need an index table.
 MAX_FLOAT32_EXACT_INT = 2**24
-# Float32 bit pattern of about -3e38. It and the values after it stand for donor labels that are not numbers in a
-# numeric label column.
-_FIRST_OTHER_LABEL_BITS = 0xFF61B1E6
+# An arbitrary float32 bit pattern near -3e38, which no round decimal gives. It and the values after it stand for donor
+# labels that are not numbers in a numeric label column.
+_FIRST_OTHER_LABEL_BITS = 0xFF6A5C3B
 _COLUMN_NUMBER_TYPES = frozenset((int, float, bool))
 # A float32 column returns floats, so fields of these types are converted back.
 _RESTORED_ELEMENT_TYPES: dict[str | None, type] = {"int": int, "bool": bool}
@@ -140,9 +140,14 @@ def restore_label_array(labels: np.ndarray, dtype: np.dtype) -> np.ndarray:
             return labels
         restored = np.asarray(labels.tolist())
         return restored.astype(np.result_type(dtype, restored.dtype), copy=False)
-    if dtype.kind in "biuf" and not _dtype_holds(dtype, labels):
-        return labels
-    return labels.astype(dtype)
+    if dtype.kind not in "biuf" or _dtype_holds(dtype, labels):
+        return labels.astype(dtype)
+    if dtype.kind in "iu" and _dtype_holds(np.dtype(np.float64), labels):
+        widened = labels.astype(np.float64)
+        # float64 must keep each value; NaN equals nothing, itself included.
+        if all(new == old or _is_nan(old) for new, old in zip(widened.tolist(), labels.tolist(), strict=True)):
+            return widened
+    return labels
 
 
 def custom_sort(item: Any) -> tuple[int, Real | str]:
@@ -373,6 +378,10 @@ class LabelEncoder:
         self.num_classes += 1
         return code
 
+    def first_codes_of_equal_labels(self) -> dict[int, int]:
+        """Map the code of each further type of a value to the first code of that value."""
+        return {code: self.classes_[label] for (_, label), code in self._other_type_codes.items()}
+
     def codes_equal_to(self, labels: Iterable[Any]) -> np.ndarray:
         """Return the codes of all known labels that equal one of `labels`."""
         wanted = set(labels)
@@ -474,7 +483,12 @@ class LabelManager:
                 metadata.encoder.update(field_data)
         else:
             # First time seeing this field, analyze and create metadata
-            metadata = self._analyze_input(field_data, self._empty_input_dtypes.get((data_name, label_field)))
+            key = (data_name, label_field)
+            metadata = (
+                self._analyze_donor_of_empty_primary(field_data, self._empty_input_dtypes[key])
+                if key in self._empty_input_dtypes
+                else self._analyze_input(field_data)
+            )
             self.metadata[data_name][label_field] = metadata
             first_seen = True
 
@@ -494,12 +508,21 @@ class LabelManager:
             return _restore_numbers(decoded_data, metadata.element_type)
         return self._restore_type(decoded_data, metadata)
 
-    def _analyze_input(self, field_data: Any, empty_primary_dtype: np.dtype | None = None) -> LabelMetadata:
+    def _analyze_donor_of_empty_primary(self, field_data: Any, primary_dtype: np.dtype | None) -> LabelMetadata:
+        """Describe a field that the primary input left without rows: the primary container and dtype (None for a
+        list), with the encoding that the donor labels need.
+        """
+        if primary_dtype is None:
+            if isinstance(field_data, np.ndarray):
+                field_data = field_data.tolist()
+            return self._analyze_input(field_data)
+        return self._analyze_input(field_data, primary_dtype)
+
+    def _analyze_input(self, field_data: Any, primary_dtype: np.dtype | None = None) -> LabelMetadata:
         """Analyze input label data and create LabelMetadata (input_type, is_numerical, dtype,
         optional LabelEncoder). Used when processing a field.
 
-        `empty_primary_dtype` is set when the primary input was an empty array and `field_data` comes from a donor.
-        The primary input then gives the container and dtype, and the donor labels decide the encoding.
+        `primary_dtype` is the dtype of an empty primary array whose donor labels `field_data` holds.
         """
         input_type = type(field_data)
         dtype = field_data.dtype if isinstance(field_data, np.ndarray) else None
@@ -523,9 +546,9 @@ class LabelManager:
             # Default to non-numerical for empty sequences, single strings, or other types
             is_numerical = False
 
-        if empty_primary_dtype is not None:
-            input_type, dtype, element_type = np.ndarray, empty_primary_dtype, None
-            is_numerical = is_numerical and np.issubdtype(empty_primary_dtype, np.number)
+        if primary_dtype is not None:
+            input_type, dtype, element_type = np.ndarray, primary_dtype, None
+            is_numerical = is_numerical and np.issubdtype(primary_dtype, np.number)
 
         # Annotation columns are float32, so values it cannot hold travel as indices into an encoder table.
         if is_numerical and has_values_beyond_float32(field_data):
@@ -578,15 +601,18 @@ class LabelManager:
 
     @staticmethod
     def _encode_mixed_donor_labels(field_data: Any, metadata: LabelMetadata) -> np.ndarray:
-        """Encode donor labels for a numeric column, giving each label that is not a number a reserved code."""
+        """Encode donor labels for a numeric column, giving each distinct label that is not a number a reserved code."""
         labels = field_data.tolist() if isinstance(field_data, np.ndarray) else field_data
         column = np.empty((len(labels), 1), dtype=np.float32)
+        indices = {(type(label), label): index for index, label in enumerate(metadata.other_labels)}
         for row, label in enumerate(labels):
             if isinstance(label, (Real, np.bool_)):
                 column[row] = label
-            else:
-                column[row] = _other_label_code(len(metadata.other_labels))
+                continue
+            index = indices.setdefault((type(label), label), len(metadata.other_labels))
+            if index == len(metadata.other_labels):
                 metadata.other_labels.append(label)
+            column[row] = _other_label_code(index)
         return column
 
     @staticmethod
@@ -644,8 +670,12 @@ class LabelManager:
 
     def handle_empty_data(self, data_name: str, label_field: str) -> list[Any] | np.ndarray:
         """Return a label field without rows: an empty array of the input dtype for array input, else an empty list."""
-        metadata = self.metadata.get(data_name, {}).get(label_field)
-        dtype = self._empty_input_dtypes.get((data_name, label_field)) if metadata is None else metadata.dtype
+        key = (data_name, label_field)
+        if key in self._empty_input_dtypes:
+            dtype = self._empty_input_dtypes[key]
+        else:
+            metadata = self.metadata.get(data_name, {}).get(label_field)
+            dtype = None if metadata is None else metadata.dtype
         return [] if dtype is None else np.empty(0, dtype)
 
     def get_replay_state(self) -> LabelReplayState:
@@ -708,8 +738,13 @@ class LabelManager:
         labels, recorded = actual["labels"], initial["labels"]
         if labels is None or recorded is None:
             return labels is recorded
+        if len(labels) != len(recorded):
+            return False
+        # Codes of equal labels, such as 1 and True, differ only by type, so their types must match too.
+        if len(set(recorded)) < len(recorded) and list(map(type, labels)) != list(map(type, recorded)):
+            return False
         # Each call can bring its own NaN object, which equals no other.
-        return len(labels) == len(recorded) and all(
+        return all(
             label == saved or (_is_nan(label) and _is_nan(saved)) for label, saved in zip(labels, recorded, strict=True)
         )
 

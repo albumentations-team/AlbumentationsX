@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
 import albumentations as A
 
@@ -295,3 +296,37 @@ def test_rgb_shift_warns_for_an_unsupported_dtype() -> None:
         result = _run(A.RGBShift(p=1), image=image)["image"]
 
     np.testing.assert_array_equal(result, image, strict=True)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.RandomCrop(16, 20, p=1),
+        A.Resize(16, 20, p=1),
+        A.Rotate(p=1),
+        A.ElasticTransform(p=1),
+        A.PadIfNeeded(64, 64, p=1),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+@pytest.mark.parametrize("shape", [(0, 0), (0, 0, 1), (0, 40, 1)])
+def test_mask_without_pixels_is_passed_through(transform: A.BasicTransform, shape: tuple[int, ...]) -> None:
+    mask = np.zeros(shape, np.uint8)
+
+    result = _run(transform, image=_image(), mask=mask)
+
+    np.testing.assert_array_equal(result["mask"], mask, strict=True)
+
+
+def test_mask3d_without_pixels_is_passed_through() -> None:
+    mask3d = np.zeros((4, 0, 0, 1), np.uint8)
+
+    result = _run(A.RandomCrop3D(size=(2, 16, 20), p=1), volume=_image((4, 32, 40, 1)), mask3d=mask3d)
+
+    np.testing.assert_array_equal(result["mask3d"], mask3d, strict=True)
+
+
+def test_tensor_conversion_still_converts_a_mask_without_pixels() -> None:
+    result = _run(A.ToTensorV2(p=1), image=_image(), mask=np.zeros((0, 0, 1), np.uint8))
+
+    assert isinstance(result["mask"], torch.Tensor)

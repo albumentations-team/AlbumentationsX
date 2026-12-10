@@ -195,17 +195,6 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
 
         return mask
 
-    def apply_to_mask(  # type: ignore[override]  # pyrefly: ignore[bad-override]
-        self,
-        mask: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        crop_coords: Any,
-        pad_params: dict[str, int] | None,
-        **params: Any,
-    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if 0 in mask.shape[:2]:  # a mask without pixels guides nothing and has nothing to crop
-            return mask
-        return super().apply_to_mask(mask, crop_coords, pad_params, **params)
-
     def sample_parameters(
         self,
         params: dict[str, Any],

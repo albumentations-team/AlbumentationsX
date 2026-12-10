@@ -6,6 +6,8 @@ expected format (channels first). These transforms are typically used as the fin
 step in an augmentation pipeline before feeding data to a PyTorch model.
 """
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Any, ClassVar
 
 import numpy as np
@@ -30,6 +32,7 @@ class BaseTensorTransform(BasicTransform):
     """Mark terminal transforms that accept NumPy targets and return Tensors."""
 
     _is_tensor_terminal = True
+    _mask_spatial_ranks: ClassVar[Mapping[str, int]] = MappingProxyType({})  # a mask without pixels is converted too
 
 
 def _vector_field_to_tensor(field: np.ndarray, dimensions: int) -> torch.Tensor:

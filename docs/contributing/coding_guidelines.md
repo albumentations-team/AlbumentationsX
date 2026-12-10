@@ -515,6 +515,7 @@ Use the same recovery for the same situation:
   A single value always broadcasts. Extra values are dropped.
 - A size that does not fit the sample is clamped or padded, as the transform documents.
 - A mixing transform skips an unusable donor or reference with a `UserWarning`.
+- A `mask` or `mask3d` without pixels is returned unchanged by every transform except the tensor converters.
 
 `AXG030` enforces the rule. It follows every reference from `__call__`, `sample_parameters`, `get_params*`, `apply*`,
 `_apply*`, and class-body dispatch tables of transforms and compositions, and reports each `raise` and `assert` it

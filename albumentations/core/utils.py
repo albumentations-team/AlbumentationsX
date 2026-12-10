@@ -230,6 +230,17 @@ def coordinate_dtype(dtype: np.dtype) -> type[np.float32 | np.float64]:
     return np.float64 if dtype.kind == "f" and dtype.itemsize == 8 else np.float32
 
 
+def _keep_positive_extents(result: np.ndarray, exact: np.ndarray) -> None:
+    """Round a box edge outwards where the dtype conversion left a box of positive size with none."""
+    collapsed = (result[:, 2:4] <= result[:, :2]) & (exact[:, 2:4] > exact[:, :2])
+    if not collapsed.any():
+        return
+    for edges, direction in ((slice(0, 2), -np.inf), (slice(2, 4), np.inf)):
+        values = result[:, edges]
+        inward = values > exact[:, edges] if direction < 0 else values < exact[:, edges]
+        np.nextafter(values, result.dtype.type(direction), out=values, where=collapsed & inward)
+
+
 class DataProcessor(ABC, Generic[ParamsT]):
     """Abstract base for data processors: convert, validate, filter. Subclasses: BboxProcessor,
     KeypointsProcessor. Uses Params.
@@ -362,7 +373,11 @@ class DataProcessor(ABC, Generic[ParamsT]):
         dtype = self.coordinate_dtypes.get(data_name, field_data.dtype)
         if self.default_data_name != "keypoints":
             # Cast after the check: rounding could collapse a thin box and make the check raise.
-            return self.check_and_convert(field_data, shape, direction="from").astype(dtype, copy=False)
+            converted = self.check_and_convert(field_data, shape, direction="from")
+            result = converted.astype(dtype, copy=False)
+            if self.params.coord_format in {"albumentations", "pascal_voc"}:  # formats that store both edges
+                _keep_positive_extents(result, converted)
+            return result
 
         if len(field_data) == 0:
             field_data = self._create_empty_keypoints_array()

@@ -50,7 +50,8 @@ composition/tensor route, or a deliberate golden compatibility contract.
 ## Optional Hub loading
 
 [`Compose.from_pretrained`](../../albumentations/core/hub_mixin.py) loads valid local configurations without
-`huggingface_hub`. Loading a Hub repository ID without that optional dependency raises `ImportError` with an
+`huggingface_hub`. Pipelines with non-serializable transforms take the same `nonserializable` mapping as `A.load`.
+Loading a Hub repository ID without that optional dependency raises `ImportError` with an
 installation command. An existing local directory missing its configuration retains `FileNotFoundError` with a
 dependency hint. The [offline Hub tests](../../tests/test_hub_optional_dependency.py) cover these routes, the
 existing push guard, and installed-Hub download forwarding and HTTP errors.

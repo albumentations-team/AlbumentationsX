@@ -8,7 +8,9 @@ xy, yx, and those with additional angle or size information.
 
 import math
 import warnings
+from array import array
 from collections.abc import Sequence
+from contextlib import suppress
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -56,6 +58,30 @@ def _converts_to_number(label: Any) -> bool:
     except (TypeError, ValueError, OverflowError):
         return False
     return True
+
+
+def _numeric_pairs(mapping: dict[Any, Any]) -> dict[Any, Any]:
+    """Return the pairs of a label_mapping that apply to a numeric label field and warn about the others. Strings such
+    as "1" apply: a JSON round trip makes them. Whether a field is numeric depends on the sample, so this never raises.
+    """
+    # array() checks a mapping of plain numbers in one pass; it rejects numeric strings, which the loop below accepts.
+    with suppress(TypeError, OverflowError):
+        array("d", [*mapping, *mapping.values()])
+        return mapping
+
+    numeric: dict[Any, Any] = {}
+    skipped: dict[Any, Any] = {}
+    for source, target in mapping.items():
+        applies = _converts_to_number(source) and _converts_to_number(target)
+        (numeric if applies else skipped)[source] = target
+    if skipped:
+        warnings.warn(
+            f"label_mapping pairs {skipped} are not numbers, but the labels of this field are. "
+            "These mappings will be ignored. Check your label_mapping configuration.",
+            UserWarning,
+            stacklevel=4,
+        )
+    return numeric
 
 
 def angle_to_2pi_range(angles: np.ndarray) -> np.ndarray:
@@ -380,20 +406,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
                     stacklevel=3,
                 )
         else:
-            # Numerical labels use the pairs as they are. Strings such as "1" count: a JSON round trip makes them.
-            numeric_mapping: dict[Any, Any] = {}
-            skipped: dict[Any, Any] = {}
-            for source, target in mapping.items():
-                applies = _converts_to_number(source) and _converts_to_number(target)
-                (numeric_mapping if applies else skipped)[source] = target
-            # Whether a field is numeric depends on the sample, so a pair that cannot apply must not raise.
-            if skipped:
-                warnings.warn(
-                    f"label_mapping pairs {skipped} are not numbers, but the labels of this field are. "
-                    "These mappings will be ignored. Check your label_mapping configuration.",
-                    UserWarning,
-                    stacklevel=3,
-                )
+            numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):
                 warnings.warn(
                     "label_mapping contains values that float32 cannot hold exactly. "

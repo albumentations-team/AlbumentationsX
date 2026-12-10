@@ -13,6 +13,7 @@ from ._functional_shared import (
     NUM_RGB_CHANNELS,
     add,
     add_weighted,
+    apply_cv2_filter,
     clip,
     convert_dtype,
     cv2,
@@ -176,11 +177,9 @@ def shot_noise(
         return convert_dtype(power(noisy_img, 1 / 2.2), dtype=input_dtype)
 
     # Apply inverse gamma correction to work in linear space
-    if img.shape[-1] == 1:
-        img_linear = np.empty_like(img)
-        cv2.pow(img, 2.2, dst=img_linear)
-    else:
-        img_linear = cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", cv2.pow(img, 2.2))
+    # The power is elementwise, so a one-channel view avoids OpenCV's channel limit.
+    img_linear = np.empty(img.shape, dtype=img.dtype)
+    cv2.pow(img.reshape(img.shape[0], -1), 2.2, dst=img_linear.reshape(img.shape[0], -1))
 
     # Scale image values and add small constant to avoid zero values
     scaled_img = (img_linear + scale * 1e-6) / scale
@@ -696,7 +695,8 @@ def sharpen_gaussian(
     else:
         blurred = cast(
             "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
-            cv2.GaussianBlur(
+            apply_cv2_filter(
+                cv2.GaussianBlur,
                 img,
                 ksize=(kernel_size, kernel_size),
                 sigmaX=sigma,

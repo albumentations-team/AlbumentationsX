@@ -7,11 +7,14 @@ from typing import Literal, cast
 import albucore
 from numpy.typing import NDArray
 
+from albumentations.core.utils import call_with_channel_axis
+
 from ._functional_shared import (
     NUM_MULTI_CHANNEL_DIMENSIONS,
     OPENCV_MAX_CHANNELS,
     ImageFloat32,
     ImageUInt8,
+    apply_cv2_filter,
     apply_uint8_lut,
     clip,
     convert_dtype,
@@ -77,7 +80,7 @@ def unsharp_mask(
             input.
 
     """
-    return albucore.unsharp_mask(image, ksize, sigma, alpha, threshold)
+    return call_with_channel_axis(albucore.unsharp_mask, image, ksize, sigma, alpha, threshold)
 
 
 def pixel_dropout(
@@ -362,7 +365,7 @@ def convolve(
     channels = img.shape[-1]
     if kernel.ndim == 3 and kernel.shape[0] != channels:
         raise ValueError(f"Expected one kernel per channel ({channels}), got {kernel.shape[0]}")
-    return albucore.convolve(img, kernel, border_mode)
+    return call_with_channel_axis(albucore.convolve, img, kernel, border_mode)
 
 
 def create_stochastic_convolution_kernel(
@@ -431,7 +434,7 @@ def separable_convolve(
             np.array(img, dtype=np.float32 if is_half else input_dtype.newbyteorder("="), copy=True, order="C"),
         )
     )
-    cv2.sepFilter2D(working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
     result: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]
     if input_dtype.type is np.uint8:
         uint8_working = cast("ImageUInt8", working)

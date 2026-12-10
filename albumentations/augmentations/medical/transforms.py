@@ -845,6 +845,7 @@ class HEStain(ImageOnlyTransform):
             return cast("np.ndarray", self.stain_matrix)
         if img is None:
             raise RuntimeError("Stain extraction requires an image-like target")
+        non_rgb_error(img)
         self.stain_extractor.fit(img)
         stain_matrix = self.stain_extractor.stain_matrix_target
         if stain_matrix is None:

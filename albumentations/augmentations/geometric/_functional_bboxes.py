@@ -672,8 +672,7 @@ def _fit_remapped_boxes(
     map_height, map_width = map_x.shape[:2]
     map_x = map_x.astype(np.float32, copy=False)
     map_y = map_y.astype(np.float32, copy=False)
-    # With float maps, OpenCV rounds nearest-neighbor ties by channel count. Fixed-point maps hold the sampled
-    # source pixel itself.
+    # A fixed-point map names the source pixel of each output pixel; image and mask remaps round ties the same way.
     sources = cv2.convertMaps(map_x, map_y, cv2.CV_16SC2, nninterpolation=True)[0]
 
     # No output pixel farther than this from a source pixel samples it. A non-finite map gives the whole extent.

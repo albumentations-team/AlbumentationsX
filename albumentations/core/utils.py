@@ -12,13 +12,31 @@ from collections.abc import Callable, Sequence
 from functools import wraps
 from typing import Any, Generic, Literal, TypeVar, cast
 
+import cv2
 import numpy as np
 import torch
+from albucore import get_opencv_max_channels
 
 from albumentations.core.label_manager import LabelManager
 
 from .serialization import Serializable
 from .type_definitions import NUM_VOLUME_DIMENSIONS
+
+
+def call_with_channel_axis(
+    function: Callable[..., np.ndarray], img: np.ndarray, *args: Any, **kwargs: Any
+) -> np.ndarray:
+    """Call a function that needs a channel axis, such as an Albucore operation. `(H, W)` input stays `(H, W)`."""
+    if img.ndim == 2:
+        return function(img[..., np.newaxis], *args, **kwargs)[..., 0]
+    return function(img, *args, **kwargs)
+
+
+def split_channels(img: np.ndarray) -> Sequence[np.ndarray]:
+    """Return writable 2D copies of the channels, like `cv2.split`, also above OpenCV's channel limit."""
+    if img.ndim > 2 and img.shape[-1] > get_opencv_max_channels():
+        return [img[..., channel].copy() for channel in range(img.shape[-1])]
+    return cv2.split(img)
 
 
 def get_shape(data: dict[str, Any]) -> tuple[int, int]:

@@ -17,6 +17,7 @@ from albumentations.core.transform_params import (
 )
 
 from ._color_shared import (
+    NUM_RGB_CHANNELS,
     PAIR,
     SEVEN,
     AfterValidator,
@@ -35,6 +36,8 @@ from ._color_shared import (
     nondecreasing,
     np,
 )
+
+_HSV_CHANNELS_ERROR = "HueSaturationValue transformation expects 1-channel or 3-channel images."
 
 
 def _equalize_mask_input(view: TargetView) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
@@ -289,8 +292,7 @@ class HueSaturationValue(ImageOnlyTransform):
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if not is_rgb_image(img) and not is_grayscale_image(img):
-            msg = "HueSaturationValue transformation expects 1-channel or 3-channel images."
-            raise TypeError(msg)
+            raise TypeError(_HSV_CHANNELS_ERROR)
         return fpixel.shift_hsv(img, hue_shift, sat_shift, val_shift)
 
     def apply_to_images(
@@ -301,6 +303,8 @@ class HueSaturationValue(ImageOnlyTransform):
         val_shift: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if images.shape[-1] not in (1, NUM_RGB_CHANNELS):
+            raise TypeError(_HSV_CHANNELS_ERROR)
         return fpixel.shift_hsv_images(images, hue_shift, sat_shift, val_shift)
 
     def sample_parameters(

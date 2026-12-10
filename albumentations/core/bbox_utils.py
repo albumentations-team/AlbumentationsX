@@ -114,6 +114,9 @@ class BboxParams(Params):
            min_area, min_visibility, min_width, min_height
         6. Convert back to the original format
 
+        Returned boxes are float64 for float64 input and float32 for every other input dtype. Calculations may use
+        float32, so a float64 result does not carry float64 precision.
+
         **clip_bboxes_on_input vs clip_after_transform:**
         - `clip_bboxes_on_input=True`: Happens ONCE before pipeline (fixes YOLO coords like -1e-6)
         - `clip_after_transform`: Happens AFTER EACH transform (handles augmentation-induced excursions)

@@ -412,8 +412,8 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     _targets: tuple[Targets | str, ...] | Targets | str = ()
     _target_apply_methods: ClassVar[Mapping[str, str]] = {}
     _available_keys: set[str]  # targets that this transform, as string, lower-cased
-    # Spatial axes of the mask targets that are passed through when they hold no pixels.
-    _mask_spatial_ranks: ClassVar[Mapping[str, int]] = MappingProxyType({"mask": 2, "mask3d": 3})
+    # The (H, W) axes of the mask targets that are passed through when their planes hold no pixels.
+    _mask_plane_axes: ClassVar[Mapping[str, slice]] = MappingProxyType({"mask": slice(0, 2), "mask3d": slice(1, 3)})
     _key2func: dict[
         str,
         Callable[..., Any],
@@ -1216,11 +1216,11 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         return {**self._additional_targets, **invocation.frame_state.routes}
 
     def _passes_through(self, key: str, value: Any) -> bool:
-        """Return whether a target keeps its input: it is absent, or it is a mask without pixels."""
+        """Return whether a target keeps its input: it is absent, or it is a mask with a zero height or width."""
         if value is None:
             return True
-        spatial_rank = self._mask_spatial_ranks.get(self._additional_targets.get(key, key))
-        return spatial_rank is not None and 0 in value.shape[:spatial_rank]
+        plane_axes = self._mask_plane_axes.get(self._additional_targets.get(key, key))
+        return plane_axes is not None and 0 in value.shape[plane_axes]
 
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Apply one parameter mapping to every target without target-specific values."""

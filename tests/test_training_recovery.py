@@ -342,3 +342,25 @@ def test_fully_eroded_crop_always_overlaps_the_box(box: tuple[float, ...]) -> No
 
     for _ in range(300):
         assert len(pipeline(image=_image(), bboxes=_rows(box))["bboxes"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("transform", "plane"),
+    [
+        (A.Resize3D(size=(2, 16, 20), p=1), (16, 20)),
+        (A.RandomResizedCrop3D(size=(2, 16, 20), p=1), (16, 20)),
+        (A.Affine3D(rotate_range={"x": (10, 10), "y": (0, 0), "z": (0, 0)}, p=1), (32, 40)),
+        (A.ElasticTransform3D(p=1), (32, 40)),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_mask3d_without_slices_keeps_no_slices(transform: A.BasicTransform, plane: tuple[int, int]) -> None:
+    result = _run(
+        transform,
+        volume=_image((4, 32, 40, 1)),
+        mask3d=np.zeros((0, 32, 40, 1), np.uint8),
+        masks3d=np.zeros((2, 0, 32, 40, 1), np.uint8),
+    )
+
+    assert result["mask3d"].shape == (0, *plane, 1)
+    assert result["masks3d"].shape == (2, 0, *plane, 1)

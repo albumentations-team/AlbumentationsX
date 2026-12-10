@@ -32,7 +32,7 @@ class BaseTensorTransform(BasicTransform):
     """Mark terminal transforms that accept NumPy targets and return Tensors."""
 
     _is_tensor_terminal = True
-    _mask_spatial_ranks: ClassVar[Mapping[str, int]] = MappingProxyType({})  # a mask without pixels is converted too
+    _mask_plane_axes: ClassVar[Mapping[str, slice]] = MappingProxyType({})  # a mask without pixels is converted too
 
 
 def _vector_field_to_tensor(field: np.ndarray, dimensions: int) -> torch.Tensor:

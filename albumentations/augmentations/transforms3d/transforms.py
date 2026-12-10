@@ -13,7 +13,6 @@ from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
 import torch
-from albucore import resize3d
 from pydantic import AfterValidator, field_validator, model_validator
 
 from albumentations.augmentations.crops._sampling import SamplingMethod, sample_3d_crop_shape
@@ -812,10 +811,10 @@ class Resize3D(Transform3D):
         return SampledParams(params={"source_shape": _reference_volume_shape(targets)})
 
     def apply_to_volume(self, volume: VolumeType | torch.Tensor, **params: Any) -> VolumeType:
-        return cast("VolumeType", resize3d(volume, self.size, self.interpolation))
+        return cast("VolumeType", f3d.resize_3d(volume, self.size, self.interpolation))
 
     def apply_to_mask3d(self, mask3d: VolumeType, **params: Any) -> VolumeType:
-        return resize3d(mask3d, self.size, self.mask_interpolation)
+        return cast("VolumeType", f3d.resize_3d(mask3d, self.size, self.mask_interpolation))
 
     def apply_to_keypoints(
         self,
@@ -975,7 +974,7 @@ class RandomResizedCrop3D(Transform3D):
         crop_coords: tuple[int, int, int, int, int, int],
         **params: Any,
     ) -> VolumeType:
-        return cast("VolumeType", resize3d(_crop_3d(volume, crop_coords), self.size, self.interpolation))
+        return cast("VolumeType", f3d.resize_3d(_crop_3d(volume, crop_coords), self.size, self.interpolation))
 
     def apply_to_mask3d(
         self,
@@ -983,7 +982,7 @@ class RandomResizedCrop3D(Transform3D):
         crop_coords: tuple[int, int, int, int, int, int],
         **params: Any,
     ) -> VolumeType:
-        return cast("VolumeType", resize3d(_crop_3d(mask3d, crop_coords), self.size, self.mask_interpolation))
+        return cast("VolumeType", f3d.resize_3d(_crop_3d(mask3d, crop_coords), self.size, self.mask_interpolation))
 
     def apply_to_keypoints(
         self,

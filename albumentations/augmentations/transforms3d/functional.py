@@ -15,7 +15,7 @@ from typing import Any, Literal, cast
 import cv2
 import numpy as np
 import torch
-from albucore import clip, pad3d, remap3d, warp_affine3d
+from albucore import clip, pad3d, remap3d, resize3d, warp_affine3d
 from albucore.tensor_bridge import numpy_to_tensor_storage
 from numpy.typing import NDArray
 
@@ -125,6 +125,33 @@ def _prepare_tensor_resampled_volume(
     return working_volume, original_dtype, is_channel_less, needs_mask_promotion
 
 
+def _volume_channels(volume: np.ndarray | torch.Tensor) -> int:
+    """Return the channel count of a DHWC array or a CDHW Tensor."""
+    return volume.shape[0] if isinstance(volume, torch.Tensor) else volume.shape[-1]
+
+
+def resize_3d(
+    volume: VolumeType | torch.Tensor,
+    size: tuple[int, int, int],
+    interpolation: int,
+) -> VolumeType | torch.Tensor:
+    """Resize a volume or mask to `size`; a mask without slices gets the output plane and stays without slices."""
+    if _has_no_slices(volume):
+        return _without_slices(volume, size[1:])
+    return resize3d(volume, size, interpolation)
+
+
+def _has_no_slices(volume: np.ndarray | torch.Tensor) -> bool:
+    return (volume.shape[-3] if isinstance(volume, torch.Tensor) else volume.shape[0]) == 0
+
+
+def _without_slices(volume: VolumeType | torch.Tensor, plane: tuple[int, ...]) -> VolumeType | torch.Tensor:
+    """Return a depth-0 mask with the `(H, W)` plane of the output."""
+    if isinstance(volume, torch.Tensor):
+        return volume.new_empty((*volume.shape[:-2], *plane))
+    return cast("VolumeType", np.empty((0, *plane, *volume.shape[3:]), dtype=volume.dtype))
+
+
 def affine_3d(
     volume: VolumeType | torch.Tensor,
     matrix: np.ndarray,
@@ -141,6 +168,8 @@ def affine_3d(
     Albucore owns CPU Torch sampling and its matrix, interpolation, and border semantics. This adapter adds or removes
     the implicit channel required by channel-less masks and temporarily promotes non-native integer masks when needed.
     """
+    if _has_no_slices(volume):
+        return _without_slices(volume, output_shape[1:])
     working_volume: VolumeType | torch.Tensor
     if isinstance(volume, np.ndarray):
         (
@@ -208,6 +237,10 @@ def affine_3d_batch(
     is_mask: bool = False,
 ) -> np.ndarray | torch.Tensor:
     """Resample a collection with one shared affine matrix."""
+    if (volumes.shape[-3] if isinstance(volumes, torch.Tensor) else volumes.shape[1]) == 0:
+        if isinstance(volumes, torch.Tensor):
+            return volumes.new_empty((*volumes.shape[:-2], *output_shape[1:]))
+        return np.empty((len(volumes), 0, *output_shape[1:], *volumes.shape[4:]), dtype=volumes.dtype)
     if isinstance(volumes, torch.Tensor):
         is_channel_less = volumes.ndim == 4
         working_tensor = volumes.unsqueeze(1) if is_channel_less else volumes
@@ -370,6 +403,8 @@ def elastic_transform_3d(
     is_mask: bool = False,
 ) -> VolumeType | torch.Tensor:
     """Build and apply a compact elastic pull field to one volume or mask."""
+    if _has_no_slices(volume):
+        return volume
     source_shape = get_volume_shape(volume)
     recorded_shape = tuple(sampler["volume_shape"])
     if source_shape != recorded_shape:

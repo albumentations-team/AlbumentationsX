@@ -113,10 +113,18 @@ def _restore_number(value: float, element_type: type) -> bool | int | float:
     return int(value)
 
 
+def _python_scalars(labels: np.ndarray) -> list[Any]:
+    """Return an object array as Python scalars. A NumPy scalar rounds the other operand of a comparison to float."""
+    return [label.item() if isinstance(label, np.generic) else label for label in labels.tolist()]
+
+
 def _dtype_holds(dtype: np.dtype, labels: np.ndarray) -> bool:
     """Return True when an array of a numeric or bool `dtype` keeps each label. A float dtype may round."""
     values = labels.tolist()  # a list is faster to scan than an object array
     label_types = set(map(type, values))
+    if any(issubclass(label_type, np.generic) for label_type in label_types):
+        values = _python_scalars(labels)
+        label_types = set(map(type, values))
     if not all(issubclass(label_type, (Real, np.bool_)) for label_type in label_types):
         return False
     if dtype.kind == "f" or not values:
@@ -145,7 +153,7 @@ def restore_label_array(labels: np.ndarray, dtype: np.dtype) -> np.ndarray:
     if dtype.kind in "iu" and _dtype_holds(np.dtype(np.float64), labels):
         widened = labels.astype(np.float64)
         # float64 must keep each value; NaN equals nothing, itself included.
-        if all(new == old or _is_nan(old) for new, old in zip(widened.tolist(), labels.tolist(), strict=True)):
+        if all(new == old or _is_nan(old) for new, old in zip(widened.tolist(), _python_scalars(labels), strict=True)):
             return widened
     return labels
 
@@ -514,7 +522,7 @@ class LabelManager:
         """
         if primary_dtype is None:
             if isinstance(field_data, np.ndarray):
-                field_data = field_data.tolist()
+                field_data = _array_labels(field_data)
             return self._analyze_input(field_data)
         return self._analyze_input(field_data, primary_dtype)
 

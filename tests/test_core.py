@@ -23,7 +23,7 @@ from albumentations.core.composition import (
     SomeOf,
 )
 from albumentations.core.invocation import SamplingContext
-from albumentations.core.label_manager import LabelManager, has_values_beyond_float32
+from albumentations.core.label_manager import LabelManager, has_values_beyond_float32, restore_label_array
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import DualTransform, ImageOnlyTransform, NoOp
 from tests.conftest import (
@@ -2226,6 +2226,36 @@ def test_empty_primary_label_list_stays_a_list_with_array_donor_labels(remaining
     )["labels"]
 
     assert _typed(result) == _typed([3] if remaining_rows else [])
+
+
+def test_empty_primary_label_list_takes_float_donor_labels_with_nan():
+    image = np.zeros((100, 100, 3), np.uint8)
+    compose = A.Compose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(100, 200), cell_shape=(100, 100), center_range=(0.5, 0.5), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    boxes = np.array([[10, 10, 90, 90]] * 2, np.float32)
+
+    result = compose(
+        image=image,
+        bboxes=np.empty((0, 4), np.float32),
+        labels=[],
+        mosaic_metadata=[{"image": image, "bboxes": boxes, "bbox_labels": {"labels": np.array([0.1, np.nan])}}],
+    )["labels"]
+
+    np.testing.assert_array_equal(result, [0.1, np.nan])
+
+
+@pytest.mark.parametrize(
+    ("labels", "dtype"),
+    [([np.int64(2**53 + 1), 2.5], np.int64), ([np.float64(2**63)], np.int64)],
+    ids=["integer-beyond-float64", "float-beyond-int64"],
+)
+def test_numpy_scalar_labels_are_compared_exactly(labels, dtype):
+    result = restore_label_array(np.array(labels, dtype=object), np.dtype(dtype))
+
+    assert [int(label) for label in result] == [int(label) for label in labels]
 
 
 def test_label_swap_groups_equal_labels_of_different_types():

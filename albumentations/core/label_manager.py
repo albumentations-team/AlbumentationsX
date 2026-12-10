@@ -110,6 +110,21 @@ def _restore_number(value: float, element_type: type) -> bool | int | float:
     return int(value)
 
 
+def _dtype_holds(dtype: np.dtype, labels: np.ndarray) -> bool:
+    """Return True when an array of a numeric or bool `dtype` keeps each label. A float dtype may round."""
+    values = labels.tolist()  # a list is faster to scan than an object array
+    label_types = set(map(type, values))
+    if not all(issubclass(label_type, (Real, np.bool_)) for label_type in label_types):
+        return False
+    if dtype.kind == "f" or not values:
+        return True
+    lowest, highest = (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
+    if not (lowest <= min(values) and max(values) <= highest):
+        return False
+    # NaN passes the range test when it is not first, and then has a remainder. Plain integers need no such check.
+    return label_types == {int} or not any(label % 1 for label in values)
+
+
 def custom_sort(item: Any) -> tuple[int, Real | str]:
     """Return a sort key (priority, value) so labels sort consistently: numbers first (priority 0),
     then strings (priority 1). Used for ordering.
@@ -403,6 +418,13 @@ class LabelManager:
 
     def __init__(self) -> None:
         self.metadata: dict[str, dict[str, LabelMetadata]] = defaultdict(dict)
+        # Per (data_name, label_field) that came without rows: the dtype of an array, or None for another container.
+        self._empty_input_dtypes: dict[tuple[str, str], np.dtype | None] = {}
+
+    def record_empty_field(self, data_name: str, label_field: str, field_data: Any) -> None:
+        """Remember the container of a label field without rows. The primary input comes first and is the one kept."""
+        dtype = field_data.dtype if isinstance(field_data, np.ndarray) else None
+        self._empty_input_dtypes.setdefault((data_name, label_field), dtype)
 
     def process_field(self, data_name: str, label_field: str, field_data: Any) -> np.ndarray:
         """Process a label field: analyze or update metadata, fit or update encoder, return
@@ -429,7 +451,7 @@ class LabelManager:
                 metadata.encoder.update(field_data)
         else:
             # First time seeing this field, analyze and create metadata
-            metadata = self._analyze_input(field_data)
+            metadata = self._analyze_input(field_data, self._empty_input_dtypes.get((data_name, label_field)))
             self.metadata[data_name][label_field] = metadata
             first_seen = True
 
@@ -447,9 +469,12 @@ class LabelManager:
             return _restore_numbers(decoded_data, metadata.element_type)
         return self._restore_type(decoded_data, metadata)
 
-    def _analyze_input(self, field_data: Any) -> LabelMetadata:
+    def _analyze_input(self, field_data: Any, empty_primary_dtype: np.dtype | None = None) -> LabelMetadata:
         """Analyze input label data and create LabelMetadata (input_type, is_numerical, dtype,
         optional LabelEncoder). Used when processing a field.
+
+        `empty_primary_dtype` is set when the primary input was an empty array and `field_data` comes from a donor.
+        The primary input then gives the container and dtype, and the donor labels decide the encoding.
         """
         input_type = type(field_data)
         dtype = field_data.dtype if isinstance(field_data, np.ndarray) else None
@@ -472,6 +497,10 @@ class LabelManager:
         else:
             # Default to non-numerical for empty sequences, single strings, or other types
             is_numerical = False
+
+        if empty_primary_dtype is not None:
+            input_type, dtype, element_type = np.ndarray, empty_primary_dtype, None
+            is_numerical = is_numerical and np.issubdtype(empty_primary_dtype, np.number)
 
         # Annotation columns are float32, so values it cannot hold travel as indices into an encoder table.
         if is_numerical and has_values_beyond_float32(field_data):
@@ -555,18 +584,16 @@ class LabelManager:
 
     @staticmethod
     def _cast_to_original_dtype(decoded_data: np.ndarray, dtype: np.dtype) -> np.ndarray:
-        """Cast decoded labels to the input dtype unless a donor id does not fit it."""
-        if dtype.kind in "iu" and decoded_data.dtype == object and decoded_data.size:
-            limits = np.iinfo(dtype)
-            if min(decoded_data) < limits.min or max(decoded_data) > limits.max:
-                return decoded_data
+        """Cast decoded labels to the input dtype unless it cannot hold a donor label."""
+        if dtype.kind in "biuf" and decoded_data.dtype == object and not _dtype_holds(dtype, decoded_data):
+            return decoded_data
         return decoded_data.astype(dtype)
 
-    def handle_empty_data(self) -> list[Any]:
-        """Handle the case when label data is empty or missing by returning an empty
-        list. Gives callers a consistent return type. For process_field.
-        """
-        return []
+    def handle_empty_data(self, data_name: str, label_field: str) -> list[Any] | np.ndarray:
+        """Return a label field without rows: an empty array of the input dtype for array input, else an empty list."""
+        metadata = self.metadata.get(data_name, {}).get(label_field)
+        dtype = self._empty_input_dtypes.get((data_name, label_field)) if metadata is None else metadata.dtype
+        return [] if dtype is None else np.empty(0, dtype)
 
     def get_replay_state(self) -> LabelReplayState:
         """Snapshot label interpretation without retaining live processors or encoders."""

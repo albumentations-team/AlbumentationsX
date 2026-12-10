@@ -1993,6 +1993,64 @@ def test_dropout_selects_boxes_of_every_type_of_an_equal_label(transform):
     assert (result[:, 30:] == (255 if isinstance(transform, A.ConstrainedCoarseDropout) else 0)).any()
 
 
+@pytest.mark.parametrize(
+    ("primary", "donor", "expected"),
+    [
+        (np.empty(0, np.int64), 3, np.array([3], np.int64)),
+        (np.empty(0, np.float64), 3, np.array([3], np.float64)),
+        (np.empty(0, np.int64), 900100012345, np.array([900100012345], np.int64)),
+        (np.empty(0, np.uint8), 900100012345, np.array([900100012345], object)),
+        (np.empty(0, bool), True, np.array([True])),
+        (np.empty(0, bool), 3, np.array([3], object)),
+        (np.empty(0, np.float64), "cat", np.array(["cat"], object)),
+        (np.empty(0, str), "cat", np.array(["cat"])),
+        (np.empty(0, object), 3, np.array([3], object)),
+        ([], 3, [3]),
+    ],
+    ids=["int64", "float64", "large-id", "out-of-range", "bool", "not-bool", "str-donor", "str", "object", "list"],
+)
+def test_empty_primary_label_container_takes_donor_labels(primary, donor, expected):
+    image = np.zeros((100, 100, 3), np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    compose = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    data = {
+        "image": image,
+        "bboxes": np.empty((0, 4), np.float32),
+        "labels": primary,
+        "copy_paste_metadata": [{"image": image, "mask": mask, "bbox_labels": {"labels": donor}}],
+    }
+
+    first = compose(**data)
+    replayed = A.ReplayCompose.replay(first["replay"], **data)
+
+    for result in (first["labels"], replayed["labels"]):
+        assert type(result) is type(expected)
+        np.testing.assert_array_equal(result, expected, strict=isinstance(expected, np.ndarray))
+
+
+@pytest.mark.parametrize("rows", [0, 1], ids=["no-rows", "all-rows-cropped"])
+@pytest.mark.parametrize("target", ["bboxes", "keypoints"])
+def test_label_array_without_rows_stays_an_array(target, rows):
+    coord_format = "pascal_voc" if target == "bboxes" else "xy"
+    columns = 4 if target == "bboxes" else 2
+    compose = A.Compose(
+        [A.Crop(x_min=5, y_min=5, x_max=9, y_max=9)], **_annotation_params(target, coord_format, ["labels"])
+    )
+
+    result = compose(
+        image=np.zeros((9, 9, 3), np.uint8),
+        **{target: np.array([[0, 0, 2, 2]] * rows, np.float32).reshape(-1, 4)[:, :columns]},
+        labels=np.ones(rows, np.int16),
+    )["labels"]
+
+    np.testing.assert_array_equal(result, np.empty(0, np.int16), strict=True)
+
+
 LARGE_IDS = [16777216, 16777217, 900100012345]
 
 

@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from albucore import ImageInputT
     from numpy.typing import NDArray
 
-from albumentations.core.utils import get_volume_shape
+from albumentations.core.utils import get_volume_shape, split_channels
 
 from ._functional_shared import (
     MAX_VALUES_BY_DTYPE,
@@ -622,6 +622,10 @@ def channel_shuffle(
     ):
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", _swap_rgb_channels(img))
 
+    if img.shape[-1] > OPENCV_MAX_CHANNELS:
+        return cast(
+            "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", np.take(img, channels_shuffled, axis=-1)
+        )
     img = cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", np.ascontiguousarray(img))
     output = np.empty(img.shape, dtype=img.dtype)
     from_to = []
@@ -1079,7 +1083,7 @@ def to_gray_desaturation(
             wide_max = np.max(img, axis=-1, keepdims=True).astype(np.uint16)
             wide_min = np.min(img, axis=-1, keepdims=True).astype(np.uint16)
             return ((wide_max + wide_min) >> 1).astype(np.uint8)
-        channels = cv2.split(img)
+        channels = split_channels(img)
         ch_max = channels[0]
         ch_min = channels[0]
         for channel in channels[1:]:

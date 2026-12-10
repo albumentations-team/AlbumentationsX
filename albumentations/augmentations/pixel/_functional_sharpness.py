@@ -12,6 +12,7 @@ from ._functional_shared import (
     OPENCV_MAX_CHANNELS,
     ImageFloat32,
     ImageUInt8,
+    apply_cv2_filter,
     apply_uint8_lut,
     clip,
     convert_dtype,
@@ -431,7 +432,7 @@ def separable_convolve(
             np.array(img, dtype=np.float32 if is_half else input_dtype.newbyteorder("="), copy=True, order="C"),
         )
     )
-    cv2.sepFilter2D(working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
     result: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]
     if input_dtype.type is np.uint8:
         uint8_working = cast("ImageUInt8", working)

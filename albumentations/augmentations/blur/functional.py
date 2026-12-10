@@ -20,7 +20,7 @@ from numpy.typing import NDArray
 from pydantic import ValidationInfo
 
 from albumentations.augmentations.geometric.functional import scale
-from albumentations.augmentations.pixel.functional import convolve
+from albumentations.augmentations.pixel.functional import apply_cv2_filter, convolve
 from albumentations.core.type_definitions import EIGHT, ImageFloat32, ImageUInt8
 
 __all__ = ["box_blur", "central_zoom", "defocus", "glass_blur", "zoom_blur"]
@@ -85,7 +85,7 @@ def glass_blur(
         # The byte workspace avoids a measured small-image Gaussian slowdown.
         working = working.copy(order="C")
     x = np.empty_like(working, order="C")
-    cv2.GaussianBlur(working, sigmaX=sigma, ksize=(0, 0), dst=x)
+    apply_cv2_filter(cv2.GaussianBlur, working, sigmaX=sigma, ksize=(0, 0), dst=x)
 
     # Each pixel moves as one opaque item, so a swap costs the same for any channel count.
     width = img.shape[1]
@@ -120,7 +120,7 @@ def glass_blur(
         raise ValueError(f"Unsupported mode `{mode}`. Supports only `fast` and `exact`.")
 
     result = np.empty_like(x)
-    cv2.GaussianBlur(x, sigmaX=sigma, ksize=(0, 0), dst=result)
+    apply_cv2_filter(cv2.GaussianBlur, x, sigmaX=sigma, ksize=(0, 0), dst=result)
     if img.dtype.type is np.float16:
         return convert_dtype(result, cast("np.dtype[np.float16]", img.dtype))
     return result
@@ -474,7 +474,8 @@ def _pillow_gaussian_blur_uint8(
         vertical_kernel,
         vertical_kernel,
     ):
-        cv2.filter2D(
+        apply_cv2_filter(
+            cv2.filter2D,
             result,
             ddepth=cv2.CV_64F,
             kernel=filter_kernel,
@@ -511,7 +512,8 @@ def _pillow_gaussian_blur_float32(
         vertical_kernel,
         vertical_kernel,
     ):
-        cv2.filter2D(
+        apply_cv2_filter(
+            cv2.filter2D,
             result,
             ddepth=-1,
             kernel=filter_kernel,

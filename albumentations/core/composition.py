@@ -71,7 +71,7 @@ from .type_definitions import (
     StackedMasks4D,
     Targets,
 )
-from .utils import DataProcessor, format_args, get_shape
+from .utils import DataProcessor, format_args, get_shape, split_channels
 
 __all__ = [
     "BaseCompose",
@@ -704,7 +704,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         for child in selective.transforms:
             sub_image = cls._apply_unactivated_node(child, {"image": sub_image}, invocation)["image"]
         output_image = image.copy()
-        for channel_index, channel in zip(selective.channels, cv2.split(sub_image), strict=True):
+        for channel_index, channel in zip(selective.channels, split_channels(sub_image), strict=True):
             output_image[:, :, channel_index] = channel
         data["image"] = np.ascontiguousarray(output_image)
         return data
@@ -4401,7 +4401,7 @@ class SelectiveChannelTransform(BaseCompose):
         def build_snapshot(sub_data: Mapping[str, Any]) -> Mapping[str, Any]:
             snapshot = data.copy()
             output_image = image.copy()
-            for channel_index, channel in zip(self.channels, cv2.split(sub_data["image"]), strict=True):
+            for channel_index, channel in zip(self.channels, split_channels(sub_data["image"]), strict=True):
                 output_image[:, :, channel_index] = channel
             snapshot_image = np.ascontiguousarray(output_image)
             snapshot["image"] = numpy_to_tensor_spatial(snapshot_image, "image") if tensor_image else snapshot_image
@@ -4430,7 +4430,7 @@ class SelectiveChannelTransform(BaseCompose):
                     )["image"]
 
         output_image = image.copy()
-        for channel_index, channel in zip(self.channels, cv2.split(sub_image), strict=True):
+        for channel_index, channel in zip(self.channels, split_channels(sub_image), strict=True):
             output_image[:, :, channel_index] = channel
         output_image = np.ascontiguousarray(output_image)
         data["image"] = numpy_to_tensor_spatial(output_image, "image") if tensor_image else output_image

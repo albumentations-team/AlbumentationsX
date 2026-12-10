@@ -205,10 +205,10 @@ class MaskDropout(DualTransform):
             inpaint_method = cv2.INPAINT_TELEA if self.fill == "inpaint_telea" else cv2.INPAINT_NS
             # OpenCV inpaints these inputs natively and drops a single channel axis.
             if img.dtype == np.uint8 or (img.dtype == np.float32 and img.shape[-1] == 1):
-                result = cv2.inpaint(img, dropout_mask, radius, inpaint_method).reshape(img.shape)
+                result = fdropout.inpaint(img, dropout_mask, radius, inpaint_method).reshape(img.shape)
                 return cast("NDArray[np.uint8] | NDArray[np.float32]", result)
             working, _ = to_uint8_working_image(img)
-            result = cv2.inpaint(working, dropout_mask, radius, inpaint_method).reshape(img.shape)
+            result = fdropout.inpaint(working, dropout_mask, radius, inpaint_method).reshape(img.shape)
             return fdropout.restore_inpainted(cast("ImageUInt8", result), img, dropout_mask)
 
         return fdropout.fill_masked_pixels(img, dropout_mask, self.fill)

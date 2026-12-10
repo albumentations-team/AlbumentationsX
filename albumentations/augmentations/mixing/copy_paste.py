@@ -1318,7 +1318,7 @@ class CopyAndPaste(DualTransform):
 
         Existing masks under instance binding arrive 4-D from `Compose._add_grayscale_channels`;
         direct callers may provide a 3-D stacked array. Multi-channel stacks, empty ones included, take
-        the pasted instances in every channel and in their own dtype.
+        the pasted instances in every channel.
         """
         if masks.ndim == 3:
             masks = masks[..., np.newaxis]
@@ -1367,18 +1367,24 @@ class CopyAndPaste(DualTransform):
             return masks
 
         existing, pasted = self._normalize_existing_masks(masks, paste_instance_masks)
-        if existing.size == 0:
-            return StackedMasks4D(pasted)
 
         # ID-driven path (instance binding active): index masks by surviving _bbox_instance_id values
         # so the output stays row-aligned with `apply_to_bboxes`. Without this, upstream bbox-only
         # filtering (e.g. Crop with min_area) leaves position != ID and mask rows attach to wrong ids.
-        surviving = self._select_surviving_masks(existing, paste_surviving_ids_ordered, paste_surviving_indices)
+        surviving = (
+            existing
+            if existing.size == 0
+            else self._select_surviving_masks(existing, paste_surviving_ids_ordered, paste_surviving_indices)
+        )
         if surviving.size == 0:
+            # The zero-size placeholder of an empty instance binding has no dtype of its own.
+            if existing.shape[1:3] != (0, 0):
+                pasted = pasted.astype(existing.dtype, copy=False)
             return StackedMasks4D(pasted)
 
         self._zero_out_paste_region(surviving, paste_region)
-        return StackedMasks4D(np.concatenate([surviving, pasted], axis=0))
+        # The pasted footprints are uint8 and must not promote bool or int8 stacks.
+        return StackedMasks4D(np.concatenate([surviving, pasted], dtype=existing.dtype, casting="unsafe"))
 
     def apply_to_bboxes(
         self,

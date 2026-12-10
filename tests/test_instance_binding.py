@@ -3349,3 +3349,50 @@ def test_crop_and_pad_keeps_masks_aligned_when_the_crop_removes_a_leading_instan
 
     assert [item["bbox_labels"]["label"] for item in result["instances"]] == ["kept"]
     assert np.asarray(result["instances"][0]["mask"]).sum() == 100
+
+
+@pytest.mark.parametrize("instance_count", [0, 1])
+@pytest.mark.parametrize(
+    ("transform", "metadata_key", "metadata", "added"),
+    [
+        (
+            A.CopyAndPaste(p=1),
+            "copy_paste_metadata",
+            [{"image": _make_image(8, 8), "mask": np.ones((8, 8), np.uint8)}],
+            1,
+        ),
+        (
+            A.Mosaic(grid_yx=(2, 2), target_size=(100, 100), cell_shape=(100, 100), p=1),
+            "mosaic_metadata",
+            [
+                {
+                    "image": _make_image(),
+                    "masks": _make_mask(region=(20, 60, 20, 60))[None],
+                    "bboxes": np.array([[20, 20, 60, 60]]),
+                }
+            ]
+            * 3,
+            3,
+        ),
+    ],
+    ids=["copy_paste", "mosaic"],
+)
+def test_packed_mask_binding_with_transforms_that_add_instances(
+    instance_count: int,
+    transform: A.BasicTransform,
+    metadata_key: str,
+    metadata: list[dict[str, Any]],
+    added: int,
+) -> None:
+    pipeline = A.Compose(
+        [A.OneOf([transform], p=1)],
+        instance_binding=["mask", "bboxes"],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+    instance = {"mask": _make_mask(region=(20, 60, 20, 60)), "bbox": np.array([20, 20, 60, 60], np.float32)}
+
+    result = pipeline(image=_make_image(), instances=[instance] * instance_count, **{metadata_key: metadata})
+
+    assert len(result["instances"]) >= added
+    assert all(item["mask"].shape[:2] == (100, 100) and item["mask"].any() for item in result["instances"])

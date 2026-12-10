@@ -515,13 +515,19 @@ class LabelManager:
         self.metadata: dict[str, dict[str, LabelMetadata]] = defaultdict(dict)
         # Per (data_name, label_field) that came without rows: the dtype of an array, or None for another container.
         self._empty_input_dtypes: dict[tuple[str, str], np.dtype | None] = {}
-        # Fields that transforms added rows to, whose columns a replay record reuses.
+        # Fields whose encoded rows a replay record reuses.
         self._extended_fields: set[tuple[str, str]] = set()
 
     def record_empty_field(self, data_name: str, label_field: str, field_data: Any) -> None:
         """Remember the container of a label field without rows. The primary input comes first and is the one kept."""
         dtype = field_data.dtype if isinstance(field_data, np.ndarray) else None
         self._empty_input_dtypes.setdefault((data_name, label_field), dtype)
+
+    def record_fields_in_replay(self) -> None:
+        """Record every field for replay: a transform keeps encoded rows of this call in its parameters."""
+        self._extended_fields.update(
+            (data_name, label_field) for data_name, fields in self.metadata.items() for label_field in fields
+        )
 
     def process_field(self, data_name: str, label_field: str, field_data: Any) -> np.ndarray:
         """Process a label field: analyze or update metadata, fit or update encoder, return

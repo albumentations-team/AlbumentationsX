@@ -410,7 +410,14 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
             # matches no point, and a target that it does not have is a rename.
             encoded_mapping.update(metadata.encoder.encode_mapping(mapping))
         elif metadata.maps_other_labels:
-            encoded_mapping.update(_column_mapping(mapping, metadata))
+            # Recorded rows hold numbers, which a JSON round trip spells as strings; this call's rows hold other labels.
+            strings = {source: target for source, target in mapping.items() if isinstance(source, str)}
+            numbers = {
+                _parse_number(source): _parse_number(target)
+                for source, target in mapping.items()
+                if _converts_to_number(source) and _converts_to_number(target)
+            }
+            encoded_mapping.update(_column_mapping({**strings, **numbers}, metadata))
         else:
             numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):

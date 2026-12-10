@@ -949,11 +949,35 @@ def test_replay_on_other_keypoint_labels_applies_label_mapping(recorded_labels, 
     }
     data = {"image": image, "keypoints": np.array([[70, 70]], np.float32), "copy_paste_metadata": [donor]}
     saved = pipeline(**data, labels=recorded_labels)["replay"]
+    if recorded_labels == [1]:
+        # JSON turns the numeric sources of the mapping into strings.
+        saved["keypoint_params"] = json.loads(json.dumps(saved["keypoint_params"]))
 
     replayed = A.ReplayCompose.replay(saved, **data, labels=replayed_labels)["labels"]
 
     # A swapped pair also swaps rows, so compare the labels without their order.
     assert sorted(replayed, key=repr) == sorted([mapping[replayed_labels[0]], mapping[recorded_labels[0]]], key=repr)
+
+
+@pytest.mark.parametrize("replayed_labels", [["dog"], [7], []], ids=["fewer-rows", "numbers", "empty"])
+def test_mosaic_replay_of_replicated_primary_cells_returns_the_recorded_labels(replayed_labels) -> None:
+    image = np.zeros((96, 128, 3), dtype=np.uint8)
+    box = np.array([[16, 12, 64, 48]], dtype=np.float32)
+    pipeline = A.ReplayCompose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(96, 256), cell_shape=(96, 128), center_range=(0.5, 0.5), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        seed=137,
+        telemetry=False,
+    )
+
+    def data(labels):
+        return {"image": image, "bboxes": np.repeat(box, len(labels), 0), "labels": labels, "mosaic_metadata": []}
+
+    recorded = pipeline(**data(["cat", "bird"]))
+
+    replayed = A.ReplayCompose.replay(recorded["replay"], **data(replayed_labels))
+
+    assert replayed["labels"] == recorded["labels"]
 
 
 @pytest.mark.parametrize("missing_processors", [("bboxes",), ("keypoints",), ("bboxes", "keypoints")])

@@ -427,32 +427,36 @@ def compute_visible_bboxes(
 
 def compute_hidden_by_later_donors(
     footprints: np.ndarray,
+    windows: list[tuple[slice, slice]],
     min_visibility: float,
-) -> tuple[list[int], dict[int, np.ndarray]]:
+) -> tuple[list[int], dict[int, tuple[np.ndarray, bool]]]:
     """Compare each pasted footprint with the union of those pasted after it, for CopyAndPaste.
 
     Args:
         footprints (np.ndarray): (K, H, W) uint8 donor footprints of 0 and 1, in paste order.
+        windows (list[tuple[slice, slice]]): Row and column slices that hold each footprint. Only they are scanned.
         min_visibility (float): Smallest visible fraction of its footprint that keeps a donor.
 
     Returns:
-        tuple[list[int], dict[int, np.ndarray]]: Indices of the kept donors in paste order, and the (H, W) hidden
-            pixels of each kept donor that lost some.
+        tuple[list[int], dict[int, tuple[np.ndarray, bool]]]: Indices of the kept donors in paste order, and for
+            each kept donor that lost pixels the hidden pixels inside its window and whether any pixel stays visible.
 
     """
-    covered = footprints[-1].copy()
+    covered = np.zeros_like(footprints[0])
+    covered[windows[-1]] = footprints[-1][windows[-1]]
     kept = [len(footprints) - 1]
-    hidden_by_index: dict[int, np.ndarray] = {}
+    hidden_by_index: dict[int, tuple[np.ndarray, bool]] = {}
     for index in range(len(footprints) - 2, -1, -1):
-        footprint = footprints[index]
-        hidden = cv2.bitwise_and(footprint, covered)
+        footprint = footprints[index][windows[index]]
+        below = covered[windows[index]]
+        hidden = cv2.bitwise_and(footprint, below)
         hidden_area = cv2.countNonZero(hidden)
-        cv2.bitwise_or(covered, footprint, dst=covered)
+        cv2.bitwise_or(below, footprint, dst=below)
         if hidden_area:
             area = cv2.countNonZero(footprint)
             if (area - hidden_area) / area < min_visibility:
                 continue
-            hidden_by_index[index] = hidden
+            hidden_by_index[index] = hidden, hidden_area < area
         kept.append(index)
     return kept[::-1], hidden_by_index
 

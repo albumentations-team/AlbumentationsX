@@ -1088,6 +1088,7 @@ class CopyAndPaste(DualTransform):
             bbox_processor,
             kp_processor,
         )
+        stamped_item["window"] = slice(y0, y0 + h_s), slice(x0, x0 + w_s)
         return stamped_item, stamped_mask, instance_mask
 
     def _build_stamped_item(
@@ -1228,16 +1229,22 @@ class CopyAndPaste(DualTransform):
         what stays visible, and drop it with its labels and keypoints below `min_visibility_after_paste`.
         """
         bbox_processor = cast("BboxProcessor | None", self.get_processor("bboxes"))
-        kept, hidden_by_index = fmixing.compute_hidden_by_later_donors(footprints, self.min_visibility_after_paste)
-        for index, hidden in hidden_by_index.items():
-            footprint, item = footprints[index], items[index]
-            if not np.array_equal(footprint, hidden):
+        windows = [item["window"] for item in items]
+        kept, hidden_by_index = fmixing.compute_hidden_by_later_donors(
+            footprints,
+            windows,
+            self.min_visibility_after_paste,
+        )
+        for index, (hidden, visible) in hidden_by_index.items():
+            footprint, item, window = footprints[index], items[index], windows[index]
+            if visible:
                 item.pop("bbox", None)  # `_prepare_pasted_bboxes` derives it from the cut footprint
             elif "bbox" not in item and bbox_processor is not None:
                 item["bbox"] = self._derive_bbox_from_mask(footprint, bbox_processor)  # nothing visible: keep the box
-            footprint ^= hidden
+            inside = footprint[window]
+            cv2.bitwise_xor(inside, hidden, dst=inside)  # numpy's `^=` is 10x slower on uint8
             if (values := instance_values[index]) is not None:
-                values[hidden > 0] = 0
+                values[window][hidden > 0] = 0
         if len(kept) == len(items):
             return items, footprints, instance_values
         return [items[index] for index in kept], footprints[kept], [instance_values[index] for index in kept]

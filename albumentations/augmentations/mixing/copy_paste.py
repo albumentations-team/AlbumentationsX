@@ -94,7 +94,8 @@ class CopyAndPaste(DualTransform):
               otherwise (a tight box is derived from `mask` if absent).
             - semantic_mask (np.ndarray): Optional semantic label map (Hd, Wd) or (Hd, Wd, C), same dims as
               `image`. When provided AND the pipeline passes a `mask` target, the donor's class
-              ids replace the primary semantic mask inside the paste footprint. When the pipeline
+              ids replace the primary semantic mask inside the paste footprint. It has one channel,
+              applied to every channel of `mask`, or as many channels as `mask`. When the pipeline
               has a `mask` target but no donor supplies `semantic_mask`, a `UserWarning` fires
               once.
             - keypoints (np.ndarray): Keypoints in `KeypointParams.coord_format` on donor dims.
@@ -899,6 +900,7 @@ class CopyAndPaste(DualTransform):
         target_shape: tuple[int, int],
         composite_image: np.ndarray,
         semantic_canvas_holder: list[np.ndarray | None],
+        mask_channels: int | None,
         bbox_processor: BboxProcessor | None,
         kp_processor: KeypointsProcessor | None,
         scale_jitter: float,
@@ -941,16 +943,15 @@ class CopyAndPaste(DualTransform):
         y0, x0 = self._sample_placement(h_s, w_s, target_shape, sampling)
 
         semantic_mask = scaled["semantic_mask"]
-        if semantic_mask is not None:
+        if semantic_mask is not None and mask_channels is not None:  # only a `mask` target takes donor class ids
             # Donor semantic masks may arrive as (H, W); the canvas always carries a channel axis.
             if semantic_mask.ndim == 2:
                 scaled["semantic_mask"] = semantic_mask = semantic_mask[..., np.newaxis]
-            canvas = semantic_canvas_holder[0]
-            if canvas is None:
-                semantic_canvas_holder[0] = np.zeros((*target_shape, semantic_mask.shape[-1]), semantic_mask.dtype)
-            elif semantic_mask.shape[-1] > canvas.shape[-1]:
-                # One-channel donors stamped earlier apply to every channel of this one.
-                semantic_canvas_holder[0] = np.repeat(canvas, semantic_mask.shape[-1], axis=-1)
+            if semantic_mask.shape[-1] not in (1, mask_channels):
+                msg = f"donor `semantic_mask` has {semantic_mask.shape[-1]} channels, `mask` has {mask_channels}"
+                raise ValueError(msg)
+            if semantic_canvas_holder[0] is None:
+                semantic_canvas_holder[0] = np.zeros((*target_shape, mask_channels), semantic_mask.dtype)
 
         stamped_mask, bbox_target_px, kp_target_alb = self._stamp(
             scaled,
@@ -1021,6 +1022,8 @@ class CopyAndPaste(DualTransform):
         # Wrapped in a 1-element list so `_process_one_donor` can lazily allocate it on first use
         # without forcing a separate plumbing path.
         semantic_canvas_holder: list[np.ndarray | None] = [None]
+        mask = data.get("mask")
+        mask_channels = None if mask is None else 1 if mask.ndim == 2 else mask.shape[-1]
         stamped_items: list[dict[str, Any]] = []
         pasted_masks_list: list[np.ndarray] = []
         dropped_no_footprint = 0
@@ -1031,6 +1034,7 @@ class CopyAndPaste(DualTransform):
                 target_shape,
                 composite_image,
                 semantic_canvas_holder,
+                mask_channels,
                 bbox_processor,
                 kp_processor,
                 scale_jitter,

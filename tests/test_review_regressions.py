@@ -63,3 +63,30 @@ def test_processor_with_slots_keeps_them_in_its_call_session() -> None:
     pipeline.processors["bboxes"] = processor
 
     pipeline(image=np.zeros((8, 8, 3), np.uint8), bboxes=np.array([[1, 1, 4, 4]], np.float32))
+
+
+def _semantic_donor(channels: int, value: int) -> dict:
+    footprint = np.zeros((40, 60), np.uint8)
+    footprint[:10, :10] = 1
+    return {
+        "image": np.zeros((40, 60, 3), np.uint8),
+        "mask": footprint,
+        "semantic_mask": np.full((40, 60, channels), value, np.uint8),
+    }
+
+
+def test_image_only_copy_and_paste_ignores_donor_semantic_masks() -> None:
+    pipeline = A.Compose([A.CopyAndPaste(p=1)], seed=1)
+
+    pipeline(image=np.zeros((40, 60, 3), np.uint8), copy_paste_metadata=[_semantic_donor(2, 1), _semantic_donor(3, 2)])
+
+
+def test_copy_and_paste_names_a_donor_semantic_channel_mismatch() -> None:
+    pipeline = A.Compose([A.CopyAndPaste(p=1)], seed=1)
+
+    with pytest.raises(ValueError, match=r"2 channels, `mask` has 3"):
+        pipeline(
+            image=np.zeros((40, 60, 3), np.uint8),
+            mask=np.zeros((40, 60, 3), np.uint8),
+            copy_paste_metadata=[_semantic_donor(2, 1)],
+        )

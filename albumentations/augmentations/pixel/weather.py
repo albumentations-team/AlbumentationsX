@@ -75,7 +75,7 @@ class RandomSnow(ImageOnlyTransform):
     """Add snow overlay via bleach (brightness threshold) or texture (noise-based overlay).
     Good for winter or snowy-scene robustness in outdoor imagery.
 
-    Two methods: "bleach" brightens pixels above a threshold (faster, simpler); "texture"
+    Two methods: "bleach" brightens pixels below a lightness threshold (faster, simpler); "texture"
     adds a depth-weighted snow layer with sparkle (more realistic, heavier).
 
     Args:
@@ -93,16 +93,16 @@ class RandomSnow(ImageOnlyTransform):
         uint8, float16, float32
 
     Note:
-        - "bleach": brightness threshold in HLS; pixels above snow_point are scaled by
-          brightness_coeff. Fast, less realistic.
+        - "bleach": brightness threshold in HLS; pixels darker than the threshold are scaled by
+          brightness_coeff, so a higher snow_point gives more snow. Fast, less realistic.
         - "texture": HSV brightness boost, Gaussian noise texture, depth gradient (stronger
           at top), alpha blend, blue tint, sparkle. More realistic, heavier.
 
     Mathematical Formulation:
         For the "bleach" method:
-        Let L be the lightness channel in HLS color space.
+        Let L be the lightness channel in HLS color space and M the maximum value of the dtype.
         For each pixel (i, j):
-        If L[i, j] > snow_point:
+        If L[i, j] < snow_point * M / 2 + M / 3:
             L[i, j] = L[i, j] * brightness_coeff
 
         For the "texture" method:

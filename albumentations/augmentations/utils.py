@@ -88,10 +88,14 @@ def non_rgb_error(image: np.ndarray) -> None:
         >>> non_rgb_error(rgb_image)  # No error raised
         >>>
         >>> grayscale_image = np.random.randint(0, 256, (100, 100), dtype=np.uint8)
-        >>> non_rgb_error(grayscale_image)  # Raises ValueError with conversion instructions
+        >>> non_rgb_error(grayscale_image)  # The message says how to convert the image
+        Traceback (most recent call last):
+        ValueError: This transformation expects 3-channel images...
         >>>
         >>> multispectral_image = np.random.randint(0, 256, (100, 100, 5), dtype=np.uint8)
-        >>> non_rgb_error(multispectral_image)  # Raises ValueError stating incompatibility
+        >>> non_rgb_error(multispectral_image)  # The message says multi-spectral images are not supported
+        Traceback (most recent call last):
+        ValueError: This transformation expects 3-channel images...
 
     """
     if not is_rgb_image(image):

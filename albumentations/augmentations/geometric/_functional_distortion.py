@@ -387,9 +387,11 @@ def generate_distorted_grid_polygons(
           in the four adjacent cells are displaced.
 
     Examples:
+        >>> import numpy as np
         >>> dimensions = np.array([[[0, 0, 50, 50], [50, 0, 100, 50]],
         ...                        [[0, 50, 50, 100], [50, 50, 100, 100]]])
-        >>> distorted = generate_distorted_grid_polygons(dimensions, magnitude=10)
+        >>> random_generator = np.random.default_rng(137)
+        >>> distorted = generate_distorted_grid_polygons(dimensions, magnitude=10, random_generator=random_generator)
         >>> distorted.shape
         (4, 8)
 

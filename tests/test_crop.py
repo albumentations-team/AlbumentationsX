@@ -643,3 +643,34 @@ def test_bbox_safe_crop_never_samples_an_empty_crop(
 
     for _ in range(200):
         assert pipeline(image=np.zeros((*image_shape, 3), dtype=np.uint8), bboxes=bboxes)["image"].size
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [A.BBoxSafeRandomCrop, partial(A.RandomSizedBBoxSafeCrop, height=8, width=8), A.BBoxSubsetSafeRandomCrop],
+)
+def test_bbox_safe_crop_erodes_a_single_box_like_a_union_of_boxes(
+    transform: Callable[..., A.BasicTransform],
+) -> None:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    box = [10, 10, 90, 90]
+
+    def crops(bboxes: list[list[int]]) -> list[tuple[int, ...]]:
+        pipeline = A.Compose(
+            [transform(erosion_rate=0.5)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc"),
+            save_applied_params=True,
+            seed=137,
+        )
+        crop = pipeline.transforms[0]
+        results = []
+        for _ in range(50):
+            pipeline(image=image, bboxes=np.array(bboxes, dtype=np.float32))
+            results.append(crop.get_applied_params()["params"]["crop_coords"])
+        return results
+
+    single = crops([box])
+
+    assert any(x_min > 10 or y_min > 10 or x_max < 90 or y_max < 90 for x_min, y_min, x_max, y_max in single)
+    if transform is not A.BBoxSubsetSafeRandomCrop:  # a subset draws random numbers per box
+        assert single == crops([box, box])

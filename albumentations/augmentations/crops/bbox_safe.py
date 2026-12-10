@@ -239,8 +239,9 @@ class RandomSizedBBoxSafeCrop(BBoxSafeRandomCrop):
         width (int): Width of the output image after resizing.
         erosion_rate (float): Value in [0.0, 1.0]: the fraction by which the union of the boxes may be shrunk
             before the crop is drawn around it. 0.0 keeps every box whole; larger values let boxes at the edge of
-            the union be cut. A single box is not shrunk for values below 1.0. Without boxes (and at 1.0) the crop
-            height is drawn from [(1 - erosion_rate) * image_height, image_height], at least 1 pixel. Default: 0.0.
+            the union be cut. A single box is its own union and is shrunk the same way. Without boxes (and at 1.0)
+            the crop height is drawn from [(1 - erosion_rate) * image_height, image_height], at least 1 pixel.
+            Default: 0.0.
         interpolation (OpenCV flag): Flag that is used to specify the interpolation algorithm. Should be one of:
             cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC, cv2.INTER_AREA, cv2.INTER_LANCZOS4.
             Default: cv2.INTER_LINEAR.

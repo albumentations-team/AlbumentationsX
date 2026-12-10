@@ -831,10 +831,16 @@ class Mosaic(DualTransform):
     ) -> StackedMasks4D:
         height, width = target_masks_shape[1:3]
         canvas_hw = (height, width)
+        dtype = masks.dtype
+        # The zero-size placeholder of an empty instance binding has no dtype of its own: take the donors'.
+        if masks.shape[1:3] == (0, 0):
+            donor_dtypes = [cell["masks"].dtype for cell in processed_cells.values() if len(cell.get("masks", ()))]
+            if donor_dtypes:
+                dtype = np.result_type(*donor_dtypes)
         assembled = fmixing.assemble_mosaic_instance_masks_stack(
             processed_cells=processed_cells,
             canvas_hw=canvas_hw,
-            dtype=masks.dtype,
+            dtype=dtype,
             fill=self.fill_mask,
             channels=masks.shape[-1],
         )

@@ -46,11 +46,13 @@ from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
 from .serialization import (
     Serializable,
+    deserialize_mapping_keys,
     get_shortest_class_fullname,
     instantiate_nonserializable,
     register_additional_transforms,
     require_serialized_fields,
     resolve_serialized_class,
+    serialize_enum,
 )
 from .tensor import (
     TENSOR_ANNOTATION_TARGETS,
@@ -3933,7 +3935,13 @@ class Compose(BaseCompose, HubMixin):
             dict[str, Any]: Dictionary with composition data and object IDs.
 
         """
-        return super().get_dict_with_id()
+        serialized = super().get_dict_with_id()
+        keypoint_params = serialized["keypoint_params"] or {}
+        label_mapping = keypoint_params.get("label_mapping") or {}
+        # Replay records travel as JSON, which spells every mapping key as a string. String keys need no encoding.
+        if any(not isinstance(k, str) for fields in label_mapping.values() for pairs in fields.values() for k in pairs):
+            keypoint_params["label_mapping"] = serialize_enum(label_mapping)
+        return serialized
 
     @staticmethod
     def _check_shape_consistency(
@@ -4784,7 +4792,11 @@ class ReplayCompose(Compose):
             transform = lmbd
         else:
             name = transform_dict["__class_fullname__"]
-            args = {k: v for k, v in transform_dict.items() if k not in ["__class_fullname__", "applied", "params"]}
+            args = {
+                k: deserialize_mapping_keys(v) if k == "keypoint_params" else v
+                for k, v in transform_dict.items()
+                if k not in ["__class_fullname__", "applied", "params"]
+            }
             cls = resolve_serialized_class(name, "replay")
             if "transforms" in args:
                 if not isinstance(args["transforms"], (list, tuple)):

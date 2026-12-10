@@ -236,8 +236,13 @@ carry a numeric `frame_id` column before their encoded labels; bound `instance_i
 column. One processor session per annotation type encodes labels across the video. Output dictionaries
 restore each source frame's label container, optional channel axis, and NumPy or CPU Tensor layout.
 Label buffers belong to individual coordinate target names, so aliases in different frames retain
-their own labels and row counts. Label counts are checked per frame at entry. If targets in one
-frame share a label field, their surviving labels must agree; conflicting outputs raise `ValueError`.
+their own labels and row counts. Label counts are checked per frame at entry.
+
+If targets in one frame share a label field, the frame returns the labels of the first one it has, in the order
+`bboxes`, `additional_targets` aliases of `bboxes`, `keypoints`, aliases of `keypoints`. Aliases follow their
+declaration order, not the order of keys in the frame. Between a target and its aliases this matches calls without
+`frame_binding`. Filtering and `label_mapping` can give the other targets different
+rows or names; those are not returned, and no error is raised.
 
 Instance masks are stacked as `(N, H, W, C)`, with
 separate `frame_id` and `instance_id` arrays. The number of objects can vary by frame. Video instance

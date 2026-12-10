@@ -839,7 +839,7 @@ def test_frame_alias_labels_stay_with_their_target(target, alias_count, tensor) 
 
 
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
-def test_frame_shared_labels_reject_different_survivors(target) -> None:
+def test_frame_shared_labels_come_from_canonical_target(target) -> None:
     alias = "boxes" if target == "bboxes" else "points"
     rows = np.array([[1, 1, 3, 3], [8, 1, 10, 3]] if target == "bboxes" else [[1, 1], [8, 1]], dtype=np.float32)
     compose = A.Compose(
@@ -850,11 +850,52 @@ def test_frame_shared_labels_reject_different_survivors(target) -> None:
         **_labeled_coordinate_params(target),
     )
 
-    with pytest.raises(ValueError, match=r"label.*conflicting"):
-        compose(
-            images=_clip(frame_count=1),
-            frame_annotations=[{target: rows, alias: rows[::-1], "label": ["cat", "dog"]}],
-        )
+    # The alias comes first in each dictionary and keeps the other row.
+    result = compose(
+        images=_clip(frame_count=2),
+        frame_annotations=[
+            {alias: rows[::-1], target: rows, "label": ["cat", "dog"]},
+            {alias: rows[::-1], "label": ["cat", "dog"]},
+        ],
+    )["frame_annotations"]
+
+    np.testing.assert_allclose(result[0][target], rows[:1])
+    np.testing.assert_allclose(result[0][alias], rows[:1])
+    assert result[0]["label"] == ["cat"]
+    assert result[1]["label"] == ["dog"]
+
+
+@pytest.mark.parametrize(
+    ("boxes", "points", "expected", "kept_points"),
+    [
+        ([[1, 1, 3, 3], [8, 1, 10, 3]], [[8, 1], [1, 1]], ["cat"], 1),
+        ([[8, 1, 10, 3]], [[1, 1]], [], 1),
+        ([[1, 1, 3, 3]], [[8, 1]], ["cat"], 0),
+    ],
+)
+def test_frame_bbox_and_keypoint_shared_labels_come_from_bboxes(boxes, points, expected, kept_points) -> None:
+    compose = A.Compose(
+        [A.Crop(x_min=0, y_min=0, x_max=6, y_max=8, p=1)],
+        frame_binding=["images", "frame_annotations"],
+        telemetry=False,
+        **_labeled_coordinate_params("bboxes"),
+        **_labeled_coordinate_params("keypoints"),
+    )
+
+    frame = compose(
+        images=_clip(frame_count=1),
+        frame_annotations=[
+            {
+                "keypoints": np.array(points, dtype=np.float32),
+                "bboxes": np.array(boxes, dtype=np.float32),
+                "label": ["cat", "dog"][: len(boxes)],
+            },
+        ],
+    )["frame_annotations"][0]
+
+    assert frame["label"] == expected
+    assert len(frame["bboxes"]) == len(expected)
+    assert len(frame["keypoints"]) == kept_points
 
 
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
@@ -984,3 +1025,22 @@ def test_frame_bound_instances_require_numpy_annotations(key: str, value: Any) -
 
     with pytest.raises(TypeError, match=rf"instances\[0\]\['{key}'\]"):
         compose(images=_clip(frame_count=1, height=16, width=20), frame_annotations=[{"instances": [instance]}])
+
+
+def test_frame_labels_longer_than_the_input_strings_are_not_cut() -> None:
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy",
+            label_fields=["label"],
+            label_mapping={"HorizontalFlip": {"label": {"L": "right_eye"}}},
+        ),
+        frame_binding=["images", "frame_annotations"],
+    )
+
+    result = compose(
+        images=np.zeros((1, 8, 8, 3), np.uint8),
+        frame_annotations=[{"keypoints": np.array([[1, 1]], np.float32), "label": np.array(["L"])}],
+    )
+
+    assert result["frame_annotations"][0]["label"].tolist() == ["right_eye"]

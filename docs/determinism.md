@@ -220,10 +220,11 @@ channel scopes use the same invocation recording path. Replay does not sample pr
 
 A record is JSON serializable. NumPy arrays and scalars are stored as
 `{"__replay_type__": "ndarray" or "scalar", "dtype": ..., "shape": ..., "data": <base64 bytes>}`, and mappings with
-non-string keys use the same `__replay_type__` marker; replay restores them. Read sampled values as NumPy objects from
-`transform.get_applied_params()` rather than from the record. Dense sampled arrays make records large. JSON turns
-tuples into lists, so a custom transform must accept either for its sampled parameters. A custom transform that samples
-some other type, such as a tensor or an object array, keeps that value as is, and its record then needs `pickle`.
+non-string keys use the same `__replay_type__` marker; replay restores them. After a call,
+`transform.get_applied_params()` returns a leaf's parameter envelope with the NumPy objects themselves, so read sampled
+arrays there rather than from the record. Dense sampled arrays make records large. JSON turns tuples into lists, so a
+custom transform must accept either for its sampled parameters. A custom transform that samples some other type, such
+as a tensor or an object array, keeps that value as is, and its record then needs `pickle`.
 
 Each repeated visit retains its own parameter payload. Dense sampled arrays therefore make record size grow with
 the number of visits. Replay traces use `skipped_replay` for direct leaf replay skips. Skipped `Compose` and

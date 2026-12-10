@@ -699,8 +699,8 @@ class CopyAndPaste(DualTransform):
         Returns `(stamped_mask, instance_mask, bbox_target_px, kp_target_alb)` where `stamped_mask` is the
         target-shaped binary footprint (uint8) and `instance_mask` holds the carried donor channel values
         inside it (None when the footprint is the instance mask). `bbox_target_px` is in pascal_voc pixel coords on
-        target dims (None if no donor bbox). `kp_target_alb` keeps the (N, 5+) albumentations
-        layout with target-pixel x,y in cols 0,1 (None if no donor keypoints).
+        target dims (None if no donor bbox, or none of it is inside the image). `kp_target_alb` keeps the (N, 5+)
+        albumentations layout with target-pixel x,y in cols 0,1 (None if no donor keypoints).
         """
         h_s, w_s = scaled["shape"]
         stamped_mask = np.zeros(target_shape, dtype=np.uint8)
@@ -729,12 +729,24 @@ class CopyAndPaste(DualTransform):
             bbox_target_px[1] += y0
             bbox_target_px[2] += x0
             bbox_target_px[3] += y0
+            # Resize rounds the donor size, and a donor bbox can be larger than its mask crop.
+            # Ufuncs, not np.clip: its overhead is measurable at this per-donor size.
+            height, width = target_shape
+            corners = bbox_target_px[:4]
+            np.minimum(np.maximum(corners, 0, out=corners), (width, height, width, height), out=corners)
+            # A donor bbox away from its mask can end up fully outside; the box then comes from the pasted mask.
+            if corners[2] <= corners[0] or corners[3] <= corners[1]:
+                bbox_target_px = None
 
         kp_target_alb = None
         if scaled["kp_alb"] is not None:
             kp_target_alb = scaled["kp_alb"].copy()
             kp_target_alb[:, 0] += x0
             kp_target_alb[:, 1] += y0
+            # The same rounding can push a keypoint on the donor edge past the last pixel.
+            positions = kp_target_alb[:, :2]
+            limits = (target_shape[1] - 0.5, target_shape[0] - 0.5)
+            np.minimum(np.maximum(positions, -0.5, out=positions), limits, out=positions)
 
         return stamped_mask, instance_mask, bbox_target_px, kp_target_alb
 

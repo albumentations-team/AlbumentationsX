@@ -8,7 +8,9 @@ xy, yx, and those with additional angle or size information.
 
 import math
 import warnings
+from array import array
 from collections.abc import Sequence
+from contextlib import suppress
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -50,6 +52,38 @@ _KEYPOINTS_FROM_ALBUMENTATIONS_INDICES: dict[str, tuple[int, ...]] = {
 }
 
 
+def _converts_to_number(label: Any) -> bool:
+    try:
+        float(label)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+def _numeric_pairs(mapping: dict[Any, Any]) -> dict[Any, Any]:
+    """Return the pairs of a label_mapping that apply to a numeric label field and warn about the others. Strings such
+    as "1" apply: a JSON round trip makes them. Whether a field is numeric depends on the sample, so this never raises.
+    """
+    # array() checks a mapping of plain numbers in one pass; it rejects numeric strings, which the loop below accepts.
+    with suppress(TypeError, OverflowError):
+        array("d", [*mapping, *mapping.values()])
+        return mapping
+
+    numeric: dict[Any, Any] = {}
+    skipped: dict[Any, Any] = {}
+    for source, target in mapping.items():
+        applies = _converts_to_number(source) and _converts_to_number(target)
+        (numeric if applies else skipped)[source] = target
+    if skipped:
+        warnings.warn(
+            f"label_mapping pairs {skipped} are not numbers, but the labels of this field are. "
+            "These mappings will be ignored. Check your label_mapping configuration.",
+            UserWarning,
+            stacklevel=4,
+        )
+    return numeric
+
+
 def angle_to_2pi_range(angles: np.ndarray) -> np.ndarray:
     """Normalize angles in radians to [0, 2π). Same shape in/out. Call when converting
     keypoint angles to or from user coord format.
@@ -88,7 +122,8 @@ class KeypointParams(Params):
             a - Keypoint orientation in radians or degrees (depending on KeypointParams.angle_in_degrees)
 
         label_fields (list[str]): list of fields that are joined with keypoints, e.g labels.
-            Should be same type as keypoints.
+            Should be same type as keypoints. A field that `BboxParams.label_fields` also lists needs one value per box
+            and per keypoint, and returns the labels of the boxes, or of the keypoints when no boxes are passed.
         remove_invisible (bool): to remove invisible points after transform or not
         angle_in_degrees (bool): angle in degrees or radians in 'xya', 'xyas', 'xysa' keypoints
         check_each_transform (bool): if `True`, then keypoints will be checked after each dual transform.
@@ -372,15 +407,15 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
                     stacklevel=3,
                 )
         else:
-            # Numerical labels, use mapping as-is
-            if has_values_beyond_float32([*mapping.keys(), *mapping.values()]):
+            numeric_mapping = _numeric_pairs(mapping)
+            if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):
                 warnings.warn(
                     "label_mapping contains values that float32 cannot hold exactly. "
                     "Mapped labels may change; include such values in the input labels to keep them exact.",
                     UserWarning,
                     stacklevel=3,
                 )
-            encoded_mapping.update(cast("dict[int, int]", mapping))
+            encoded_mapping.update(cast("dict[int, int]", numeric_mapping))
 
         return encoded_mapping
 

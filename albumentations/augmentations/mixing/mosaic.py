@@ -25,6 +25,7 @@ from ._transforms_shared import (
     model_validator,
     nondecreasing,
     np,
+    warnings,
 )
 
 
@@ -166,7 +167,8 @@ class Mosaic(DualTransform):
             - Registered semantic mask aliases (np.ndarray): For example, 'auxmask' registered as
               'mask'. Required for each supplied non-None primary alias; see Note for pair constraints.
             - masks (np.ndarray): Stacked instance masks (N, H, W) for the additional image.
-              Optional; same geometry as image. Use with instance_binding / pipeline masks target.
+              Optional; same geometry as image. Use with instance_binding / pipeline masks target. With
+              bound instance masks, a donor needs one mask per bbox, otherwise it is skipped with a `UserWarning`.
             - bboxes (np.ndarray): Bounding boxes in the **same coordinate format** as
               `BboxParams.coord_format` declared in `Compose`. Optional.
             - keypoints (np.ndarray): Keypoints in the **same format** as
@@ -363,6 +365,24 @@ class Mosaic(DualTransform):
             target_size=self.target_size,
             center_xy=center_xy,
         )
+
+    def _skip_items_with_unmatched_instance_masks(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """With bound instance masks, drop donors without exactly one `masks` row per bbox."""
+        bbox_processor = self.get_processor("bboxes")
+        if not (isinstance(bbox_processor, BboxProcessor) and bbox_processor.binds_instance_masks):
+            return items
+        matched = []
+        for item in items:
+            mask_count, bbox_count = (0 if item.get(key) is None else len(item[key]) for key in ("masks", "bboxes"))
+            if mask_count == bbox_count:
+                matched.append(item)
+            else:
+                warnings.warn(
+                    f"Mosaic skipped a donor with {mask_count} instance `masks` for {bbox_count} bboxes.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+        return matched
 
     def _select_additional_items(
         self,
@@ -562,6 +582,7 @@ class Mosaic(DualTransform):
         aliases = tuple(view.name for view in targets.by_canonical_type("image") if view.name != "image")
         mask_aliases = tuple(view.name for view in targets.by_canonical_type("mask") if view.name != "mask")
         valid_items = fmixing.filter_valid_metadata(data.get(self.metadata_key), self.metadata_key, data)
+        valid_items = self._skip_items_with_unmatched_instance_masks(valid_items)
         if aliases:
             self._validate_additional_images(data, valid_items, aliases)
         if mask_aliases:

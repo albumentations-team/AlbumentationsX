@@ -20,7 +20,9 @@ import numpy as np
 
 # float32 represents every integer up to 2**24 exactly; larger ids need an index table.
 MAX_FLOAT32_EXACT_INT = 2**24
-_PLAIN_NUMBER_TYPES = frozenset((int, float))
+_COLUMN_NUMBER_TYPES = frozenset((int, float, bool))
+# A float32 column returns floats, so fields of these types are converted back.
+_RESTORED_ELEMENT_TYPES: dict[str | None, type] = {"int": int, "bool": bool}
 
 
 def _sequence_has_integers_beyond_float32(labels: Sequence[Any]) -> bool:
@@ -85,6 +87,25 @@ def _array_labels(labels: np.ndarray) -> list[Any]:
     if labels.dtype.kind != "f":
         return items
     return [np.nan if math.isnan(item) else item for item in items]
+
+
+def _restore_numbers(values: np.ndarray, element_type: type) -> list[Any]:
+    """Convert float column values to `element_type`. A donor or label_mapping number that the type cannot hold keeps
+    its value.
+    """
+    with np.errstate(invalid="ignore"):
+        converted: np.ndarray = values.astype(element_type)
+    if (converted == values).all():
+        return converted.tolist()
+    return [_restore_number(value, element_type) for value in values.tolist()]
+
+
+def _restore_number(value: float, element_type: type) -> bool | int | float:
+    if not value.is_integer():
+        return value
+    if element_type is bool and value in {0, 1}:
+        return bool(value)
+    return int(value)
 
 
 def custom_sort(item: Any) -> tuple[int, Real | str]:
@@ -284,14 +305,15 @@ class LabelEncoder:
 
 @dataclass
 class LabelMetadata:
-    """Stores metadata for a label field: input_type, is_numerical, dtype, and optional
-    LabelEncoder for encoding and decoding.
+    """Stores metadata for a label field: input_type, is_numerical, dtype, the element type of an int or bool
+    sequence, and optional LabelEncoder for encoding and decoding.
     """
 
     input_type: type
     is_numerical: bool
     dtype: np.dtype | None = None
     encoder: LabelEncoder | None = None
+    element_type: type | None = None
 
 
 class LabelReplayMetadata(TypedDict):
@@ -300,6 +322,7 @@ class LabelReplayMetadata(TypedDict):
     is_numerical: bool
     is_array: bool
     dtype: str | None
+    element_type: str | None
     labels: list[Any] | None
 
 
@@ -368,6 +391,9 @@ class LabelManager:
         """
         metadata = self.metadata[data_name][label_field]
         decoded_data = self._decode_data(encoded_data, metadata)
+        # A table of exact labels already holds the original objects. Only sequences set element_type.
+        if metadata.is_numerical and metadata.element_type is not None:
+            return _restore_numbers(decoded_data, metadata.element_type)
         return self._restore_type(decoded_data, metadata)
 
     def _analyze_input(self, field_data: Any) -> LabelMetadata:
@@ -377,14 +403,18 @@ class LabelManager:
         input_type = type(field_data)
         dtype = field_data.dtype if isinstance(field_data, np.ndarray) else None
 
+        element_type = None
+
         # Determine if input is numerical. Handle empty case explicitly.
         if isinstance(field_data, np.ndarray) and field_data.size > 0:
             is_numerical = np.issubdtype(field_data.dtype, np.number)
         elif isinstance(field_data, Sequence) and not isinstance(field_data, str) and field_data:
-            # The type set settles plain Python numbers without a per-item generator.
-            is_numerical = _PLAIN_NUMBER_TYPES.issuperset(map(type, field_data)) or all(
-                isinstance(label, (int, float)) for label in field_data
-            )
+            # A float32 column keeps values only, so it serves sequences of one plain number type. Other sequences,
+            # such as ints mixed with floats or IntEnum members, keep their own objects in the encoder table.
+            element_types = set(map(type, field_data))
+            is_numerical = len(element_types) == 1 and element_types <= _COLUMN_NUMBER_TYPES
+            if is_numerical:
+                element_type = _RESTORED_ELEMENT_TYPES.get(element_types.pop().__name__)
         elif isinstance(field_data, (int, float)):
             is_numerical = True  # Handle single numeric item
         else:
@@ -399,6 +429,7 @@ class LabelManager:
             input_type=input_type,
             is_numerical=is_numerical,
             dtype=dtype,
+            element_type=element_type,
         )
 
         if not is_numerical:
@@ -493,6 +524,7 @@ class LabelManager:
                     "is_numerical": metadata.is_numerical,
                     "is_array": issubclass(metadata.input_type, np.ndarray),
                     "dtype": None if metadata.dtype is None else metadata.dtype.str,
+                    "element_type": None if metadata.element_type is None else metadata.element_type.__name__,
                     "labels": None if metadata.encoder is None else list(metadata.encoder.inverse_classes_.values()),
                 }
                 for label_field, metadata in fields.items()
@@ -527,6 +559,7 @@ class LabelManager:
                         input_type=np.ndarray if saved["is_array"] else list,
                         is_numerical=saved["is_numerical"],
                         dtype=None if saved["dtype"] is None else np.dtype(saved["dtype"]),
+                        element_type=_RESTORED_ELEMENT_TYPES.get(saved["element_type"]),
                     )
                     self.metadata[data_name][label_field] = metadata
                 if (labels := saved["labels"]) is not None:

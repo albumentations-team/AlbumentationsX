@@ -59,7 +59,8 @@ class BboxParams(Params):
             - 'obb': oriented boxes with angle as the 5th coord.
 
         label_fields (Sequence[str] | None): List of fields that are joined with boxes,
-            e.g., ['class_labels', 'scores']. Default: None.
+            e.g., ['class_labels', 'scores']. Default: None. A field that `KeypointParams.label_fields` also lists needs
+            one value per box and per keypoint, and returns the labels of the boxes.
 
         min_area (float): Minimum area of a bounding box. All bounding boxes whose visible area in pixels is less than
             this value will be removed. Default: 0.0.
@@ -345,6 +346,8 @@ class BboxProcessor(DataProcessor[BboxParams]):
         ... )
 
     """
+
+    binds_instance_masks: bool = False  # `instance_binding` keeps one `masks` row per box
 
     def __init__(self, params: BboxParams, additional_targets: dict[str, str] | None = None):
         super().__init__(params, additional_targets)

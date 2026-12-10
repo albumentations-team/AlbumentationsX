@@ -783,7 +783,7 @@ class CopyAndPaste(DualTransform):
             missing = [name for name in names if name not in labels]
             if missing:
                 return f"missing bbox label fields {missing}"
-        if "keypoints" in data and "keypoints" in item and kp_processor is not None:
+        if "keypoints" in data and np.size(item.get("keypoints", ())) and kp_processor is not None:
             labels = item.get("keypoint_labels") or {}
             names = [
                 field.removeprefix("_ibl_kp_")
@@ -900,7 +900,7 @@ class CopyAndPaste(DualTransform):
         all_labels: dict[str, list[Any]] = {field: [] for field in kp_label_fields}
 
         for item_idx, item in enumerate(items):
-            if "keypoints" not in item:
+            if not np.size(item.get("keypoints", ())):
                 continue
             raw = np.asarray(item["keypoints"], dtype=np.float32)
             if raw.ndim == 1:

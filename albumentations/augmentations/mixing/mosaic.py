@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal, Self, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetParams, TargetSet, requirements_for_views
 
@@ -135,8 +136,8 @@ class Mosaic(DualTransform):
         before geometry and donor selection, including surplus donors and donors unused by a 1x1 mosaic.
         Registered aliases absent or None in the primary call impose no donor requirement.
         Without active semantic mask aliases, a missing donor mask keeps the usual fill_mask behavior.
-        A tuple fill or fill_mask shorter or longer than a target's channel count is repeated cyclically
-        or truncated with a UserWarning; a scalar suits mixed channel counts.
+        A tuple fill or fill_mask that does not match the targets' shared channel count is repeated cyclically
+        or truncated with a UserWarning. When targets differ in channel count, its first value is used.
         Instance 'masks' aliases are outside this paired-target contract.
 
         If fewer additional images are provided than needed to fill the grid, the primary image
@@ -568,6 +569,31 @@ class Mosaic(DualTransform):
             for view in targets.by_canonical_type("mask")
         )
 
+    @staticmethod
+    def _fit_fill(fill: float | tuple[float, ...], channel_counts: set[int], name: str) -> float | tuple[float, ...]:
+        """Make a tuple fill usable by every target, which share one cell geometry."""
+        channel_counts = channel_counts - {0}
+        if not isinstance(fill, tuple) or len(fill) == 1 or channel_counts <= {len(fill)}:
+            return fill
+        if len(channel_counts) == 1:
+            return tuple(cycle_to_channels(np.array(fill), channel_counts.pop(), name).tolist())
+        warnings.warn(f"{name} does not match every target; its first value is used.", UserWarning, stacklevel=4)
+        return fill[0]
+
+    def _fit_fills(self, targets: TargetSet) -> tuple[float | tuple[float, ...], ...]:
+        """Return the image fill, the mask canvas fill and the mask padding fill for this call."""
+        image_channels = {view.descriptor.channels or 1 for view in targets.by_canonical_type("image")}
+        mask_channels = {
+            view.value.shape[-1] if view.value.ndim == ndim else 1
+            for canonical, ndim in (("mask", 3), ("masks", 4))
+            for view in targets.by_canonical_type(canonical)
+        }
+        fill = self._fit_fill(self.fill, image_channels, "Mosaic fill")
+        if self.fill_mask is None:
+            return fill, 0, self._fit_fill(self.fill, mask_channels, "Mosaic fill")
+        fill_mask = self._fit_fill(self.fill_mask, mask_channels, "Mosaic fill_mask")
+        return fill, fill_mask, fill_mask
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -599,14 +625,15 @@ class Mosaic(DualTransform):
             py_random=sampling.py_random,
         )
 
+        fill, fill_mask, padding_fill_mask = self._fit_fills(targets)
         bbox_proc = self.get_processor("bboxes")
         processed_cells = fmixing.process_all_mosaic_geometries(
             canvas_shape=self.target_size,
             cell_shape=self.cell_shape,
             placement_to_item_index=placement_to_item_index,
             final_items_for_grid=final_items,
-            fill=self.fill,
-            fill_mask=self.fill_mask if self.fill_mask is not None else self.fill,
+            fill=fill,
+            fill_mask=padding_fill_mask,
             fit_mode=self.fit_mode,
             interpolation=_as_full_interpolation_type(self.interpolation),
             mask_interpolation=_as_full_interpolation_type(self.mask_interpolation),
@@ -632,6 +659,8 @@ class Mosaic(DualTransform):
 
         result: dict[str, Any] = {
             "processed_cells": processed_cells,
+            "fill": fill,
+            "fill_mask": fill_mask,
             "target_shape": self._get_target_shape(data["image"].shape),
             "additional_image": None,
         }
@@ -808,6 +837,7 @@ class Mosaic(DualTransform):
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         target_shape: tuple[int, int],
         additional_image: str | None,
+        fill: float | tuple[float, ...],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return fmixing.assemble_mosaic_from_processed_cells(
@@ -815,7 +845,7 @@ class Mosaic(DualTransform):
             target_shape=target_shape,
             dtype=img.dtype,
             data_key="image",
-            fill=self.fill,
+            fill=fill,
             additional_image=additional_image,
         )
 
@@ -825,6 +855,7 @@ class Mosaic(DualTransform):
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         target_mask_shape: tuple[int, int],
         additional_mask: str | None,
+        fill_mask: float | tuple[float, ...],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return fmixing.assemble_mosaic_from_processed_cells(
@@ -832,7 +863,7 @@ class Mosaic(DualTransform):
             target_shape=target_mask_shape,
             dtype=mask.dtype,
             data_key="mask",
-            fill=self.fill_mask,
+            fill=fill_mask,
             additional_mask=additional_mask,
         )
 
@@ -842,6 +873,7 @@ class Mosaic(DualTransform):
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         target_masks_shape: tuple[int, ...],
         mosaic_survival: dict[str, Any] | None,
+        fill_mask: float | tuple[float, ...],
         **params: Any,
     ) -> StackedMasks4D:
         height, width = target_masks_shape[1:3]
@@ -856,7 +888,7 @@ class Mosaic(DualTransform):
             processed_cells=processed_cells,
             canvas_hw=canvas_hw,
             dtype=dtype,
-            fill=self.fill_mask,
+            fill=fill_mask,
             channels=masks.shape[-1],
         )
         # Mirror the bbox survival decision onto masks so `len(masks) == len(bboxes)` going

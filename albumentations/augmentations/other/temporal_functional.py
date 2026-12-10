@@ -29,9 +29,10 @@ def select_annotation_rows(
     instance_ids: np.ndarray | None = None,
     instance_frame_ids: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    rows = []
-    frames = []
-    instances = []
+    # The empty seeds let an empty video, which selects no frame, concatenate to empty index arrays.
+    rows = [np.empty(0, dtype=np.intp)]
+    frames = [np.empty(0, dtype=np.intp)]
+    instances = [np.empty(0, dtype=np.intp)]
     offset = 0
     for new_frame, old_frame in enumerate(frame_indices):
         selected = np.flatnonzero(frame_ids == old_frame)

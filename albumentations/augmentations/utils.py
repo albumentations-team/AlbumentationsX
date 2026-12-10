@@ -15,6 +15,7 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 import cv2
 import numpy as np
 from albucore import reduce_sum
+from numpy.typing import NDArray
 
 from albumentations.core.keypoints_utils import angle_to_2pi_range
 
@@ -61,7 +62,7 @@ def warn_unchanged(name: str, reason: str) -> None:
     warnings.warn(f"{name}: {reason}; the input is returned unchanged.", UserWarning, stacklevel=3)
 
 
-def has_supported_channels(name: str, img: np.ndarray, supported: tuple[int, ...]) -> bool:
+def has_supported_channels(name: str, img: NDArray[Any], supported: tuple[int, ...]) -> bool:
     """Return whether the last axis of `img` has a supported size, warning when it does not."""
     channels = img.shape[-1]
     if channels in supported:

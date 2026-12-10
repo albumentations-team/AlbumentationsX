@@ -547,6 +547,18 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
             images = self._pad_batched_targets(images, pad_params, self.fill)
         return BaseCrop.apply_to_images(self, images, crop_coords, **params)
 
+    def apply_to_volume(  # type: ignore[override]  # pyrefly: ignore[bad-override]
+        self,
+        volume: VolumeType,
+        crop_coords: tuple[int, int, int, int],
+        pad_params: dict[str, int] | None,
+        **params: Any,
+    ) -> VolumeType:
+        """Pad volume slices with fill before applying the shared crop."""
+        if pad_params is not None:
+            volume = cast("VolumeType", self._pad_batched_targets(volume, pad_params, self.fill))
+        return BaseCrop.apply_to_volume(self, volume, crop_coords, **params)
+
     def apply_to_mask3d(  # type: ignore[override]  # pyrefly: ignore[bad-override]
         self,
         mask3d: VolumeType,

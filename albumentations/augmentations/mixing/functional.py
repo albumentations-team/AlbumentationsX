@@ -18,7 +18,6 @@ import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.crops.transforms import Crop
 from albumentations.augmentations.dropout.functional import CV2_MAX_CHANNELS
 from albumentations.augmentations.geometric.resize import LongestMaxSize, SmallestMaxSize
-from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.composition import (
     _BBOX_INSTANCE_ID,
@@ -1058,13 +1057,9 @@ def assemble_mosaic_from_processed_cells(
     actual_fill = fill if fill is not None else 0
 
     fill_value = np.array(actual_fill, dtype=dtype)
-    # A zero-channel canvas has nothing to fill, whatever the per-channel fill length.
-    if 0 in target_shape:
-        fill_value = np.zeros((), dtype=dtype)
-    elif fill_value.ndim:
-        channels = target_shape[-1] if len(target_shape) == 3 else 1
-        fill_value = cycle_to_channels(fill_value, channels, "Mosaic fill")
-    canvas = np.full(target_shape, fill_value=fill_value, dtype=dtype)
+    # If fill_value shape is incompatible with target_shape, np.full will raise ValueError. A zero-channel
+    # canvas has nothing to fill, whatever the per-channel fill length.
+    canvas = np.full(target_shape, fill_value=fill_value if 0 not in target_shape else 0, dtype=dtype)
 
     # Iterate and paste segments onto the pre-filled canvas
     for placement_coords, cell_data in processed_cells.items():
@@ -1128,8 +1123,6 @@ def assemble_mosaic_instance_masks_stack(
 
     count = sum(len(stack) for _, stack in placed_stacks)
     canvas = np.zeros((count, canvas_h, canvas_w, channels), dtype=dtype)
-    if fill_value.ndim and channels:
-        fill_value = cycle_to_channels(fill_value, channels, "Mosaic fill_mask")
     if canvas.size and fill_value.any():
         canvas[...] = fill_value
     start = 0

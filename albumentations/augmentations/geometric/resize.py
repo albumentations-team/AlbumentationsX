@@ -474,6 +474,8 @@ class BaseMaxSizeTransform(_ResizeByScale):
                 raise ValueError("Either max_size or max_size_hw must be specified")
             if self.max_size is not None and self.max_size_hw is not None:
                 raise ValueError("Only one of max_size or max_size_hw should be specified")
+            if self.max_size_hw == (None, None):
+                raise ValueError("max_size_hw needs a height or a width")
             return self
 
     def __init__(

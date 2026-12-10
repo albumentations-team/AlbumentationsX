@@ -215,3 +215,83 @@ def test_mosaic_skips_a_donor_with_unusable_labels(labels: dict[str, Any]) -> No
     expected = without_donor(**data, mosaic_metadata=[])
     np.testing.assert_array_equal(result["image"], expected["image"], strict=True)
     assert list(result["classes"]) == list(expected["classes"])
+
+
+@pytest.mark.parametrize("target", ["volume", "volumes"])
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.AtLeastOneBBoxRandomCrop(height=48, width=64, p=1),
+        A.CropNonEmptyMaskIfExists(height=48, width=64, p=1),
+        A.RandomCrop(height=48, width=64, pad_if_needed=True, p=1),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_crop_larger_than_a_volume_pads_every_slice(transform: A.BasicTransform, target: str) -> None:
+    shape = (2, 32, 40, 1) if target == "volume" else (2, 2, 32, 40, 1)
+
+    result = _run(transform, **{target: _image(shape)})[target]
+
+    assert result.shape == (*shape[:-3], 48, 64, 1)
+
+
+def test_crop_non_empty_mask_ignores_a_mask_without_pixels() -> None:
+    image = _image()
+
+    result = _run(A.CropNonEmptyMaskIfExists(height=16, width=20, p=1), image=image, mask=np.zeros((0, 0, 1), np.uint8))
+
+    assert result["image"].shape == (16, 20, 3)
+    assert result["mask"].shape == (0, 0, 1)
+    assert any(
+        np.array_equal(result["image"], image[top : top + 16, left : left + 20])
+        for top in range(17)
+        for left in range(21)
+    )
+
+
+@pytest.mark.parametrize("transform_class", [A.LongestMaxSize, A.SmallestMaxSize])
+def test_max_size_without_any_side_is_rejected_at_construction(transform_class: type[A.BasicTransform]) -> None:
+    with pytest.raises(ValueError, match="max_size_hw"):
+        transform_class(max_size=None, max_size_hw=(None, None))
+
+
+def test_copy_and_paste_keeps_a_donor_with_no_keypoints() -> None:
+    pipeline = A.Compose(
+        [A.CopyAndPaste(p=1)], keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["parts"]), seed=137
+    )
+    image = _image()
+    mask = np.zeros((32, 40), np.uint8)
+    mask[4:12, 4:12] = 1
+    donor = {"image": np.zeros_like(image), "mask": mask, "keypoints": [], "keypoint_labels": {"parts": []}}
+
+    result = pipeline(image=image, keypoints=_rows((5, 6)), parts=[8], copy_paste_metadata=[donor])
+
+    assert not np.array_equal(result["image"], image)
+    assert len(result["keypoints"]) == len(result["parts"])
+
+
+def test_mosaic_repeats_a_short_fill_in_the_padded_cell() -> None:
+    transform = A.Mosaic(grid_yx=(1, 1), cell_shape=(8, 8), target_size=(8, 8), fit_mode="contain", fill=(1, 2), p=1)
+
+    with pytest.warns(UserWarning, match="Mosaic fill has 2 values for 3 channels"):
+        result = _run(transform, image=_image((4, 8, 3)), mosaic_metadata=[])["image"]
+
+    np.testing.assert_array_equal(result[0], np.broadcast_to(np.array([1, 2, 1], np.uint8), (8, 3)))
+
+
+def test_temporal_subsample_keeps_empty_bound_annotations_empty() -> None:
+    pipeline = A.Compose([A.UniformTemporalSubsample(num_frames=2)], frame_binding=["images", "masks"])
+
+    result = pipeline(images=np.empty((0, 5, 6, 3), np.uint8), masks=np.empty((0, 5, 6), np.uint8))
+
+    assert len(result["images"]) == 0
+    assert len(result["masks"]) == 0
+
+
+def test_rgb_shift_warns_for_an_unsupported_dtype() -> None:
+    image = _image(dtype=np.uint16)
+
+    with pytest.warns(UserWarning, match="RGBShift"):
+        result = _run(A.RGBShift(p=1), image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)

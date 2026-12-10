@@ -415,8 +415,7 @@ class Crop(BaseCropAndPad):
         hbb, obb
     Note:
         - The crop coordinates are applied as follows: x_min <= x < x_max and y_min <= y < y_max.
-        - If pad_if_needed is False and crop region extends beyond image boundaries, it will be clipped.
-        - If pad_if_needed is True, image will be padded to accommodate the full crop region.
+        - A crop region that extends beyond the image is padded to its full size, whatever `pad_if_needed` is.
         - For bounding boxes and keypoints, coordinates are adjusted appropriately for both padding and cropping.
 
     Examples:

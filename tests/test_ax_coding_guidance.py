@@ -693,3 +693,55 @@ def test_execution_errors_reports_exemptions_that_match_nothing(monkeypatch: pyt
     (diagnostic,) = execution_raises.rule_execution_errors(index)
 
     assert (diagnostic.symbol, diagnostic.message) == ("augmentations.example.gone", "stale exemption")
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        f"""{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        from .kernels import check
+        return check(img)
+""",
+        f"""from .facade import *
+
+{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+        f"""from .package import check
+
+{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+    ],
+    ids=["function-local-import", "star-import", "package-relative-import"],
+)
+def test_execution_errors_resolves_imports(example: str) -> None:
+    sources = {
+        "albumentations/augmentations/kernels.py": "def check(img):\n    raise ValueError(img)\n",
+        "albumentations/augmentations/package/__init__.py": "from .inner import *\n",
+        "albumentations/augmentations/package/inner.py": "from ..kernels import check\n",
+        "albumentations/augmentations/bridge.py": "from .facade import *\n",
+        "albumentations/augmentations/facade.py": "from .bridge import *\nfrom .kernels import *\n",
+        "albumentations/augmentations/example.py": example,
+    }
+
+    assert execution_errors(sources) == [("albumentations.augmentations.kernels.check", 2)]
+
+
+def test_execution_errors_follows_a_property_getter_that_has_a_setter() -> None:
+    source = f"""{TRANSFORM_ROOT}class Example(BasicTransform):
+    @property
+    def value(self):
+        raise ValueError
+
+    @value.setter
+    def value(self, value):
+        self._value = value
+
+    def apply(self, img):
+        return self.value
+"""
+    assert len(execution_errors({"albumentations/augmentations/example.py": source})) == 1

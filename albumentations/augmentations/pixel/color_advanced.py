@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal, Self, TypedDict, cast
 
 from numpy.typing import NDArray
 
+from albumentations.augmentations.pixel.noise import _target_value_scale
 from albumentations.augmentations.utils import has_supported_channels
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import (
@@ -724,7 +725,7 @@ class RGBShift(AdditiveNoise):
             ),
         ):
             view = views[0]
-            value_scale = view.descriptor.value_scale
+            value_scale = _target_value_scale(view, "RGBShift")
             sampled = self._sample_noise_map(
                 (view.descriptor.channels or 1,),
                 value_scale,

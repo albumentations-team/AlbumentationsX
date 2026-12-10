@@ -558,7 +558,7 @@ class TestLensFlare:
         result = aug(image=img)["image"]
         assert result.shape == img.shape
 
-    def test_non_rgb_returned_unchanged(self):
+    def test_non_rgb_returned_unchanged(self) -> None:
         img = _make_image(shape=(50, 50, 1), seed=44)
 
         with pytest.warns(UserWarning, match="LensFlare"):

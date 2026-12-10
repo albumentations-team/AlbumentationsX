@@ -107,17 +107,24 @@ class SourceIndex:
             return key[:-3].replace("/", ".")
         return key.replace("/", ".")
 
+    def import_base(self, key: str, node: ast.ImportFrom) -> str:
+        """Return the absolute module an ``from ... import`` statement in the file ``key`` names."""
+        base = node.module or ""
+        if not node.level:
+            return base
+        package = self.module_name(key).split(".")
+        if not key.endswith("/__init__.py"):
+            package.pop()
+        prefix = ".".join(package[: len(package) - node.level + 1])
+        return f"{prefix}.{base}" if base else prefix
+
     def _collect_aliases(self, unit: FileUnit) -> None:
-        module = self.module_name(unit.key)
         for node in unit.tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     unit.aliases[alias.asname or alias.name.split(".")[0]] = alias.name
             elif isinstance(node, ast.ImportFrom):
-                base = node.module or ""
-                if node.level:
-                    prefix = module.rsplit(".", node.level)[0] if "." in module else ""
-                    base = f"{prefix}.{base}" if base else prefix
+                base = self.import_base(unit.key, node)
                 for alias in node.names:
                     if alias.name == "*":
                         unit.star_imports.append(base)

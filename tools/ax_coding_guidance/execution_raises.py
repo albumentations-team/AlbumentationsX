@@ -22,6 +22,7 @@ errors listed in ``raise_exemptions``.
 from __future__ import annotations
 
 import ast
+import copy
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -56,7 +57,8 @@ class _CallGraph:
             for statement in unit.tree.body:
                 self._add_module_member(module, unit, statement)
         for info in index.classes.values():
-            for name, node in info.methods.items():
+            for name, method in info.methods.items():
+                node = _merged_property(info, name) if _is_accessor(method) else method
                 qname = f"{info.qname}.{name}"
                 self.functions[qname] = _Function(info.file, info, node)
                 self.methods.setdefault(name, []).append(qname)
@@ -110,9 +112,9 @@ class _CallGraph:
                     queue.append(target)
         return parents
 
-    def _canonical(self, name: str) -> str:
+    def _canonical(self, name: str, seen: set[str] | None = None) -> str:
         """Follow re-exports until ``name`` names a module, a package function or something outside the package."""
-        seen: set[str] = set()
+        seen = set() if seen is None else seen  # shared across star imports, which may form a cycle
         while name not in self.functions and name not in self.modules and name not in seen:
             seen.add(name)
             parent, _, attribute = name.rpartition(".")
@@ -124,7 +126,7 @@ class _CallGraph:
             if local in self.functions or local in self.modules:
                 return local
             if attribute not in unit.aliases:
-                starred = (self._canonical(f"{source}.{attribute}") for source in unit.star_imports)
+                starred = (self._canonical(f"{source}.{attribute}", seen) for source in unit.star_imports)
                 return next((target for target in starred if target in self.functions), local)
             name = unit.aliases[attribute]
         return name
@@ -143,8 +145,9 @@ class _CallGraph:
         aliases = dict(function.unit.aliases)
         if isinstance(node, FunctionNode):
             for child in ast.walk(node):
-                if isinstance(child, ast.ImportFrom) and child.module:
-                    aliases.update({item.asname or item.name: f"{child.module}.{item.name}" for item in child.names})
+                if isinstance(child, ast.ImportFrom):
+                    base = self.index.import_base(function.unit.key, child)
+                    aliases.update({item.asname or item.name: f"{base}.{item.name}" for item in child.names})
             roots: list[ast.AST] = [*node.body, *node.decorator_list, *node.args.defaults]
         else:
             roots = [node]
@@ -153,7 +156,8 @@ class _CallGraph:
             for child in ast.walk(root):
                 if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
                     local = f"{module}.{child.id}"
-                    target = local if local in self.functions else self._canonical(aliases.get(child.id, ""))
+                    # A name that is neither local nor imported may come from a star import of this module.
+                    target = local if local in self.functions else self._canonical(aliases.get(child.id, local))
                     if target in self.functions:
                         yield target
                 elif isinstance(child, ast.Attribute) and isinstance(child.ctx, ast.Load):
@@ -189,6 +193,18 @@ class _CallGraph:
                 return
         if name not in AMBIGUOUS_ATTRIBUTES and not name.startswith("__"):
             yield from self.methods.get(name, ())
+
+
+def _is_accessor(node: FunctionNode) -> bool:
+    return any(dotted(item) in {f"{node.name}.setter", f"{node.name}.deleter"} for item in node.decorator_list)
+
+
+def _merged_property(info: ClassInfo, name: str) -> FunctionNode:
+    """Join a property's getter, setter and deleter: ``ClassInfo.methods`` keeps only the last definition."""
+    definitions = [item for item in info.node.body if isinstance(item, FunctionNode) and item.name == name]
+    merged = copy.copy(definitions[0])
+    merged.body = [statement for definition in definitions for statement in definition.body]
+    return merged
 
 
 def _is_abstract_stub(node: FunctionNode) -> bool:

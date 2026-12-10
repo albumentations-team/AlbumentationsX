@@ -1348,8 +1348,6 @@ class GridElasticDeform(DualTransform):
     _targets = ALL_GEOMETRIC_TARGETS
     _runtime_param_materializer = staticmethod(_materialize_grid_elastic_params)
 
-    _supported_channel_counts: frozenset[int] = frozenset({1, 3})
-
     class InitSchema(BaseTransformInitSchema):
         num_grid_xy: Annotated[tuple[int, int], AfterValidator(check_range_bounds(1, None))]
         magnitude: int = Field(gt=0)

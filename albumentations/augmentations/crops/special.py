@@ -62,11 +62,7 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
         - Inputs smaller than the crop are first padded to it with zeros, centered.
         - If a mask is provided, the transform will try to crop an area containing non-zero (or non-ignored) pixels.
         - If no suitable area is found in the mask or no mask is provided, it will perform a random crop.
-        - The crop size (height, width) must not exceed the original image dimensions.
         - Bounding boxes and keypoints are also cropped along with the image and mask.
-
-    Raises:
-        ValueError: If the specified crop size is larger than the input image dimensions.
 
     Example:
         >>> import numpy as np
@@ -199,6 +195,17 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
 
         return mask
 
+    def apply_to_mask(  # type: ignore[override]  # pyrefly: ignore[bad-override]
+        self,
+        mask: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        crop_coords: Any,
+        pad_params: dict[str, int] | None,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if 0 in mask.shape[:2]:  # a mask without pixels guides nothing and has nothing to crop
+            return mask
+        return super().apply_to_mask(mask, crop_coords, pad_params, **params)
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -206,7 +213,7 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
-        if "mask" in data:
+        if "mask" in data and 0 not in data["mask"].shape[:2]:
             mask = self._preprocess_mask(data["mask"])
         elif "masks" in data and len(data["masks"]):
             masks = data["masks"]

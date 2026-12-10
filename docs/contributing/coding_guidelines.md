@@ -511,8 +511,8 @@ Use the same recovery for the same situation:
 
 - A transform that cannot process the channel count, dtype, or values of a sample returns that target unchanged with a
   `UserWarning` (`warn_unchanged`, `has_supported_channels`).
-- Per-channel values that do not match the channel count are repeated cyclically or truncated with a `UserWarning`
-  (`cycle_to_channels`). A single value always broadcasts.
+- Per-channel values fewer than the channel count are repeated cyclically with a `UserWarning` (`cycle_to_channels`).
+  A single value always broadcasts. Extra values are dropped.
 - A size that does not fit the sample is clamped or padded, as the transform documents.
 - A mixing transform skips an unusable donor or reference with a `UserWarning`.
 

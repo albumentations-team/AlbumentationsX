@@ -43,7 +43,8 @@ class CopyAndPaste(DualTransform):
     optionally expanded to include `keypoints`), shrunk to fit the target image with aspect
     preserved (no upscaling), optionally jittered by `scale_range`, and stamped at a uniformly
     random location inside the target. Existing instances that become sufficiently occluded by
-    pasted objects are removed from annotations.
+    pasted objects are removed from annotations. An existing instance that stays but loses some
+    pixels gets the box of its remaining mask, as in the Simple Copy-Paste paper.
 
     All per-object **content** augmentation (rotation, flip, color jitter, scale-up beyond fit)
     is the user's responsibility — the transform only does crop -> shrink-fit -> optional scale
@@ -61,6 +62,8 @@ class CopyAndPaste(DualTransform):
         min_visibility_after_paste (float): Minimum mask area ratio (area_after / area_before) for
             an existing instance to survive after occlusion by pasted objects. Instances whose
             remaining visible area falls below this threshold are removed from masks and bboxes.
+            A kept instance that lost pixels gets the tight box of its remaining mask; boxes of untouched
+            instances stay as given. An instance with no pixel left, kept by a threshold of 0.0, keeps its box.
             With `instance_binding`, a primary instance is dropped if its mask becomes fully occluded
             (empty) after pasting, regardless of `min_visibility_after_paste=0.0`.
             Default: 0.05.
@@ -115,6 +118,12 @@ class CopyAndPaste(DualTransform):
 
     Targets:
         image, mask, masks, bboxes, keypoints
+
+    Boxes vs instance masks:
+        Boxes are recomputed from `masks`, so a pipeline without `masks` keeps primary boxes as given.
+        Without `instance_binding`, box `i` belongs to mask `i`, and boxes are recomputed only when there is
+        one box per mask. `BboxParams` filters such as `min_area` then apply to the recomputed boxes.
+        Keypoints of a partly occluded instance are not moved or removed.
 
     Keypoints vs instance masks:
         When the pipeline supplies instance masks as `masks` (N, H, W) or (N, H, W, C) and
@@ -253,20 +262,22 @@ class CopyAndPaste(DualTransform):
         self,
         masks_3d: np.ndarray | None,
         paste_union_mask: np.ndarray,
-    ) -> tuple[np.ndarray | None, int | None]:
-        """Return surviving indices and n_instances from stacked masks vs paste visibility,
-        or (None, None) without instance masks.
+    ) -> tuple[np.ndarray | None, int | None, np.ndarray]:
+        """Return surviving indices, n_instances and the partly occluded survivors from stacked masks vs paste
+        visibility, or (None, None, empty) without instance masks.
 
         Compares each instance mask to the opaque paste footprint for visibility ratios.
         n_instances is the stacked `masks` axis length and matches keypoint row count when filtering survivors.
+        Partly occluded survivors lost some pixels but not all of them.
         """
         if masks_3d is None:
-            return None, None
+            return None, None, np.empty(0, dtype=np.int64)
 
         n_instances = int(masks_3d.shape[0])
         visibility = fmixing.compute_instance_visibility(masks_3d, paste_union_mask)
-        surviving = np.where(visibility >= self.min_visibility_after_paste)[0]
-        return surviving, n_instances
+        survives = visibility >= self.min_visibility_after_paste
+        occluded = np.where(survives & (visibility > 0) & (visibility < 1))[0]
+        return np.where(survives)[0], n_instances, occluded
 
     def _bbox_instance_id_column(self, data: dict[str, Any]) -> np.ndarray | None:
         """Return the per-row `_bbox_instance_id` integer values from `data["bboxes"]`
@@ -1240,7 +1251,17 @@ class CopyAndPaste(DualTransform):
         alpha = fmixing.create_copy_paste_alpha(paste_union_mask[np.newaxis], self.blend_mode, blend_sigma)
 
         masks_3d = self._instance_masks_to_3d(data.get("masks"))
-        surviving_indices, paste_primary_instance_count = self._compute_surviving_indices(masks_3d, paste_union_mask)
+        surviving_indices, paste_primary_instance_count, occluded_ids = self._compute_surviving_indices(
+            masks_3d,
+            paste_union_mask,
+        )
+        occluded_bboxes = np.empty((0, 4), dtype=np.float32)
+        if "bboxes" in data and occluded_ids.size:
+            occluded_bboxes = fmixing.compute_visible_bboxes(
+                cast("np.ndarray", masks_3d),
+                paste_union_mask,
+                occluded_ids,
+            )
 
         paste_surviving_ids_ordered, next_paste_instance_id = self._resolve_paste_surviving_ids(
             data,
@@ -1281,6 +1302,8 @@ class CopyAndPaste(DualTransform):
                 "paste_surviving_indices": surviving_indices,
                 "paste_surviving_ids_ordered": paste_surviving_ids_ordered,
                 "paste_primary_instance_count": paste_primary_instance_count,
+                "paste_occluded_ids": occluded_ids,
+                "paste_occluded_bboxes": occluded_bboxes,
                 "paste_bboxes": pasted_bboxes,
                 "paste_keypoints": pasted_keypoints,
                 "paste_donor_mask": donor_mask,
@@ -1299,6 +1322,8 @@ class CopyAndPaste(DualTransform):
             "paste_surviving_indices": None,
             "paste_surviving_ids_ordered": None,
             "paste_primary_instance_count": None,
+            "paste_occluded_ids": None,
+            "paste_occluded_bboxes": None,
             "paste_bboxes": None,
             "paste_keypoints": None,
             "paste_donor_mask": None,
@@ -1417,6 +1442,9 @@ class CopyAndPaste(DualTransform):
         paste_surviving_ids_ordered: list[int] | None,
         paste_bboxes: np.ndarray | None,
         paste_alpha: np.ndarray | None,
+        paste_occluded_ids: np.ndarray,
+        paste_occluded_bboxes: np.ndarray,
+        paste_primary_instance_count: int | None,
         **params: Any,
     ) -> np.ndarray:
         if paste_alpha is None:
@@ -1429,6 +1457,9 @@ class CopyAndPaste(DualTransform):
             paste_surviving_ids_ordered,
             paste_bboxes,
             bbox_processor.params.label_fields or [],
+            paste_occluded_ids,
+            paste_occluded_bboxes,
+            paste_primary_instance_count,
         )
 
     def apply_to_keypoints(

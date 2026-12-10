@@ -106,10 +106,19 @@ def combine_copy_paste_bboxes(
     paste_surviving_ids_ordered: list[int] | None,
     paste_bboxes: np.ndarray | None,
     bbox_label_fields: Sequence[str],
+    occluded_ids: np.ndarray,
+    occluded_bboxes: np.ndarray,
+    primary_instance_count: int | None,
 ) -> np.ndarray:
-    """Filter primary boxes by selected surviving instances, append usable donor boxes, and re-stamp bound instance IDs densely."""
+    """Refit partly occluded primary boxes, filter them by surviving instances, append usable donor boxes, and re-stamp
+    bound instance IDs densely.
+    """
     if paste_alpha is None:
         return bboxes
+    if occluded_ids.size:
+        bboxes = _refit_occluded_bboxes(
+            bboxes, occluded_ids, occluded_bboxes, primary_instance_count, bbox_label_fields
+        )
     surviving = _select_copy_paste_bboxes(
         bboxes, paste_surviving_indices, paste_surviving_ids_ordered, bbox_label_fields
     )
@@ -118,6 +127,29 @@ def combine_copy_paste_bboxes(
         id_col = combined.shape[1] - len(bbox_label_fields) + bbox_label_fields.index(_BBOX_INSTANCE_ID)
         combined[:, id_col] = np.arange(combined.shape[0], dtype=combined.dtype)
     return combined
+
+
+def _refit_occluded_bboxes(
+    bboxes: np.ndarray,
+    occluded_ids: np.ndarray,
+    occluded_bboxes: np.ndarray,
+    primary_instance_count: int | None,
+    bbox_label_fields: Sequence[str],
+) -> np.ndarray:
+    """Replace the coordinates of the rows whose instance ID is in the sorted `occluded_ids`. Without instance binding
+    the ID is the row position, which names an instance only when there is one box per mask.
+    """
+    if _BBOX_INSTANCE_ID in bbox_label_fields and bboxes.size:
+        id_col = bboxes.shape[1] - len(bbox_label_fields) + bbox_label_fields.index(_BBOX_INSTANCE_ID)
+        ids = bboxes[:, id_col].astype(np.int64, copy=False)
+    elif len(bboxes) == primary_instance_count:
+        ids = np.arange(len(bboxes))
+    else:
+        return bboxes
+    rows = np.isin(ids, occluded_ids)
+    refitted = bboxes.copy()
+    refitted[rows, :4] = occluded_bboxes[np.searchsorted(occluded_ids, ids[rows])]
+    return refitted
 
 
 def _select_copy_paste_bboxes(
@@ -129,7 +161,7 @@ def _select_copy_paste_bboxes(
     if paste_surviving_indices is None or bboxes.size == 0:
         return bboxes
     if _BBOX_INSTANCE_ID not in bbox_label_fields:
-        return bboxes[paste_surviving_indices]
+        return bboxes[paste_surviving_indices[paste_surviving_indices < len(bboxes)]]
     id_col = bboxes.shape[1] - len(bbox_label_fields) + bbox_label_fields.index(_BBOX_INSTANCE_ID)
     surviving_ids = [] if paste_surviving_ids_ordered is None else paste_surviving_ids_ordered
     return bboxes[np.isin(bboxes[:, id_col].astype(np.int64, copy=False), np.asarray(surviving_ids, dtype=np.int64))]
@@ -354,6 +386,39 @@ def compute_instance_visibility(
         visibility[mask_idx] = (original_area - occluded_area) / original_area
 
     return visibility
+
+
+def compute_visible_bboxes(
+    existing_masks: np.ndarray,
+    paste_mask: np.ndarray,
+    indices: np.ndarray,
+) -> np.ndarray:
+    """Box the pixels of selected instance masks that the pasted objects do not cover, for CopyAndPaste.
+
+    Args:
+        existing_masks (np.ndarray): (N, H, W) binary masks of existing instances.
+        paste_mask (np.ndarray): (H, W) binary mask of the pasted instance union (opaque region).
+        indices (np.ndarray): (K,) rows of `existing_masks` that keep at least one pixel.
+
+    Returns:
+        np.ndarray: (K, 4) float32 `x_min, y_min, x_max, y_max` normalized to the image size.
+
+    """
+    height, width = paste_mask.shape
+    outside = np.ascontiguousarray(paste_mask == 0, dtype=np.uint8) * np.uint8(255)
+    visible = np.empty_like(outside)
+    bboxes = np.empty((len(indices), 4), dtype=np.float32)
+
+    for row, index in enumerate(indices):
+        instance_mask = existing_masks[index]
+        if instance_mask.dtype != np.uint8:
+            instance_mask = instance_mask > 0
+        cv2.bitwise_and(np.ascontiguousarray(instance_mask, dtype=np.uint8), outside, dst=visible)
+        x, y, box_width, box_height = cv2.boundingRect(visible)
+        bboxes[row] = x, y, x + box_width, y + box_height
+
+    bboxes /= (width, height, width, height)
+    return bboxes
 
 
 def calculate_mosaic_center_point(

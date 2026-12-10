@@ -2286,9 +2286,10 @@ class DualTransform(BasicTransform):
         return res
 
     def _add_mask_channel(self, data: dict[str, Any]) -> list[tuple[str, int]]:
-        """Give every zero-channel mask in `data` a placeholder channel before dispatch and return their channel axes.
+        """Give every zero-channel mask in `data` placeholder channels before dispatch and return their channel axes.
 
-        OpenCV rejects zero channels, while a placeholder lets each mask handler produce the output layout.
+        OpenCV rejects zero channels, while placeholders let each mask handler produce the output layout. A
+        per-channel `fill_mask` sets their number.
         """
         added: list[tuple[str, int]] = []
         for name, value in data.items():
@@ -2301,8 +2302,9 @@ class DualTransform(BasicTransform):
             # A bare `(0,)` array is an empty collection without a channel axis.
             if value.ndim == 1 or value.shape[axis] != 0:
                 continue
+            fill = getattr(self, "fill_mask", None)
             shape = list(value.shape)
-            shape[axis] = 1
+            shape[axis] = len(fill) if isinstance(fill, tuple) else 1
             data[name] = np.zeros(shape, dtype=value.dtype) if isinstance(value, np.ndarray) else value.new_zeros(shape)
             added.append((name, axis))
         return added

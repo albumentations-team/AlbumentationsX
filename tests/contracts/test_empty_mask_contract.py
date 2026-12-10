@@ -1,5 +1,8 @@
 """A mask without instances or channels gets the same output layout as a non-empty one."""
 
+import dataclasses
+import inspect
+
 import numpy as np
 import pytest
 
@@ -24,7 +27,9 @@ def _run(case: TransformContractCase, target: str, rows: int, channels: int, as_
     if target.endswith("3d"):
         data["volume"] = np.stack([image] * _DEPTH)
         if "mask" in case.required_targets:
-            data["mask"] = mask
+            # A per-channel `fill_mask` applies to this mask too.
+            fill_count = np.size(case.init_kwargs.get("fill_mask", 0))
+            data["mask"] = np.repeat(np.atleast_3d(mask), fill_count, axis=-1)
     else:
         data["image"] = image
 
@@ -44,35 +49,47 @@ def _run(case: TransformContractCase, target: str, rows: int, channels: int, as_
     return tensor_to_numpy_spatial(result, target) if as_tensor else result
 
 
+def _with_per_channel_fill(case: TransformContractCase) -> TransformContractCase:
+    return dataclasses.replace(case, init_kwargs={**case.init_kwargs, "fill_mask": (1, 2, 3)})
+
+
 _PAIRS = [
-    (case, target)
+    (case, target, 1)
     for case in ALL_DUAL_TRANSFORM_CONTRACT_CASES
     for target in _MASK_LAYOUTS
     if target in case.transform_cls(**case.init_kwargs).available_keys
+]
+_PAIRS += [
+    (_with_per_channel_fill(case), target, 3)
+    for case, target, _ in _PAIRS
+    if "fill_mask" in inspect.signature(case.transform_cls).parameters
+    # MaskDropout takes a scalar fill, and 3D padding rejects a per-channel one (#819).
+    and case.transform_cls not in {A.MaskDropout, A.Pad3D, A.PadIfNeeded3D}
 ]
 
 
 @pytest.mark.parametrize("as_tensor", [False, True], ids=["numpy", "tensor"])
 @pytest.mark.parametrize(
-    ("case", "target"),
+    ("case", "target", "channels"),
     _PAIRS,
-    ids=[f"{case.case_id}--{target}" for case, target in _PAIRS],
+    ids=[f"{case.case_id}--{target}--c{channels}" for case, target, channels in _PAIRS],
 )
 def test_empty_mask_gets_the_non_empty_output_layout(
     case: TransformContractCase,
     target: str,
+    channels: int,
     as_tensor: bool,
 ) -> None:
-    reference = _run(case, target, _ROWS, 1, as_tensor)
+    reference = _run(case, target, _ROWS, channels, as_tensor)
     stacked = target.startswith("masks")
-    empty_layouts = [(_ROWS, 0), (0, 1), (0, 0)] if stacked else [(_ROWS, 0)]
+    empty_layouts = [(_ROWS, 0), (0, channels), (0, 0)] if stacked else [(_ROWS, 0)]
 
-    for rows, channels in empty_layouts:
-        result = _run(case, target, rows, channels, as_tensor)
+    for rows, empty_channels in empty_layouts:
+        result = _run(case, target, rows, empty_channels, as_tensor)
 
         expected = list(reference.shape)
-        expected[-1] = channels
+        expected[-1] = empty_channels
         if stacked and rows == 0:
             # Output rows are linear in input rows: Mosaic repeats them and CopyAndPaste adds pasted instances.
-            expected[0] = 2 * _run(case, target, 1, 1, as_tensor).shape[0] - reference.shape[0]
-        assert (result.shape, result.dtype) == (tuple(expected), reference.dtype), (rows, channels)
+            expected[0] = 2 * _run(case, target, 1, channels, as_tensor).shape[0] - reference.shape[0]
+        assert (result.shape, result.dtype) == (tuple(expected), reference.dtype), (rows, empty_channels)

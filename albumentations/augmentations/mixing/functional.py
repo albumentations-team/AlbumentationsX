@@ -1053,8 +1053,9 @@ def assemble_mosaic_from_processed_cells(
     actual_fill = fill if fill is not None else 0
 
     fill_value = np.array(actual_fill, dtype=dtype)
-    # If fill_value shape is incompatible with target_shape, np.full will raise ValueError.
-    canvas = np.full(target_shape, fill_value=fill_value, dtype=dtype)
+    # If fill_value shape is incompatible with target_shape, np.full will raise ValueError. A zero-channel
+    # canvas has nothing to fill, whatever the per-channel fill length.
+    canvas = np.full(target_shape, fill_value=fill_value if 0 not in target_shape else 0, dtype=dtype)
 
     # Iterate and paste segments onto the pre-filled canvas
     for placement_coords, cell_data in processed_cells.items():
@@ -1090,20 +1091,21 @@ def assemble_mosaic_instance_masks_stack(
     canvas_hw: tuple[int, int],
     dtype: np.dtype,
     fill: float | tuple[float, ...] | None,
+    channels: int = 1,
 ) -> np.ndarray:
     """Build one full-canvas mask per instance from per-cell stacks; output preserves the
     canonical 4-D `(N, H, W, C)` mask-stack shape brand.
 
     Iteration order over `processed_cells` matches `Mosaic.apply_to_bboxes` /
     `apply_to_masks` (dict insertion order). Output is always `(N, H, W, C)` to preserve the
-    canonical 4-D mask-stack shape Compose sets up via `_add_grayscale_channels`.
+    canonical 4-D mask-stack shape Compose sets up via `_add_grayscale_channels`. `channels` shapes
+    the output when no cell has instances.
     """
     canvas_h, canvas_w = canvas_hw
     actual_fill = fill if fill is not None else 0
     fill_value = np.array(actual_fill, dtype=dtype)
 
     placed_stacks: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
-    channels = 1
     for placement_coords, cell_data in processed_cells.items():
         stack = cell_data.get("masks")
         if stack is None or not isinstance(stack, np.ndarray) or len(stack) == 0:
@@ -1117,7 +1119,7 @@ def assemble_mosaic_instance_masks_stack(
 
     count = sum(len(stack) for _, stack in placed_stacks)
     canvas = np.zeros((count, canvas_h, canvas_w, channels), dtype=dtype)
-    if fill_value.any():
+    if canvas.size and fill_value.any():
         canvas[...] = fill_value
     start = 0
     for (tgt_x1, tgt_y1, tgt_x2, tgt_y2), stack in placed_stacks:

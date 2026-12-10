@@ -836,6 +836,7 @@ class Mosaic(DualTransform):
             canvas_hw=canvas_hw,
             dtype=masks.dtype,
             fill=self.fill_mask,
+            channels=masks.shape[-1],
         )
         # Mirror the bbox survival decision onto masks so `len(masks) == len(bboxes)` going
         # into the next transform. Without instance binding, each cell keeps its input mask rows.

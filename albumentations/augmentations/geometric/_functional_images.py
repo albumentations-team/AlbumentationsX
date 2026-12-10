@@ -11,6 +11,7 @@ import torch
 from albucore import flip_volume, rot90_volume, transpose_volume
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import fit_fill
 from albumentations.core.type_definitions import MONO_CHANNEL_DIMENSIONS
 from albumentations.core.utils import call_with_channel_axis
 
@@ -186,6 +187,7 @@ def perspective_images(
     height, width = images.shape[1:3]
     n = images.shape[0]
     num_channels = images.shape[-1] if images.ndim == 4 else 1
+    border_val = fit_fill(border_val, num_channels)
 
     if keep_size:
         adjusted_matrix = compose_perspective_output_scale(matrix, (max_height, max_width), (height, width))
@@ -710,18 +712,8 @@ def pad_with_params(
             dtype=img.dtype,
         )
 
-    num_channels = img.shape[-1] if img.ndim >= 3 else 1
-    if value is not None and border_mode == cv2.BORDER_CONSTANT:
-        if isinstance(value, (int, float)):
-            value = (float(value),) * min(num_channels, 4)
-        elif isinstance(value, (tuple, list)) and len(value) < num_channels:
-            # Extend to match channels; use scalar for >4ch to avoid albucore chunked path
-            val_list = list(value)
-            if num_channels <= 4:
-                last = val_list[-1] if val_list else 0.0
-                value = tuple(val_list) + (last,) * (num_channels - len(val_list))
-            else:
-                value = (val_list[0],) * 4
+    if border_mode == cv2.BORDER_CONSTANT:
+        value = fit_fill(value, img.shape[-1] if img.ndim >= 3 else 1)
 
     return call_with_channel_axis(
         albucore_copy_make_border,
@@ -779,6 +771,15 @@ def pad_images_with_params(
     mode = cv2np_border_modes[border_mode]
 
     pad_width = ((0, 0), (h_pad_top, h_pad_bottom), (w_pad_left, w_pad_right), (0, 0))
+    if mode == "constant" and isinstance(value, (tuple, list)):
+        count, height, width, channels = images.shape
+        padded = np.empty(
+            (count, height + h_pad_top + h_pad_bottom, width + w_pad_left + w_pad_right, channels),
+            dtype=images.dtype,
+        )
+        padded[...] = fit_fill(value, channels)
+        padded[:, h_pad_top : h_pad_top + height, w_pad_left : w_pad_left + width] = images
+        return padded[..., 0] if no_channel_dim else padded
     if mode == "constant":
         constant_values = np.array(((0, 0), (value, value), (value, value), (0, 0)), dtype=object)
         kwargs = {"constant_values": constant_values}

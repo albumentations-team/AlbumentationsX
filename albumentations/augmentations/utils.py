@@ -87,6 +87,20 @@ def cycle_to_channels(values: np.ndarray, channels: int, name: str) -> np.ndarra
     return np.resize(values, channels)
 
 
+def fit_fill(
+    fill: float | tuple[float, ...] | np.ndarray | None,
+    channels: int,
+    name: str = "fill",
+) -> float | tuple[float, ...] | None:
+    """Give a per-channel constant fill one value per channel, as `cycle_to_channels` does.
+
+    A scalar or `None` is returned unchanged.
+    """
+    if not isinstance(fill, (tuple, list, np.ndarray)):
+        return fill
+    return tuple(cycle_to_channels(np.asarray(fill).ravel(), channels, name).tolist())
+
+
 def check_range(value: tuple[float, float], lower_bound: float, upper_bound: float, name: str | None) -> None:
     """Raise ValueError if value is outside [lower_bound, upper_bound] or if tuple is not (min,
     max). Use when validating transform range parameters.

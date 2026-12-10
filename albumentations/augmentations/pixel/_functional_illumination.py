@@ -10,6 +10,7 @@ from albucore import exp as albucore_exp
 from albucore import sqrt as albucore_sqrt
 from numpy.typing import NDArray
 
+from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.utils import split_channels
 
 from ._functional_noise import (
@@ -1201,22 +1202,7 @@ def prepare_drop_values(
     if array.ndim == MONO_CHANNEL_DIMENSIONS:  # direct calls may pass (H, W)
         return np.full(array.shape, values[0], dtype=array.dtype)
 
-    channels = array.shape[-1]
-    if len(values) != channels:
-        # If number of values doesn't match channels:
-        # - Single value: repeat for all channels
-        # - Multiple values: cycle through them to match channel count
-        if len(values) == 1:
-            # Single value for all channels
-            broadcast_values = np.full(channels, values[0], dtype=array.dtype)
-        else:
-            # Use tile for better performance, especially with many channels
-            # (e.g., 4x faster for 100 channels, 18x for 512 channels)
-            broadcast_values = np.tile(values, (channels + len(values) - 1) // len(values))[:channels].astype(
-                array.dtype,
-            )
-    else:
-        broadcast_values = values
+    broadcast_values = cycle_to_channels(values, array.shape[-1], "drop_value")
 
     return np.full(array.shape, broadcast_values, dtype=array.dtype)
 

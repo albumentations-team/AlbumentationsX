@@ -15,6 +15,7 @@ from albumentations.augmentations.geometric._functional_vector_fields import (
     crop_and_resize_vector_field_2d,
     translate_vector_field,
 )
+from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.type_definitions import ALL_GEOMETRIC_TARGETS, Targets
 
@@ -505,15 +506,7 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
             fill_values = np.asarray(fill, dtype=targets.dtype)
             if targets.ndim == 4:
                 channel_count = targets.shape[-1]
-                if fill_values.size != channel_count:
-                    if fill_values.size < channel_count:
-                        fill_values = np.pad(
-                            fill_values,
-                            (0, channel_count - fill_values.size),
-                            mode="edge" if fill_values.size else "constant",
-                        )
-                    else:
-                        fill_values = fill_values[:channel_count]
+                fill_values = cycle_to_channels(fill_values, channel_count, "fill")
                 target_count, height, width, _ = targets.shape
                 padded = np.empty(
                     (target_count, height + pad_top + pad_bottom, width + pad_left + pad_right, channel_count),

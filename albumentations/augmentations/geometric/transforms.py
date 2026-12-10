@@ -21,7 +21,7 @@ from pydantic import (
 )
 from pydantic.functional_validators import AfterValidator
 
-from albumentations.augmentations.utils import check_range
+from albumentations.augmentations.utils import check_range, fit_fill
 from albumentations.core.bbox_utils import (
     BboxProcessor,
     denormalize_bboxes,
@@ -814,7 +814,7 @@ class Affine(BorderCopyInstances, DualTransform):
             dsize=(width, height),
             flags=self.interpolation,
             border_mode=self.border_mode,
-            border_value=self.fill,
+            border_value=fit_fill(self.fill, img.shape[-1], "fill"),
         )
         return fgeometric.clip_if_interpolation_can_overshoot(result, self.interpolation, source=img)
 
@@ -834,7 +834,7 @@ class Affine(BorderCopyInstances, DualTransform):
                 dsize=(width, height),
                 flags=self.interpolation,
                 border_mode=self.border_mode,
-                border_value=self.fill,
+                border_value=fit_fill(self.fill, image.shape[-1], "fill"),
             )
         return fgeometric.clip_if_interpolation_can_overshoot(
             cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result),
@@ -855,7 +855,7 @@ class Affine(BorderCopyInstances, DualTransform):
             matrix,
             flags=self.mask_interpolation,
             border_mode=self.border_mode,
-            border_value=self.fill_mask,
+            border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
             dsize=(width, height),
         )
 
@@ -876,7 +876,7 @@ class Affine(BorderCopyInstances, DualTransform):
                 matrix,
                 flags=self.mask_interpolation,
                 border_mode=self.border_mode,
-                border_value=self.fill_mask,
+                border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
                 dsize=(width, height),
             )
         return StackedMasks4D(result)

@@ -20,7 +20,7 @@ from albucore.tensor_bridge import numpy_to_tensor_storage
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
-from albumentations.augmentations.utils import handle_empty_array
+from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array
 from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
 from albumentations.core.utils import get_volume_shape
 
@@ -205,7 +205,7 @@ def affine_3d(
         output_shape,
         interpolation=interpolation,
         border_mode=border_mode,
-        border_value=fill,
+        border_value=fit_fill(fill, _volume_channels(working_volume)),
     )
     if needs_mask_promotion:
         if isinstance(result, np.ndarray):
@@ -254,7 +254,7 @@ def affine_3d_batch(
             output_shape,
             interpolation=interpolation,
             border_mode=border_mode,
-            border_value=fill,
+            border_value=fit_fill(fill, working_tensor.shape[1]),
         )
         if needs_mask_promotion:
             tensor_result = torch.round(tensor_result).to(original_tensor_dtype)
@@ -276,7 +276,7 @@ def affine_3d_batch(
         output_shape,
         interpolation=interpolation,
         border_mode=border_mode,
-        border_value=fill,
+        border_value=fit_fill(fill, working_numpy.shape[-1]),
     )
     if needs_mask_promotion:
         numpy_result = np.rint(numpy_result).astype(original_numpy_dtype, copy=False)
@@ -487,7 +487,7 @@ def remap_3d(
         sampling_grid,
         interpolation=interpolation,
         border_mode=border_mode,
-        border_value=fill,
+        border_value=fit_fill(fill, _volume_channels(working_volume)),
     )
     result = _clip_interpolated_float_volume(
         result,
@@ -715,9 +715,9 @@ def _pad_3d_per_channel(
     value: tuple[float, ...],
 ) -> VolumeType | torch.Tensor:
     front, back, top, bottom, left, right = padding
-    channels = volume.shape[0] if isinstance(volume, torch.Tensor) else volume.shape[-1]
+    channels = _volume_channels(volume)
     depth, height, width = volume.shape[1:] if isinstance(volume, torch.Tensor) else volume.shape[:3]
-    fill = np.resize(np.asarray(value), channels)
+    fill = cycle_to_channels(np.asarray(value).ravel(), channels, "fill")
     spatial = (depth + front + back, height + top + bottom, width + left + right)
     inside = (slice(front, front + depth), slice(top, top + height), slice(left, left + width))
     if isinstance(volume, torch.Tensor):
@@ -800,8 +800,9 @@ def cutout3d(
 
     """
     volume = volume.copy()
+    value = cast("float | tuple[float, ...]", fit_fill(fill, volume.shape[-1]))
     for z1, y1, x1, z2, y2, x2 in holes:
-        volume[z1:z2, y1:y2, x1:x2] = fill
+        volume[z1:z2, y1:y2, x1:x2] = value
     return volume
 
 

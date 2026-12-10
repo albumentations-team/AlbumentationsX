@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 import torch
@@ -342,6 +343,76 @@ def test_fully_eroded_crop_always_overlaps_the_box(box: tuple[float, ...]) -> No
 
     for _ in range(300):
         assert len(pipeline(image=_image(), bboxes=_rows(box))["bboxes"]) == 1
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Pad(padding=8, fill=(101, 102), fill_mask=(103, 104), p=1),
+        A.RandomCrop(48, 48, pad_if_needed=True, fill=(101, 102), fill_mask=(103, 104), p=1),
+        A.LetterBox(size=(48, 48), interpolation=cv2.INTER_NEAREST, fill=(101, 102), fill_mask=(103, 104), p=1),
+        A.Affine(translate_px=(16, 16), interpolation=cv2.INTER_NEAREST, fill=(101, 102), fill_mask=(103, 104), p=1),
+        A.Rotate(angle_range=(45, 45), interpolation=cv2.INTER_NEAREST, fill=(101, 102), fill_mask=(103, 104), p=1),
+        A.Perspective(
+            scale=(0.3, 0.3),
+            fit_output=True,
+            interpolation=cv2.INTER_NEAREST,
+            fill=(101, 102),
+            fill_mask=(103, 104),
+            p=1,
+        ),
+        A.GridDistortion(
+            distort_range=(0.4, 0.4),
+            border_mode=0,
+            interpolation=cv2.INTER_NEAREST,
+            fill=(101, 102),
+            fill_mask=(103, 104),
+            p=1,
+        ),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+@pytest.mark.parametrize("channels", [1, 4, 5])
+def test_short_fill_is_repeated_cyclically_for_every_channel_count(
+    transform: A.BasicTransform,
+    channels: int,
+) -> None:
+    image = np.full((32, 40, channels), 7, np.uint8)
+    targets = {"image": image, "images": np.stack([image] * 2), "mask": image.copy(), "masks": np.stack([image] * 2)}
+    with pytest.warns(UserWarning, match="repeated cyclically"):
+        result = A.Compose([transform], seed=137)(**targets)
+
+    for key, fill in (("image", (101, 102)), ("images", (101, 102)), ("mask", (103, 104)), ("masks", (103, 104))):
+        pixels = result[key].reshape(-1, channels)
+        filled = np.unique(pixels[(pixels != 7).any(axis=1)], axis=0)
+        np.testing.assert_array_equal(filled, [np.resize(fill, channels)], err_msg=key)
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.PadIfNeeded3D(min_zyx=(6, 48, 48), fill=(101, 102), fill_mask=(103, 104), p=1),
+        A.Affine3D(
+            translate_percent_range={"x": (0.5, 0.5), "y": (0, 0), "z": (0, 0)},
+            interpolation=cv2.INTER_NEAREST,
+            fill=(101, 102),
+            fill_mask=(103, 104),
+            p=1,
+        ),
+        A.CoarseDropout3D(fill=(101, 102), fill_mask=(103, 104), p=1),
+    ],
+    ids=lambda value: type(value).__name__,
+)
+def test_short_fill_is_repeated_cyclically_for_volumes(transform: A.BasicTransform) -> None:
+    volume = np.full((4, 32, 40, 5), 7, np.uint8)
+
+    with pytest.warns(UserWarning, match="repeated cyclically"):
+        result = _run(transform, volume=volume, mask3d=volume.copy())
+
+    for key, fill in (("volume", (101, 102)), ("mask3d", (103, 104))):
+        pixels = result[key].reshape(-1, 5)
+        filled = np.unique(pixels[(pixels != 7).any(axis=1)], axis=0)
+        np.testing.assert_array_equal(filled, [np.resize(fill, 5)], err_msg=key)
 
 
 @pytest.mark.parametrize(

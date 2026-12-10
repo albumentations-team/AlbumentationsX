@@ -584,3 +584,23 @@ def test_volume_fill_keeps_a_large_integer_exact() -> None:
     result = f3d.pad_3d_with_params(np.zeros((1, 1, 1, 1), np.int64), (0, 0, 0, 0, 0, 1), (large,))
 
     assert result[0, 0, 1, 0] == large
+
+
+def test_mosaic_passes_through_a_semantic_alias_without_pixels() -> None:
+    pipeline = A.Compose(
+        [A.Mosaic(grid_yx=(1, 2), cell_shape=(8, 8), target_size=(8, 16), p=1)],
+        additional_targets={"aux": "mask"},
+        seed=137,
+    )
+    aux = np.zeros((0, 8, 1), np.uint8)
+    donor = {"image": _image((8, 8, 3)), "mask": np.ones((8, 8, 1), np.uint8)}
+
+    result = pipeline(
+        image=_image((8, 8, 3)),
+        mask=np.ones((8, 8, 1), np.uint8),
+        aux=aux,
+        mosaic_metadata=[donor],
+    )
+
+    np.testing.assert_array_equal(result["aux"], aux, strict=True)
+    assert result["mask"].shape == (8, 16, 1)

@@ -603,7 +603,11 @@ class Mosaic(DualTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         aliases = tuple(view.name for view in targets.by_canonical_type("image") if view.name != "image")
-        mask_aliases = tuple(view.name for view in targets.by_canonical_type("mask") if view.name != "mask")
+        mask_aliases = tuple(
+            view.name
+            for view in targets.by_canonical_type("mask")
+            if view.name != "mask" and 0 not in view.value.shape[:2]  # one without pixels is passed through
+        )
         valid_items = fmixing.filter_valid_metadata(data.get(self.metadata_key), self.metadata_key, data)
         valid_items = self._skip_items_with_unmatched_instance_masks(valid_items)
         if aliases:

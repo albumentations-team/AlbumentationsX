@@ -41,10 +41,8 @@ class TestKeypointLabelSwapping:
 
         result = transform(image=np.ones((100, 100, 3), dtype=np.uint8), keypoints=keypoints, keypoint_labels=labels)
 
-        # Check that labels were swapped correctly
-        expected_labels = [expected_swaps[label] for label in labels]
-        assert result["keypoint_labels"] == expected_labels
-
+        # Names are mapped and rows trade places, so the labels read the same by row index
+        assert result["keypoint_labels"] == labels
         assert not np.array_equal(result["keypoints"], keypoints)
 
     @pytest.mark.parametrize(
@@ -77,9 +75,14 @@ class TestKeypointLabelSwapping:
 
         result = transform(image=np.ones((100, 100, 3), dtype=np.uint8), keypoints=keypoints, keypoint_labels=labels)
 
-        # Check that labels were swapped correctly
-        expected_labels = [expected_swaps[label] for label in labels]
-        assert result["keypoint_labels"] == expected_labels
+        assert result["keypoint_labels"] == labels
+        np.testing.assert_array_equal(
+            result["keypoints"],
+            A.Compose([transform_class(p=1.0)], keypoint_params=A.KeypointParams(coord_format="xy"))(
+                image=np.ones((100, 100, 3), dtype=np.uint8),
+                keypoints=keypoints,
+            )["keypoints"][::-1],
+        )
 
     def test_no_label_mapping_preserves_labels(self):
         """Test that labels are preserved when no mapping is defined."""
@@ -128,8 +131,8 @@ class TestKeypointLabelSwapping:
 
         result = transform(image=np.ones((100, 100, 3), dtype=np.uint8), keypoints=keypoints, keypoint_labels=labels)
 
-        expected_labels = ["right_eye", "left_eye", "nose"]
-        assert result["keypoint_labels"] == expected_labels
+        assert result["keypoint_labels"] == labels
+        np.testing.assert_array_equal(result["keypoints"], [[24, 30], [49, 25], [39, 35]])
 
     def test_multiple_label_fields(self):
         """Test handling multiple label fields with selective mapping."""
@@ -163,11 +166,9 @@ class TestKeypointLabelSwapping:
             visibility=labels2,
         )
 
-        expected_labels1 = ["right_eye", "left_eye"]
-        expected_labels2 = ["visible", "visible"]  # Should remain unchanged
-
-        assert result["keypoint_labels"] == expected_labels1
-        assert result["visibility"] == expected_labels2
+        assert result["keypoint_labels"] == labels1
+        assert result["visibility"] == labels2  # 'visibility' is not mapped
+        np.testing.assert_array_equal(result["keypoints"], [[24, 30], [49, 25]])
 
     def test_empty_keypoints_and_labels(self):
         """Test handling empty keypoints and labels."""
@@ -300,8 +301,7 @@ class TestKeypointLabelSwapping:
 
         result = transform(image=np.ones((100, 100, 3), dtype=np.uint8), keypoints=keypoints, keypoint_labels=labels)
 
-        expected_labels = ["right_eye", "left_eye"]
-        assert result["keypoint_labels"] == expected_labels
+        assert result["keypoint_labels"] == labels
 
     @pytest.mark.parametrize(
         "group_element,expected_transform",
@@ -388,7 +388,7 @@ class TestKeypointLabelSwapping:
 
         result = transform(image=np.ones((100, 100, 3), dtype=np.uint8), keypoints=keypoints, keypoint_labels=labels)
 
-        expected_labels = ["R_eye", "L_eye", "nose_tip", "R_ear"]  # L_ear -> R_ear per mapping
+        expected_labels = ["L_eye", "R_eye", "nose_tip", "R_ear"]  # the eyes trade rows; the lone ear is renamed
         assert result["keypoint_labels"] == expected_labels
 
     def test_multiple_label_fields_selective_mapping(self):
@@ -423,13 +423,10 @@ class TestKeypointLabelSwapping:
             visibility=labels3,
         )
 
-        expected_labels1 = [1, 0]  # Swapped
-        expected_labels2 = [3, 2]  # Swapped
-        expected_labels3 = ["visible", "visible"]  # Unchanged
-
-        assert result["keypoint_labels"] == expected_labels1
-        assert result["keypoint_types"] == expected_labels2
-        assert result["visibility"] == expected_labels3
+        assert result["keypoint_labels"] == labels1
+        assert result["keypoint_types"] == labels2
+        assert result["visibility"] == labels3
+        np.testing.assert_array_equal(result["keypoints"], [[24, 30], [49, 25]])
 
 
 def test_label_fields_without_label_mapping_keep_labels_without_warning() -> None:
@@ -451,11 +448,10 @@ def test_label_fields_without_label_mapping_keep_labels_without_warning() -> Non
 @pytest.mark.parametrize(
     ("labels", "mapping", "expected_labels", "expected_rows"),
     [
-        pytest.param(["l", "l", "r"], {"l": "r", "r": "l"}, ["r", "r", "l"], [2, 1, 0], id="extra-from"),
-        pytest.param(["l", "r", "r"], {"l": "r", "r": "l"}, ["r", "l", "l"], [1, 0, 2], id="extra-to"),
-        pytest.param(["r", "n", "l", "l"], {"l": "r", "r": "l"}, ["l", "n", "r", "r"], [2, 1, 0, 3], id="mixed"),
-        pytest.param(["l", "r", "r"], {"l": "r"}, ["r", "l", "r"], [1, 0, 2], id="one-way-extra-to"),
-        pytest.param(["l", "l", "r"], {"l": "r"}, ["r", "r", "l"], [2, 1, 0], id="one-way-extra-from"),
+        pytest.param(["l", "l", "r"], {"l": "r", "r": "l"}, ["l", "r", "r"], [2, 1, 0], id="extra-from"),
+        pytest.param(["l", "r", "r"], {"l": "r", "r": "l"}, ["l", "r", "l"], [1, 0, 2], id="extra-to"),
+        pytest.param(["r", "n", "l", "l"], {"l": "r", "r": "l"}, ["r", "n", "l", "r"], [2, 1, 0, 3], id="mixed"),
+        pytest.param(["l", "r", "r"], {"l": "r"}, ["r", "r", "r"], [0, 1, 2], id="one-way"),
     ],
 )
 def test_unequal_swap_label_counts_rename_unpaired_rows_in_place(
@@ -498,7 +494,7 @@ def test_label_mapping_matches_decimal_labels_in_float32() -> None:
         scores=[0.1, 0.1, 0.2],
     )
 
-    np.testing.assert_allclose(result["scores"], [0.2, 0.2, 0.1])
+    np.testing.assert_allclose(result["scores"], [0.1, 0.2, 0.2])
     np.testing.assert_array_equal(result["keypoints"][:, 0], [69, 79, 89])
 
 
@@ -520,3 +516,130 @@ def test_label_mapping_does_not_truncate_float_labels() -> None:
     )
 
     assert result["scores"] == [0.5]
+
+
+def _flip_with_mapping(
+    mapping: dict[str, dict[str, str]],
+    **labels: list[str],
+) -> tuple[list[float], dict[str, list[str]]]:
+    """Flip points placed at x = 10, 20, ...; return the input row each output point came from and the labels."""
+    keypoints = np.array([[10 + 10 * row, 5] for row in range(len(next(iter(labels.values()))))], dtype=np.float32)
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1.0)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=list(labels),
+            label_mapping={"HorizontalFlip": mapping},
+        ),
+        seed=137,
+    )
+
+    result = transform(image=np.zeros((20, 100, 3), dtype=np.uint8), keypoints=keypoints, **labels)
+
+    source_rows = ((99 - result["keypoints"][:, 0]) / 10 - 1).tolist()
+    return source_rows, {name: result[name] for name in labels}
+
+
+SIDES = {"left": "right", "right": "left"}
+LEVELS = {"upper": "lower", "lower": "upper"}
+
+
+def test_paired_points_change_names_and_rows() -> None:
+    source_rows, labels = _flip_with_mapping({"names": SIDES}, names=["left", "right"])
+
+    assert source_rows == [1, 0]
+    assert labels == {"names": ["left", "right"]}
+
+
+def test_unmapped_label_fields_travel_with_their_point() -> None:
+    source_rows, labels = _flip_with_mapping({"names": SIDES}, names=["left", "right"], quality=["good", "bad"])
+
+    assert source_rows == [1, 0]
+    assert labels == {"names": ["left", "right"], "quality": ["bad", "good"]}
+
+
+@pytest.mark.parametrize(
+    ("names", "levels", "expected_rows", "expected_names", "expected_levels"),
+    [
+        pytest.param(
+            ["left", "right", "left", "right"],
+            ["upper", "upper", "lower", "lower"],
+            [3, 2, 1, 0],
+            ["left", "right", "left", "right"],
+            ["upper", "upper", "lower", "lower"],
+            id="pairs-by-all-fields",
+        ),
+        pytest.param(
+            ["left", "right"],
+            ["upper", "upper"],
+            [0, 1],
+            ["right", "left"],
+            ["lower", "lower"],
+            id="no-point-has-both-mapped-names",
+        ),
+    ],
+)
+def test_every_mapped_label_field_is_applied(
+    names: list[str],
+    levels: list[str],
+    expected_rows: list[int],
+    expected_names: list[str],
+    expected_levels: list[str],
+) -> None:
+    source_rows, labels = _flip_with_mapping({"names": SIDES, "levels": LEVELS}, names=names, levels=levels)
+
+    assert source_rows == expected_rows
+    assert labels == {"names": expected_names, "levels": expected_levels}
+
+
+@pytest.mark.parametrize(
+    ("names", "expected_rows", "expected_names"),
+    [
+        pytest.param(["a", "b", "c"], [2, 0, 1], ["a", "b", "c"], id="balanced"),
+        pytest.param(["a", "b"], [0, 1], ["b", "c"], id="open"),
+        pytest.param(["a", "a", "b", "c"], [3, 1, 0, 2], ["a", "b", "b", "c"], id="extra"),
+    ],
+)
+def test_three_way_label_rotation_moves_only_complete_sets(
+    names: list[str],
+    expected_rows: list[int],
+    expected_names: list[str],
+) -> None:
+    source_rows, labels = _flip_with_mapping({"names": {"a": "b", "b": "c", "c": "a"}}, names=names)
+
+    assert source_rows == expected_rows
+    assert labels == {"names": expected_names}
+
+
+def test_label_mapping_contract_on_random_samples() -> None:
+    """Every point is renamed in both fields, and balanced samples keep both label sequences by row index."""
+    rng = np.random.default_rng(137)
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1.0)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["names", "levels", "point_id"],
+            label_mapping={"HorizontalFlip": {"names": SIDES, "levels": LEVELS}},
+        ),
+        seed=137,
+    )
+    image = np.zeros((20, 100, 3), dtype=np.uint8)
+    balanced_samples = 0
+    for _ in range(300):
+        count = int(rng.integers(1, 9))
+        names = rng.choice(["left", "right", "nose"], count).tolist()
+        levels = rng.choice(["upper", "lower"], count).tolist()
+        keypoints = np.stack([np.arange(count), np.full(count, 5)], axis=1).astype(np.float32)
+
+        result = transform(image=image, keypoints=keypoints, names=names, levels=levels, point_id=list(range(count)))
+
+        sources = [int(row) for row in result["point_id"]]
+        assert sorted(sources) == list(range(count))
+        np.testing.assert_array_equal(result["keypoints"][:, 0], 99 - keypoints[sources, 0])
+        assert result["names"] == [SIDES.get(names[row], names[row]) for row in sources]
+        assert result["levels"] == [LEVELS[levels[row]] for row in sources]
+        mapped = [(SIDES.get(name, name), LEVELS[level]) for name, level in zip(names, levels, strict=True)]
+        if sorted(mapped) == sorted(zip(names, levels, strict=True)):
+            balanced_samples += 1
+            assert (result["names"], result["levels"]) == (names, levels)
+    assert balanced_samples > 10

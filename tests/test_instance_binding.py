@@ -642,7 +642,8 @@ class TestKeypoints:
         ]
 
         result = transform(image=image, instances=instances)
-        assert result["instances"][0]["keypoint_labels"]["name"] == ["right_eye", "left_eye"]
+        assert result["instances"][0]["keypoint_labels"]["name"] == ["left_eye", "right_eye"]
+        np.testing.assert_allclose(result["instances"][0]["keypoints"][:, :2], [[69, 30], [79, 20]])
 
     def test_label_mapping_does_not_swap_keypoints_between_instances(self) -> None:
         transform = A.Compose(

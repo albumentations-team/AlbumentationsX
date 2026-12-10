@@ -319,4 +319,4 @@ def test_zero_range_applies_active_label_mappings() -> None:
     np.testing.assert_array_equal(result["image"], image)
     np.testing.assert_array_equal(result["mask"], expected_mask)
     np.testing.assert_array_equal(result["keypoints"], keypoints[::-1])
-    assert result["keypoint_labels"] == ["right_eye", "left_eye"]
+    assert result["keypoint_labels"] == ["left_eye", "right_eye"]

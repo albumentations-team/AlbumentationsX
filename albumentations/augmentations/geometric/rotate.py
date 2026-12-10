@@ -18,6 +18,7 @@ from pydantic import model_validator
 
 from albumentations.augmentations.crops import functional as fcrops
 from albumentations.augmentations.geometric.transforms import Affine
+from albumentations.augmentations.utils import fit_fill
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import (
@@ -440,7 +441,7 @@ class Rotate(BorderCopyInstances, DualTransform):
             dsize=(width, height),
             flags=self.interpolation,
             border_mode=self.border_mode,
-            border_value=self.fill,
+            border_value=fit_fill(self.fill, img.shape[-1], "fill"),
         )
         if self.crop_border:
             img_out = fcrops.crop(img_out, x_min, y_min, x_max, y_max)
@@ -464,7 +465,7 @@ class Rotate(BorderCopyInstances, DualTransform):
             dsize=(width, height),
             flags=self.mask_interpolation,
             border_mode=self.border_mode,
-            border_value=self.fill_mask,
+            border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
         )
         if self.crop_border:
             return fcrops.crop(img_out, x_min, y_min, x_max, y_max)

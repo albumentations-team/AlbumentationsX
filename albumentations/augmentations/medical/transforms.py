@@ -1,5 +1,6 @@
 """Medical acquisition artifacts and histology stain augmentation."""
 
+import warnings
 from typing import Annotated, Any, Literal, Self, cast
 
 import numpy as np
@@ -16,7 +17,7 @@ from albumentations.augmentations.pixel.noise import (
 )
 from albumentations.augmentations.transforms3d import functional as f3d
 from albumentations.augmentations.transforms3d.transforms import AXIS_NAMES_3D, AxisIndex3D, _sampling_volume_shape
-from albumentations.augmentations.utils import non_rgb_error
+from albumentations.augmentations.utils import has_supported_channels, warn_unchanged
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
 from albumentations.core.transform_params import (
@@ -27,7 +28,7 @@ from albumentations.core.transform_params import (
     requirements_for_views,
 )
 from albumentations.core.transforms_interface import BaseTransformInitSchema, ImageOnlyTransform, VolumeOnlyTransform
-from albumentations.core.type_definitions import CV2_INTER_LINEAR, VolumeType
+from albumentations.core.type_definitions import CV2_INTER_LINEAR, NUM_RGB_CHANNELS, VolumeType
 
 __all__ = [
     "Anisotropy3D",
@@ -288,7 +289,8 @@ class BiasField(_FullVolumeNoiseTransform):
         is_batch: bool,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if img.dtype not in (np.uint8, np.float16, np.float32):
-            raise ValueError("BiasField supports uint8, float16 or float32 image/volume targets")
+            warn_unchanged("BiasField", f"does not support dtype {img.dtype}")
+            return img
         if coarse_field is None:
             return img
         return fmedical.bias_field(img, coarse_field, is_batch=is_batch)
@@ -448,7 +450,8 @@ class GhostingArtifact(VolumeOnlyTransform):
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if volume.dtype not in (np.uint8, np.float16, np.float32):
-            raise ValueError("GhostingArtifact supports uint8, float16 or float32 real magnitude volumes")
+            warn_unchanged("GhostingArtifact", f"does not support dtype {volume.dtype}")
+            return volume
         if intensity == 0 or restore == 1:
             return volume
         return fmedical.ghosting_artifact(volume, num_ghosts, intensity, self.axis, restore)
@@ -490,6 +493,7 @@ class GibbsRinging(_FullVolumeNoiseTransform):
         - FFT normalization is backward. The symmetric mask gives a real inverse reconstruction;
           no magnitude operation is applied. Fourier boundaries are periodic, so image-border jumps can ring.
         - Inputs must be finite real uint8, float16 or float32 arrays; floating inputs are expected in `[0, 1]`.
+          Other dtypes and non-finite inputs are returned unchanged with a `UserWarning`.
           Floating reconstruction is clipped to `[0, 1]`; uint8 is processed in float32 and rounded back
           into `[0, 255]`. Clipping can change the mean.
         - Cutoffs are discrete. Nearby fractions can select the same bins, and sufficiently small arrays can
@@ -548,9 +552,11 @@ class GibbsRinging(_FullVolumeNoiseTransform):
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if img.dtype not in (np.uint8, np.float16, np.float32):
-            raise ValueError("GibbsRinging supports uint8, float16 or float32 real inputs")
+            warn_unchanged("GibbsRinging", f"does not support dtype {img.dtype}")
+            return img
         if img.dtype in (np.float16, np.float32) and not np.isfinite(img).all():
-            raise ValueError("GibbsRinging requires finite inputs")
+            warn_unchanged("GibbsRinging", "requires finite values")
+            return img
         if retained_fraction == 1:
             return img
         return fmedical.gibbs_ringing(img, retained_fraction)
@@ -628,6 +634,8 @@ class HEStain(ImageOnlyTransform):
         - For a `(2, 3)` matrix, `"preserve"` and `"augment"` derive `R = normalize(cross(H, E))` and solve the full
           H&E+R basis. A `(3, 3)` matrix uses its third row directly.
         - A custom matrix is fixed for the lifetime of the transform. Per-image callable extraction is not supported.
+        - Inputs without three channels, and images `"macenko"` or `"vahadane"` cannot extract a stain matrix from,
+          are returned unchanged with a `UserWarning`.
 
     References:
         - A. C. Ruifrok and D. A. Johnston, "Quantification of histochemical": Analytical and quantitative
@@ -835,7 +843,7 @@ class HEStain(ImageOnlyTransform):
 
     def _get_stain_matrix(
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None, sampling: SamplingContext
-    ) -> np.ndarray:
+    ) -> np.ndarray | None:
         if self.method == "preset" and self.preset is not None:
             return fmedical.STAIN_MATRICES[self.preset]
         if self.method == "random_preset":
@@ -843,24 +851,26 @@ class HEStain(ImageOnlyTransform):
             return fmedical.STAIN_MATRICES[random_preset]
         if self.method == "custom":
             return cast("np.ndarray", self.stain_matrix)
-        if img is None:
-            raise RuntimeError("Stain extraction requires an image-like target")
-        non_rgb_error(img)
-        self.stain_extractor.fit(img)
+        image = cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", img)
+        if image.shape[-1] != NUM_RGB_CHANNELS:
+            return None  # apply reports the channel count
+        self.stain_extractor.fit(image)
         stain_matrix = self.stain_extractor.stain_matrix_target
-        if stain_matrix is None:
-            raise RuntimeError("Stain extractor did not produce a stain matrix.")
+        if stain_matrix is None or not np.isfinite(stain_matrix).all():
+            warn_unchanged("HEStain", "no stain matrix can be extracted from an image without tissue")
+            return None
         return stain_matrix
 
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        stain_matrix: np.ndarray,
+        stain_matrix: np.ndarray | None,
         scale_factors: np.ndarray,
         shift_values: np.ndarray,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("HEStain", img, (NUM_RGB_CHANNELS,)) or stain_matrix is None:
+            return img
         return fmedical.apply_he_stain_augmentation(
             img=img,
             stain_matrix=stain_matrix,
@@ -934,8 +944,6 @@ class HEStain(ImageOnlyTransform):
                     requirements=requirements_for_views((view,), channels=True),
                 ),
             )
-        if not groups:
-            raise RuntimeError("Expected an image-like target for stain augmentation")
         return SampledParams(params=shared_params, target_params=tuple(groups))
 
 
@@ -1126,10 +1134,6 @@ class KSpaceSpikeNoise(_FullVolumeNoiseTransform):
             rank = self._spatial_rank(views[0])
             spatial_shape = targets.require_aligned_spatial_shape(rank)
             channel_count = views[0].descriptor.channels if self.per_channel else None
-            if self.per_channel and channel_count is None:
-                raise ValueError(
-                    "KSpaceSpikeNoise requires image-like targets with a known channel count for per_channel=True",
-                )
             spikes = self._sample_spikes(spatial_shape, num_spikes, channel_count, sampling)
             groups.append(
                 _target_parameter_group(
@@ -1153,7 +1157,8 @@ class MotionArtifact(VolumeOnlyTransform):
 
     Args:
         num_events_range (tuple[int, int]): Inclusive number of motion events. Zero events give exact identity.
-            The upper bound must be smaller than the acquisition-axis length. Default: `(2, 2)`.
+            A volume allows at most acquisition-axis length minus one events (none when a spatial axis has
+            one voxel); larger counts are clamped with a `UserWarning`. Default: `(2, 2)`.
         rotate_range (tuple[float, float]): Degree range sampled independently around each voxel-coordinate
             axis `(x, y, z)`, rotating about the volume centre. Default: `(-5.0, 5.0)`.
         translate_percent_range (tuple[float, float]): Translation range sampled independently along `(x, y, z)`.
@@ -1170,8 +1175,8 @@ class MotionArtifact(VolumeOnlyTransform):
         uint8, float16, float32
 
     Notes:
-        - Inputs are real magnitude volumes `(D, H, W)` or `(D, H, W, C)`. Every spatial axis must have at least
-          two voxels. Complex-valued input is unsupported.
+        - Inputs are real magnitude volumes `(D, H, W)` or `(D, H, W, C)`. A volume with a one-voxel spatial axis
+          gets no motion events. Complex-valued input is unsupported.
         - Event boundaries are sampled uniformly without replacement from the interior acquisition-plane boundaries.
           The event time is the boundary index divided by the selected axis length.
         - Channels, collection items, and additional volumes share the same event times and motion states.
@@ -1241,12 +1246,15 @@ class MotionArtifact(VolumeOnlyTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         source_shape = _sampling_volume_shape(targets)
-        if min(source_shape) < 2:
-            raise ValueError("MotionArtifact requires at least two voxels along every spatial axis, including D")
-        if self.num_events_range[1] >= source_shape[self.axis]:
-            raise ValueError("num_events_range must be smaller than the acquisition-axis length")
-
         num_events = sampling.py_random.randint(*self.num_events_range)
+        max_events = source_shape[self.axis] - 1 if min(source_shape) >= 2 else 0
+        if num_events > max_events:
+            warnings.warn(
+                f"MotionArtifact: the volume allows at most {max_events} motion events; the count is clamped.",
+                UserWarning,
+                stacklevel=2,
+            )
+            num_events = max_events
         boundaries = tuple(sorted(sampling.py_random.sample(range(1, source_shape[self.axis]), num_events)))
         matrices = []
         for _ in range(num_events):
@@ -1274,7 +1282,8 @@ class MotionArtifact(VolumeOnlyTransform):
         **params: Any,
     ) -> VolumeType:
         if volume.dtype not in (np.uint8, np.float16, np.float32):
-            raise ValueError("MotionArtifact supports uint8, float16 or float32 real magnitude volumes")
+            warn_unchanged("MotionArtifact", f"does not support dtype {volume.dtype}")
+            return volume
         return fmedical.motion_artifact(volume, matrices, boundaries, self.axis, self.interpolation)
 
 
@@ -1347,11 +1356,8 @@ class RicianNoise(_FullVolumeNoiseTransform):
         imaginary_noise: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if std == 0:
+        if std == 0 or real_noise is None or imaginary_noise is None:
             return img
-        if real_noise is None or imaginary_noise is None:
-            msg = "RicianNoise requires sampled real and imaginary noise fields."
-            raise RuntimeError(msg)
         return fmedical.rician_noise(img, real_noise, imaginary_noise)
 
     def apply_to_images(

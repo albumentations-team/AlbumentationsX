@@ -40,8 +40,8 @@ class MaskDropout(DualTransform):
         fill (float | str): Value to fill dropped out regions in the image.
             Can be one of:
             - float: Constant value to fill the regions (e.g., 0 for black, 255 for white)
-            - "inpaint_telea": Use Telea inpainting algorithm (for 3-channel images only)
-            - "inpaint_ns": Use Navier-Stokes inpainting algorithm (for 3-channel images only)
+            - "inpaint_telea": Use Telea inpainting algorithm
+            - "inpaint_ns": Use Navier-Stokes inpainting algorithm
             - "grayscale": Convert dropped regions to grayscale while preserving channel count
         fill_mask (float): Value to fill the dropped out regions in the mask.
         min_area (float): Minimum area (in pixels) of a bounding box that must remain visible after dropout to be kept.

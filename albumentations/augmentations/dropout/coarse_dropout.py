@@ -69,7 +69,7 @@ class CoarseDropout(BaseDropout):
         - The actual number and size of dropout regions are randomly chosen within the specified ranges for each
             application.
         - When using float values for hole_height_range and hole_width_range, ensure they are between 0 and 1.
-        - Inpainting methods ('inpaint_telea', 'inpaint_ns') work only with grayscale or RGB images.
+        - Inpainting ('inpaint_telea', 'inpaint_ns') processes images other than grayscale or RGB channel by channel.
         - When using `fill="grayscale"`, `fill_mask` must be None.
         - For 'random_uniform' fill, each hole gets a single random color, unlike 'random' where each pixel
             gets its own random value.
@@ -249,7 +249,7 @@ class Erasing(BaseDropout):
         - If sampled parameters are invalid for the current image geometry, no erasing is performed.
         - The actual erased area and aspect ratio are randomly sampled within the specified ranges for each
           application.
-        - When using inpainting methods, only grayscale or RGB images are supported.
+        - Inpainting processes images other than grayscale or RGB channel by channel.
         - When using `fill="grayscale"`, `fill_mask` must be None.
 
     Examples:
@@ -585,9 +585,7 @@ class ConstrainedCoarseDropout(BaseDropout):
             if target_boxes is None:
                 holes = np.array([], dtype=np.int32).reshape((0, 4))
             else:
-                image_shape = targets.primary_image_like().descriptor.spatial_shape
-                if image_shape is None:
-                    raise ValueError("ConstrainedCoarseDropout requires an image-like spatial target")
+                image_shape = targets.primary_image_like().raster_shape
                 target_boxes = denormalize_bboxes(target_boxes, (image_shape[-2], image_shape[-1]))
                 holes = fdropout.get_holes_from_boxes(
                     target_boxes,

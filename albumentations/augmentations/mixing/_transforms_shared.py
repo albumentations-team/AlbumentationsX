@@ -13,7 +13,6 @@ from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.mixing import functional as fmixing
 from albumentations.core.bbox_utils import (
     BboxProcessor,
-    check_bboxes,
     convert_bboxes_from_albumentations,
     convert_bboxes_to_albumentations,
     denormalize_bboxes,
@@ -58,7 +57,6 @@ __all__ = [
     "StackedMasks4D",
     "Targets",
     "cast",
-    "check_bboxes",
     "check_range_bounds",
     "convert_bboxes_from_albumentations",
     "convert_bboxes_to_albumentations",

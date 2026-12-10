@@ -1013,16 +1013,14 @@ def test_color_jitter_float_uint8_equal(brightness, contrast, saturation, hue):
         assert _max <= 2, f"Max: {_max}"
 
 
-@pytest.mark.parametrize(
-    ("transform_class", "message"),
-    [
-        (A.ColorJitter, "ColorJitter transformation expects 1-channel or 3-channel images."),
-        (A.PhotoMetricDistort, "PhotoMetricDistort expects 1-channel or 3-channel images."),
-    ],
-)
-def test_color_transforms_validate_channel_contract_in_apply(transform_class, message):
-    with pytest.raises(TypeError, match=message):
-        transform_class(p=1)(image=np.zeros((8, 8, 2), dtype=np.uint8))
+@pytest.mark.parametrize("transform_class", [A.ColorJitter, A.PhotoMetricDistort])
+def test_color_transforms_return_unsupported_channel_counts_unchanged(transform_class):
+    image = np.full((8, 8, 2), 137, dtype=np.uint8)
+
+    with pytest.warns(UserWarning, match=transform_class.__name__):
+        result = transform_class(p=1)(image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float32])
@@ -1886,11 +1884,10 @@ def test_motion_blur_allow_shifted_true():
 def test_non_rgb_transform_warning(augmentation, img_channels):
     img = np.random.randint(0, 255, (100, 100, img_channels), dtype=np.uint8)
 
-    with pytest.raises(ValueError) as exc_info:
-        augmentation(image=img, force_apply=True)
+    with pytest.warns(UserWarning, match="the input is returned unchanged"):
+        result = augmentation(image=img, force_apply=True)["image"]
 
-    message = "This transformation expects 3-channel images"
-    assert str(exc_info.value).startswith(message)
+    np.testing.assert_array_equal(result, img, strict=True)
 
 
 @pytest.mark.parametrize("image", IMAGES)
@@ -2721,10 +2718,7 @@ def test_sample_uniform_resolved_channel_ranges_preserves_seeded_values() -> Non
     ("spatial_mode", "per_channel"),
     [("constant", False), ("per_pixel", False), ("patch", True)],
 )
-def test_additive_noise_uniform_rejects_too_few_channel_ranges_before_sampling(
-    spatial_mode: str,
-    per_channel: bool,
-) -> None:
+def test_additive_noise_uniform_repeats_too_few_channel_ranges(spatial_mode: str, per_channel: bool) -> None:
     image = np.zeros((8, 8, 3), dtype=np.float32)
     patch_options = (
         {
@@ -2742,15 +2736,11 @@ def test_additive_noise_uniform_rejects_too_few_channel_ranges_before_sampling(
         p=1.0,
         **patch_options,
     )
-    sampling = SamplingContext.from_owner(transform, {})
-    py_random_state = sampling.py_random.getstate()
-    numpy_random_state = copy.deepcopy(sampling.random_generator.bit_generator.state)
 
-    with pytest.raises(ValueError, match="Not enough ranges provided"):
-        transform.sample_parameters(*make_sampling_args(transform, {"image": image}), sampling=sampling)
+    with pytest.warns(UserWarning, match="2 ranges for 3 channels"):
+        result = transform(image=image)["image"]
 
-    np.testing.assert_equal(sampling.py_random.getstate(), py_random_state)
-    np.testing.assert_equal(sampling.random_generator.bit_generator.state, numpy_random_state)
+    np.testing.assert_allclose(result, np.broadcast_to([0.1, 0.2, 0.1], image.shape), rtol=1e-6)
 
 
 @pytest.mark.parametrize(("spatial_mode", "per_channel"), [("shared", False), ("patch", False)])

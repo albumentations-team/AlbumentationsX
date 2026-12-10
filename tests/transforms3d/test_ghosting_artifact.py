@@ -169,9 +169,13 @@ def test_invalid_policy_is_rejected(kwargs: dict[str, object]) -> None:
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.float64, np.int16])
-def test_unsupported_dtype_is_rejected(dtype: type[np.generic]) -> None:
-    with pytest.raises(ValueError, match="real magnitude volumes"):
-        A.Compose([A.GhostingArtifact(p=1)], strict=True)(volume=np.ones((5, 9, 13, 1), dtype=dtype))
+def test_unsupported_dtype_is_returned_unchanged(dtype: type[np.generic]) -> None:
+    volume = np.ones((5, 9, 13, 1), dtype=dtype)
+
+    with pytest.warns(UserWarning, match="GhostingArtifact"):
+        result = A.Compose([A.GhostingArtifact(p=1)], strict=True)(volume=volume)["volume"]
+
+    np.testing.assert_array_equal(result, volume, strict=True)
 
 
 @pytest.mark.parametrize("restore", [0.0, 0.5])

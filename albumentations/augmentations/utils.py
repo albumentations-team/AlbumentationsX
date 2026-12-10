@@ -7,6 +7,7 @@ and simplify common operations across different augmentation transforms.
 """
 
 import functools
+import warnings
 from collections.abc import Callable
 from functools import wraps
 from typing import Any, Concatenate, ParamSpec, TypeVar, cast
@@ -14,17 +15,12 @@ from typing import Any, Concatenate, ParamSpec, TypeVar, cast
 import cv2
 import numpy as np
 from albucore import reduce_sum
-from albucore.utils import (
-    is_grayscale_image,
-    is_multispectral_image,
-    is_rgb_image,
-)
+from numpy.typing import NDArray
 
 from albumentations.core.keypoints_utils import angle_to_2pi_range
 
 __all__ = [
     "angle_2pi_range",
-    "non_rgb_error",
 ]
 
 P = ParamSpec("P")
@@ -61,52 +57,56 @@ def angle_2pi_range(
     return wrapped_function
 
 
-def non_rgb_error(image: np.ndarray) -> None:
-    """Raise ValueError if image is not RGB (exactly 3 channels). Call from RGB-only
-    transforms; hints for grayscale and multi-spectral.
+def warn_unchanged(name: str, reason: str) -> None:
+    """Report that `name` cannot be computed for this input, so the caller returns the input unchanged."""
+    warnings.warn(f"{name}: {reason}; the input is returned unchanged.", UserWarning, stacklevel=3)
 
-    This function is used to ensure that certain transformations are only applied to
-    RGB images. It provides helpful error messages for grayscale and multi-spectral images.
 
-    Args:
-        image (np.ndarray): The input image to check. Expected to be a numpy array
-                            representing an image.
+def has_supported_channels(name: str, img: NDArray[Any], supported: tuple[int, ...]) -> bool:
+    """Return whether the last axis of `img` has a supported size, warning when it does not."""
+    channels = img.shape[-1]
+    if channels in supported:
+        return True
+    warn_unchanged(name, f"expects {' or '.join(map(str, supported))} channels, got {channels}")
+    return False
 
-    Raises:
-        ValueError: If the input image is not an RGB image (i.e., does not have exactly 3 channels).
-                    The error message includes specific instructions for grayscale images
-                    and a note about incompatibility with multi-spectral images.
 
-    Note:
-        - RGB images are expected to have exactly 3 channels.
-        - Grayscale images (1 channel) will trigger an error with conversion instructions.
-        - Multi-spectral images (more than 3 channels) will trigger an error stating incompatibility.
+def cycle_to_channels(values: np.ndarray, channels: int, name: str) -> np.ndarray:
+    """Return one value per channel, repeating `values` cyclically (or dropping the tail).
 
-    Examples:
-        >>> import numpy as np
-        >>> from albumentations.augmentations.utils import non_rgb_error
-        >>> rgb_image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
-        >>> non_rgb_error(rgb_image)  # No error raised
-        >>>
-        >>> grayscale_image = np.random.randint(0, 256, (100, 100), dtype=np.uint8)
-        >>> non_rgb_error(grayscale_image)  # doctest: +ELLIPSIS
-        Traceback (most recent call last):
-        ValueError: This transformation expects 3-channel images...
-        >>>
-        >>> multispectral_image = np.random.randint(0, 256, (100, 100, 5), dtype=np.uint8)
-        >>> non_rgb_error(multispectral_image)  # doctest: +ELLIPSIS
-        Traceback (most recent call last):
-        ValueError: This transformation expects 3-channel images...
-
+    Extra values are dropped silently. Fewer values than channels, other than a single one, raise a `UserWarning`.
     """
-    if not is_rgb_image(image):
-        message = "This transformation expects 3-channel images"
-        if is_grayscale_image(image):
-            message += "\nYou can convert your grayscale image to RGB using cv2.cvtColor(image, cv2.COLOR_GRAY2RGB))"
-        if is_multispectral_image(image):  # Any image with a number of channels other than 1 and 3
-            message += "\nThis transformation cannot be applied to multi-spectral images"
+    if values.size == channels:
+        return values
+    if values.size != 1 and values.size < channels:
+        warnings.warn(
+            f"{name} has {values.size} values for {channels} channels; they are repeated cyclically.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return np.resize(values, channels)
 
-        raise ValueError(message)
+
+def round_fill(values: np.ndarray, dtype: np.dtype) -> np.ndarray:
+    """Round and clip fill values for an integer target, as OpenCV does for a border value."""
+    if not (np.issubdtype(dtype, np.integer) and np.issubdtype(values.dtype, np.floating)):
+        return values  # integer values are not passed through float64, which would round large ones
+    limits = np.iinfo(dtype)
+    return np.clip(np.rint(values), limits.min, limits.max)
+
+
+def fit_fill(
+    fill: float | tuple[float, ...] | np.ndarray | None,
+    channels: int,
+    name: str = "fill",
+) -> float | tuple[float, ...] | None:
+    """Give a per-channel constant fill one value per channel, as `cycle_to_channels` does.
+
+    A scalar or `None` is returned unchanged.
+    """
+    if not isinstance(fill, (tuple, list, np.ndarray)):
+        return fill
+    return tuple(cycle_to_channels(np.asarray(fill).ravel(), channels, name).tolist())
 
 
 def check_range(value: tuple[float, float], lower_bound: float, upper_bound: float, name: str | None) -> None:

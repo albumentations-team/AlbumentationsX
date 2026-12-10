@@ -167,10 +167,13 @@ def test_uniform_temporal_subsample_requires_binding_for_annotations() -> None:
 
 
 @pytest.mark.parametrize("num_frames", [1, 2])
-def test_uniform_temporal_subsample_rejects_empty_video(num_frames) -> None:
+def test_uniform_temporal_subsample_keeps_empty_video_empty(num_frames) -> None:
     transform = A.Compose([A.UniformTemporalSubsample(num_frames=num_frames)])
-    with pytest.raises(ValueError, match="frame_indices"):
-        transform(images=np.empty((0, 5, 7, 3), dtype=np.uint8))
+    images = np.empty((0, 5, 7, 3), dtype=np.uint8)
+
+    result = transform(images=images)["images"]
+
+    np.testing.assert_array_equal(result, images, strict=True)
 
 
 def test_uniform_temporal_subsample_skip_preserves_inputs() -> None:

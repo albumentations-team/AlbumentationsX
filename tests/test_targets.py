@@ -212,12 +212,13 @@ def test_equalize_callable_mask_accepts_empty_volume_collection() -> None:
     assert result["volumes"].shape == volumes.shape
 
 
-def test_equalize_callable_mask_rejects_zero_depth_volume_collection() -> None:
+def test_equalize_callable_mask_accepts_zero_depth_volume_collection() -> None:
     volumes = np.empty((1, 0, 5, 7, 1), dtype=np.uint8)
     transform = A.Compose([A.Equalize(mask=lambda image: np.ones(image.shape[:2], dtype=np.uint8), p=1.0)])
 
-    with pytest.raises(ValueError, match="zero-depth volume collection"):
-        transform(volumes=volumes)
+    result = transform(volumes=volumes)["volumes"]
+
+    np.testing.assert_array_equal(result, volumes, strict=True)
 
 
 @pytest.mark.parametrize("target", ["volumes", "masks3d"])

@@ -316,7 +316,8 @@ class MacenkoNormalizer(StainNormalizer):
         tissue_density = optical_density[threshold_mask]
 
         if len(tissue_density) < 1:
-            raise ValueError(f"No tissue pixels found (threshold={od_threshold})")
+            self.stain_matrix_target = None
+            return
 
         tissue_density = np.ascontiguousarray(tissue_density, dtype=np.float32)
         covariance_mean = np.empty((0,), dtype=np.float32)

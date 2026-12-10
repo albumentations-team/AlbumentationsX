@@ -112,6 +112,8 @@ class CopyAndPaste(DualTransform):
               are preserved into the target.
             - bbox_labels (dict[str, Any]): Label values for this donor's bbox, keyed by the
               names declared in `BboxParams.label_fields`. E.g. `{"class_id": 3, "is_crowd": 0}`.
+              A donor without every declared label field, or without one keypoint label per keypoint, is
+              skipped with a `UserWarning`.
             - keypoint_labels (dict[str, Any]): Label values for this donor's keypoints, keyed by
               the names declared in `KeypointParams.label_fields`. A list value is accepted when
               the object has multiple keypoints.
@@ -777,25 +779,66 @@ class CopyAndPaste(DualTransform):
         return cls._target_pascal_px_to_coord_format(pascal_px.reshape(-1), (height, width), bbox_processor)
 
     @staticmethod
-    def _keypoint_label_values_for_item(
-        val: Any,
-        num_keypoints: int,
-        field: str,
-        item_idx: int,
-    ) -> list[Any]:
+    def _keypoint_label_values_for_item(val: Any, num_keypoints: int) -> list[Any]:
         if isinstance(val, np.ndarray):
-            field_values = np.asarray(val).reshape(-1).tolist()
-        elif isinstance(val, list):
-            field_values = val
-        else:
-            field_values = [val] * num_keypoints
-        if len(field_values) != num_keypoints:
-            raise ValueError(
-                f"CopyAndPaste: keypoint label field '{field}' must have one value per keypoint "
-                f"for pasted object at index {item_idx}; got {len(field_values)} for "
-                f"{num_keypoints} keypoints.",
-            )
-        return field_values
+            return np.asarray(val).reshape(-1).tolist()
+        if isinstance(val, list):
+            return val
+        return [val] * num_keypoints
+
+    def _donor_label_defect(
+        self,
+        item: Any,
+        data: dict[str, Any],
+        bbox_processor: BboxProcessor | None,
+        kp_processor: KeypointsProcessor | None,
+    ) -> str | None:
+        """Say why a donor's labels cannot be pasted, or return None."""
+        if not isinstance(item, dict):
+            return None  # `_accepts_donor` drops it
+        if "bboxes" in data and bbox_processor is not None:
+            labels = item.get("bbox_labels") or {}
+            names = [
+                field.removeprefix("_ibl_bbox_")
+                for field in bbox_processor.params.label_fields or []
+                if field != _BBOX_INSTANCE_ID
+            ]
+            missing = [name for name in names if name not in labels]
+            if missing:
+                return f"missing bbox label fields {missing}"
+        if "keypoints" in data and np.size(item.get("keypoints", ())) and kp_processor is not None:
+            labels = item.get("keypoint_labels") or {}
+            names = [
+                field.removeprefix("_ibl_kp_")
+                for field in kp_processor.params.label_fields or []
+                if field != _KP_INSTANCE_ID
+            ]
+            num_keypoints = len(np.atleast_2d(item["keypoints"]))
+            unusable = [
+                name
+                for name in names
+                if name not in labels
+                or len(self._keypoint_label_values_for_item(labels[name], num_keypoints)) != num_keypoints
+            ]
+            if unusable:
+                return f"keypoint label fields {unusable} need one value per keypoint"
+        return None
+
+    def _skip_unlabelled_donors(
+        self,
+        items: list[Any],
+        data: dict[str, Any],
+        bbox_processor: BboxProcessor | None,
+        kp_processor: KeypointsProcessor | None,
+    ) -> list[Any]:
+        usable = []
+        for item in items:
+            defect = self._donor_label_defect(item, data, bbox_processor, kp_processor)
+            if defect is None:
+                usable.append(item)
+            else:
+                warnings.warn(f"CopyAndPaste skipped a donor: {defect}.", UserWarning, stacklevel=4)
+        return usable
 
     def _prepare_pasted_bboxes(
         self,
@@ -830,30 +873,8 @@ class CopyAndPaste(DualTransform):
             for field in label_fields:
                 if field == _BBOX_INSTANCE_ID:
                     all_labels[field].append(instance_ids[idx])
-                    continue
-                if field.startswith("_ibl_bbox_"):
-                    user_key = field.removeprefix("_ibl_bbox_")
-                    if user_key not in item_labels:
-                        raise ValueError(
-                            f"CopyAndPaste: missing bbox label field '{user_key}' for pasted object at index {idx}. "
-                            "Provide `bbox_labels` with every field declared in BboxParams.label_fields.",
-                        )
-                    all_labels[field].append(item_labels[user_key])
-                    continue
-                if field not in item_labels:
-                    raise ValueError(
-                        f"CopyAndPaste: missing bbox label field '{field}' for pasted object at index {idx}. "
-                        "Provide `bbox_labels` with every field declared in BboxParams.label_fields.",
-                    )
-                all_labels[field].append(item_labels[field])
-
-        num_bboxes = len(all_bboxes)
-        for field_name, field_values in all_labels.items():
-            if len(field_values) != num_bboxes:
-                raise ValueError(
-                    f"CopyAndPaste: label field '{field_name}' has {len(field_values)} values for "
-                    f"{num_bboxes} pasted bboxes; expected one label per bbox.",
-                )
+                else:
+                    all_labels[field].append(item_labels[field.removeprefix("_ibl_bbox_")])
 
         donor_item: dict[str, Any] = {
             "image": target_image,
@@ -877,28 +898,9 @@ class CopyAndPaste(DualTransform):
         for field in kp_label_fields:
             if field == _KP_INSTANCE_ID:
                 all_labels[field].extend([instance_ids[item_idx]] * num_keypoints)
-                continue
-            if field.startswith("_ibl_kp_"):
-                user_key = field.removeprefix("_ibl_kp_")
-                if user_key not in item_labels:
-                    raise ValueError(
-                        f"CopyAndPaste: missing keypoint label field '{user_key}' for pasted object at "
-                        f"index {item_idx}. Provide `keypoint_labels` with every field declared in "
-                        "KeypointParams.label_fields.",
-                    )
-                val = item_labels[user_key]
-                field_values = self._keypoint_label_values_for_item(val, num_keypoints, user_key, item_idx)
-                all_labels[field].extend(field_values)
-                continue
-            if field not in item_labels:
-                raise ValueError(
-                    f"CopyAndPaste: missing keypoint label field '{field}' for pasted object at "
-                    f"index {item_idx}. Provide `keypoint_labels` with every field declared in "
-                    "KeypointParams.label_fields.",
-                )
-            val = item_labels[field]
-            field_values = self._keypoint_label_values_for_item(val, num_keypoints, field, item_idx)
-            all_labels[field].extend(field_values)
+            else:
+                value = item_labels[field.removeprefix("_ibl_kp_")]
+                all_labels[field].extend(self._keypoint_label_values_for_item(value, num_keypoints))
 
     def _prepare_pasted_keypoints(
         self,
@@ -921,7 +923,7 @@ class CopyAndPaste(DualTransform):
         all_labels: dict[str, list[Any]] = {field: [] for field in kp_label_fields}
 
         for item_idx, item in enumerate(items):
-            if "keypoints" not in item:
+            if not np.size(item.get("keypoints", ())):
                 continue
             raw = np.asarray(item["keypoints"], dtype=np.float32)
             if raw.ndim == 1:
@@ -941,14 +943,6 @@ class CopyAndPaste(DualTransform):
             return None
 
         concatenated_keypoints = np.concatenate(all_kps, axis=0)
-        total_keypoints = concatenated_keypoints.shape[0]
-
-        for field in kp_label_fields:
-            if len(all_labels[field]) != total_keypoints:
-                raise ValueError(
-                    f"CopyAndPaste: keypoint label field '{field}' has {len(all_labels[field])} values "
-                    f"for {total_keypoints} concatenated keypoints.",
-                )
 
         donor_item: dict[str, Any] = {
             "image": target_image,
@@ -1167,7 +1161,7 @@ class CopyAndPaste(DualTransform):
         labelled: list[bool] = []
         dropped_no_footprint = 0
 
-        for item in metadata:
+        for item in self._skip_unlabelled_donors(metadata, data, bbox_processor, kp_processor):
             outcome = self._process_one_donor(
                 item,
                 target_shape,

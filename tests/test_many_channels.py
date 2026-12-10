@@ -141,21 +141,26 @@ def test_nearest_warp_picks_the_same_pixels_for_every_channel_count(transform: A
 
 @pytest.mark.parametrize("channels", [4, WIDE_CHANNELS[1]])
 @pytest.mark.parametrize("target", ["image", "images", "volume"])
-def test_hsv_names_the_supported_channel_counts_on_every_route(target: str, channels: int) -> None:
-    image = np.zeros((20, 24, channels), np.uint8)
+def test_hsv_returns_unsupported_channel_counts_unchanged_on_every_route(target: str, channels: int) -> None:
+    image = np.full((20, 24, channels), 137, np.uint8)
     data = image if target == "image" else np.stack([image] * 2)
 
-    with pytest.raises(TypeError, match="expects 1-channel or 3-channel images"):
-        A.Compose([A.HueSaturationValue(p=1)])(**{target: data})
+    with pytest.warns(UserWarning, match="HueSaturationValue"):
+        result = A.Compose([A.HueSaturationValue(p=1)])(**{target: data})[target]
+
+    np.testing.assert_array_equal(result, data, strict=True)
 
 
 @pytest.mark.parametrize("channels", [4, 6, WIDE_CHANNELS[1]])
 @pytest.mark.parametrize("method", ["vahadane", "macenko"])
-def test_he_stain_fit_rejects_non_rgb_images(method: str, channels: int) -> None:
+def test_he_stain_fit_returns_non_rgb_images_unchanged(method: str, channels: int) -> None:
     transform = A.Compose([A.HEStain(method=method, p=1)])
+    image = _image(channels, np.uint8)
 
-    with pytest.raises(ValueError, match="expects 3-channel images"):
-        transform(image=_image(channels, np.uint8))
+    with pytest.warns(UserWarning, match="HEStain"):
+        result = transform(image=image)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 @pytest.mark.parametrize("transform_cls", [A.PlasmaBrightnessContrast, A.PlasmaShadow])

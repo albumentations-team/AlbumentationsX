@@ -8,6 +8,7 @@ from pydantic import AfterValidator, Field
 
 import albumentations.augmentations.dropout.functional as fdropout
 from albumentations.augmentations.dropout.transforms import BaseDropout, BaseDropoutInitSchema, DropoutFillValue
+from albumentations.augmentations.utils import warn_unchanged
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
@@ -78,6 +79,7 @@ class GuidedCoarseDropout(BaseDropout):
         - The region is aligned metadata and is returned unchanged. Place this transform before
           geometry changes unless the caller has already aligned the region to their coordinates.
         - If no eligible pixels remain, the transform is a no-op.
+        - A region that is not a binary 2-D array of the image size drops nothing and raises a `UserWarning`.
         - fill="random_uniform" samples one value per original hole, including holes whose
           rectangular footprint is clipped by the eligible region.
 
@@ -140,21 +142,12 @@ class GuidedCoarseDropout(BaseDropout):
 
     def _get_dropout_region(self, data: dict[str, Any], image_shape: tuple[int, int]) -> np.ndarray:
         region = data[self.region_key]
-        if not isinstance(region, np.ndarray) or region.ndim != 2 or region.shape != image_shape:
-            msg = f"{self.region_key} must be a 2-D array with shape {image_shape}"
-            raise ValueError(msg)
-        valid_dtype = (
-            np.issubdtype(region.dtype, np.bool_)
-            or np.issubdtype(region.dtype, np.integer)
-            or np.issubdtype(
-                region.dtype,
-                np.floating,
-            )
-        )
-        if not valid_dtype or not np.all(np.isfinite(region)) or not np.all((region == 0) | (region == 1)):
-            msg = f"{self.region_key} must be binary with values 0 or 1"
-            raise ValueError(msg)
-        return region.astype(bool, copy=False)
+        if isinstance(region, np.ndarray) and region.ndim == 2 and region.shape == image_shape:
+            valid_dtype = any(np.issubdtype(region.dtype, kind) for kind in (np.bool_, np.integer, np.floating))
+            if valid_dtype and np.all((region == 0) | (region == 1)):
+                return region.astype(bool, copy=False)
+        warn_unchanged("GuidedCoarseDropout", f"{self.region_key} is not a binary 2-D array of the image size")
+        return np.zeros(image_shape, dtype=bool)
 
     def _get_protected_bboxes(
         self,
@@ -272,7 +265,6 @@ class GuidedCoarseDropout(BaseDropout):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if dropout_mask is None:
             return img
-        self._validate_fill_channel_count(img, {2, 3})
         return fdropout.fill_masked_holes(img, holes, dropout_mask, self.fill, np.random.default_rng(seed))
 
     def apply_to_images(  # type: ignore[override]  # pyrefly: ignore[bad-override]

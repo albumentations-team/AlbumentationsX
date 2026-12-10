@@ -1,6 +1,6 @@
 """Lighting, plasma, illumination, and vignetting transforms."""
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from numpy.typing import NDArray
 
@@ -209,9 +209,7 @@ class PlasmaBrightnessContrast(ImageOnlyTransform):
         for views in targets.group_image_like_by(
             lambda view: tuple((view.descriptor.spatial_shape or ())[-2:]),
         ):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("PlasmaBrightnessContrast requires image-like targets with known shapes")
+            spatial_shape = views[0].raster_shape
             target_shape = (spatial_shape[-2], spatial_shape[-1])
             plasma = _generate_resized_plasma(
                 target_shape=target_shape,
@@ -393,9 +391,7 @@ class PlasmaShadow(ImageOnlyTransform):
         for views in targets.group_image_like_by(
             lambda view: tuple((view.descriptor.spatial_shape or ())[-2:]),
         ):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("PlasmaShadow requires image-like targets with known shapes")
+            spatial_shape = views[0].raster_shape
             target_shape = (spatial_shape[-2], spatial_shape[-1])
             plasma = _generate_resized_plasma(
                 target_shape=target_shape,
@@ -736,19 +732,17 @@ class Illumination(ImageOnlyTransform):
                     "spots": None,
                 }
             )
-        if self.mode == "corner":
-            corner = sampling.py_random.randint(0, 3)  # Choose random corner
-            return SampledParams(
-                params={
-                    "intensity": intensity,
-                    "angle": None,
-                    "corner": corner,
-                    "center": None,
-                    "sigma": None,
-                    "spots": None,
-                }
-            )
-        raise RuntimeError(f"Unsupported illumination mode: {self.mode}")
+        corner = sampling.py_random.randint(0, 3)  # Choose random corner
+        return SampledParams(
+            params={
+                "intensity": intensity,
+                "angle": None,
+                "corner": corner,
+                "center": None,
+                "sigma": None,
+                "spots": None,
+            }
+        )
 
     def apply(
         self,
@@ -761,15 +755,20 @@ class Illumination(ImageOnlyTransform):
         spots: tuple[GaussianIlluminationSpot, ...] | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if self.mode == "linear" and intensity is not None and angle is not None:
-            return fpixel.apply_linear_illumination(img, intensity=intensity, angle=angle)
-        if self.mode == "corner" and intensity is not None and corner is not None:
-            return fpixel.apply_corner_illumination(img, intensity=intensity, corner=corner)
-        if self.mode == "gaussian" and spots is not None:
+        if self.mode == "linear":
+            return fpixel.apply_linear_illumination(img, intensity=cast("float", intensity), angle=cast("float", angle))
+        if self.mode == "corner":
+            return fpixel.apply_corner_illumination(
+                img, intensity=cast("float", intensity), corner=cast("Literal[0, 1, 2, 3]", corner)
+            )
+        if spots is not None:
             return fpixel.apply_gaussian_illumination_spots(img, spots)
-        if self.mode == "gaussian" and intensity is not None and center is not None and sigma is not None:
-            return fpixel.apply_gaussian_illumination(img, intensity=intensity, center=center, sigma=sigma)
-        raise RuntimeError(f"Illumination sampled parameters are incompatible with mode {self.mode!r}")
+        return fpixel.apply_gaussian_illumination(
+            img,
+            intensity=cast("float", intensity),
+            center=cast("tuple[float, float]", center),
+            sigma=cast("float", sigma),
+        )
 
     def apply_to_images(
         self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], *args: Any, **params: Any

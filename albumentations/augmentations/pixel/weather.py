@@ -17,7 +17,7 @@ from pydantic.functional_validators import AfterValidator
 
 import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.pixel import functional as fpixel
-from albumentations.augmentations.utils import non_rgb_error
+from albumentations.augmentations.utils import has_supported_channels, warn_unchanged
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.pydantic import (
     check_range_bounds,
@@ -173,20 +173,18 @@ class RandomSnow(ImageOnlyTransform):
         sparkle_mask: np.ndarray,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("RandomSnow", img, (NUM_RGB_CHANNELS,)):
+            return img
 
         if self.method == "bleach":
             return fpixel.add_snow_bleach(img, snow_point, self.brightness_coeff)
-        if self.method == "texture":
-            return fpixel.add_snow_texture(
-                img,
-                snow_point,
-                self.brightness_coeff,
-                snow_texture,
-                sparkle_mask,
-            )
-
-        raise ValueError(f"Unknown snow method: {self.method}")
+        return fpixel.add_snow_texture(
+            img,
+            snow_point,
+            self.brightness_coeff,
+            snow_texture,
+            sparkle_mask,
+        )
 
     def sample_parameters(
         self,
@@ -204,9 +202,7 @@ class RandomSnow(ImageOnlyTransform):
 
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("RandomSnow requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             image_shape = (spatial_shape[-2], spatial_shape[-1])
             snow_texture, sparkle_mask = fpixel.generate_snow_textures(
                 img_shape=image_shape,
@@ -322,6 +318,8 @@ class RandomGravel(ImageOnlyTransform):
         gravels_infos: list[Any],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomGravel", img, (NUM_RGB_CHANNELS,)):
+            return img
         return fpixel.add_gravel(img, gravels_infos)
 
     def sample_parameters(
@@ -334,9 +332,7 @@ class RandomGravel(ImageOnlyTransform):
         sampling.applied_overrides.update({"number_of_patches": self.number_of_patches, "gravel_roi": self.gravel_roi})
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("RandomGravel requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             height, width = spatial_shape[-2:]
             x_min, y_min, x_max, y_max = (
                 int(coord * dim) for coord, dim in zip(self.gravel_roi, [width, height, width, height], strict=True)
@@ -487,7 +483,8 @@ class RandomRain(ImageOnlyTransform):
         rain_drops: np.ndarray,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("RandomRain", img, (NUM_RGB_CHANNELS,)):
+            return img
 
         return fpixel.add_rain(
             img,
@@ -521,9 +518,7 @@ class RandomRain(ImageOnlyTransform):
 
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("RandomRain requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             height, width = spatial_shape[-2:]
             if self.rain_type == "drizzle":
                 num_drops = height // 4
@@ -647,7 +642,8 @@ class RandomFog(ImageOnlyTransform):
         intensity: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("RandomFog", img, (NUM_RGB_CHANNELS,)):
+            return img
         return fpixel.add_fog(
             img,
             intensity,
@@ -667,9 +663,7 @@ class RandomFog(ImageOnlyTransform):
         sampling.applied_overrides.update({"fog_coef_range": intensity, "alpha_coef": self.alpha_coef})
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("RandomFog requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             image_shape = (spatial_shape[-2], spatial_shape[-1])
             image_height, image_width = image_shape
             fog_region_size = max(1, int(image_width // 3 * intensity))
@@ -885,7 +879,8 @@ class RandomSunFlare(ImageOnlyTransform):
         circles: list[Any],
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("RandomSunFlare", img, (NUM_RGB_CHANNELS,)):
+            return img
         if self.method == "overlay":
             return fpixel.add_sun_flare_overlay(
                 img,
@@ -894,16 +889,13 @@ class RandomSunFlare(ImageOnlyTransform):
                 self.src_color,
                 circles,
             )
-        if self.method == "physics_based":
-            return fpixel.add_sun_flare_physics_based(
-                img,
-                flare_center,
-                self.src_radius,
-                self.src_color,
-                circles,
-            )
-
-        raise ValueError(f"Invalid method: {self.method}")
+        return fpixel.add_sun_flare_physics_based(
+            img,
+            flare_center,
+            self.src_radius,
+            self.src_color,
+            circles,
+        )
 
     def sample_parameters(
         self,
@@ -924,9 +916,7 @@ class RandomSunFlare(ImageOnlyTransform):
 
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("RandomSunFlare requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             height, width = spatial_shape[-2:]
             diagonal = math.sqrt(height**2 + width**2)
             x_min, y_min, x_max, y_max = self.flare_roi
@@ -1101,9 +1091,7 @@ class RandomShadow(ImageOnlyTransform):
         )
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("RandomShadow requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             height, width = spatial_shape[-2:]
             num_shadows = sampling.py_random.randint(*self.num_shadows_range)
             x_min, y_min, x_max, y_max = self.shadow_roi
@@ -1302,16 +1290,13 @@ class Spatter(ImageOnlyTransform):
         mud: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        non_rgb_error(img)
+        if not has_supported_channels("Spatter", img, (NUM_RGB_CHANNELS,)):
+            return img
 
         if mode == "rain":
-            if drops is None:
-                raise RuntimeError("Spatter rain mode requires drops")
-            return fpixel.spatter_rain(img, drops)
+            return fpixel.spatter_rain(img, cast("np.ndarray", drops))
 
-        if non_mud is None or mud is None:
-            raise RuntimeError("Spatter mud mode requires mud parameters")
-        return fpixel.spatter_mud(img, non_mud, mud)
+        return fpixel.spatter_mud(img, cast("np.ndarray", non_mud), cast("np.ndarray", mud))
 
     def apply_to_images(
         self,
@@ -1325,10 +1310,8 @@ class Spatter(ImageOnlyTransform):
         if len(images) == 0:
             return images
 
-        if images.ndim != 4:
-            raise ValueError("This transformation expects 3-channel images")
-
-        non_rgb_error(images)
+        if not has_supported_channels("Spatter", images, (NUM_RGB_CHANNELS,)):
+            return images
         fallback_threshold = _SPATTER_BATCH_FALLBACK_WORKING_SET_BYTES.get((mode, images.dtype.name))
         working_set = images.size * np.dtype(np.float32).itemsize
         if fallback_threshold is not None and working_set >= fallback_threshold:
@@ -1338,13 +1321,9 @@ class Spatter(ImageOnlyTransform):
             )
 
         if mode == "rain":
-            if drops is None:
-                raise RuntimeError("Spatter rain mode requires drops")
-            return fpixel.spatter_rain_batch(images, drops)
+            return fpixel.spatter_rain_batch(images, cast("np.ndarray", drops))
 
-        if non_mud is None or mud is None:
-            raise RuntimeError("Spatter mud mode requires mud parameters")
-        return fpixel.spatter_mud_batch(images, non_mud, mud)
+        return fpixel.spatter_mud_batch(images, cast("np.ndarray", non_mud), cast("np.ndarray", mud))
 
     def sample_parameters(
         self,
@@ -1373,9 +1352,7 @@ class Spatter(ImageOnlyTransform):
 
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(_weather_shape_key):
-            spatial_shape = views[0].descriptor.spatial_shape
-            if spatial_shape is None:
-                raise ValueError("Spatter requires image-like targets with known spatial shapes")
+            spatial_shape = views[0].raster_shape
             height, width = spatial_shape[-2:]
             liquid_layer = sampling.random_generator.normal(size=(height, width), loc=mean, scale=std)
             if mode == "rain":
@@ -1489,9 +1466,11 @@ class AtmosphericFog(ImageOnlyTransform):
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
         density: float,
         depth_map: np.ndarray,
-        fog_color_scaled: tuple[float, ...],
+        fog_color_scaled: tuple[float, ...] | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if fog_color_scaled is None:
+            return img
         return fpixel.apply_atmospheric_fog(img, density, fog_color_scaled, depth_map)
 
     def apply_to_images(
@@ -1512,11 +1491,8 @@ class AtmosphericFog(ImageOnlyTransform):
         groups: list[TargetParams] = []
         for views in targets.group_image_like_by(lambda view: (_weather_shape_key(view), view.descriptor.value_scale)):
             view = views[0]
-            spatial_shape = view.descriptor.spatial_shape
+            height, width = view.raster_shape[-2:]
             actual_max = view.descriptor.value_scale
-            if spatial_shape is None or actual_max is None:
-                raise ValueError("AtmosphericFog requires image-like targets with known shape and dtype")
-            height, width = spatial_shape[-2:]
             if self.depth_mode == "linear":
                 depth_map = np.linspace(1.0, 0.0, height, dtype=np.float32)[:, np.newaxis]
                 depth_map = np.broadcast_to(depth_map, (height, width)).copy()
@@ -1531,7 +1507,11 @@ class AtmosphericFog(ImageOnlyTransform):
                 depth_map = np.add(x * x, y * y, dtype=np.float32)
                 depth_map = albucore.sqrt(depth_map, out=depth_map)
                 depth_map *= np.float32(1 / math.hypot(cy, cx))
-            fog_color_scaled = tuple(c / max_val * actual_max for c in self.fog_color)
+            if actual_max is None:
+                warn_unchanged("AtmosphericFog", f"does not support dtype {view.descriptor.dtype}")
+                fog_color_scaled = None
+            else:
+                fog_color_scaled = tuple(c / max_val * actual_max for c in self.fog_color)
             groups.append(
                 _weather_group(
                     views,

@@ -114,11 +114,14 @@ def test_mask_collection_respects_the_eligible_region() -> None:
     ],
     ids=["three-dimensional", "non-binary", "non-finite"],
 )
-def test_dropout_region_must_be_binary_2d_array(region: np.ndarray) -> None:
+def test_invalid_dropout_region_drops_nothing(region: np.ndarray) -> None:
     transform = A.Compose([A.GuidedCoarseDropout(p=1.0)], strict=True)
+    image = np.full((8, 8, 3), 137, dtype=np.uint8)
 
-    with pytest.raises(ValueError, match="must be"):
-        transform(image=np.zeros((8, 8, 3), dtype=np.uint8), dropout_region=region)
+    with pytest.warns(UserWarning, match="GuidedCoarseDropout"):
+        result = transform(image=image, dropout_region=region)["image"]
+
+    np.testing.assert_array_equal(result, image, strict=True)
 
 
 def test_dropout_region_is_required() -> None:

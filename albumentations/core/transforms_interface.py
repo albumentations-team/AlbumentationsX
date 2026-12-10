@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
+from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Literal, Protocol, TypeVar, cast, get_args, get_type_hints
 from warnings import warn
 
@@ -417,6 +418,11 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     _targets: tuple[Targets | str, ...] | Targets | str = ()
     _target_apply_methods: ClassVar[Mapping[str, str]] = {}
     _available_keys: set[str]  # targets that this transform, as string, lower-cased
+    # The (H, W) axes of the mask targets that are passed through when their planes hold no pixels. `masks` is not
+    # listed: an instance stack follows the output plane as background.
+    _mask_plane_axes: ClassVar[Mapping[str, slice]] = MappingProxyType(
+        {"mask": slice(0, 2), "mask3d": slice(1, 3), "masks3d": slice(2, 4)},
+    )
     _key2func: dict[
         str,
         Callable[..., Any],
@@ -1218,10 +1224,25 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             return self._additional_targets
         return {**self._additional_targets, **invocation.frame_state.routes}
 
+    def _passes_through(self, key: str, value: Any) -> bool:
+        """Return whether a target keeps its input: it is absent, or it is a mask with a zero height or width."""
+        if value is None:
+            return True
+        canonical = self._additional_targets.get(key, key)
+        plane_axes = self._mask_plane_axes.get(canonical)
+        if plane_axes is None:
+            return False
+        if canonical == "mask" and self._target_aliases().get(key) == "masks":
+            plane_axes = slice(1, 3)  # frame binding stacked the frames' masks
+        # A native Tensor is channel-first, so its plane is always the last two axes.
+        return 0 in (value.shape[-2:] if isinstance(value, torch.Tensor) else value.shape[plane_axes])
+
     def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Apply one parameter mapping to every target without target-specific values."""
         return {
-            key: self._key2func[key](arg, **params) if key in self._key2func and arg is not None else arg
+            key: self._key2func[key](arg, **params)
+            if key in self._key2func and not self._passes_through(key, arg)
+            else arg
             for key, arg in kwargs.items()
         }
 
@@ -1247,7 +1268,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if not self._runtime_binding_params:
             return {
                 key: functions[key](arg, **sampled_params.params_for(key))
-                if key in functions and arg is not None
+                if key in functions and not self._passes_through(key, arg)
                 else arg
                 for key, arg in kwargs.items()
             }
@@ -1255,7 +1276,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         ownership: dict[str, TargetResult[Any]] = {}
         for key, arg in kwargs.items():
             handler = functions.get(key)
-            if handler is None or arg is None:
+            if handler is None or self._passes_through(key, arg):
                 result[key] = arg
                 continue
             params = sampled_params.params_for(key)

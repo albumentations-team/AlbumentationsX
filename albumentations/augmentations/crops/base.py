@@ -38,14 +38,6 @@ from ._transforms_shared import (
 )
 
 
-class CropSizeError(Exception):
-    """Raised when requested crop dimensions are incompatible with image size, required padding, or generated crop
-    coordinate constraints.
-
-    Used by crop transforms to fail early before generating invalid crop coordinates.
-    """
-
-
 class BaseCrop(DualTransform):
     """Abstract base for crop-only transforms. Subclasses return crop_coords from
     sample_parameters. All targets cropped consistently.
@@ -511,27 +503,15 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         if fill is None:
             fill = 0.0
         if self.border_mode == cv2.BORDER_CONSTANT and isinstance(fill, tuple):
-            fill_values = np.asarray(fill, dtype=targets.dtype)
-            if targets.ndim == 4:
-                channel_count = targets.shape[-1]
-                if fill_values.size != channel_count:
-                    if fill_values.size < channel_count:
-                        fill_values = np.pad(
-                            fill_values,
-                            (0, channel_count - fill_values.size),
-                            mode="edge" if fill_values.size else "constant",
-                        )
-                    else:
-                        fill_values = fill_values[:channel_count]
-                target_count, height, width, _ = targets.shape
-                padded = np.empty(
-                    (target_count, height + pad_top + pad_bottom, width + pad_left + pad_right, channel_count),
-                    dtype=targets.dtype,
-                )
-                padded[...] = fill_values
-                padded[:, pad_top : pad_top + height, pad_left : pad_left + width, :] = targets
-                return padded
-            fill = fill_values[0] if fill_values.size else 0
+            return fgeometric.pad_images_with_params(
+                targets,
+                pad_top,
+                pad_bottom,
+                pad_left,
+                pad_right,
+                self.border_mode,
+                fill,
+            )
         return fcrops.pad_along_axes(
             targets,
             pad_top,
@@ -555,6 +535,18 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         if pad_params is not None:
             images = self._pad_batched_targets(images, pad_params, self.fill)
         return BaseCrop.apply_to_images(self, images, crop_coords, **params)
+
+    def apply_to_volume(  # type: ignore[override]  # pyrefly: ignore[bad-override]
+        self,
+        volume: VolumeType,
+        crop_coords: tuple[int, int, int, int],
+        pad_params: dict[str, int] | None,
+        **params: Any,
+    ) -> VolumeType:
+        """Pad volume slices with fill before applying the shared crop."""
+        if pad_params is not None:
+            volume = cast("VolumeType", self._pad_batched_targets(volume, pad_params, self.fill))
+        return BaseCrop.apply_to_volume(self, volume, crop_coords, **params)
 
     def apply_to_mask3d(  # type: ignore[override]  # pyrefly: ignore[bad-override]
         self,
@@ -916,6 +908,5 @@ __all__ = [
     "BaseCrop",
     "BaseCropAndPad",
     "BaseRandomSizedCropInitSchema",
-    "CropSizeError",
     "_BaseRandomSizedCrop",
 ]

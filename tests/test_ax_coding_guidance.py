@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from tools.ax_coding_guidance import run_sources
+from tools.ax_coding_guidance import execution_raises, run_sources
+from tools.ax_coding_guidance.raise_exemptions import Exemption
+from tools.ax_coding_guidance.source_index import SourceIndex
 
 
 def rule_ids(sources: dict[str, str]) -> list[str]:
@@ -602,3 +604,159 @@ class Example(DualTransform):
 """,
         },
     )
+
+
+TRANSFORM_ROOT = "class BasicTransform:\n    pass\n\n\n"
+
+
+def execution_errors(sources: dict[str, str]) -> list[tuple[str, int]]:
+    return [(diagnostic.symbol, diagnostic.line) for diagnostic in run_sources(sources) if diagnostic.rule == "AXG030"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    def apply(self, img):\n        raise ValueError(img)",
+        "    def sample_parameters(self, params, data):\n        assert data",
+        "    def apply_to_images(self, i):\n        self._check(i)\n\n    def _check(self, i):\n        raise TypeError(i)",
+        "    _handler = '_check'\n\n    def _check(self, images):\n        raise TypeError(images)",
+    ],
+)
+def test_execution_errors_rejects_raises_reached_while_a_pipeline_runs(body: str) -> None:
+    source = f"{TRANSFORM_ROOT}class Example(BasicTransform):\n{body}\n"
+
+    assert len(execution_errors({"albumentations/augmentations/example.py": source})) == 1
+
+
+@pytest.mark.parametrize("importer", ["from .kernels import check", "from .facade import check"])
+def test_execution_errors_follows_functionals_through_reexports(importer: str) -> None:
+    sources = {
+        "albumentations/augmentations/kernels.py": "def check(img):\n    raise ValueError(img)\n",
+        "albumentations/augmentations/facade.py": "from .kernels import *\n",
+        "albumentations/augmentations/example.py": f"""{importer}
+
+{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+    }
+
+    assert execution_errors(sources) == [("albumentations.augmentations.kernels.check", 2)]
+
+
+def test_execution_errors_allows_construction_abstract_stubs_and_reraise() -> None:
+    source = """
+def validate(value):
+    raise ValueError(value)
+
+
+class BasicTransform:
+    pass
+
+
+class Example(BasicTransform):
+    def __init__(self, value):
+        validate(value)
+        assert value
+
+    def apply(self, img):
+        try:
+            return img
+        except ValueError:
+            raise
+
+    def apply_to_mask(self, mask):
+        raise NotImplementedError
+"""
+    assert execution_errors({"albumentations/augmentations/example.py": source}) == []
+
+
+def test_execution_errors_exemption_covers_an_exact_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = (
+        f"{TRANSFORM_ROOT}class Example(BasicTransform):\n    def apply(self, img):\n        raise ValueError(img)\n"
+    )
+    sources = {"albumentations/augmentations/example.py": source}
+    name = "augmentations.example.Example.apply"
+
+    monkeypatch.setitem(execution_raises.EXEMPTIONS, name, Exemption(1, "contract"))
+    assert execution_errors(sources) == []
+
+    monkeypatch.setitem(execution_raises.EXEMPTIONS, name, Exemption(2, "contract"))
+    assert len(execution_errors(sources)) == 1
+
+
+def test_execution_errors_reports_exemptions_that_match_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    index = SourceIndex.from_sources({"albumentations/augmentations/example.py": TRANSFORM_ROOT})
+    index.complete = True
+    monkeypatch.setattr(execution_raises, "EXEMPTIONS", {"augmentations.example.gone": Exemption(1, "contract")})
+
+    (diagnostic,) = execution_raises.rule_execution_errors(index)
+
+    assert (diagnostic.symbol, diagnostic.message) == ("augmentations.example.gone", "stale exemption")
+
+
+@pytest.mark.parametrize(
+    "example",
+    [
+        f"""{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        from .kernels import check
+        return check(img)
+""",
+        f"""from .facade import *
+
+{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+        f"""from .package import check
+
+{TRANSFORM_ROOT}class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+    ],
+    ids=["function-local-import", "star-import", "package-relative-import"],
+)
+def test_execution_errors_resolves_imports(example: str) -> None:
+    sources = {
+        "albumentations/augmentations/kernels.py": "def check(img):\n    raise ValueError(img)\n",
+        "albumentations/augmentations/package/__init__.py": "from .inner import *\n",
+        "albumentations/augmentations/package/inner.py": "from ..kernels import check\n",
+        "albumentations/augmentations/bridge.py": "from .facade import *\n",
+        "albumentations/augmentations/facade.py": "from .bridge import *\nfrom .kernels import *\n",
+        "albumentations/augmentations/example.py": example,
+    }
+
+    assert execution_errors(sources) == [("albumentations.augmentations.kernels.check", 2)]
+
+
+def test_execution_errors_follows_a_property_getter_that_has_a_setter() -> None:
+    source = f"""{TRANSFORM_ROOT}class Example(BasicTransform):
+    @property
+    def value(self):
+        raise ValueError
+
+    @value.setter
+    def value(self, value):
+        self._value = value
+
+    def apply(self, img):
+        return self.value
+"""
+    assert len(execution_errors({"albumentations/augmentations/example.py": source})) == 1
+
+
+def test_execution_errors_uses_the_last_star_import_that_binds_a_name() -> None:
+    sources = {
+        "albumentations/augmentations/safe.py": "def check(img):\n    return img\n",
+        "albumentations/augmentations/unsafe.py": "def check(img):\n    raise ValueError(img)\n",
+        "albumentations/augmentations/facade.py": "from .safe import *\nfrom .unsafe import *\n",
+        "albumentations/augmentations/example.py": f"""{TRANSFORM_ROOT}from .facade import check
+class Example(BasicTransform):
+    def apply(self, img):
+        return check(img)
+""",
+    }
+
+    assert execution_errors(sources) == [("albumentations.augmentations.unsafe.check", 2)]

@@ -14,7 +14,7 @@ and properly handle all target types including images, masks, bounding boxes, an
 
 from collections.abc import Mapping
 from numbers import Real
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self, cast
 
 import cv2
 import numpy as np
@@ -346,20 +346,13 @@ class Pad(BorderCopyInstances, DualTransform):
     ) -> SampledParams:
         if isinstance(self.padding, Real):
             pad_top = pad_bottom = pad_left = pad_right = self.padding
-        elif isinstance(self.padding, (tuple, list)):
-            if len(self.padding) == NUM_PADS_XY:
-                pad_left = pad_right = self.padding[0]
-                pad_top = pad_bottom = self.padding[1]
-            elif len(self.padding) == NUM_PADS_ALL_SIDES:
-                pad_left, pad_top, pad_right, pad_bottom = self.padding  # type: ignore[misc]
-            else:
-                raise TypeError(
-                    "Padding must be a single number, a pair of numbers, or a quadruple of numbers",
-                )
         else:
-            raise TypeError(
-                "Padding must be a single number, a pair of numbers, or a quadruple of numbers",
-            )
+            padding = cast("tuple[int, ...]", self.padding)
+            if len(padding) == NUM_PADS_XY:
+                pad_left = pad_right = padding[0]
+                pad_top = pad_bottom = padding[1]
+            else:
+                pad_left, pad_top, pad_right, pad_bottom = padding
 
         return SampledParams(
             params={

@@ -1942,9 +1942,17 @@ class Compose(BaseCompose, HubMixin):
             proc.ensure_transforms_valid(self.transforms)
 
         # Frame annotations and added instances need one stacked mask per instance, not packed channels.
-        if (self._frame_binding == ("images", "frame_annotations") or self._adds_instances) and instance_binding:
-            instance_binding = ["masks" if name == "mask" else name for name in instance_binding]
+        requested_binding = instance_binding
+        stacks_masks = self._frame_binding == ("images", "frame_annotations") or self._adds_instances
+        # With both names present the list stays as given, and validation rejects it.
+        rewrite = stacks_masks and instance_binding is not None and "masks" not in instance_binding
+        if rewrite:
+            instance_binding = ["masks" if name == "mask" else name for name in cast("Sequence[str]", instance_binding)]
+        self._unpacks_instance_masks = (
+            self._adds_instances and self._frame_binding is None and "mask" in (requested_binding or ())
+        )
         self._instance_binding = self._setup_instance_binding(instance_binding)
+        self._requested_instance_binding = None if requested_binding is None else tuple(sorted(set(requested_binding)))
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
 
@@ -3762,7 +3770,19 @@ class Compose(BaseCompose, HubMixin):
         if "masks" in binding and "masks" in data:
             mask = data["masks"][original_instance_idx]
             added = "masks" in channel_restorations
-            if added and mask.shape[-1] == 1:
+            # (1, H, W) from `ToTensorV2(transpose_mask=True)`, told from (H, W, 1) by the output image size. Only a
+            # 1x1 image leaves both possible, and then the configured value decides.
+            image = data.get("image", data.get("images"))
+            channel_first = (
+                isinstance(mask, torch.Tensor)
+                and isinstance(image, torch.Tensor)
+                and mask.shape == (1, *image.shape[-2:])
+                and (image.shape[-2:] != (1, 1) or self._configured_tensor_mask_instance_axis(self.transforms) == 0)
+            )
+            if channel_first:
+                if self._unpacks_instance_masks:  # packed `mask` gives (H, W) instances
+                    mask = mask[0]
+            elif added and mask.shape[-1] == 1:
                 mask = mask.squeeze(-1)
             inst["mask"] = mask
         elif "mask" in binding and "mask" in data and mask_instance_axis is not None:
@@ -3877,7 +3897,7 @@ class Compose(BaseCompose, HubMixin):
             "seed": self._base_seed,
             "save_applied_params": self.save_applied_params,
             "telemetry": self.telemetry,
-            "instance_binding": sorted(self._instance_binding) if self._instance_binding else None,
+            "instance_binding": list(self._requested_instance_binding) if self._requested_instance_binding else None,
             "frame_binding": None if self._frame_binding is None else list(self._frame_binding),
         }
 

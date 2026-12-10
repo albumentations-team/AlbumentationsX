@@ -681,6 +681,7 @@ def _preprocess_item_annotations(
         return original_data
 
     required_labels = processor.params.label_fields or []
+    item = dict(item)  # the binding fields below must not stay in the caller's metadata
     if data_key == "bboxes":
         _ensure_mosaic_bbox_binding_fields(item, required_labels)
     else:
@@ -708,12 +709,13 @@ def preprocess_copy_paste_annotations(
     return _preprocess_item_annotations(item, processor, data_key)
 
 
-def unpack_label_wrappers(item: dict[str, Any]) -> dict[str, Any]:
+def unpack_label_wrappers(item: dict[str, Any], preferred: str = "keypoint_labels") -> dict[str, Any]:
     """Unpack `bbox_labels` and `keypoint_labels` wrapper dicts into top-level label fields so processors can find them directly.
 
     Both Mosaic and CopyAndPaste store per-item label values under `bbox_labels` and
     `keypoint_labels` (dicts mapping label-field-name → value). This helper flattens
-    them so that `_preprocess_item_annotations` can find the fields at the top level.
+    them so that `_preprocess_item_annotations` can find the fields at the top level. A field present in both
+    dicts takes its value from the `preferred` one.
 
     Raises:
         TypeError: If `bbox_labels` or `keypoint_labels` is present but is not a dict
@@ -725,7 +727,7 @@ def unpack_label_wrappers(item: dict[str, Any]) -> dict[str, Any]:
     if "bbox_labels" not in item and "keypoint_labels" not in item:
         return item
     unpacked = {k: v for k, v in item.items() if k not in ("bbox_labels", "keypoint_labels")}
-    for wrapper_key in ("bbox_labels", "keypoint_labels"):
+    for wrapper_key in sorted(("bbox_labels", "keypoint_labels"), key=preferred.__eq__):
         if wrapper_key not in item:
             continue
         labels = item[wrapper_key]
@@ -764,7 +766,8 @@ def preprocess_selected_mosaic_items(
 
     for item in selected_raw_items:
         flat_item = unpack_label_wrappers(item)
-        processed_bboxes = _preprocess_item_annotations(flat_item, bbox_processor, "bboxes")
+        bbox_item = unpack_label_wrappers(item, preferred="bbox_labels")
+        processed_bboxes = _preprocess_item_annotations(bbox_item, bbox_processor, "bboxes")
         processed_keypoints = _preprocess_item_annotations(flat_item, keypoint_processor, "keypoints")
 
         # Construct the final processed item dict

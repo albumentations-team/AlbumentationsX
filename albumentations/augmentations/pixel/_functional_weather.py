@@ -44,14 +44,14 @@ def add_snow_bleach(
     optional mask; used as a building block for more complex snow augmentations.
 
     This function simulates a basic snow effect by increasing the brightness of pixels
-    that are above a certain threshold (snow_point). It operates in the HLS color space
+    that are below a lightness threshold set by snow_point. It operates in the HLS color space
     to modify the lightness channel.
 
     Args:
         img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input image. Can be either RGB uint8 or
             float32.
         snow_point (float): A float in the range [0, 1], scaled and adjusted to determine
-            the threshold for pixel modification. Higher values result in less snow effect.
+            the threshold for pixel modification. Higher values result in more snow.
         brightness_coeff (float): Coefficient applied to increase the brightness of pixels
             below the snow_point threshold. Larger values lead to more pronounced snow effects.
             Should be greater than 1.0 for a visible effect.
@@ -74,16 +74,17 @@ def add_snow_bleach(
     4. Convert the image back to RGB.
 
     Mathematical Formulation:
-        Let L be the lightness channel in HLS space.
+        Let L be the lightness channel in HLS space and M the maximum value of the dtype.
         For each pixel (i, j):
-        If L[i, j] < snow_point:
+        If L[i, j] < snow_point * M / 2 + M / 3:
             L[i, j] = L[i, j] * brightness_coeff
 
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
         >>> image = np.random.randint(0, 256, [100, 100, 3], dtype=np.uint8)
-        >>> snowy_image = A.functional.add_snow_v1(image, snow_point=0.5, brightness_coeff=1.5)
+        >>> from albumentations.augmentations.pixel.functional import add_snow_bleach
+        >>> snowy_image = add_snow_bleach(image, snow_point=0.5, brightness_coeff=1.5)
 
     References:
         - HLS Color Space: https://en.wikipedia.org/wiki/HSL_and_HSV

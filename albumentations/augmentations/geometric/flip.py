@@ -252,16 +252,16 @@ class HorizontalFlip(DualTransform):
         >>> import albumentations as A
         >>>
         >>> # Prepare sample data
-        >>> image = np.array([[[1, 2, 3], [4, 5, 6]], [[7, 8, 9], [10, 11, 12]]])
-        >>> mask = np.array([[1, 0], [0, 1]])
-        >>> bboxes = np.array([[0.1, 0.5, 0.3, 0.9]])  # [x_min, y_min, x_max, y_max] format
-        >>> keypoints = np.array([[0.1, 0.5], [0.9, 0.5]])  # [x, y] format
+        >>> image = np.array([[[1, 2, 3], [4, 5, 6]], [[7, 8, 9], [10, 11, 12]]], dtype=np.uint8)
+        >>> mask = np.array([[1, 0], [0, 1]], dtype=np.uint8)
+        >>> bboxes = np.array([[0.1, 0.5, 0.3, 0.9]])  # normalized [x_min, y_min, x_max, y_max]
+        >>> keypoints = np.array([[0.0, 0.0], [1.0, 1.0]])  # [x, y] in pixels
         >>>
         >>> # Create a transform with horizontal flip
         >>> transform = A.Compose([
         ...     A.HorizontalFlip(p=1.0)  # Always apply for this example
-        ... ], bbox_params=A.BboxParams(coord_format='yolo', label_fields=[]),
-        ...    keypoint_params=A.KeypointParams(coord_format='normalized'))
+        ... ], bbox_params=A.BboxParams(coord_format='albumentations', label_fields=[]),
+        ...    keypoint_params=A.KeypointParams(coord_format='xy'))
         >>>
         >>> # Apply the transform
         >>> transformed = transform(image=image, mask=mask, bboxes=bboxes, keypoints=keypoints)
@@ -553,9 +553,9 @@ class D4(DualTransform):
     - 'r90' (rotation by 90 degrees counterclockwise)
     - 'r180' (rotation by 180 degrees)
     - 'r270' (rotation by 270 degrees counterclockwise)
-    - 'v' (reflection across the vertical midline)
+    - 'v' (vertical flip: reflection across the horizontal midline)
     - 'hvt' (reflection across the anti-diagonal)
-    - 'h' (reflection across the horizontal midline)
+    - 'h' (horizontal flip: reflection across the vertical midline)
     - 't' (reflection across the main diagonal)
 
     Even if the probability (`p`) of applying the transform is set to 1, the identity transformation

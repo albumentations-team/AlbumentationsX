@@ -1853,7 +1853,10 @@ class Compose(BaseCompose, HubMixin):
 
     Examples:
         >>> # Basic usage:
+        >>> import numpy as np
         >>> import albumentations as A
+        >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
+        >>> mask = np.zeros((300, 300), dtype=np.uint8)
         >>> transform = A.Compose([
         ...     A.RandomCrop(width=256, height=256),
         ...     A.HorizontalFlip(p=0.5),
@@ -4920,17 +4923,17 @@ class Sequential(BaseCompose):
     Examples:
         >>> import albumentations as A
         >>> transform = A.Compose([
-        >>>    A.OneOf([
-        >>>        A.Sequential([
-        >>>            A.HorizontalFlip(p=0.5),
-        >>>            A.ShiftScaleRotate(p=0.5),
-        >>>        ]),
-        >>>        A.Sequential([
-        >>>            A.VerticalFlip(p=0.5),
-        >>>            A.RandomBrightnessContrast(p=0.5),
-        >>>        ]),
-        >>>    ], p=1)
-        >>> ])
+        ...    A.OneOf([
+        ...        A.Sequential([
+        ...            A.HorizontalFlip(p=0.5),
+        ...            A.ShiftScaleRotate(p=0.5),
+        ...        ]),
+        ...        A.Sequential([
+        ...            A.VerticalFlip(p=0.5),
+        ...            A.RandomBrightnessContrast(p=0.5),
+        ...        ]),
+        ...    ], p=1)
+        ... ])
 
     """
 

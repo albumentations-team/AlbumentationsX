@@ -1134,6 +1134,23 @@ def _donor(mask: np.ndarray) -> dict[str, Any]:
     return {"image": np.full((*mask.shape[:2], 3), 9, np.uint8), "mask": mask}
 
 
+@pytest.mark.parametrize("labelled_first", [True, False])
+def test_copy_and_paste_unlabelled_donor_keeps_semantic_classes_below(labelled_first: bool) -> None:
+    mask = np.full((64, 64), 3, np.uint8)
+    labelled = {**_donor(np.ones((20, 20), np.uint8)), "semantic_mask": np.full((20, 20), 5, np.uint8)}
+    donors = [labelled, _donor(np.ones((64, 64), np.uint8))]  # the unlabelled donor covers the whole image
+    transform = A.Compose([A.CopyAndPaste(p=1)], seed=137)
+
+    result = transform(
+        image=np.zeros((64, 64, 3), np.uint8),
+        mask=mask,
+        copy_paste_metadata=donors if labelled_first else donors[::-1],
+    )["mask"]
+
+    assert np.count_nonzero(result == 5) == 20 * 20
+    assert np.count_nonzero(result == 3) == 64 * 64 - 20 * 20
+
+
 @pytest.mark.parametrize("masks_shape", [(1, 64, 64), (1, 64, 64, 1)])
 @pytest.mark.parametrize("donor_size", [10, 128])
 def test_copy_and_paste_donor_mask_with_one_channel_axis(masks_shape: tuple[int, ...], donor_size: int) -> None:

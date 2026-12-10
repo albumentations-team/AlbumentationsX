@@ -172,22 +172,15 @@ class GuidedCoarseDropout(BaseDropout):
         first_metadata = (
             None if not label_fields else bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
         )
-        if all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
-            if first_metadata is not None and first_metadata.encoder is not None:
-                # Integer ids beyond float32 range are stored as encoder indices.
-                protected_labels = first_metadata.encoder.codes_equal_to(self.protected_bbox_labels)
-            else:
-                protected_labels = np.asarray(self.protected_bbox_labels)
+        if first_metadata is not None and first_metadata.encoder is not None:
+            # Labels that this sample does not have protect nothing.
+            protected_labels = first_metadata.encoder.codes_equal_to(self.protected_bbox_labels)
+        elif all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
+            protected_labels = np.asarray(self.protected_bbox_labels)
+        elif label_fields is None:
+            raise ValueError("BboxParams.label_fields is required for string protected_bbox_labels")
         else:
-            if label_fields is None:
-                raise ValueError("BboxParams.label_fields is required for string protected_bbox_labels")
-            metadata = bbox_processor.label_manager.metadata["bboxes"][label_fields[0]]
-            if metadata.encoder is None:
-                raise ValueError(f"No encoder found for label field {label_fields[0]}")
-            try:
-                protected_labels = metadata.encoder.transform(self.protected_bbox_labels)
-            except KeyError:
-                return None
+            raise ValueError(f"No encoder found for label field {label_fields[0]}")
         selected = bboxes[np.isin(bboxes[:, 4], protected_labels), :4]
         return denormalize_bboxes(selected, image_shape) if len(selected) else None
 

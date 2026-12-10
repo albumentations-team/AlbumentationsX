@@ -2051,6 +2051,48 @@ def test_label_array_without_rows_stays_an_array(target, rows):
     np.testing.assert_array_equal(result, np.empty(0, np.int16), strict=True)
 
 
+@pytest.mark.parametrize(
+    ("transform", "selected_value", "other_value"),
+    [
+        (
+            A.ConstrainedCoarseDropout(
+                bbox_labels=["dog", "cat"],
+                num_holes_range=(1, 1),
+                hole_height_range=(1.0, 1.0),
+                hole_width_range=(1.0, 1.0),
+                p=1,
+            ),
+            0,
+            255,
+        ),
+        (
+            A.GuidedCoarseDropout(
+                protected_bbox_labels=["dog", "cat"],
+                num_holes_range=(50, 50),
+                hole_height_range=(0.25, 0.25),
+                hole_width_range=(0.125, 0.125),
+                p=1,
+            ),
+            255,
+            0,
+        ),
+    ],
+    ids=["constrained", "guided"],
+)
+def test_dropout_ignores_requested_labels_that_the_sample_lacks(transform, selected_value, other_value):
+    compose = A.Compose([transform], bbox_params=A.BboxParams("pascal_voc", label_fields=["labels"]), seed=137)
+
+    result = compose(
+        image=np.full((20, 40, 3), 255, np.uint8),
+        bboxes=np.array([[0, 0, 10, 20]], np.float32),
+        labels=["cat"],
+        dropout_region=np.ones((20, 40), np.uint8),
+    )["image"]
+
+    assert (result[:, :10] == selected_value).all()
+    assert (result[:, 10:] == other_value).any()
+
+
 LARGE_IDS = [16777216, 16777217, 900100012345]
 
 

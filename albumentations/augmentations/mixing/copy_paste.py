@@ -44,7 +44,8 @@ class CopyAndPaste(DualTransform):
     preserved (no upscaling), optionally jittered by `scale_range`, and stamped at a uniformly
     random location inside the target. Existing instances that become sufficiently occluded by
     pasted objects are removed from annotations. An existing instance that stays but loses some
-    pixels gets the box of its remaining mask, as in the Simple Copy-Paste paper.
+    pixels gets the box of its remaining mask, as in the Simple Copy-Paste paper. Donors are pasted in list order,
+    and a donor is treated the same way under the donors pasted after it.
 
     All per-object **content** augmentation (rotation, flip, color jitter, scale-up beyond fit)
     is the user's responsibility — the transform only does crop -> shrink-fit -> optional scale
@@ -60,8 +61,9 @@ class CopyAndPaste(DualTransform):
 
     Args:
         min_visibility_after_paste (float): Minimum mask area ratio (area_after / area_before) for
-            an existing instance to survive after occlusion by pasted objects. Instances whose
-            remaining visible area falls below this threshold are removed from masks and bboxes.
+            an existing instance to survive after occlusion by pasted objects, and for a donor under later
+            donors. Instances whose remaining visible area falls below this threshold are removed from masks and
+            bboxes; a removed donor also takes its labels and keypoints with it. Its visible pixels stay.
             A kept instance that lost pixels gets the tight box of its remaining mask; boxes of untouched
             instances stay as given. An instance with no pixel left, kept by a threshold of 0.0, keeps its box.
             With `instance_binding`, a primary instance is dropped if its mask becomes fully occluded
@@ -125,7 +127,8 @@ class CopyAndPaste(DualTransform):
         Boxes are recomputed from `masks`, so a pipeline without `masks` keeps primary boxes as given.
         Without `instance_binding`, box `i` belongs to mask `i`, and boxes are recomputed only when there is
         one box per mask. `BboxParams` filters such as `min_area` then apply to the recomputed boxes.
-        Keypoints of a partly occluded instance are not moved or removed.
+        Keypoints of a partly occluded instance are not moved or removed. Donor boxes need no `masks`
+        target: they follow the donors' own footprints.
 
     Keypoints vs instance masks:
         When the pipeline supplies instance masks as `masks` (N, H, W) or (N, H, W, C) and
@@ -1215,6 +1218,30 @@ class CopyAndPaste(DualTransform):
             ],
         )
 
+    def _occlude_earlier_donors(
+        self,
+        items: list[dict[str, Any]],
+        footprints: np.ndarray,
+        instance_values: list[np.ndarray | None],
+    ) -> tuple[list[dict[str, Any]], np.ndarray, list[np.ndarray | None]]:
+        """Treat each donor like an existing instance under the donors pasted after it: cut its mask, refit its box to
+        what stays visible, and drop it with its labels and keypoints below `min_visibility_after_paste`.
+        """
+        bbox_processor = cast("BboxProcessor | None", self.get_processor("bboxes"))
+        kept, hidden_by_index = fmixing.compute_hidden_by_later_donors(footprints, self.min_visibility_after_paste)
+        for index, hidden in hidden_by_index.items():
+            footprint, item = footprints[index], items[index]
+            if not np.array_equal(footprint, hidden):
+                item.pop("bbox", None)  # `_prepare_pasted_bboxes` derives it from the cut footprint
+            elif "bbox" not in item and bbox_processor is not None:
+                item["bbox"] = self._derive_bbox_from_mask(footprint, bbox_processor)  # nothing visible: keep the box
+            footprint ^= hidden
+            if (values := instance_values[index]) is not None:
+                values[hidden > 0] = 0
+        if len(kept) == len(items):
+            return items, footprints, instance_values
+        return [items[index] for index in kept], footprints[kept], [instance_values[index] for index in kept]
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -1262,6 +1289,12 @@ class CopyAndPaste(DualTransform):
             masks_3d,
             surviving_indices,
             paste_primary_instance_count,
+        )
+        # The union, alpha and semantic canvas above keep every stamped pixel; only annotations change here.
+        valid_items, pasted_footprints, instance_values = self._occlude_earlier_donors(
+            valid_items,
+            pasted_footprints,
+            instance_values,
         )
         paste_instance_ids = [next_paste_instance_id + k for k in range(len(valid_items))]
 

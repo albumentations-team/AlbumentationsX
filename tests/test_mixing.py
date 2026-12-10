@@ -1115,3 +1115,162 @@ class TestUnpackLabelWrappers:
         item = {"image": np.zeros((4, 4, 3), dtype=np.uint8), wrapper_key: bad_value}
         with pytest.raises(TypeError, match=f"`{wrapper_key}` must be a dict"):
             fmixing.unpack_label_wrappers(item)
+
+
+def _channel_donor_mask(channels: int, dtype: Any, size: int = 64) -> np.ndarray:
+    """Donor mask whose rows each use a single channel, so only the union over channels covers the donor."""
+    mask = np.zeros((size, size, channels), dtype=dtype)
+    for channel, rows in enumerate(np.array_split(np.arange(size), channels)):
+        mask[rows, :, channel] = channel + 2
+    return mask
+
+
+def _copy_paste(masks: np.ndarray, donors: list[dict[str, Any]], **compose_kwargs: Any) -> dict[str, Any]:
+    transform = A.Compose([A.CopyAndPaste(min_visibility_after_paste=0.5, p=1)], seed=137, **compose_kwargs)
+    return transform(image=np.zeros((64, 64, 3), np.uint8), masks=masks, copy_paste_metadata=donors)
+
+
+def _donor(mask: np.ndarray) -> dict[str, Any]:
+    return {"image": np.full((*mask.shape[:2], 3), 9, np.uint8), "mask": mask}
+
+
+@pytest.mark.parametrize("masks_shape", [(1, 64, 64), (1, 64, 64, 1)])
+@pytest.mark.parametrize("donor_size", [10, 128])
+def test_copy_and_paste_donor_mask_with_one_channel_axis(masks_shape: tuple[int, ...], donor_size: int) -> None:
+    mask = np.zeros((donor_size, donor_size), np.uint8)
+    mask[2:-2, 1:-1] = 255
+    masks = np.zeros(masks_shape, np.uint8)
+
+    expected = _copy_paste(masks, [_donor(mask)])
+    result = _copy_paste(masks, [_donor(mask[..., np.newaxis])])
+
+    np.testing.assert_array_equal(result["image"], expected["image"])
+    np.testing.assert_array_equal(result["masks"], expected["masks"])
+    assert result["masks"].shape == (len(result["masks"]), *masks_shape[1:])
+    assert result["masks"].max() == 1
+
+
+# Resizing above OpenCV's 128 channels needs Albucore newer than 0.3.13 (#800), so 129 channels stay unscaled.
+@pytest.mark.parametrize(("channels", "donor_size"), [(3, 64), (3, 129), (5, 64), (5, 129), (129, 64)])
+@pytest.mark.parametrize("dtype", [np.uint8, np.int32, np.float32])
+def test_copy_and_paste_carries_donor_mask_channels(channels: int, dtype: Any, donor_size: int) -> None:
+    masks = np.zeros((2, 64, 64, channels), dtype)
+    masks[0, :, :, -1] = 1  # visible only through its last channel, then fully covered by the paste
+    donor_mask = _channel_donor_mask(channels, dtype, donor_size)
+
+    result = _copy_paste(masks, [_donor(donor_mask)])
+
+    # The all-zero second instance survives; the covered first one is removed.
+    assert result["masks"].shape == (2, 64, 64, channels)
+    assert result["masks"].dtype == dtype
+    assert not result["masks"][0].any()
+    rows = np.arange(64) * donor_size // 64
+    np.testing.assert_array_equal(result["masks"][1], donor_mask[rows][:, rows])
+    assert (result["image"] == 9).all()
+
+
+@pytest.mark.parametrize("donor_kind", ["2d", "one_channel", "bbox_only"])
+@pytest.mark.parametrize("primary_count", [0, 1])
+def test_copy_and_paste_one_channel_donor_fills_every_channel(donor_kind: str, primary_count: int) -> None:
+    donor = _donor(np.full((20, 30), 7, np.uint8) if donor_kind == "2d" else np.full((20, 30, 1), 7, np.uint8))
+    if donor_kind == "bbox_only":
+        del donor["mask"]
+        donor["bbox"] = [0, 0, 30, 20]
+    bboxes = np.zeros((0, 4), np.float32)
+    transform = A.Compose([A.CopyAndPaste(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc"), seed=137)
+
+    result = transform(
+        image=np.zeros((64, 64, 3), np.uint8),
+        masks=np.zeros((primary_count, 64, 64, 3), np.float32),
+        bboxes=bboxes,
+        copy_paste_metadata=[donor],
+    )
+
+    assert result["masks"].dtype == np.float32
+    assert result["masks"].shape == (primary_count + 1, 64, 64, 3)
+    footprint = result["image"][..., 0] == 9
+    assert footprint.sum() == 20 * 30
+    np.testing.assert_array_equal(result["masks"][-1], np.repeat(footprint[..., np.newaxis], 3, axis=-1))
+
+
+@pytest.mark.parametrize("primary_shape", [(1, 64, 64), (1, 64, 64, 4), (0, 64, 64, 4)])
+def test_copy_and_paste_skips_donor_with_incompatible_mask_channels(primary_shape: tuple[int, ...]) -> None:
+    masks = np.zeros(primary_shape, np.uint8)
+
+    with pytest.warns(UserWarning, match="skipped a donor whose `mask` has 3 channels"):
+        result = _copy_paste(masks, [_donor(_channel_donor_mask(3, np.uint8))])
+
+    np.testing.assert_array_equal(result["masks"], masks)
+    assert (result["image"] == 0).all()
+
+
+def test_copy_and_paste_mixes_one_and_multi_channel_donors() -> None:
+    small = _donor(np.ones((8, 8), np.uint8))
+
+    result = _copy_paste(np.zeros((0, 64, 64, 3), np.uint8), [_donor(_channel_donor_mask(3, np.uint8, 8)), small])
+
+    assert result["masks"].shape == (2, 64, 64, 3)
+    assert result["masks"][0].max(axis=(0, 1)).tolist() == [2, 3, 4]
+    assert result["masks"][1].sum(axis=(0, 1)).tolist() == [64, 64, 64]
+
+
+def test_copy_and_paste_aliased_masks_targets_with_different_channels() -> None:
+    transform = A.Compose([A.CopyAndPaste(p=1)], additional_targets={"other_masks": "masks"}, seed=137)
+    donors = [_donor(_channel_donor_mask(3, np.uint8, 8)), _donor(np.ones((8, 8), np.uint8))]
+
+    with pytest.warns(UserWarning, match="skipped a donor whose `mask` has 3 channels"):
+        result = transform(
+            image=np.zeros((64, 64, 3), np.uint8),
+            masks=np.zeros((0, 64, 64, 3), np.uint8),
+            other_masks=np.zeros((0, 64, 64), np.uint8),
+            copy_paste_metadata=donors,
+        )
+
+    assert result["masks"].shape == (1, 64, 64, 3)
+    assert result["other_masks"].shape == (1, 64, 64)
+
+
+def test_copy_and_paste_multi_channel_donor_without_masks_target() -> None:
+    transform = A.Compose([A.CopyAndPaste(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc"), seed=137)
+
+    result = transform(
+        image=np.zeros((64, 64, 3), np.uint8),
+        bboxes=np.zeros((0, 4), np.float32),
+        copy_paste_metadata=[
+            _donor(_channel_donor_mask(3, np.uint8, 9)),
+            _donor(_channel_donor_mask(5, np.uint8, 10)),
+        ],
+    )
+
+    assert [(box[2] - box[0], box[3] - box[1]) for box in result["bboxes"]] == [(9, 9), (10, 10)]
+
+
+def _copy_paste_bound(instances: list[dict[str, Any]], donors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    transform = A.Compose(
+        [A.CopyAndPaste(p=1)],
+        instance_binding=["masks", "bboxes"],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        seed=137,
+    )
+    result = transform(image=np.zeros((64, 64, 3), np.uint8), instances=instances, copy_paste_metadata=donors)
+    return result["instances"]
+
+
+def test_copy_and_paste_bound_multi_channel_instances() -> None:
+    primary = {"mask": np.ones((64, 64, 3), np.uint8), "bbox": np.array([0, 0, 64, 64], np.float32)}
+    donor_mask = _channel_donor_mask(3, np.uint8, 8)
+
+    instances = _copy_paste_bound([primary], [_donor(donor_mask)])
+
+    assert [instance["mask"].shape for instance in instances] == [(64, 64, 3), (64, 64, 3)]
+    assert instances[1]["mask"].max(axis=(0, 1)).tolist() == [2, 3, 4]
+    assert instances[1]["mask"].sum() == donor_mask.sum()
+
+
+def test_copy_and_paste_empty_binding_takes_channels_from_first_multi_channel_donor() -> None:
+    donors = [_donor(_channel_donor_mask(3, np.uint8, 8)), _donor(_channel_donor_mask(5, np.uint8, 8))]
+
+    with pytest.warns(UserWarning, match="skipped a donor whose `mask` has 5 channels"):
+        instances = _copy_paste_bound([], donors)
+
+    assert [instance["mask"].shape for instance in instances] == [(64, 64, 3)]

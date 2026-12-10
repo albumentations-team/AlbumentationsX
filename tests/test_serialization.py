@@ -819,30 +819,141 @@ def test_replay_donor_label_state_survives_transport_and_later_calls(empty_prima
     assert pipeline._configured_processors["bboxes"].label_manager.metadata == {}
 
 
-def test_replay_donor_labels_reject_incompatible_primary_encoding() -> None:
-    image = np.zeros((96, 128, 3), dtype=np.uint8)
-    data = {
-        "image": image,
-        "bboxes": np.array([[16, 12, 64, 48]], dtype=np.float32),
-        "labels": ["cat"],
-        "mosaic_metadata": [
-            {
-                "image": image.copy(),
-                "bboxes": np.array([[16, 12, 64, 48]], dtype=np.float32),
-                "bbox_labels": {"labels": ["elephant"]},
-            },
-        ],
-    }
+@pytest.mark.parametrize(
+    ("recorded_labels", "donor_labels", "replayed_labels"),
+    [
+        (["cat"], ["elephant"], ["dog"]),
+        (["cat"], ["cat"], ["dog"]),
+        (["cat", "dog"], ["elephant"], ["dog"]),
+        ([1], [2], ["z"]),
+        (["a"], [2], [7]),
+        ([1], [2], [900100012345]),
+        ([1], [900100012345], ["z"]),
+        ([900100012345], [2], [1]),
+        ([1], ["cat"], [True]),
+        (["a", 1, True], [True], ["a", True, 1]),
+        (["a", float("nan")], ["b"], [float("nan"), "c"]),
+        (np.array([1]), [2], np.array(["z"])),
+        (np.array(["a"]), ["b"], np.array([5], np.int32)),
+        (np.array([1], np.int32), np.array([2.5]), np.array([3.5])),
+        ([], [2], ["z"]),
+        (["a"], ["b"], []),
+        ([1], [2], np.empty(0, "U1")),
+    ],
+    ids=[
+        "other-string",
+        "donor-equals-primary",
+        "fewer-rows",
+        "numeric-record-string-primary",
+        "string-record-numeric-primary",
+        "large-id-primary",
+        "large-donor-string-primary",
+        "table-record-small-primary",
+        "bool-primary",
+        "equal-labels-swapped-types",
+        "nan",
+        "string-array-primary",
+        "numeric-array-primary",
+        "float-array-primary",
+        "empty-record",
+        "empty-primary",
+        "empty-string-array-primary",
+    ],
+)
+def test_replay_keeps_primary_labels_and_recorded_donor_labels(recorded_labels, donor_labels, replayed_labels) -> None:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
     pipeline = A.ReplayCompose(
-        [A.Mosaic(target_size=(192, 256), cell_shape=(96, 128), center_range=(0.5, 0.5), p=1)],
+        [A.CopyAndPaste(p=1)],
         bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
         seed=137,
         telemetry=False,
     )
-    recorded = pipeline(**data)
+    donors = []
+    for index, label in enumerate(donor_labels):
+        mask = np.zeros((100, 100), np.uint8)
+        mask[10:20, 20 * index : 20 * index + 10] = 1
+        donors.append({"image": image, "mask": mask, "bbox_labels": {"labels": label}})
 
-    with pytest.raises(ValueError, match="recorded primary label encoding"):
-        A.ReplayCompose.replay(recorded["replay"], **{**data, "labels": ["dog"]})
+    def data(labels):
+        boxes = np.array([[70, 70, 90, 90]] * len(labels), np.float32).reshape(-1, 4)
+        return {"image": image, "bboxes": boxes, "labels": labels, "copy_paste_metadata": donors}
+
+    saved = pipeline(**data(recorded_labels))["replay"]
+    saved["params"] = json.loads(json.dumps(saved["params"]))
+
+    replayed = A.ReplayCompose.replay(saved, **data(replayed_labels))["labels"]
+
+    assert isinstance(replayed, np.ndarray) == isinstance(replayed_labels, np.ndarray)
+    expected = [*replayed_labels, *donor_labels]
+    assert [repr(_plain(label)) for label in replayed] == [repr(_plain(label)) for label in expected]
+
+
+def _plain(label):
+    return label.item() if isinstance(label, np.generic) else label
+
+
+@pytest.mark.parametrize(
+    ("recorded_labels", "replayed_labels"),
+    [(["cat"], ["dog"]), ([1], ["z"]), (["a"], [7]), ([1], [])],
+    ids=["other-string", "numeric-record", "string-record", "empty-primary"],
+)
+def test_mosaic_replay_returns_the_recorded_labels_of_its_recorded_canvas(recorded_labels, replayed_labels) -> None:
+    image = np.zeros((96, 128, 3), dtype=np.uint8)
+    box = np.array([[16, 12, 64, 48]], dtype=np.float32)
+    pipeline = A.ReplayCompose(
+        [A.Mosaic(grid_yx=(1, 2), target_size=(96, 256), cell_shape=(96, 128), center_range=(0.5, 0.5), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        seed=137,
+        telemetry=False,
+    )
+    donor = {"image": image, "bboxes": box, "bbox_labels": {"labels": [2]}}
+
+    def data(labels):
+        return {"image": image, "bboxes": np.repeat(box, len(labels), 0), "labels": labels, "mosaic_metadata": [donor]}
+
+    recorded = pipeline(**data(recorded_labels))
+
+    replayed = A.ReplayCompose.replay(recorded["replay"], **data(replayed_labels))
+
+    assert replayed["labels"] == recorded["labels"]
+
+
+@pytest.mark.parametrize(
+    ("recorded_labels", "replayed_labels", "mapping"),
+    [
+        (["left"], ["right"], {"left": "right", "right": "left"}),
+        ([1], ["right"], {1: 2, "right": "left", "left": "right"}),
+        (["left"], [900100012345], {900100012345: 7, "left": "right", "right": "left"}),
+    ],
+    ids=["other-string", "numeric-record", "large-id-primary"],
+)
+def test_replay_on_other_keypoint_labels_applies_label_mapping(recorded_labels, replayed_labels, mapping) -> None:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[10:30, 10:30] = 1
+    pipeline = A.ReplayCompose(
+        [A.CopyAndPaste(p=1), A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy",
+            label_fields=["labels"],
+            label_mapping={"HorizontalFlip": {"labels": mapping}},
+        ),
+        seed=137,
+        telemetry=False,
+    )
+    donor = {
+        "image": image,
+        "mask": mask,
+        "keypoints": np.array([[20, 20]], np.float32),
+        "keypoint_labels": {"labels": recorded_labels},
+    }
+    data = {"image": image, "keypoints": np.array([[70, 70]], np.float32), "copy_paste_metadata": [donor]}
+    saved = pipeline(**data, labels=recorded_labels)["replay"]
+
+    replayed = A.ReplayCompose.replay(saved, **data, labels=replayed_labels)["labels"]
+
+    # A swapped pair also swaps rows, so compare the labels without their order.
+    assert sorted(replayed, key=repr) == sorted([mapping[replayed_labels[0]], mapping[recorded_labels[0]]], key=repr)
 
 
 @pytest.mark.parametrize("missing_processors", [("bboxes",), ("keypoints",), ("bboxes", "keypoints")])

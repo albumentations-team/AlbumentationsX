@@ -429,6 +429,8 @@ class LabelMetadata:
     encoder: LabelEncoder | None = None
     element_type: type | None = None
     other_labels: list[Any] = field(default_factory=list)
+    # A numeric recording replayed on other labels: label_mapping then matches those too.
+    maps_other_labels: bool = False
 
     def column_values(self, labels: Iterable[Any], *, register: bool) -> list[Any]:
         """Return the values that labels have in the numeric column. A label that float32 cannot hold has a reserved
@@ -495,13 +497,6 @@ class LabelReplayMetadata(TypedDict):
 LabelReplayState = dict[str, dict[str, LabelReplayMetadata]]
 
 
-class LabelReplayRecord(TypedDict):
-    """Label state before and after transforms add donor annotations."""
-
-    initial: LabelReplayState
-    final: LabelReplayState
-
-
 class LabelManager:
     """Manages encoding, decoding, and type handling for label fields across data types.
     Maintains per-field metadata and encoders.
@@ -520,6 +515,8 @@ class LabelManager:
         self.metadata: dict[str, dict[str, LabelMetadata]] = defaultdict(dict)
         # Per (data_name, label_field) that came without rows: the dtype of an array, or None for another container.
         self._empty_input_dtypes: dict[tuple[str, str], np.dtype | None] = {}
+        # Fields that transforms added rows to, whose columns a replay record reuses.
+        self._extended_fields: set[tuple[str, str]] = set()
 
     def record_empty_field(self, data_name: str, label_field: str, field_data: Any) -> None:
         """Remember the container of a label field without rows. The primary input comes first and is the one kept."""
@@ -547,6 +544,7 @@ class LabelManager:
         if data_name in self.metadata and label_field in self.metadata[data_name]:
             # Metadata exists, potentially update encoder
             metadata = self.metadata[data_name][label_field]
+            self._extended_fields.add((data_name, label_field))
             if not metadata.is_numerical and metadata.encoder:
                 metadata.encoder.update(field_data)
         else:
@@ -748,54 +746,83 @@ class LabelManager:
         }
 
     def get_replay_changes(self, initial: LabelReplayState) -> LabelReplayState:
-        """Return fields whose interpretation changed after preprocessing."""
+        """Return the encoding of the fields that gained rows or changed interpretation after preprocessing."""
         changed: LabelReplayState = {}
         for data_name, fields in self.get_replay_state().items():
             for label_field, metadata in fields.items():
-                if metadata != initial.get(data_name, {}).get(label_field):
+                extended = (data_name, label_field) in self._extended_fields
+                if extended or metadata != initial.get(data_name, {}).get(label_field):
                     changed.setdefault(data_name, {})[label_field] = metadata
         return changed
 
-    def restore_replay_state(self, record: LabelReplayRecord) -> None:
-        """Restore donor label interpretation into the current invocation's processors."""
-        current = self.get_replay_state()
-        for data_name, fields in record["final"].items():
-            for label_field, saved in fields.items():
-                initial = record["initial"].get(data_name, {}).get(label_field)
-                actual = current.get(data_name, {}).get(label_field)
-                if not self._compatible_replay_labels(actual, initial):
-                    raise ValueError(
-                        f"Replayed donor annotations require the recorded primary label encoding "
-                        f"for '{data_name}.{label_field}'.",
-                    )
-                metadata = self.metadata[data_name].get(label_field)
-                if metadata is None:
-                    metadata = LabelMetadata(
-                        input_type=np.ndarray if saved["is_array"] else list,
-                        is_numerical=saved["is_numerical"],
-                        dtype=None if saved["dtype"] is None else np.dtype(saved["dtype"]),
-                        element_type=_RESTORED_ELEMENT_TYPES.get(saved["element_type"]),
-                    )
-                    self.metadata[data_name][label_field] = metadata
-                if (labels := saved["labels"]) is not None:
-                    if actual is not None and (primary := actual["labels"]) is not None:
-                        # This call's primary rows are already encoded, so their codes keep this call's labels.
-                        labels = [*primary, *labels[len(primary) :]]
-                    metadata.encoder = LabelEncoder.from_labels(labels)
-                metadata.other_labels = list(saved["other_labels"])
+    def restore_replay_field(
+        self,
+        data_name: str,
+        label_field: str,
+        saved: LabelReplayMetadata,
+        column: np.ndarray | None,
+    ) -> None:
+        """Switch a field to its recorded encoding and encode this call's primary labels into it. Recorded donor rows
+        keep their column values, and so their labels.
 
-    @staticmethod
-    def _compatible_replay_labels(actual: LabelReplayMetadata | None, initial: LabelReplayMetadata | None) -> bool:
-        if actual is None or initial is None:
-            return actual is initial
-        if actual["is_numerical"] != initial["is_numerical"]:
-            return False
-        labels, recorded = actual["labels"], initial["labels"]
-        if labels is None or recorded is None:
-            return labels is recorded
-        # Each call can bring its own NaN object, which equals no other.
-        return len(labels) == len(recorded) and all(
-            label == saved or (_is_nan(label) and _is_nan(saved)) for label, saved in zip(labels, recorded, strict=True)
+        Args:
+            data_name (str): Name of the annotation target.
+            label_field (str): Name of the label field.
+            saved (LabelReplayMetadata): Encoding at the end of the recorded call.
+            column (np.ndarray | None): This call's encoded primary labels, rewritten in place; None without rows.
+
+        """
+        current = self.metadata[data_name].get(label_field)
+        labels: list[Any] = []
+        if column is not None:
+            restored = self.restore_field(data_name, label_field, column)
+            labels = restored.tolist() if isinstance(restored, np.ndarray) else restored
+        metadata = self._replay_metadata((data_name, label_field), current, saved)
+        self.metadata[data_name][label_field] = metadata
+        if column is None:
+            return
+        if metadata.encoder is None:
+            column[:] = metadata.column_values(labels, register=True)
+        else:
+            metadata.encoder.update(labels)
+            column[:] = metadata.encoder.transform(labels)
+
+    def _replay_metadata(
+        self,
+        key: tuple[str, str],
+        current: LabelMetadata | None,
+        saved: LabelReplayMetadata,
+    ) -> LabelMetadata:
+        """Combine the recorded encoding with the container of this call's primary labels."""
+        element_type = _RESTORED_ELEMENT_TYPES.get(saved["element_type"])
+        recorded_dtype = None if saved["dtype"] is None else np.dtype(saved["dtype"])
+        if current is not None:
+            input_type, dtype = current.input_type, current.dtype
+            if current.is_numerical:
+                element_type = current.element_type
+        elif key in self._empty_input_dtypes:
+            dtype = self._empty_input_dtypes[key]
+            input_type = list if dtype is None else np.ndarray
+        else:
+            input_type, dtype = np.ndarray if saved["is_array"] else list, recorded_dtype
+        # Recorded donor numbers keep a number type when this call's labels are not numbers.
+        if saved["is_numerical"] and dtype is not None and dtype.kind not in "biuf":
+            if recorded_dtype is not None and recorded_dtype.kind in "biuf":
+                dtype = recorded_dtype
+            else:
+                dtype = np.dtype(np.float64 if element_type is None else element_type)
+        # Only a list restores its numbers to an element type; an array has its dtype.
+        if dtype is not None:
+            element_type = None
+        encoder = None if saved["labels"] is None else LabelEncoder.from_labels(saved["labels"])
+        return LabelMetadata(
+            input_type=input_type,
+            is_numerical=saved["is_numerical"],
+            dtype=dtype,
+            encoder=encoder,
+            element_type=element_type,
+            other_labels=list(saved["other_labels"]),
+            maps_other_labels=saved["is_numerical"] and current is not None and not current.is_numerical,
         )
 
     def get_encoder(self, data_name: str, label_field: str) -> LabelEncoder | None:

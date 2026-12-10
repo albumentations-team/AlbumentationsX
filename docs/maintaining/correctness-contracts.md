@@ -118,6 +118,8 @@ The [label swapping tests](../../tests/test_keypoint_label_swapping.py) cover th
 - Annotation columns are float32. An added label that float32 cannot hold, such as a large id, travels as a reserved
   code. Fractions added to a float32 or float16 array keep that array's precision.
 - `label_mapping` and label selections on a numeric field match numbers only. Strings that donors add pass through.
+- Replay does not raise for other labels: annotations from the replayed call keep their labels, and recorded donor
+  annotations keep theirs. `Mosaic` replays its recorded canvas, so it returns the recorded labels.
 
 ## CUDA input normalization
 

@@ -43,7 +43,7 @@ from .invocation import (
     get_current_invocation,
 )
 from .keypoints_utils import KeypointParams, KeypointsProcessor
-from .label_manager import LabelReplayRecord, restore_label_array
+from .label_manager import LabelReplayState, restore_label_array
 from .serialization import (
     Serializable,
     get_shortest_class_fullname,
@@ -4553,7 +4553,7 @@ class ReplayCompose(Compose):
         self.set_deterministic(True, save_key=save_key)
         self.save_key = save_key
         self._available_keys.add(save_key)
-        self._replay_label_state: dict[str, LabelReplayRecord] | None = None
+        self._replay_label_state: dict[str, LabelReplayState] | None = None
         self._capture_replay_visits = self._requires_replay_visits()
         self._record_replay = self._capture_replay_visits
 
@@ -4583,9 +4583,9 @@ class ReplayCompose(Compose):
             name: processor.label_manager.get_replay_state() for name, processor in processors.items()
         }
         if self._replay_label_state is not None:
-            for name, record in self._replay_label_state.items():
+            for name, recorded in self._replay_label_state.items():
                 processor = processors[name]
-                processor.label_manager.restore_replay_state(record)
+                processor.restore_replay_labels(data, recorded)
                 if isinstance(processor, KeypointsProcessor):
                     processor.convert_label_mappings_to_encoded()
 
@@ -4597,12 +4597,12 @@ class ReplayCompose(Compose):
             state.replay_applied = True
             data[self.save_key].setdefault(id(self), {})["_execution"] = self._replay_snapshot(self, invocation)
         if self.main_compose and state is not None and state.replay_label_metadata is not None:
-            recorded: dict[str, LabelReplayRecord] = {}
+            recorded: dict[str, LabelReplayState] = {}
             for name, processor in self.processors.items():
                 initial = state.replay_label_metadata[name]
                 changed = processor.label_manager.get_replay_changes(initial)
                 if changed:
-                    recorded[name] = {"initial": initial, "final": changed}
+                    recorded[name] = changed
             if recorded:
                 data[self.save_key].setdefault(id(self), {})["label_metadata"] = recorded
         return super().postprocess(data)

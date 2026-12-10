@@ -75,6 +75,10 @@ def _has_integers_beyond_float32(field_data: Any) -> bool:
     return False
 
 
+def _is_nan(label: Any) -> bool:
+    return isinstance(label, (float, np.floating)) and math.isnan(label)
+
+
 def _array_labels(labels: np.ndarray) -> list[Any]:
     """Return array items as a flat list, with one NaN object so that NaN labels can be looked up."""
     items = labels.flatten().tolist()
@@ -112,7 +116,7 @@ def _categorize_labels(labels: set[Any]) -> tuple[list[Any], list[str]]:
         # float and int come first: they skip the slow abstract base class check.
         if not isinstance(label, (float, int, Real)):
             string_labels.append(label)
-        elif isinstance(label, (float, np.floating)) and math.isnan(label):
+        elif _is_nan(label):
             # NaN compares false with every number, so sorting it with them gives no deterministic order.
             nan_labels.append(label)
         else:
@@ -536,7 +540,15 @@ class LabelManager:
     def _compatible_replay_labels(actual: LabelReplayMetadata | None, initial: LabelReplayMetadata | None) -> bool:
         if actual is None or initial is None:
             return actual is initial
-        return actual["is_numerical"] == initial["is_numerical"] and actual["labels"] == initial["labels"]
+        if actual["is_numerical"] != initial["is_numerical"]:
+            return False
+        labels, recorded = actual["labels"], initial["labels"]
+        if labels is None or recorded is None:
+            return labels is recorded
+        # Each call can bring its own NaN object, which equals no other.
+        return len(labels) == len(recorded) and all(
+            label == saved or (_is_nan(label) and _is_nan(saved)) for label, saved in zip(labels, recorded, strict=True)
+        )
 
     def get_encoder(self, data_name: str, label_field: str) -> LabelEncoder | None:
         """Return the fitted LabelEncoder for the given data name and label field, or None if not

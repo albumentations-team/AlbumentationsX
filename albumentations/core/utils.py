@@ -227,7 +227,7 @@ ParamsT = TypeVar("ParamsT", bound=Params)
 
 def coordinate_dtype(dtype: np.dtype) -> type[np.float32 | np.float64]:
     """Return the dtype of processed coordinates: float64 for float64 input, float32 for every other input."""
-    return np.float64 if dtype.kind == "f" and dtype.itemsize >= 8 else np.float32
+    return np.float64 if dtype.kind == "f" and dtype.itemsize == 8 else np.float32
 
 
 class DataProcessor(ABC, Generic[ParamsT]):

@@ -980,6 +980,47 @@ def test_mosaic_replay_of_replicated_primary_cells_returns_the_recorded_labels(r
     assert replayed["labels"] == recorded["labels"]
 
 
+@pytest.mark.parametrize(
+    "labels",
+    [[900100012345], [0.1], [1], ["1"], [True]],
+    ids=["large-id", "fraction", "small-int", "numeric-string", "bool"],
+)
+def test_replay_record_keeps_label_mapping_keys_through_json(labels) -> None:
+    pipeline = A.ReplayCompose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy",
+            label_fields=["labels"],
+            label_mapping={"HorizontalFlip": {"labels": {labels[0]: 7}}},
+        ),
+        telemetry=False,
+    )
+    data = {"image": np.zeros((9, 9, 3), np.uint8), "keypoints": np.array([[1, 1]], np.float32), "labels": labels}
+    recorded = pipeline(**data)
+
+    transported = json.loads(json.dumps(recorded["replay"]))
+
+    assert A.ReplayCompose.replay(transported, **data)["labels"] == recorded["labels"] == [7]
+
+
+def test_replay_accepts_a_record_with_plain_label_mapping_keys() -> None:
+    mapping = {"HorizontalFlip": {"labels": {900100012345: 7}}}
+    pipeline = A.ReplayCompose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams("xy", label_fields=["labels"], label_mapping=mapping),
+        telemetry=False,
+    )
+    data = {
+        "image": np.zeros((9, 9, 3), np.uint8),
+        "keypoints": np.array([[1, 1]], np.float32),
+        "labels": [900100012345],
+    }
+    saved = pipeline(**data)["replay"]
+    saved["keypoint_params"]["label_mapping"] = mapping
+
+    assert A.ReplayCompose.replay(saved, **data)["labels"] == [7]
+
+
 @pytest.mark.parametrize("missing_processors", [("bboxes",), ("keypoints",), ("bboxes", "keypoints")])
 def test_replay_donor_labels_reject_missing_processors(missing_processors: tuple[str, ...]) -> None:
     image = np.zeros((96, 128, 3), dtype=np.uint8)

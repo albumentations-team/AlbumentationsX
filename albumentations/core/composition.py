@@ -3771,7 +3771,7 @@ class Compose(BaseCompose, HubMixin):
             added = "masks" in channel_restorations
             # (1, H, W) from `ToTensorV2(transpose_mask=True)`, told from (H, W, 1) by the output image size. Only a
             # 1x1 image leaves both possible, and then the configured value decides.
-            image = data.get("image")
+            image = data.get("image", data.get("images"))
             channel_first = (
                 isinstance(mask, torch.Tensor)
                 and isinstance(image, torch.Tensor)

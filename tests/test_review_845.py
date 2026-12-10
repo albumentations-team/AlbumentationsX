@@ -101,3 +101,16 @@ def test_unused_transposing_converter_does_not_change_the_instance_layout(size: 
     result = pipeline(image=np.zeros((*size, 3), np.uint8), instances=[instance])["instances"]
 
     assert tuple(result[0]["mask"].shape) == size
+
+
+def test_packed_mask_binding_reads_the_size_of_a_batch_without_image() -> None:
+    pipeline = A.Compose(
+        [A.CopyAndPaste(p=0), A.ToTensorV2(transpose_mask=True)],
+        instance_binding=["mask", "bboxes"],
+        bbox_params=_PASCAL,
+    )
+    instance = {"mask": np.ones((4, 6), np.uint8), "bbox": np.array([0, 0, 6, 4], np.float32)}
+
+    result = pipeline(images=np.zeros((2, 4, 6, 3), np.uint8), instances=[instance])["instances"]
+
+    assert tuple(result[0]["mask"].shape) == (4, 6)

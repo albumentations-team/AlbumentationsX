@@ -45,7 +45,7 @@ def require_huggingface_hub(func: Callable[..., Any]) -> Callable[..., Any]:
         if not is_huggingface_hub_available:
             raise ImportError(
                 f"You need to install `huggingface_hub` to use {func.__name__}. "
-                "Run `pip install huggingface_hub`, or `pip install albumentations[hub]`.",
+                "Run `pip install huggingface_hub`, or `pip install 'albumentationsx[hub]'`.",
             )
         return func(*args, **kwargs)
 
@@ -96,7 +96,12 @@ class HubMixin:
         return save_path
 
     @classmethod
-    def _from_pretrained(cls, save_directory: str | Path, filename: str) -> object:
+    def _from_pretrained(
+        cls,
+        save_directory: str | Path,
+        filename: str,
+        nonserializable: dict[str, Any] | None = None,
+    ) -> object:
         """Load a transform from a local directory (save_directory/filename). Returns
         deserialized Compose or transform instance. For local loading only.
 
@@ -105,13 +110,15 @@ class HubMixin:
                 Directory from where the transform will be loaded.
             filename (str):
                 Name of the file to load the transform from.
+            nonserializable (dict[str, Any] | None):
+                Non-serializable transforms in the configuration, such as `Lambda`, keyed by name.
 
         Returns:
             object: Loaded transform (Compose or single transform instance).
 
         """
         save_path = Path(save_directory) / filename
-        return load_transform(save_path, data_format="json")
+        return load_transform(save_path, data_format="json", nonserializable=nonserializable)
 
     def save_pretrained(
         self,
@@ -175,6 +182,7 @@ class HubMixin:
         cache_dir: str | Path | None = None,
         local_files_only: bool = False,
         revision: str | None = None,
+        nonserializable: dict[str, Any] | None = None,
     ) -> object:
         """Load a transform from the Huggingface Hub or a local directory. Use key (train/eval)
         to pick which config file to load. Returns Compose or transform.
@@ -199,6 +207,8 @@ class HubMixin:
                 Path to the folder where cached files are stored.
             local_files_only (bool):
                 If True, avoid downloading the file and return the path to the local cached file if it exists.
+            nonserializable (dict[str, Any] | None):
+                Non-serializable transforms in the configuration, such as `Lambda`, keyed by name.
 
         """
         filename: str = cls._CONFIG_FILE_NAME_TEMPLATE.format(key)
@@ -208,7 +218,11 @@ class HubMixin:
         # check if the file is already present locally
         if directory_or_repo_id.is_dir():
             if filename in [f.name for f in directory_or_repo_id.iterdir()]:
-                transform = cls._from_pretrained(save_directory=directory_or_repo_id, filename=filename)
+                transform = cls._from_pretrained(
+                    save_directory=directory_or_repo_id,
+                    filename=filename,
+                    nonserializable=nonserializable,
+                )
             elif is_huggingface_hub_available:
                 logger.info(
                     f"{filename} not found in {Path(directory_or_repo_id).resolve()}, trying to load from the Hub.",
@@ -243,7 +257,11 @@ class HubMixin:
                 local_files_only=local_files_only,
             )
             directory, filename = Path(config_file).parent, Path(config_file).name
-            return cls._from_pretrained(save_directory=directory, filename=filename)
+            return cls._from_pretrained(
+                save_directory=directory,
+                filename=filename,
+                nonserializable=nonserializable,
+            )
 
         except HfHubHTTPError as e:
             raise HfHubHTTPError(f"{filename} not found on the HuggingFace Hub", response=e.response) from e

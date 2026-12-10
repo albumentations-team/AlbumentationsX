@@ -1956,6 +1956,7 @@ class Compose(BaseCompose, HubMixin):
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
 
+        self._shared_label_fields = self._find_shared_label_fields()
         self.add_targets(additional_targets)
         normalized_mask_mappings = _normalize_semantic_mask_label_mappings(semantic_mask_label_mappings)
         self.semantic_mask_label_mappings = normalized_mask_mappings
@@ -1981,6 +1982,13 @@ class Compose(BaseCompose, HubMixin):
 
         # Telemetry runs after nested composes so main_compose=False is already set on them.
         self._maybe_send_telemetry(telemetry)
+
+    def _find_shared_label_fields(self) -> tuple[str, ...]:
+        """Return the label fields that both `bbox_params` and `keypoint_params` read."""
+        if len(self.processors) < 2:
+            return ()
+        bbox_fields, keypoint_fields = (processor.params.label_fields or () for processor in self.processors.values())
+        return tuple(field for field in bbox_fields if field in keypoint_fields)
 
     @staticmethod
     def _setup_frame_binding(frame_binding: Sequence[str] | None) -> tuple[str, str] | None:
@@ -3012,7 +3020,10 @@ class Compose(BaseCompose, HubMixin):
             if isinstance(bbox_processor, BboxProcessor) and bbox_processor.params.filter_invalid_bboxes
             else None
         )
+        # A processor removes the label fields it encodes, so the next one gets the shared inputs back.
+        shared_labels = {field: data[field] for field in self._shared_label_fields if field in data}
         for processor in active:
+            data.update(shared_labels)
             processor.preprocess(data)
         if (
             bboxes_before is not None
@@ -3081,7 +3092,8 @@ class Compose(BaseCompose, HubMixin):
                 processors = self.processors
                 if invocation is not None and invocation.frame_state is not None:
                     self._detach_frame_columns(data, invocation.frame_state)
-                for name, configured_processor in self._configured_processors.items():
+                # Bboxes run last, so a label field shared with keypoints returns their labels.
+                for name, configured_processor in reversed(self._configured_processors.items()):
                     processors[name].postprocess(
                         data,
                         filter_already_applied=(

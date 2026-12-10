@@ -99,6 +99,9 @@ Orientation-reversing 2D transforms apply `KeypointParams.label_mapping` as foll
 - With `instance_binding` or `frame_binding`, rows never move between instances or frames.
 - `keypoints` and every target aliased to it receive the same mapping, in 2D and 3D. They share the label fields: the
   returned labels are those of `keypoints`, or of the first declared alias when `keypoints` is not passed.
+- A label field listed in both `bbox_params` and `keypoint_params` is read by both, so it needs one value per row of
+  each target passed. The returned labels are those of `bboxes` or their first declared alias, and of keypoints when
+  no bbox target is passed. Bbox filtering applies to them; keypoint filtering and `label_mapping` do not.
 - With `frame_binding`, each frame returns one list per label field: the labels of the first target the frame has,
   in the order `bboxes`, their aliases, `keypoints`, their aliases. Targets that keep different rows never raise;
   the list lines up with the rows of that first target only.

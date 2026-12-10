@@ -805,3 +805,52 @@ def test_label_mapping_skips_keypoint_targets_the_transform_does_not_handle() ->
     np.testing.assert_array_equal(result["keypoints"], points)
     np.testing.assert_array_equal(result["other"], points)
     assert result["names"] == ["left", "right"]
+
+
+@pytest.mark.parametrize(
+    ("mapping", "expected"),
+    [
+        ({"a": "b"}, [1.0, 3.0]),
+        ({"a": "b", 1: 2}, [2.0, 3.0]),
+        ({1: "b", 3: 4}, [1.0, 4.0]),
+        ({1: None}, [1.0, 3.0]),
+        ({(1,): 2}, [1.0, 3.0]),
+        ({10**400: 2}, [1.0, 3.0]),
+    ],
+)
+@pytest.mark.parametrize("as_labels", [list, np.array])
+def test_non_numeric_pairs_are_ignored_on_numeric_label_fields(mapping, expected, as_labels) -> None:
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["ids"], label_mapping={"HorizontalFlip": {"ids": mapping}}
+        ),
+    )
+
+    with pytest.warns(UserWarning, match="will be ignored"):
+        result = transform(
+            image=np.zeros((20, 100, 3), dtype=np.uint8),
+            keypoints=np.array([[10, 5], [80, 5]], dtype=np.float32),
+            ids=as_labels([1.0, 3.0]),
+        )
+
+    assert sorted(result["ids"]) == expected
+
+
+def test_numeric_strings_still_map_numeric_labels_without_warning() -> None:
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["ids"], label_mapping={"HorizontalFlip": {"ids": {"1": "2"}}}
+        ),
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = transform(
+            image=np.zeros((20, 100, 3), dtype=np.uint8),
+            keypoints=np.array([[10, 5]], dtype=np.float32),
+            ids=[1.0],
+        )
+
+    assert result["ids"] == [2.0]

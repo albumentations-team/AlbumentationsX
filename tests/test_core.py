@@ -2277,7 +2277,7 @@ def test_label_swap_groups_equal_labels_of_different_types():
     assert typed["labels"] == plain["labels"]
 
 
-def test_replay_rejects_equal_primary_labels_in_another_type_order():
+def test_replay_keeps_the_types_of_equal_primary_labels_of_the_replayed_call():
     image = np.zeros((100, 100, 3), np.uint8)
     mask = np.zeros((100, 100), np.uint8)
     mask[20:60, 20:60] = 1
@@ -2294,8 +2294,9 @@ def test_replay_rejects_equal_primary_labels_in_another_type_order():
     }
     record = compose(**data)["replay"]
 
-    with pytest.raises(ValueError, match="recorded primary label encoding"):
-        A.ReplayCompose.replay(record, **{**data, "labels": ["a", True, 1]})
+    replayed = A.ReplayCompose.replay(record, **{**data, "labels": ["a", True, 1]})["labels"]
+
+    assert _typed(replayed) == _typed(["a", True, 1, "b"])
 
 
 def test_repeated_donor_strings_share_one_reserved_code():
@@ -2350,12 +2351,205 @@ def test_keypoint_integer_labels_above_float32_range_are_exact():
     assert result["track_ids"] == track_ids
 
 
-def test_integer_labels_added_late_beyond_float32_warn_for_numpy_scalars():
+@pytest.mark.parametrize(
+    ("primary", "donor", "expected"),
+    [
+        ([1], [900100012345], [1, 900100012345]),
+        ([1], [np.int64(16777217)], [1, 16777217]),
+        (np.array([1]), [900100012345], np.array([1, 900100012345])),
+        ([1], np.array([[16777217]]), [1, 16777217]),
+        (np.array([1], np.int32), [900100012345], np.array([1, 900100012345], np.float64)),
+        (np.array([1], np.float32), [16777217], np.array([1, 16777217], np.float64)),
+        (np.array([1], np.float16), [100000], np.array([1, 100000], np.float64)),
+        (np.array([0.5], np.float16), [0.1, np.nan], np.array([0.5, 0.1, np.nan], np.float16)),
+        (np.array([0.5], np.float16), [70000.5], np.array([0.5, 70000.5], np.float64)),
+        ([1], [0.1], [1, 0.1]),
+        ([0.5], np.array([900100012345]), [0.5, 900100012345]),
+        (np.array([1]), [2**53 + 1], np.array([1, 2**53 + 1])),
+        (np.array([1.5]), [2**53 + 1], np.array([1.5, 2**53 + 1], object)),
+        (np.array([0.5], np.float32), [0.1], np.array([0.5, 0.1], np.float32)),
+        (np.array([0.5], np.float32), np.array([np.nan, 16777217.0]), np.array([0.5, np.nan, 16777217.0], np.float64)),
+    ],
+    ids=[
+        "list",
+        "numpy-scalar",
+        "int64-array",
+        "column-donor",
+        "int32-array",
+        "float32-array",
+        "float16-array",
+        "float16-array-fraction-and-nan",
+        "float16-array-fraction-out-of-range",
+        "fraction",
+        "float-list",
+        "int64-beyond-float64",
+        "float64-array-beyond-float64",
+        "float32-array-fraction",
+        "float32-array-nan-and-id",
+    ],
+)
+def test_donor_numbers_that_float32_cannot_hold_are_returned_exactly(primary, donor, expected):
     manager = LabelManager()
-    manager.process_field("bboxes", "ids", [1, 2])
+    columns = [manager.process_field("bboxes", "ids", labels) for labels in (primary, donor)]
 
-    with pytest.warns(UserWarning, match="float32"):
-        manager.process_field("bboxes", "ids", [np.int64(16777217)])
+    restored = manager.restore_field("bboxes", "ids", np.concatenate(columns).ravel())
+
+    if isinstance(expected, np.ndarray):
+        assert restored.dtype == expected.dtype
+        np.testing.assert_array_equal(restored, expected)
+    else:
+        assert restored == expected
+
+
+@pytest.mark.parametrize(
+    ("labels", "mapping", "expected"),
+    [
+        ([1, 2], {1: 900100012345}, [900100012345, 2]),
+        ([1, 2], {"1": "900100012345"}, [900100012345, 2]),
+        (np.array([1, 2]), {1: 900100012345}, [900100012345, 2]),
+        (np.array([0.1, 0.5], np.float32), {0.1: 2.0}, [2.0, 0.5]),
+        ([1, 2], {16777217: 5, 2: 16777217}, [1, 16777217]),
+        ([16777216, 2], {16777216: 7, 16777216.5: 8}, [7, 2]),
+    ],
+    ids=["target", "json-strings", "array", "float32-source", "rounded-source-does-not-match", "explicit-source-wins"],
+)
+def test_numeric_label_mapping_keeps_values_that_float32_cannot_hold(labels, mapping, expected):
+    compose = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy", label_fields=["ids"], label_mapping={"HorizontalFlip": {"ids": mapping}}
+        ),
+    )
+
+    keypoints = np.array([[1, 1], [5, 5]], np.float32)
+
+    result = compose(image=np.zeros((9, 9, 3), np.uint8), keypoints=keypoints, ids=labels)["ids"]
+
+    assert sorted(result) == sorted(expected)
+
+
+@pytest.mark.parametrize("donor_id", [16777217, 900100012345])
+def test_label_mapping_matches_a_large_donor_id(donor_id):
+    image = np.zeros((100, 100, 3), np.uint8)
+    compose = A.Compose(
+        [
+            A.Mosaic(grid_yx=(1, 2), target_size=(100, 200), cell_shape=(100, 100), center_range=(0.5, 0.5), p=1),
+            A.HorizontalFlip(p=1),
+        ],
+        keypoint_params=A.KeypointParams(
+            "xy",
+            label_fields=["ids"],
+            label_mapping={"HorizontalFlip": {"ids": {donor_id: 7}}},
+        ),
+        seed=137,
+    )
+    donor = {"image": image, "keypoints": np.array([[50, 50]], np.float32), "keypoint_labels": {"ids": [donor_id]}}
+
+    keypoints = np.array([[50, 50]], np.float32)
+
+    result = compose(image=image, keypoints=keypoints, ids=[16777216], mosaic_metadata=[donor])["ids"]
+
+    assert sorted(result) == [7, 16777216]
+
+
+@pytest.mark.parametrize(
+    "dropout",
+    [
+        A.ConstrainedCoarseDropout(
+            bbox_labels=[900100012345],
+            num_holes_range=(1, 1),
+            hole_height_range=(0.5, 0.5),
+            hole_width_range=(0.5, 0.5),
+            fill=255,
+            p=1,
+        ),
+        A.GuidedCoarseDropout(
+            protected_bbox_labels=[900100012345],
+            num_holes_range=(20, 20),
+            hole_height_range=(0.2, 0.2),
+            hole_width_range=(0.2, 0.2),
+            fill=255,
+            p=1,
+        ),
+    ],
+    ids=["constrained", "guided"],
+)
+def test_dropout_label_selection_matches_a_large_donor_id(dropout):
+    image = np.zeros((100, 100, 3), np.uint8)
+    compose = A.Compose(
+        [
+            A.Mosaic(grid_yx=(1, 2), target_size=(100, 200), cell_shape=(100, 100), center_range=(0.5, 0.5), p=1),
+            dropout,
+        ],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["ids"]),
+        seed=137,
+    )
+    box = np.array([[10, 10, 90, 90]], np.float32)
+    donor = {"image": image, "bboxes": box, "bbox_labels": {"ids": [900100012345]}}
+
+    region = np.ones((100, 200), np.uint8)
+
+    result = compose(image=image, bboxes=box, ids=[1], mosaic_metadata=[donor], dropout_region=region)
+
+    donor_box = result["bboxes"][result["ids"].index(900100012345)]
+    x_min, y_min, x_max, y_max = donor_box.astype(int)
+    holes_in_donor_box = (result["image"][y_min:y_max, x_min:x_max] == 255).any()
+    assert holes_in_donor_box == isinstance(dropout, A.ConstrainedCoarseDropout)
+
+
+def test_float32_label_array_keeps_its_precision_for_added_fractions():
+    result = restore_label_array(np.array([np.float32(0.5), 0.1], dtype=object), np.dtype(np.float32))
+
+    assert result.dtype == np.float32
+
+
+def test_float16_label_array_widens_for_a_fraction_out_of_its_range():
+    result = restore_label_array(np.array([0.5, 70000.5], dtype=object), np.dtype(np.float16))
+
+    assert result.tolist() == [0.5, 70000.5]
+
+
+@pytest.mark.parametrize("selection", [["cat"], ["cat", np.int64(1)]], ids=["string", "string-and-number"])
+@pytest.mark.parametrize("label_fields", [["labels"], None], ids=["numeric-field", "label-column"])
+@pytest.mark.parametrize("transform_cls", [A.ConstrainedCoarseDropout, A.GuidedCoarseDropout])
+def test_dropout_string_selection_of_numeric_labels_does_not_raise(transform_cls, label_fields, selection):
+    image = np.zeros((100, 100, 3), np.uint8)
+    argument = "bbox_labels" if transform_cls is A.ConstrainedCoarseDropout else "protected_bbox_labels"
+    compose = A.Compose(
+        [transform_cls(**{argument: selection}, num_holes_range=(1, 1), p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=label_fields),
+        seed=137,
+    )
+    data = {"image": image, "bboxes": np.array([[10, 10, 90, 90, 1]], np.float32)}
+    if label_fields:
+        data = {"image": image, "bboxes": data["bboxes"][:, :4], "labels": [1]}
+
+    with pytest.warns(UserWarning, match="not numbers"):
+        result = compose(**data, dropout_region=np.ones((100, 100), np.uint8))
+
+    assert len(result["bboxes"]) == 1
+
+
+def test_replay_restores_large_donor_ids():
+    image = np.zeros((100, 100, 3), np.uint8)
+    mask = np.zeros((100, 100), np.uint8)
+    mask[20:60, 20:60] = 1
+    compose = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams("pascal_voc", label_fields=["ids"]),
+        seed=137,
+    )
+    data = {
+        "image": image,
+        "bboxes": np.array([[70, 70, 90, 90]], np.float32),
+        "ids": [1],
+        "copy_paste_metadata": [{"image": image, "mask": mask, "bbox_labels": {"ids": 900100012345}}],
+    }
+    first = compose(**data)
+
+    replayed = A.ReplayCompose.replay(first["replay"], **data)
+
+    assert replayed["ids"] == first["ids"] == [1, 900100012345]
 
 
 def test_donor_ids_beyond_original_dtype_are_not_wrapped():

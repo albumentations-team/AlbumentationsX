@@ -17,6 +17,7 @@ import albumentations.augmentations.dropout.functional as fdropout
 from albumentations.augmentations.dropout.transforms import BaseDropout, BaseDropoutInitSchema, DropoutFillValue
 from albumentations.core.bbox_utils import denormalize_bboxes
 from albumentations.core.invocation import SamplingContext
+from albumentations.core.label_manager import numeric_selection
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.type_definitions import VECTOR_FIELD_TARGETS, Targets
@@ -542,19 +543,15 @@ class ConstrainedCoarseDropout(BaseDropout):
             return None
 
         label_fields = bbox_processor.params.label_fields
-        encoder = None
+        encoder = first_metadata = None
         if label_fields:
             first_metadata = bbox_processor.label_manager.metadata["bboxes"].get(label_fields[0])
             encoder = None if first_metadata is None else first_metadata.encoder
         if encoder is not None:
             # Labels that this sample does not have select nothing.
             target_labels = encoder.codes_equal_to(self.bbox_labels)
-        elif all(isinstance(label, (int, float)) for label in self.bbox_labels):
-            target_labels = np.array(self.bbox_labels)
-        elif label_fields is None:
-            raise ValueError("BboxParams.label_fields must be specified when using string labels")
         else:
-            raise ValueError(f"No encoder found for label field {label_fields[0]}")
+            target_labels = numeric_selection(self.bbox_labels, first_metadata)
 
         # Filter boxes by labels (usually in column 4)
         mask = np.isin(bboxes[:, 4], target_labels)

@@ -11,6 +11,7 @@ from albumentations.augmentations.dropout.transforms import BaseDropout, BaseDro
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
+from albumentations.core.label_manager import numeric_selection
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.type_definitions import VECTOR_FIELD_2D_TARGETS, Targets
@@ -175,12 +176,8 @@ class GuidedCoarseDropout(BaseDropout):
         if first_metadata is not None and first_metadata.encoder is not None:
             # Labels that this sample does not have protect nothing.
             protected_labels = first_metadata.encoder.codes_equal_to(self.protected_bbox_labels)
-        elif all(isinstance(label, (int, float)) for label in self.protected_bbox_labels):
-            protected_labels = np.asarray(self.protected_bbox_labels)
-        elif label_fields is None:
-            raise ValueError("BboxParams.label_fields is required for string protected_bbox_labels")
         else:
-            raise ValueError(f"No encoder found for label field {label_fields[0]}")
+            protected_labels = numeric_selection(self.protected_bbox_labels, first_metadata)
         selected = bboxes[np.isin(bboxes[:, 4], protected_labels), :4]
         return denormalize_bboxes(selected, image_shape) if len(selected) else None
 

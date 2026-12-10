@@ -60,6 +60,16 @@ def _converts_to_number(label: Any) -> bool:
     return True
 
 
+def _parse_number(label: Any) -> Any:
+    """Return the number that a string spells, with every digit of a large id; other labels as they are."""
+    if not isinstance(label, (str, bytes)):
+        return label
+    try:
+        return int(label)
+    except ValueError:
+        return float(label)
+
+
 def _numeric_pairs(mapping: dict[Any, Any]) -> dict[Any, Any]:
     """Return the pairs of a label_mapping that apply to a numeric label field and warn about the others. Strings such
     as "1" apply: a JSON round trip makes them. Whether a field is numeric depends on the sample, so this never raises.
@@ -73,7 +83,10 @@ def _numeric_pairs(mapping: dict[Any, Any]) -> dict[Any, Any]:
     skipped: dict[Any, Any] = {}
     for source, target in mapping.items():
         applies = _converts_to_number(source) and _converts_to_number(target)
-        (numeric if applies else skipped)[source] = target
+        if applies:
+            numeric[_parse_number(source)] = _parse_number(target)
+        else:
+            skipped[source] = target
     if skipped:
         warnings.warn(
             f"label_mapping pairs {skipped} are not numbers, but the labels of this field are. "
@@ -82,6 +95,17 @@ def _numeric_pairs(mapping: dict[Any, Any]) -> dict[Any, Any]:
             stacklevel=4,
         )
     return numeric
+
+
+def _column_mapping(mapping: dict[Any, Any], metadata: LabelMetadata) -> dict[Any, Any]:
+    """Express a numeric mapping in column values, with reserved codes for labels that float32 cannot hold."""
+    targets = metadata.column_values(mapping.values(), register=True)
+    column_mapping = dict(zip(metadata.column_values(mapping, register=True), targets, strict=True))
+    # Rows that arrived as float32 hold a fraction rounded. A source that spells the rounded value keeps its target.
+    for source, target in zip(mapping, targets, strict=True):
+        if source % 1:
+            column_mapping.setdefault(np.float32(source), target)
+    return column_mapping
 
 
 def angle_to_2pi_range(angles: np.ndarray) -> np.ndarray:
@@ -387,12 +411,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         else:
             numeric_mapping = _numeric_pairs(mapping)
             if has_values_beyond_float32([*numeric_mapping.keys(), *numeric_mapping.values()]):
-                warnings.warn(
-                    "label_mapping contains values that float32 cannot hold exactly. "
-                    "Mapped labels may change; include such values in the input labels to keep them exact.",
-                    UserWarning,
-                    stacklevel=3,
-                )
+                numeric_mapping = _column_mapping(numeric_mapping, metadata)
             encoded_mapping.update(cast("dict[int, int]", numeric_mapping))
 
         return encoded_mapping

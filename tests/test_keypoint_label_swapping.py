@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import albumentations as A
+from albumentations.core.type_definitions import Targets
 
 
 class TestKeypointLabelSwapping:
@@ -674,7 +675,8 @@ def test_label_mapping_applies_to_additional_keypoint_targets(targets: list[str]
     assert result["names"] == ["left", "right"]
 
 
-def test_label_mapping_applies_to_additional_3d_keypoint_targets() -> None:
+@pytest.mark.parametrize("targets", [["keypoints", "other"], ["other"]])
+def test_label_mapping_applies_to_additional_3d_keypoint_targets(targets: list[str]) -> None:
     transform = A.Compose(
         [A.CubicSymmetry(p=1.0)],
         keypoint_params=A.KeypointParams(
@@ -690,9 +692,9 @@ def test_label_mapping_applies_to_additional_3d_keypoint_targets() -> None:
 
     renamed = 0
     for _ in range(40):
-        result = transform(volume=volume, keypoints=points, other=points.copy(), names=["left"])
+        result = transform(volume=volume, names=["left"], **{target: points.copy() for target in targets})
 
-        np.testing.assert_array_equal(result["other"], result["keypoints"])
+        np.testing.assert_array_equal(result["other"], result[targets[0]])
         renamed += result["names"] == ["right"]
     assert renamed > 0
 
@@ -783,3 +785,23 @@ def test_label_mapping_with_frame_binding_encodes_each_target_separately() -> No
     assert first["names"] == ["nose", "left"]
     np.testing.assert_array_equal(second["other"], [[19, 5], [89, 5]])
     assert second["names"] == ["left", "right"]
+
+
+class _ImageOnlyHorizontalFlip(A.HorizontalFlip):
+    _targets = (Targets.IMAGE,)
+
+
+def test_label_mapping_skips_keypoint_targets_the_transform_does_not_handle() -> None:
+    transform = _compose_with_alias_targets(["other"], _ImageOnlyHorizontalFlip(p=1.0))
+    points = np.array([[10, 5], [80, 5]], dtype=np.float32)
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        keypoints=points,
+        other=points.copy(),
+        names=["left", "right"],
+    )
+
+    np.testing.assert_array_equal(result["keypoints"], points)
+    np.testing.assert_array_equal(result["other"], points)
+    assert result["names"] == ["left", "right"]

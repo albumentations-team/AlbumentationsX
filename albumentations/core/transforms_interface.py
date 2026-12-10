@@ -2069,13 +2069,15 @@ class DualTransform(BasicTransform):
         data: dict[str, Any],
         params_for: Callable[[str], Mapping[str, Any]],
     ) -> None:
-        """Apply the configured label mapping to every keypoint target in `data`, including additional targets."""
+        """Apply the configured label mapping to every keypoint target this transform handles, including additional
+        targets.
+        """
         processor = self.get_processor("keypoints")
         if not isinstance(processor, KeypointsProcessor):
             return
         for data_name, field_mappings in processor.encoded_label_mappings.items():
             keypoints = data.get(data_name)
-            if keypoints is None or not keypoints.size:
+            if keypoints is None or not keypoints.size or data_name not in self._dispatch_functions():
                 continue
             transform_name = self._get_label_transform_name(**params_for(data_name))
             if transform_name is not None and (mappings := field_mappings.get(transform_name)):

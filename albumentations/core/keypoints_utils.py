@@ -110,7 +110,9 @@ class KeypointParams(Params):
             instance or frame. 3D transforms never move rows.
 
             The mapping applies to `keypoints` and to every `additional_targets` entry of type "keypoints". These
-            targets share the label fields, so the returned labels are those of `keypoints`.
+            targets share the label fields: the returned labels are those of `keypoints`, or of the first declared
+            alias when `keypoints` is not passed. With `frame_binding`, labels are returned per frame, and targets in
+            one frame must keep the same labels.
 
     Note:
         The internal Albumentations format is [x, y, z, angle, scale]. For 2D formats (xy, yx, xya, xys, xyas, xysa),

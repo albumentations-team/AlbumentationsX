@@ -173,10 +173,10 @@ class BBoxSafeRandomCrop(BaseCrop):
     def _get_coords_no_bbox(self, image_shape: tuple[int, int], sampling: SamplingContext) -> tuple[int, int, int, int]:
         image_height, image_width = image_shape
 
-        erosive_h = int(image_height * (1.0 - self.erosion_rate))
+        erosive_h = max(1, int(image_height * (1.0 - self.erosion_rate)))
         crop_height = image_height if erosive_h >= image_height else sampling.py_random.randint(erosive_h, image_height)
 
-        crop_width = int(crop_height * image_width / image_height)
+        crop_width = max(1, int(crop_height * image_width / image_height))
 
         h_start = sampling.py_random.random()
         w_start = sampling.py_random.random()

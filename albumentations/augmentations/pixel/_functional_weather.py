@@ -51,7 +51,7 @@ def add_snow_bleach(
         img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input image. Can be either RGB uint8 or
             float32.
         snow_point (float): A float in the range [0, 1], scaled and adjusted to determine
-            the threshold for pixel modification. Higher values result in more snow.
+            the threshold for pixel modification. With brightness_coeff > 1, higher values result in more snow.
         brightness_coeff (float): Coefficient applied to increase the brightness of pixels
             below the snow_point threshold. Larger values lead to more pronounced snow effects.
             Should be greater than 1.0 for a visible effect.

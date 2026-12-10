@@ -934,7 +934,7 @@ class GlassBlur(ImageOnlyTransform):
 
     Args:
         sigma (float): Standard deviation for the Gaussian kernel used in the process.
-            Higher values increase the blur effect. Must be non-negative.
+            Higher values increase the blur effect. Must be positive.
             Default: 0.7
 
         max_delta (int): Maximum distance in pixels for shuffling.
@@ -948,8 +948,10 @@ class GlassBlur(ImageOnlyTransform):
             Default: 2
 
         mode (Literal['fast', 'exact']): Mode of computation. Options are:
-            - "fast": Uses a faster but potentially less accurate method.
-            - "exact": Uses a slower but more precise method.
+            - "fast": Exchanges all positions of an iteration at once. Where exchanges overlap, some pixels
+              are duplicated and others are lost.
+            - "exact": Swaps pairs of pixels one after another, so every pixel of the blurred image is kept
+              exactly once. Slower than "fast".
             Default: "fast"
 
         p (float): Probability of applying the transform. Should be in the range [0, 1].
@@ -1072,7 +1074,7 @@ class GlassBlur(ImageOnlyTransform):
     """
 
     class InitSchema(BaseTransformInitSchema):
-        sigma: float = Field(ge=0)
+        sigma: float = Field(gt=0)
         max_delta: int = Field(ge=1)
         iterations: int = Field(ge=1)
         mode: Literal["fast", "exact"]

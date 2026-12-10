@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
+import albumentations as A
 from albumentations.augmentations.mixing.functional import (
     assemble_mosaic_from_processed_cells,
     assign_items_to_grid_cells,
@@ -1121,3 +1122,48 @@ def test_get_cell_relative_position(
     assert actual_position == expected_position, (
         f"Placement: {placement_coords}, Target: {target_shape}, Expected: {expected_position}, Got: {actual_position}"
     )
+
+
+@pytest.mark.parametrize(
+    ("cell_position", "first_column"),
+    [("center", 70), ("top_left", 90), ("top_right", 50), ("bottom_left", 90), ("bottom_right", 50)],
+)
+def test_process_cell_geometry_cover_center_crops_the_cell(cell_position: str, first_column: int) -> None:
+    columns = np.tile(np.arange(200, dtype=np.uint8)[None, :, None], (100, 1, 3))
+    item = {"image": columns, "mask": None, "bboxes": None, "keypoints": None}
+
+    cell = process_cell_geometry((100, 100), item, (60, 60), 0, 0, "cover", 1, 0, cell_position)["image"]
+
+    np.testing.assert_array_equal(cell[0, :, 0], np.arange(first_column, first_column + 60))
+
+
+@pytest.mark.parametrize(
+    ("cell_position", "first_column"),
+    [("center", 20), ("top_left", 40), ("top_right", 0), ("bottom_left", 40), ("bottom_right", 0)],
+)
+def test_process_cell_geometry_contain_center_pads_the_cell(cell_position: str, first_column: int) -> None:
+    item = {
+        "image": np.full((100, 50, 3), 200, dtype=np.uint8),
+        "mask": np.ones((100, 50), dtype=np.uint8),
+        "bboxes": None,
+        "keypoints": None,
+    }
+    letterboxed = np.zeros(100, dtype=np.uint8)
+    letterboxed[25:75] = 200
+
+    processed = process_cell_geometry((100, 100), item, (60, 60), 0, 0, "contain", 1, 0, cell_position)
+
+    visible = slice(first_column, first_column + 60)
+    np.testing.assert_array_equal(processed["image"][0, :, 0], letterboxed[visible])
+    np.testing.assert_array_equal(processed["mask"][0] > 0, letterboxed[visible] > 0)
+
+
+@pytest.mark.parametrize("image_shape", [(37, 91), (91, 37), (333, 334), (1, 7)])
+def test_process_cell_geometry_cover_matches_a_center_crop(image_shape: tuple[int, int]) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (*image_shape, 3), dtype=np.uint8)
+    item = {"image": image, "mask": None, "bboxes": None, "keypoints": None}
+    expected = A.Compose([A.SmallestMaxSize(max_size_hw=(53, 41), p=1), A.CenterCrop(53, 41)])(image=image)["image"]
+
+    cell = process_cell_geometry((53, 41), item, (53, 41), 0, 0, "cover", cv2.INTER_LINEAR, 0, "center")["image"]
+
+    np.testing.assert_array_equal(cell, expected)

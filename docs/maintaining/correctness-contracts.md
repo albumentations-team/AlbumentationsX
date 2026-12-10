@@ -97,6 +97,9 @@ Orientation-reversing 2D transforms apply `KeypointParams.label_mapping` as foll
 - A point without a partner stays in its row and is only renamed. This includes a one-way mapping, and fields whose
   combined mapped labels match no row. Unequal label counts in a sample are valid input and never raise.
 - With `instance_binding` or `frame_binding`, rows never move between instances or frames.
+- `keypoints` and every target aliased to it receive the same mapping, in 2D and 3D. They share the label fields: the
+  returned labels are those of `keypoints`, or of the first declared alias when `keypoints` is not passed. With
+  `frame_binding`, labels are returned per frame, and targets in one frame must keep the same labels.
 
 The [label swapping tests](../../tests/test_keypoint_label_swapping.py) cover these cases.
 

@@ -275,6 +275,10 @@ class DataProcessor(ABC, Generic[ParamsT]):
             if v == self.default_data_name and k not in self.data_fields:
                 self.data_fields.append(k)
 
+    def _present_data_fields(self, data: dict[str, Any]) -> list[str]:
+        """Return the targets in `data`: the canonical one first, then aliases in the order they were added."""
+        return [name for name in self.data_fields if name in data]
+
     def ensure_data_valid(self, data: dict[str, Any]) -> None:
         """Check that labels configured for this processor were supplied."""
         missing = [name for name in self.params.label_fields or () if name not in data]
@@ -329,7 +333,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
         *,
         filter_already_applied: bool,
     ) -> dict[str, Any]:
-        for data_name in set(self.data_fields) & set(data.keys()):
+        for data_name in self._present_data_fields(data):
             data[data_name] = self._process_single_field(
                 data[data_name],
                 shape,
@@ -365,7 +369,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
         """
         shape = get_shape(data)
 
-        active_fields = data.keys() & self.data_fields
+        active_fields = self._present_data_fields(data)
         for data_name in active_fields:
             coordinates = self.prepare_coordinates(data_name, data[data_name])
             self._validate_finite_coordinates(data_name, coordinates)
@@ -523,7 +527,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             return data
 
         processed = False
-        for data_name in data.keys() & self.data_fields:
+        for data_name in self._present_data_fields(data):
             data[data_name] = self._process_label_fields(data, data_name)
             processed |= len(data[data_name]) > 0
         if processed and self.label_data is None:
@@ -574,6 +578,8 @@ class DataProcessor(ABC, Generic[ParamsT]):
     def remove_label_fields_from_data(self, data: dict[str, Any]) -> dict[str, Any]:
         """Split encoded label columns off data arrays and restore as separate dict keys.
         Inverse of add_label_fields_to_data. Call during postprocess. Mutates data.
+        Targets share one set of label fields, which describes the canonical target, or the first alias without it.
+        With frame binding each target has its own labels.
 
         Args:
             data (dict[str, Any]): Input data dictionary with combined label fields.
@@ -585,10 +591,13 @@ class DataProcessor(ABC, Generic[ParamsT]):
         if not self.params.label_fields:
             return data
 
-        for data_name in set(self.data_fields) & set(data.keys()):
-            labels = data if self.label_data is None else self.label_data[data_name]
+        shared_labels: dict[str, Any] | None = data
+        for data_name in self._present_data_fields(data):
+            labels = shared_labels if self.label_data is None else self.label_data[data_name]
+            shared_labels = None
             if not data[data_name].size:
-                self._handle_empty_data_array(labels)
+                if labels is not None:
+                    self._handle_empty_data_array(labels)
                 if self.default_data_name == "bboxes" and data_name in self.label_manager.metadata:
                     data[data_name] = data[data_name][:, : -len(self.params.label_fields)]
                 continue
@@ -601,7 +610,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             for label_field in self.params.label_fields:
                 data[label_field] = self.label_manager.handle_empty_data()
 
-    def _remove_label_fields(self, data: dict[str, Any], data_name: str, labels: dict[str, Any]) -> None:
+    def _remove_label_fields(self, data: dict[str, Any], data_name: str, labels: dict[str, Any] | None) -> None:
         if self.params.label_fields is None:
             return
 
@@ -609,8 +618,9 @@ class DataProcessor(ABC, Generic[ParamsT]):
         num_label_fields = len(self.params.label_fields)
         non_label_columns = data_array.shape[1] - num_label_fields
 
-        for idx, label_field in enumerate(self.params.label_fields):
-            encoded_labels = data_array[:, non_label_columns + idx]
-            labels[label_field] = self.label_manager.restore_field(data_name, label_field, encoded_labels)
+        if labels is not None:
+            for idx, label_field in enumerate(self.params.label_fields):
+                encoded_labels = data_array[:, non_label_columns + idx]
+                labels[label_field] = self.label_manager.restore_field(data_name, label_field, encoded_labels)
 
         data[data_name] = data_array[:, :non_label_columns]

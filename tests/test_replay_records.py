@@ -134,3 +134,58 @@ def test_replay_record_encodes_numpy_constructor_values_and_label_metadata() -> 
 
     np.testing.assert_array_equal(replayed["image"], result["image"])
     assert replayed["labels"] == result["labels"]
+
+
+@pytest.mark.parametrize(
+    ("mapping", "labels"),
+    [
+        ({"left": 7, 1: (2, 3)}, ["left", 1]),
+        ({"left": ("eye", 1)}, ["left", "nose"]),
+        ({(0, "a"): "b"}, [(0, "a"), "c"]),
+        ({"__albumentations_escaped_mapping_key____albumentations_escaped_mapping_key__x": "y"}, None),
+        ({np.int64(3): np.int64(4)}, [np.int64(3), np.int64(4)]),
+    ],
+    ids=["tuple-destination", "tuple-destination-string-keys", "tuple-key", "escape-prefix-key", "numpy-labels"],
+)
+def test_replay_keeps_label_mapping_labels_through_json(mapping: dict[Any, Any], labels: list[Any] | None) -> None:
+    labels = [next(iter(mapping)), "other"] if labels is None else labels
+    pipeline = A.ReplayCompose(
+        [A.HorizontalFlip(p=1)],
+        keypoint_params=A.KeypointParams(
+            "xy",
+            label_fields=["labels"],
+            label_mapping={"HorizontalFlip": {"labels": mapping}},
+        ),
+    )
+    data = {
+        "image": np.zeros((9, 9, 3), np.uint8),
+        "keypoints": np.array([[1, 1], [7, 1]], np.float32),
+        "labels": labels,
+    }
+    recorded = pipeline(**data)
+
+    replayed = A.ReplayCompose.replay(json.loads(json.dumps(recorded["replay"])), **data)
+
+    assert recorded["labels"] != labels
+    assert replayed["labels"] == recorded["labels"]
+
+
+@pytest.mark.parametrize("primary", [(0, 1), "cat"], ids=["tuple", "string"])
+def test_replay_keeps_tuple_donor_labels_through_json(primary: Any) -> None:
+    pipeline = A.ReplayCompose(
+        [A.CopyAndPaste(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["labels"]),
+        seed=137,
+    )
+    donor = {"image": np.full((20, 20, 3), 9, np.uint8), "mask": np.ones((20, 20), np.uint8)}
+    data = {
+        "image": np.zeros((60, 60, 3), np.uint8),
+        "bboxes": np.array([[1, 1, 5, 5]], np.float32),
+        "labels": [primary],
+        "copy_paste_metadata": [{**donor, "bbox_labels": {"labels": (2, 3)}}],
+    }
+    result = pipeline(**data)
+
+    replayed = A.ReplayCompose.replay(json.loads(json.dumps(result["replay"])), **data)
+
+    assert replayed["labels"] == result["labels"] == [primary, (2, 3)]

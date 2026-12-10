@@ -365,7 +365,7 @@ def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any])
         return {key: decode_replay_value(item, copy_other) for key, item in value.items()}
     if kind == "mapping":
         return {
-            _as_mapping_key(decode_replay_value(key, copy_other)): decode_replay_value(item, copy_other)
+            as_hashable(decode_replay_value(key, copy_other)): decode_replay_value(item, copy_other)
             for key, item in value["items"]
         }
     buffer = bytearray(base64.b64decode(value["data"]))
@@ -373,9 +373,9 @@ def _decode_replay_dict(value: dict[Any, Any], copy_other: Callable[[Any], Any])
     return array if kind == "ndarray" else array[()]
 
 
-def _as_mapping_key(key: Any) -> Any:
-    # JSON spells a tuple key as a list.
-    return tuple(_as_mapping_key(item) for item in key) if isinstance(key, list) else key
+def as_hashable(value: Any) -> Any:
+    """Turn the lists that JSON makes of tuples back into tuples, for values that must be hashable."""
+    return tuple(as_hashable(item) for item in value) if isinstance(value, list) else value
 
 
 def _is_encoded_mapping(mapping: Mapping[str, Any]) -> bool:

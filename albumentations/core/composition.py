@@ -46,15 +46,14 @@ from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
 from .serialization import (
     Serializable,
+    as_hashable,
     decode_replay_value,
-    deserialize_mapping_keys,
     encode_replay_value,
     get_shortest_class_fullname,
     instantiate_nonserializable,
     register_additional_transforms,
     require_serialized_fields,
     resolve_serialized_class,
-    serialize_enum,
 )
 from .tensor import (
     TENSOR_ANNOTATION_TARGETS,
@@ -160,6 +159,24 @@ def _normalize_semantic_mask_label_mappings(mappings: Any) -> dict[str, dict[int
 
 def _keep_value(value: Any) -> Any:
     return value
+
+
+# Labels are hashable, so a list in a label's place is a tuple that JSON respelled.
+def _restore_label_mapping_tuples(keypoint_params: dict[str, Any] | None) -> None:
+    for fields in ((keypoint_params or {}).get("label_mapping") or {}).values():
+        for field_name, pairs in fields.items():
+            fields[field_name] = {source: as_hashable(target) for source, target in pairs.items()}
+
+
+def _restore_replay_label_state(recorded: Any) -> dict[str, LabelReplayState] | None:
+    state = decode_replay_value(recorded)
+    for processor_state in (state or {}).values():
+        for fields in processor_state.values():
+            for metadata in fields.values():
+                if metadata["labels"] is not None:
+                    metadata["labels"] = [as_hashable(label) for label in metadata["labels"]]
+                metadata["other_labels"] = [as_hashable(label) for label in metadata["other_labels"]]
+    return state
 
 
 def _get_replay_param_annotations(cls: type) -> dict[str, Any]:
@@ -3941,13 +3958,7 @@ class Compose(BaseCompose, HubMixin):
             dict[str, Any]: Dictionary with composition data and object IDs.
 
         """
-        serialized = super().get_dict_with_id()
-        keypoint_params = serialized["keypoint_params"] or {}
-        label_mapping = keypoint_params.get("label_mapping") or {}
-        # Replay records travel as JSON, which spells every mapping key as a string. String keys need no encoding.
-        if any(not isinstance(k, str) for fields in label_mapping.values() for pairs in fields.values() for k in pairs):
-            keypoint_params["label_mapping"] = serialize_enum(label_mapping)
-        return serialized
+        return super().get_dict_with_id()
 
     @staticmethod
     def _check_shape_consistency(
@@ -4802,14 +4813,11 @@ class ReplayCompose(Compose):
         else:
             name = transform_dict["__class_fullname__"]
             args = {
-                k: v
-                if k == "transforms"
-                else decode_replay_value(
-                    deserialize_mapping_keys(v) if k == "keypoint_params" else v, copy_other=_keep_value
-                )
+                k: v if k == "transforms" else decode_replay_value(v, copy_other=_keep_value)
                 for k, v in transform_dict.items()
                 if k not in ["__class_fullname__", "applied", "params"]
             }
+            _restore_label_mapping_tuples(args.get("keypoint_params"))
             cls = resolve_serialized_class(name, "replay")
             if "transforms" in args:
                 if not isinstance(args["transforms"], (list, tuple)):
@@ -4822,7 +4830,7 @@ class ReplayCompose(Compose):
             transform = cls(**args)
 
         if isinstance(transform, ReplayCompose) and params is not None:
-            transform._replay_label_state = decode_replay_value(params.get("label_metadata"))
+            transform._replay_label_state = _restore_replay_label_state(params.get("label_metadata"))
         if isinstance(transform, (OneOf, SomeOf, OneOrOther)) and params is not None and "visits" in params:
             transform._replay_visits = ReplayCompose._restore_replay_visits(transform, params["visits"])
         transform = cast("BasicTransform", transform)

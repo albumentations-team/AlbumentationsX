@@ -814,9 +814,10 @@ def calculate_bbox_areas_in_pixels(bboxes: np.ndarray, shape: tuple[int, int]) -
         - The returned areas are in pixel units, not normalized.
 
     Examples:
+        >>> import numpy as np
         >>> bboxes = np.array([[0.1, 0.1, 0.5, 0.5], [0.2, 0.2, 0.8, 0.8]])
         >>> image_shape = (100, 100)
-        >>> areas = calculate_bbox_areas(bboxes, image_shape)
+        >>> areas = calculate_bbox_areas_in_pixels(bboxes, image_shape)
         >>> print(areas)
         [1600. 3600.]
 

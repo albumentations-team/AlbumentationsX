@@ -347,12 +347,13 @@ def bboxes_affine_largest_box(
           that encloses all corners of the transformed bounding box.
 
     Examples:
+        >>> import numpy as np
         >>> bboxes = np.array([[10, 10, 20, 20, 1], [30, 30, 40, 40, 2]])  # Two boxes with class labels
         >>> matrix = np.array([[2, 0, 5], [0, 2, 5], [0, 0, 1]])  # Scale by 2 and translate by (5, 5)
-        >>> transformed_bboxes = bboxes_affine_largest_box(bboxes, matrix)
+        >>> transformed_bboxes = bboxes_affine_largest_box(bboxes, matrix, "hbb")
         >>> print(transformed_bboxes)
-        [[ 25.  25.  45.  45.   1.]
-         [ 65.  65.  85.  85.   2.]]
+        [[25. 25. 45. 45.  1.]
+         [65. 65. 85. 85.  2.]]
 
     """
     if bbox_type == "obb":

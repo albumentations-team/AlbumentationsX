@@ -1032,9 +1032,11 @@ class BasePad3D(Transform3D):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
+        >>> from albumentations.augmentations.transforms3d.transforms import BasePad3D
+        >>> from albumentations.core.transform_params import SampledParams
         >>>
         >>> # Example of a custom padding transform inheriting from BasePad3D
-        >>> class CustomPad3D(A.BasePad3D):
+        >>> class CustomPad3D(BasePad3D):
         ...     def __init__(self, padding_size: tuple[int, int, int] = (5, 5, 5), *args, **kwargs):
         ...         super().__init__(*args, **kwargs)
         ...         self.padding_size = padding_size
@@ -1442,9 +1444,10 @@ class BaseCropAndPad3D(Transform3D):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
+        >>> from albumentations.augmentations.transforms3d.transforms import BaseCropAndPad3D
         >>>
         >>> # Example of a custom crop transform inheriting from BaseCropAndPad3D
-        >>> class CustomFixedCrop3D(A.BaseCropAndPad3D):
+        >>> class CustomFixedCrop3D(BaseCropAndPad3D):
         ...     def __init__(self, crop_size: tuple[int, int, int] = (8, 64, 64), *args, **kwargs):
         ...         super().__init__(
         ...             pad_if_needed=True,

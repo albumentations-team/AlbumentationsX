@@ -96,8 +96,8 @@ class Mosaic(DualTransform):
         8. Assign Items to VISIBLE Grid Cells
         9. Process Geometry & Shift Coordinates: For each assigned item:
             a. Apply geometric transforms to image/mask based on `fit_mode`:
-               - "cover": Resize to smallest dimension covering the cell, then crop to cell size
-               - "contain": Resize to largest dimension fitting in the cell, then pad to cell size
+               - "cover": Resize to smallest dimension covering the cell, then center crop to cell size
+               - "contain": Resize to largest dimension fitting in the cell, then center pad to cell size
             b. Apply geometric shift to the *preprocessed* bboxes/keypoints based on cell placement.
        10. Return Parameters: Return the processed cell data (image, mask, shifted bboxes, shifted kps)
            keyed by placement coordinates.

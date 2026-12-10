@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 import albumentations.augmentations.geometric.functional as fgeometric
 from albumentations.augmentations.crops.transforms import Crop
 from albumentations.augmentations.dropout.functional import CV2_MAX_CHANNELS
+from albumentations.augmentations.geometric.pad import PadIfNeeded
 from albumentations.augmentations.geometric.resize import LongestMaxSize, SmallestMaxSize
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
 from albumentations.core.composition import (
@@ -844,6 +845,7 @@ def get_opposite_crop_coords(
 
 
 def _mosaic_cell_geometry_compose(
+    image_shape: tuple[int, int],
     cell_shape: tuple[int, int],
     target_shape: tuple[int, int],
     fill: float | tuple[float, ...],
@@ -857,13 +859,15 @@ def _mosaic_cell_geometry_compose(
     with_keypoint_params: bool,
     additional_targets: dict[str, str] | None = None,
 ) -> Compose:
-    """Build a Compose pipeline for one Mosaic cell, sharing resize, crop, and optional padding across image and mask
+    """Build a Compose pipeline for one Mosaic cell, sharing resize, fit to the cell, and crop across image and mask
     aliases.
 
     Registered aliases receive the same geometry as the canonical image. Image aliases use `interpolation` and `fill`;
-    semantic mask aliases use `mask_interpolation` and `fill_mask`. Contain mode pads the crop when needed.
+    semantic mask aliases use `mask_interpolation` and `fill_mask`. The resized image is center cropped ("cover") or
+    center padded ("contain") to `cell_shape`, so that the placement crop is taken in cell coordinates.
 
     Args:
+        image_shape (tuple[int, int]): Height and width of the item image before resizing.
         cell_shape (tuple[int, int]): Intermediate cell height and width.
         target_shape (tuple[int, int]): Final placement height and width to crop from the cell.
         fill (float | tuple[float, ...]): Padding value for images and image aliases.
@@ -883,54 +887,49 @@ def _mosaic_cell_geometry_compose(
     """
     # An internal per-cell pipeline is not a user pipeline, so it reports no telemetry.
     compose_kwargs: dict[str, Any] = {"p": 1.0, "additional_targets": additional_targets, "telemetry": False}
+    # Annotations are filtered once, against the final crop: clipping them to the whole cell first can change OBBs.
     if bbox_type is not None:
-        compose_kwargs["bbox_params"] = {"coord_format": "albumentations", "bbox_type": bbox_type}
+        compose_kwargs["bbox_params"] = {
+            "coord_format": "albumentations",
+            "bbox_type": bbox_type,
+            "check_each_transform": False,
+        }
     if with_keypoint_params:
-        compose_kwargs["keypoint_params"] = {"coord_format": "xy"}
+        compose_kwargs["keypoint_params"] = {"coord_format": "xy", "check_each_transform": False}
 
-    crop_coords = get_opposite_crop_coords(cell_shape, target_shape, cell_position)
-
+    x_min, y_min, x_max, y_max = get_opposite_crop_coords(cell_shape, target_shape, cell_position)
+    cell_height, cell_width = cell_shape
+    steps: list[SmallestMaxSize | LongestMaxSize | PadIfNeeded | Crop]
     if fit_mode == "cover":
-        return Compose(
-            [
-                SmallestMaxSize(
-                    max_size_hw=cell_shape,
-                    interpolation=interpolation,
-                    mask_interpolation=mask_interpolation,
-                    p=1.0,
-                ),
-                Crop(
-                    x_min=crop_coords[0],
-                    y_min=crop_coords[1],
-                    x_max=crop_coords[2],
-                    y_max=crop_coords[3],
-                ),
-            ],
-            **compose_kwargs,
-        )
-    if fit_mode == "contain":
-        return Compose(
-            [
-                LongestMaxSize(
-                    max_size_hw=cell_shape,
-                    interpolation=interpolation,
-                    mask_interpolation=mask_interpolation,
-                    p=1.0,
-                ),
-                Crop(
-                    x_min=crop_coords[0],
-                    y_min=crop_coords[1],
-                    x_max=crop_coords[2],
-                    y_max=crop_coords[3],
-                    pad_if_needed=True,
-                    fill=fill,
-                    fill_mask=fill_mask,
-                    p=1.0,
-                ),
-            ],
-            **compose_kwargs,
-        )
-    raise ValueError(f"Invalid fit_mode: {fit_mode}. Must be 'cover' or 'contain'.")
+        steps = [
+            SmallestMaxSize(
+                max_size_hw=cell_shape,
+                interpolation=interpolation,
+                mask_interpolation=mask_interpolation,
+                p=1.0,
+            )
+        ]
+        # The center crop to the cell is folded into the placement crop, using the output size of SmallestMaxSize.
+        height, width = image_shape
+        scale = max(cell_height / height, cell_width / width)
+        left = (round(width * scale) - cell_width) // 2
+        top = (round(height * scale) - cell_height) // 2
+        x_min, y_min, x_max, y_max = x_min + left, y_min + top, x_max + left, y_max + top
+    elif fit_mode == "contain":
+        steps = [
+            LongestMaxSize(
+                max_size_hw=cell_shape,
+                interpolation=interpolation,
+                mask_interpolation=mask_interpolation,
+                p=1.0,
+            ),
+            PadIfNeeded(min_height=cell_height, min_width=cell_width, fill=fill, fill_mask=fill_mask, p=1.0),
+        ]
+    else:
+        raise ValueError(f"Invalid fit_mode: {fit_mode}. Must be 'cover' or 'contain'.")
+
+    steps.append(Crop(x_min=x_min, y_min=y_min, x_max=x_max, y_max=y_max, p=1.0))
+    return Compose(steps, **compose_kwargs)
 
 
 def process_cell_geometry(
@@ -970,6 +969,7 @@ def process_cell_geometry(
     additional_images = item.get("additional_images", {})
     additional_masks = item.get("additional_masks", {})
     geom_pipeline = _mosaic_cell_geometry_compose(
+        item["image"].shape[:2],
         cell_shape,
         target_shape,
         fill,

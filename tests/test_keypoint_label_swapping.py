@@ -481,6 +481,27 @@ def test_unequal_swap_label_counts_rename_unpaired_rows_in_place(
     np.testing.assert_array_equal(result["keypoints"][:, 0], 99 - keypoints[expected_rows, 0])
 
 
+def test_label_mapping_matches_decimal_labels_in_float32() -> None:
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1.0)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["scores"],
+            label_mapping={"HorizontalFlip": {"scores": {0.1: 0.2, 0.2: 0.1}}},
+        ),
+        seed=137,
+    )
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        keypoints=np.array([[10, 5], [20, 5], [30, 5]], dtype=np.float32),
+        scores=[0.1, 0.1, 0.2],
+    )
+
+    np.testing.assert_allclose(result["scores"], [0.2, 0.2, 0.1])
+    np.testing.assert_array_equal(result["keypoints"][:, 0], [69, 79, 89])
+
+
 def test_label_mapping_does_not_truncate_float_labels() -> None:
     transform = A.Compose(
         [A.HorizontalFlip(p=1.0)],

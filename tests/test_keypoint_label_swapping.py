@@ -446,3 +446,56 @@ def test_label_fields_without_label_mapping_keep_labels_without_warning() -> Non
 
     np.testing.assert_allclose(result["keypoints"], [[10, 20]])
     assert result["kp_kind"] == ["center"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "mapping", "expected_labels", "expected_rows"),
+    [
+        pytest.param(["l", "l", "r"], {"l": "r", "r": "l"}, ["r", "r", "l"], [2, 1, 0], id="extra-from"),
+        pytest.param(["l", "r", "r"], {"l": "r", "r": "l"}, ["r", "l", "l"], [1, 0, 2], id="extra-to"),
+        pytest.param(["r", "n", "l", "l"], {"l": "r", "r": "l"}, ["l", "n", "r", "r"], [2, 1, 0, 3], id="mixed"),
+        pytest.param(["l", "r", "r"], {"l": "r"}, ["r", "l", "r"], [1, 0, 2], id="one-way-extra-to"),
+        pytest.param(["l", "l", "r"], {"l": "r"}, ["r", "r", "l"], [2, 1, 0], id="one-way-extra-from"),
+    ],
+)
+def test_unequal_swap_label_counts_rename_unpaired_rows_in_place(
+    labels: list[str],
+    mapping: dict[str, str],
+    expected_labels: list[str],
+    expected_rows: list[int],
+) -> None:
+    keypoints = np.array([[10 + 10 * row, 5] for row in range(len(labels))], dtype=np.float32)
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1.0)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["names"],
+            label_mapping={"HorizontalFlip": {"names": mapping}},
+        ),
+        seed=137,
+    )
+
+    result = transform(image=np.zeros((20, 100, 3), dtype=np.uint8), keypoints=keypoints, names=labels)
+
+    assert result["names"] == expected_labels
+    np.testing.assert_array_equal(result["keypoints"][:, 0], 99 - keypoints[expected_rows, 0])
+
+
+def test_label_mapping_does_not_truncate_float_labels() -> None:
+    transform = A.Compose(
+        [A.HorizontalFlip(p=1.0)],
+        keypoint_params=A.KeypointParams(
+            coord_format="xy",
+            label_fields=["scores"],
+            label_mapping={"HorizontalFlip": {"scores": {0: 1, 1: 0}}},
+        ),
+        seed=137,
+    )
+
+    result = transform(
+        image=np.zeros((20, 100, 3), dtype=np.uint8),
+        keypoints=np.array([[10, 5]], dtype=np.float32),
+        scores=[0.5],
+    )
+
+    assert result["scores"] == [0.5]

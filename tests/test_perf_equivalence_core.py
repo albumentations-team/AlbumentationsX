@@ -215,14 +215,17 @@ def reference_label_swap(keypoints, column, mapping, owner_column):
             continue
         source_rows = np.where(labels == source)[0]
         target_rows = np.where(labels == target)[0]
-        if len(source_rows) and len(target_rows):
-            saved = keypoints[source_rows].copy()
-            keypoints[source_rows] = keypoints[target_rows]
-            keypoints[target_rows] = saved
-            processed.update((source, target))
-        elif len(source_rows):
-            keypoints[source_rows, column] = target
-            processed.add(source)
+        if len(source_rows) == 0:
+            continue
+        pairs = min(len(source_rows), len(target_rows))
+        saved = keypoints[source_rows[:pairs]].copy()
+        keypoints[source_rows[:pairs]] = keypoints[target_rows[:pairs]]
+        keypoints[target_rows[:pairs]] = saved
+        keypoints[source_rows[pairs:], column] = target
+        keypoints[target_rows[pairs:], column] = mapping.get(target, target)
+        processed.add(source)
+        if len(target_rows):
+            processed.add(target)
     return keypoints
 
 
@@ -235,12 +238,7 @@ def test_keypoint_label_swap_matches_reference(owner_column):
         keypoints[:, 5] = rng.integers(0, 6, len(keypoints))
         keypoints[:, 6] = rng.integers(0, 4, len(keypoints))
         mapping = dict(zip(rng.permutation(6)[:4].tolist(), rng.integers(0, 6, 4).tolist(), strict=True))
-        try:
-            expected = reference_label_swap(keypoints.copy(), 5, mapping, owner_column)
-        except ValueError:
-            with pytest.raises(ValueError, match="zip"):
-                transform._apply_single_field_mapping(keypoints.copy(), 5, mapping, owner_column)
-            continue
+        expected = reference_label_swap(keypoints.copy(), 5, mapping, owner_column)
 
         assert_same(transform._apply_single_field_mapping(keypoints, 5, mapping, owner_column), expected)
 

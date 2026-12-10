@@ -72,3 +72,17 @@ def test_one_column_instance_mask_keeps_its_width(binding: str, shape: tuple[int
     result = _packed_pipeline(binding)(image=np.zeros((4, 1, 3), np.uint8), instances=[instance])["instances"]
 
     assert tuple(result[0]["mask"].shape) == shape
+
+
+@pytest.mark.parametrize(("transpose_mask", "shape"), [(False, (1, 1)), (True, (1, 1, 1))])
+def test_one_pixel_instance_mask_follows_transpose_mask(transpose_mask: bool, shape: tuple[int, ...]) -> None:
+    pipeline = A.Compose(
+        [A.NoOp(), A.ToTensorV2(transpose_mask=transpose_mask)],
+        instance_binding=["masks", "bboxes"],
+        bbox_params=_PASCAL,
+    )
+    instance = {"mask": np.ones((1, 1), np.uint8), "bbox": np.array([0, 0, 1, 1], np.float32)}
+
+    result = pipeline(image=np.zeros((1, 1, 3), np.uint8), instances=[instance])["instances"]
+
+    assert tuple(result[0]["mask"].shape) == shape

@@ -869,8 +869,9 @@ class Affine(BorderCopyInstances, DualTransform):
         if masks.shape == (0,):
             return masks
         height, width = output_shape
-        result = np.empty((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
-        for i, mask in enumerate(masks):
+        result = np.zeros((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
+        # OpenCV cannot sample a plane without pixels; such masks stay background.
+        for i, mask in enumerate(masks if masks.size else ()):
             result[i] = warp_affine(
                 mask,
                 matrix,

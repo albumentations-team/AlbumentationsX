@@ -587,7 +587,7 @@ class Mosaic(DualTransform):
             view.value.shape[-1] if view.value.ndim == ndim else 1
             for canonical, ndim in (("mask", 3), ("masks", 4))
             for view in targets.by_canonical_type(canonical)
-            if len(view.value)  # an empty instance stack does not fix the channels of the donors' stacks
+            if view.value.size  # an empty mask or instance stack does not fix the channels of the donors' stacks
         }
         fill = self._fit_fill(self.fill, image_channels, "Mosaic fill")
         if self.fill_mask is None:

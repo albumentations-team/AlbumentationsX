@@ -526,3 +526,61 @@ def test_tensor_mask_is_passed_through_only_for_an_empty_plane(
     result = A.Transpose(p=1)(**{target: torch.empty(shape, dtype=torch.uint8)})
 
     assert tuple(result[target].shape) == expected
+
+
+@pytest.mark.parametrize("shape", [(8, 0), (0, 8)])
+def test_frame_mask_without_pixels_is_passed_through(shape: tuple[int, int]) -> None:
+    pipeline = A.Compose([A.Transpose(p=1)], frame_binding=["images", "frame_annotations"])
+
+    result = pipeline(
+        images=np.zeros((1, 8, 9, 3), np.uint8),
+        frame_annotations=[{"mask": np.zeros(shape, np.uint8)}],
+    )
+
+    assert result["frame_annotations"][0]["mask"].shape == shape
+
+
+@pytest.mark.parametrize(
+    ("transform", "plane"),
+    [(A.Affine(rotate=(10, 10), p=1), (0, 40)), (A.SafeRotate(p=1), (32, 40))],
+    ids=["affine-samples-per-raster", "safe-rotate"],
+)
+def test_warped_mask_stack_without_pixels_stays_background(
+    transform: A.BasicTransform,
+    plane: tuple[int, int],
+) -> None:
+    result = _run(transform, image=_image(), masks=np.zeros((2, 0, 40, 1), np.uint8))["masks"]
+
+    assert result.shape == (2, *plane, 1)
+    assert not result.any()
+
+
+def test_mask3d_stack_with_an_empty_plane_is_passed_through() -> None:
+    masks3d = np.zeros((2, 4, 0, 0, 1), np.uint8)
+
+    result = _run(A.Resize3D(size=(2, 16, 20), p=1), volume=_image((4, 32, 40, 1)), masks3d=masks3d)
+
+    np.testing.assert_array_equal(result["masks3d"], masks3d, strict=True)
+
+
+def test_mosaic_instance_fill_ignores_a_semantic_mask_without_width() -> None:
+    transform = A.Mosaic(grid_yx=(1, 2), cell_shape=(4, 4), target_size=(4, 8), fill_mask=(1, 2, 3), p=1)
+    donor = {"image": _image((4, 4, 3)), "masks": np.zeros((1, 4, 4, 3), np.uint8)}
+
+    result = _run(
+        transform,
+        image=_image((4, 4, 3)),
+        mask=np.zeros((4, 0, 1), np.uint8),
+        masks=np.zeros((0, 4, 4, 1), np.uint8),
+        mosaic_metadata=[donor],
+    )
+
+    assert np.unique(result["masks"][0].reshape(-1, 3), axis=0).tolist() == [[0, 0, 0], [1, 2, 3]]
+
+
+def test_volume_fill_keeps_a_large_integer_exact() -> None:
+    large = 2**53 + 1
+
+    result = f3d.pad_3d_with_params(np.zeros((1, 1, 1, 1), np.int64), (0, 0, 0, 0, 0, 1), (large,))
+
+    assert result[0, 0, 1, 0] == large

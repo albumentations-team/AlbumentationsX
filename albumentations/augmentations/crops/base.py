@@ -728,8 +728,8 @@ class _BaseRandomSizedCrop(DualTransform):
         ...         crop_width = int(image_width * self.custom_parameter)
         ...
         ...         # Random position
-        ...         y1 = sampling.py_random.randint(0, image_height - crop_height + 1)
-        ...         x1 = sampling.py_random.randint(0, image_width - crop_width + 1)
+        ...         y1 = sampling.py_random.randint(0, image_height - crop_height)
+        ...         x1 = sampling.py_random.randint(0, image_width - crop_width)
         ...         y2 = y1 + crop_height
         ...         x2 = x1 + crop_width
         ...

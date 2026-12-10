@@ -412,8 +412,11 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     _targets: tuple[Targets | str, ...] | Targets | str = ()
     _target_apply_methods: ClassVar[Mapping[str, str]] = {}
     _available_keys: set[str]  # targets that this transform, as string, lower-cased
-    # The (H, W) axes of the mask targets that are passed through when their planes hold no pixels.
-    _mask_plane_axes: ClassVar[Mapping[str, slice]] = MappingProxyType({"mask": slice(0, 2), "mask3d": slice(1, 3)})
+    # The (H, W) axes of the mask targets that are passed through when their planes hold no pixels. `masks` is not
+    # listed: an instance stack follows the output plane as background.
+    _mask_plane_axes: ClassVar[Mapping[str, slice]] = MappingProxyType(
+        {"mask": slice(0, 2), "mask3d": slice(1, 3), "masks3d": slice(2, 4)},
+    )
     _key2func: dict[
         str,
         Callable[..., Any],
@@ -1219,9 +1222,12 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         """Return whether a target keeps its input: it is absent, or it is a mask with a zero height or width."""
         if value is None:
             return True
-        plane_axes = self._mask_plane_axes.get(self._additional_targets.get(key, key))
+        canonical = self._additional_targets.get(key, key)
+        plane_axes = self._mask_plane_axes.get(canonical)
         if plane_axes is None:
             return False
+        if canonical == "mask" and self._target_aliases().get(key) == "masks":
+            plane_axes = slice(1, 3)  # frame binding stacked the frames' masks
         # A native Tensor is channel-first, so its plane is always the last two axes.
         return 0 in (value.shape[-2:] if isinstance(value, torch.Tensor) else value.shape[plane_axes])
 

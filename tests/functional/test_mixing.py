@@ -1167,3 +1167,27 @@ def test_process_cell_geometry_cover_matches_a_center_crop(image_shape: tuple[in
     cell = process_cell_geometry((53, 41), item, (53, 41), 0, 0, "cover", cv2.INTER_LINEAR, 0, "center")["image"]
 
     np.testing.assert_array_equal(cell, expected)
+
+
+@pytest.mark.parametrize("fit_mode", ["cover", "contain"])
+def test_mosaic_drops_keypoints_cut_off_by_their_cell(fit_mode: str) -> None:
+    image = np.zeros((150, 100, 3), dtype=np.uint8)
+    keypoints = np.array([[50, 5], [50, 75], [50, 145]], dtype=np.float32)
+    transform = A.Compose(
+        [A.Mosaic(cell_shape=(100, 100), target_size=(200, 200), fit_mode=fit_mode, center_range=(0.5, 0.5), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["names"]),
+        seed=137,
+    )
+
+    result = transform(
+        image=image,
+        bboxes=np.zeros((0, 4), dtype=np.float32),
+        keypoints=keypoints,
+        names=["top", "middle", "bottom"],
+        mosaic_metadata=[{"image": np.zeros((100, 100, 3), dtype=np.uint8)}] * 3,
+    )
+
+    # "cover" cuts 25 source rows from the top and the bottom; "contain" keeps the whole image in the top-left cell.
+    assert result["names"] == (["middle"] if fit_mode == "cover" else ["top", "middle", "bottom"])
+    assert np.all(result["keypoints"][:, 1] < 100)

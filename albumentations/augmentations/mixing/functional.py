@@ -994,7 +994,8 @@ def _mosaic_cell_geometry_compose(
     """
     # An internal per-cell pipeline is not a user pipeline, so it reports no telemetry.
     compose_kwargs: dict[str, Any] = {"p": 1.0, "additional_targets": additional_targets, "telemetry": False}
-    # Annotations are filtered once, against the final crop: clipping them to the whole cell first can change OBBs.
+    # Boxes are filtered once, against the final crop: clipping them to the whole cell first can change OBBs.
+    # Keypoints keep the per-transform check, which drops the points the crop cuts off.
     if bbox_type is not None:
         compose_kwargs["bbox_params"] = {
             "coord_format": "albumentations",
@@ -1002,7 +1003,7 @@ def _mosaic_cell_geometry_compose(
             "check_each_transform": False,
         }
     if with_keypoint_params:
-        compose_kwargs["keypoint_params"] = {"coord_format": "xy", "check_each_transform": False}
+        compose_kwargs["keypoint_params"] = {"coord_format": "xy"}
 
     x_min, y_min, x_max, y_max = get_opposite_crop_coords(cell_shape, target_shape, cell_position)
     cell_height, cell_width = cell_shape

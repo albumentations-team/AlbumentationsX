@@ -1070,7 +1070,6 @@ class BasePad3D(Transform3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_volume = transformed["volume"]           # Shape: (14, 120, 120)
         >>> transformed_mask3d = transformed["mask3d"]           # Shape: (14, 120, 120)
         >>> transformed_keypoints = transformed["keypoints"]     # Keypoints shifted by padding offsets
@@ -1188,7 +1187,6 @@ class Pad3D(BasePad3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> padded_volume = transformed["volume"]  # Shape: (14, 110, 120)
         >>> padded_mask3d = transformed["mask3d"]  # Shape: (14, 110, 120)
         >>> padded_keypoints = transformed["keypoints"]  # Keypoints shifted by padding
@@ -1332,7 +1330,6 @@ class PadIfNeeded3D(BasePad3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> padded_volume = transformed["volume"]           # Shape: (16, 128, 128)
         >>> padded_mask3d = transformed["mask3d"]           # Shape: (16, 128, 128)
         >>> padded_keypoints = transformed["keypoints"]     # Keypoints shifted by padding
@@ -1509,7 +1506,6 @@ class BaseCropAndPad3D(Transform3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> cropped_volume = transformed["volume"]           # Shape: (8, 64, 64)
         >>> cropped_mask3d = transformed["mask3d"]           # Shape: (8, 64, 64)
         >>> cropped_keypoints = transformed["keypoints"]     # Keypoints shifted relative to crop
@@ -1763,7 +1759,6 @@ class CenterCrop3D(BaseCropAndPad3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> cropped_volume = transformed["volume"]           # Shape: (16, 128, 128)
         >>> cropped_mask3d = transformed["mask3d"]           # Shape: (16, 128, 128)
         >>> cropped_keypoints = transformed["keypoints"]     # Keypoints shifted relative to center crop
@@ -1918,7 +1913,6 @@ class RandomCrop3D(BaseCropAndPad3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> cropped_volume = transformed["volume"]           # Shape: (16, 128, 128)
         >>> cropped_mask3d = transformed["mask3d"]           # Shape: (16, 128, 128)
         >>> cropped_keypoints = transformed["keypoints"]     # Keypoints shifted relative to random crop
@@ -2759,7 +2753,6 @@ class GridShuffle3D(Transform3D):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_volume = transformed['volume']           # Grid-shuffled volume
         >>> transformed_mask3d = transformed['mask3d']           # Grid-shuffled mask
         >>> transformed_keypoints = transformed['keypoints']     # Grid-shuffled keypoints

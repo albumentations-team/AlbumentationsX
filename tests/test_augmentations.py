@@ -1132,7 +1132,6 @@ def test_constrained_coarse_dropout_with_mask():
 
     _ = transform(image=image, mask=mask)
 
-    # Get holes
     params = transform.sample_parameters(
         *make_sampling_args(transform, {"image": image, "mask": mask}),
         SamplingContext.from_owner(transform, {}),

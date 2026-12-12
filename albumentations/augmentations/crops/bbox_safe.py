@@ -137,7 +137,6 @@ class BBoxSafeRandomCrop(BaseCrop):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = result['image']  # Cropped image containing all bboxes
         >>> transformed_mask = result['mask']    # Cropped mask
         >>> transformed_bboxes = result['bboxes']  # All bounding boxes preserved with adjusted coordinates
@@ -732,7 +731,6 @@ class AtLeastOneBBoxRandomCrop(BaseCropAndPad):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']       # Shape: (200, 200, 3)
         >>> transformed_mask = transformed['mask']         # Shape: (200, 200)
         >>> transformed_bboxes = transformed['bboxes']     # At least one bbox is guaranteed

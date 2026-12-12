@@ -1070,7 +1070,6 @@ class ThinPlateSpline(BaseDistortion):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create sample data
         >>> image = np.zeros((100, 100, 3), dtype=np.uint8)
         >>> mask = np.zeros((100, 100), dtype=np.uint8)
         >>> mask[25:75, 25:75] = 1  # Square mask

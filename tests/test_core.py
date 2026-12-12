@@ -244,7 +244,6 @@ def test_dual_transform(image):
             aug = DualTransform(p=1)
             aug(image=image, mask=mask)
 
-            # Get the actual calls
             calls = mocked_apply.call_args_list
             assert len(calls) == 2  # Should be called twice
 
@@ -287,10 +286,7 @@ def test_additional_targets(image):
 
 
 def test_check_bboxes_with_correct_values():
-    try:
-        check_bboxes(np.array([[0.1, 0.5, 0.8, 1.0, 1], [0.2, 0.5, 0.5, 0.6, 99]]))
-    except Exception as e:
-        pytest.fail(f"Unexpected Exception {e!r}")
+    check_bboxes(np.array([[0.1, 0.5, 0.8, 1.0, 1], [0.2, 0.5, 0.5, 0.6, 99]]))
 
 
 def test_check_bboxes_with_values_less_than_zero():

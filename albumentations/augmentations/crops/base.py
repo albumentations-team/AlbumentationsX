@@ -114,7 +114,6 @@ class BaseCrop(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = result['image']  # Will be 80x80
         >>> transformed_mask = result['mask']    # Will be 80x80
         >>> transformed_bboxes = result['bboxes']  # Bounding boxes adjusted to the cropped area
@@ -364,7 +363,6 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = result['image']  # Will be 224x224 with padding
         >>> transformed_mask = result['mask']    # Will be 224x224 with padding
         >>> transformed_bboxes = result['bboxes']  # Bounding boxes adjusted to the cropped and padded area
@@ -760,7 +758,6 @@ class _BaseRandomSizedCrop(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']  # Will be 64x64
         >>> transformed_mask = transformed['mask']    # Will be 64x64
         >>> transformed_bboxes = transformed['bboxes']  # Bounding boxes adjusted to new dimensions

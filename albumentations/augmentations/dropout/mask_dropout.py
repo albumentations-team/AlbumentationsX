@@ -112,7 +112,6 @@ class MaskDropout(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']  # Image with dropped out regions
         >>> transformed_mask = transformed['mask']    # Mask with dropped out regions
         >>> transformed_bboxes = transformed['bboxes']  # Remaining bboxes after dropout

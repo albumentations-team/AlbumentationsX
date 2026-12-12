@@ -112,7 +112,6 @@ class Pad(BorderCopyInstances, DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the padded data
         >>> padded_image = padded['image']  # Shape will be (140, 140, 3)
         >>> padded_mask = padded['mask']    # Shape will be (140, 140)
         >>> padded_bboxes = padded['bboxes']  # Bounding boxes coordinates adjusted to the padded image
@@ -433,7 +432,6 @@ class PadIfNeeded(Pad):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the padded data
         >>> padded_image = padded['image']  # Shape will be (150, 200, 3)
         >>> padded_mask = padded['mask']    # Shape will be (150, 200)
         >>> padded_bboxes = padded['bboxes']  # Bounding boxes adjusted for the padded image

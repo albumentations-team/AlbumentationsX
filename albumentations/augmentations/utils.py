@@ -157,7 +157,6 @@ class PCA:
     Examples:
         >>> import numpy as np
         >>> from albumentations.augmentations.utils import PCA
-        >>> # Create sample data
         >>> data = np.random.randn(100, 10)  # 100 samples, 10 features
         >>> # Initialize PCA to keep 3 components
         >>> pca = PCA(n_components=3)

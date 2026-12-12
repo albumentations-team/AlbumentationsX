@@ -423,25 +423,6 @@ def _cxcywh_boxpoints_corners(bboxes_cxcywh: np.ndarray) -> np.ndarray:
     )
 
 
-@pytest.mark.parametrize("angle_deg", ANGLES_FULL_ROUNDTRIP)
-def test_cxcywh_pipeline_equals_boxpoints_axis_aligned(angle_deg: int) -> None:
-    """Pipeline corners match cv2.boxPoints for axis-aligned angles (0°, ±90°, 180°, etc.)."""
-    shape = (200, 300)
-    cx, cy = 150.0, 100.0
-    w, h = 60.0, 40.0
-    bbox = np.array([[cx, cy, w, h, float(angle_deg)]], dtype=np.float32)
-
-    pipeline_corners = _cxcywh_pipeline_corners(bbox, shape)[0]
-    direct_corners = _cxcywh_boxpoints_corners(bbox)[0]
-
-    assert obb_corners_equivalent(
-        pipeline_corners,
-        direct_corners,
-        rtol=1e-5,
-        atol=1e-4,
-    ), f"Pipeline != boxPoints for angle {angle_deg}: pipeline={pipeline_corners}, direct={direct_corners}"
-
-
 @pytest.mark.parametrize("angle_deg", ANGLES_ALL)
 def test_cxcywh_pipeline_equals_boxpoints_general_angles(angle_deg: int) -> None:
     """Pipeline corners must match cv2.boxPoints for any angle."""

@@ -334,7 +334,6 @@ class Perspective(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']      # Perspective-transformed image
         >>> transformed_mask = transformed['mask']        # Perspective-transformed mask
         >>> transformed_bboxes = transformed['bboxes']    # Perspective-transformed bounding boxes
@@ -735,7 +734,6 @@ class Affine(BorderCopyInstances, DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']      # Image with affine transforms applied
         >>> transformed_mask = transformed['mask']        # Mask with affine transforms applied
         >>> transformed_bboxes = transformed['bboxes']    # Bounding boxes with affine transforms applied
@@ -1146,7 +1144,6 @@ class ShiftScaleRotate(Affine):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']      # Shifted, scaled and rotated image
         >>> transformed_mask = transformed['mask']        # Shifted, scaled and rotated mask
         >>> transformed_bboxes = transformed['bboxes']    # Shifted, scaled and rotated bounding boxes
@@ -1332,7 +1329,6 @@ class GridElasticDeform(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']      # Elastically deformed image
         >>> transformed_mask = transformed['mask']        # Elastically deformed mask
         >>> transformed_bboxes = transformed['bboxes']    # Elastically deformed bounding boxes
@@ -1553,7 +1549,6 @@ class RandomGridShuffle(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']     # Grid-shuffled image
         >>> transformed_mask = transformed['mask']       # Grid-shuffled mask
         >>> transformed_bboxes = transformed['bboxes']   # Grid-shuffled bounding boxes

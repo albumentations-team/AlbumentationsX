@@ -131,7 +131,6 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']  # 50x50 image centered on mask region
         >>> transformed_mask = transformed['mask']    # 50x50 mask showing part of non-empty region
         >>> transformed_bboxes = transformed['bboxes']  # Bounding boxes adjusted to new coordinates

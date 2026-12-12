@@ -238,7 +238,6 @@ class TestCIEnvironmentDetection:
         TelemetryClient._instance = None
         TelemetryClient._initialized = False
 
-        # Set CI environment
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
 
         client = TelemetryClient()
@@ -253,7 +252,6 @@ class TestCIEnvironmentDetection:
         """Test that detect_environment returns 'ci' when in CI."""
         from albumentations.core.analytics.collectors import detect_environment
 
-        # Set CI environment
         monkeypatch.setenv("CI", "true")
         assert detect_environment() == "ci"
 
@@ -528,7 +526,6 @@ class TestComposeInitEvent:
             pipeline_hash="abcdef1234567890" * 4,  # Long hash
         )
 
-        # Get event dict
         data = event.to_dict()
 
         # Check that all transforms are included (no exclusions for Mixpanel!)
@@ -726,7 +723,6 @@ def test_environment_variables(monkeypatch, env_var, env_value, expected, tmp_pa
     for var in ["ALBUMENTATIONS_NO_TELEMETRY", "ALBUMENTATIONS_OFFLINE"]:
         monkeypatch.delenv(var, raising=False)
 
-    # Set the test env var
     monkeypatch.setenv(env_var, env_value)
 
     # Create new settings instance to pick up env vars
@@ -748,7 +744,6 @@ def test_settings_manager(monkeypatch):
 
     from albumentations.core.analytics.settings import SettingsManager
 
-    # Create a temporary settings file
     with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".json") as f:
         temp_path = Path(f.name)
 

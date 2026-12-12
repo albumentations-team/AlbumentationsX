@@ -473,18 +473,15 @@ def test_serialization_conversion_without_totensor(
 ):
     image = SQUARE_UINT8_IMAGE
 
-    # Step 1: Load transform from file
     current_directory = Path(__file__).resolve().parent
     files_directory = current_directory / "files"
     transform_file_path = files_directory / transform_file_name
     transform = A.load(transform_file_path, data_format="json")
     transform.set_random_seed(seed)
-    # Step 2: Serialize it to buffer in memory
     buffer = io.StringIO()
     A.save(transform, buffer, data_format=data_format)
     buffer.seek(0)  # Reset buffer position to the beginning
 
-    # Step 3: Load transform from this memory buffer
     transform_from_buffer = A.load(buffer, data_format=data_format)
     transform_from_buffer.set_random_seed(seed)
     # Ensure the buffer is closed after use
@@ -527,7 +524,6 @@ def test_serialization_conversion_with_totensor(
 ) -> None:
     image = SQUARE_UINT8_IMAGE
 
-    # Load transform from file
     current_directory = Path(__file__).resolve().parent
     files_directory = current_directory / "files"
     transform_file_path = files_directory / transform_file_name
@@ -535,12 +531,10 @@ def test_serialization_conversion_with_totensor(
     transform = A.load(transform_file_path, data_format="json")
     transform.set_random_seed(seed)
 
-    # Serialize it to buffer in memory
     buffer = io.StringIO()
     A.save(transform, buffer, data_format=data_format)
     buffer.seek(0)  # Reset buffer position to the beginning
 
-    # Load transform from this memory buffer
     transform_from_buffer = A.load(buffer, data_format=data_format)
     transform_from_buffer.set_random_seed(seed)
     buffer.close()  # Ensure the buffer is closed after use

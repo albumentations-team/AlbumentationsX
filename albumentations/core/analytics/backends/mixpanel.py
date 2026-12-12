@@ -93,7 +93,6 @@ class MixpanelBackend:
                 json.dumps(event_data).encode("utf-8"),
             ).decode("utf-8")
 
-            # Send request
             data = f"data={encoded_data}".encode()
             req = urllib.request.Request(
                 self.MIXPANEL_URL,

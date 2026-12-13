@@ -850,9 +850,14 @@ class Vignetting(ImageOnlyTransform):
         return fpixel.apply_vignette(img, intensity, center_x, center_y)
 
     def apply_to_images(
-        self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        intensity: float,
+        center_x: float,
+        center_y: float,
+        **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return self._apply_to_batch_same_shape(images, lambda image: self.apply(image, **params))
+        return fpixel.apply_vignette_batch(images, intensity, center_x, center_y)
 
     def sample_parameters(
         self,

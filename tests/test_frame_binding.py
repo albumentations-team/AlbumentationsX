@@ -1044,3 +1044,62 @@ def test_frame_labels_longer_than_the_input_strings_are_not_cut() -> None:
     )
 
     assert result["frame_annotations"][0]["label"].tolist() == ["right_eye"]
+
+
+@pytest.mark.parametrize(
+    ("frame_count", "dtype"),
+    [
+        (257, torch.uint8),
+        (2050, torch.float16),
+    ],
+)
+def test_frame_mask_restoration_handles_large_frame_counts_without_index_overflow(
+    frame_count: int,
+    dtype: torch.dtype,
+) -> None:
+    images = np.zeros((frame_count, 2, 2, 3), dtype=np.uint8)
+    frames = [{"mask": torch.full((2, 2), idx % 2, dtype=dtype)} for idx in range(frame_count)]
+    pipe = A.ReplayCompose([A.HorizontalFlip(p=1)], frame_binding=["images", "frame_annotations"], telemetry=False)
+
+    out = pipe(images=images, frame_annotations=frames)
+    replayed = A.ReplayCompose.replay(out["replay"], images=images, frame_annotations=frames)
+
+    for restored in (out["frame_annotations"], replayed["frame_annotations"]):
+        assert all(torch.equal(row["mask"], src["mask"]) for row, src in zip(restored, frames, strict=True))
+
+
+def test_index_axis_handles_negative_stride_and_empty_selections() -> None:
+    tensor = torch.arange(10, dtype=torch.uint8).reshape(5, 2)
+    reversed_idx = np.array([4, 2, 0], dtype=np.int64)[::-1]
+    selected = A.Compose._index_axis(tensor, reversed_idx, 0)
+    assert torch.equal(selected, tensor[[0, 2, 4]])
+
+    empty_bool = np.zeros(5, dtype=bool)
+    empty_selected = A.Compose._index_axis(tensor, empty_bool, 0)
+    assert empty_selected.shape == (0, 2)
+    assert empty_selected.dtype == torch.uint8
+
+
+def test_bound_instances_with_many_uint8_torch_masks() -> None:
+    instance_count = 257
+    images = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+    instances = [
+        {
+            "mask": torch.full((2, 2), 1 if (idx % 2 == 1 or idx == 256) else 0, dtype=torch.uint8),
+            "bbox": np.array([0.0, 0.0, 2.0, 2.0], dtype=np.float32),
+        }
+        for idx in range(instance_count)
+    ]
+    pipe = A.Compose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        instance_binding=["masks", "bboxes"],
+        frame_binding=["images", "frame_annotations"],
+        telemetry=False,
+    )
+
+    out = pipe(images=images, frame_annotations=[{"instances": instances}])
+    restored = out["frame_annotations"][0]["instances"]
+    expected = [inst for idx, inst in enumerate(instances) if idx % 2 == 1 or idx == 256]
+    assert len(restored) == len(expected)
+    assert all(np.array_equal(row["mask"], src["mask"].numpy()) for row, src in zip(restored, expected, strict=True))

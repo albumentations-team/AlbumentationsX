@@ -196,3 +196,86 @@ def test_uniform_temporal_subsample_preserves_channel_free_numpy_layout() -> Non
 
     assert result.shape == (4, 5, 7)
     np.testing.assert_array_equal(result, video[[0, 1, 3, 5]])
+
+
+@pytest.mark.parametrize(
+    "frame_indices",
+    [
+        [],
+        [2, 0, 2],
+        [3, 1, 0, 2, 99],
+        list(range(64)),
+        list(range(64)) + [2, 0, 2],
+    ],
+)
+@pytest.mark.parametrize("row_count", [16, 600])
+def test_select_annotation_rows_grouped_matches_direct_for_unsorted_and_repeated_frames(
+    frame_indices: list[int],
+    row_count: int,
+) -> None:
+    from albumentations.augmentations.other.temporal_functional import (
+        _select_annotation_rows_direct,
+        select_annotation_rows,
+    )
+
+    rng = np.random.default_rng(137)
+    num_frames = 64
+    frame_ids = rng.integers(0, num_frames, size=row_count)
+    instance_frame_ids = np.concatenate([np.arange(num_frames), rng.integers(0, num_frames, size=num_frames)])
+    instance_ids = np.array(
+        [rng.choice(np.flatnonzero(instance_frame_ids == int(fid))) for fid in frame_ids],
+        dtype=np.intp,
+    )
+
+    got_rows, got_frames, got_instances = select_annotation_rows(
+        frame_ids,
+        frame_indices,
+        instance_ids,
+        instance_frame_ids,
+    )
+    exp_rows, exp_frames, exp_instances = _select_annotation_rows_direct(
+        frame_ids,
+        frame_indices,
+        instance_ids,
+        instance_frame_ids,
+    )
+
+    np.testing.assert_array_equal(got_rows, exp_rows)
+    np.testing.assert_array_equal(got_frames, exp_frames)
+    assert got_instances is not None and exp_instances is not None
+    np.testing.assert_array_equal(got_instances, exp_instances)
+
+
+def test_uniform_temporal_subsample_large_frame_selection_preserves_bound_instances() -> None:
+    num_frames = 32
+    images = make_indexed_video(num_frames)
+    frame_annotations = [
+        {
+            "instances": [
+                {
+                    "mask": np.full(images.shape[1:3], frame_idx + 1, dtype=np.uint8),
+                    "bbox": np.array([1.0, 1.0, 5.0, 3.0], dtype=np.float32),
+                    "keypoints": np.array([[2.0, 2.0]], dtype=np.float32),
+                    "bbox_labels": {"label": frame_idx},
+                }
+            ]
+        }
+        for frame_idx in range(num_frames)
+    ]
+    pipe = A.ReplayCompose(
+        [A.UniformTemporalSubsample(num_frames=32)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["label"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        frame_binding=["images", "frame_annotations"],
+        telemetry=False,
+    )
+
+    out = pipe(images=images, frame_annotations=frame_annotations)
+    replayed = A.ReplayCompose.replay(out["replay"], images=images, frame_annotations=frame_annotations)
+
+    assert len(out["frame_annotations"]) == 32
+    for idx, frame in enumerate(out["frame_annotations"]):
+        assert frame["instances"][0]["bbox_labels"]["label"] == idx
+        np.testing.assert_array_equal(frame["instances"][0]["mask"], frame_annotations[idx]["instances"][0]["mask"])
+        assert replayed["frame_annotations"][idx]["instances"][0]["bbox_labels"]["label"] == idx

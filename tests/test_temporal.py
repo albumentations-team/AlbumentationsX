@@ -205,6 +205,7 @@ def test_uniform_temporal_subsample_preserves_channel_free_numpy_layout() -> Non
         [2, 0, 2],
         [3, 1, 0, 2, 99],
         list(range(64)),
+        list(range(64)) + [2, 0, 2],
     ],
 )
 @pytest.mark.parametrize("row_count", [16, 600])

@@ -1262,6 +1262,32 @@ def apply_vignette(
     return multiply(img, vignette_mask[..., None])
 
 
+def apply_vignette_batch(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    intensity: float,
+    center_x: float,
+    center_y: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply vignetting to a batch of images using a single shared radial gradient mask.
+
+    Args:
+        images (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input batch of shape (N, H, W, C).
+        intensity (float): Strength of darkening at corners, in [0, 1].
+        center_x (float): Horizontal center of the vignette as fraction of width, in [0, 1].
+        center_y (float): Vertical center of the vignette as fraction of height, in [0, 1].
+
+    Returns:
+        NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Batch with vignetting applied.
+
+    """
+    if 0 in images.shape[:3]:
+        return images.copy()
+
+    height, width = images.shape[1:3]
+    vignette_mask = _create_vignette_mask(height, width, intensity, center_x, center_y)
+    return multiply(images, vignette_mask[None, ..., None])
+
+
 def apply_film_grain(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     grain: np.ndarray,
@@ -1490,6 +1516,7 @@ __all__ = [
     "apply_plasma_brightness_contrast_batch",
     "apply_plasma_shadow",
     "apply_vignette",
+    "apply_vignette_batch",
     "auto_contrast",
     "create_contrast_lut",
     "create_corner_illumination_gradient",

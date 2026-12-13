@@ -96,6 +96,53 @@ class TestVignetting:
         assert restored.center_range == aug.center_range
         assert restored.p == aug.p
 
+    def test_batch_builds_vignette_mask_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from albumentations.augmentations.pixel import _functional_illumination
+
+        calls = 0
+        original = _functional_illumination._create_vignette_mask
+
+        def counted(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(_functional_illumination, "_create_vignette_mask", counted)
+        images = np.full((8, 32, 32, 3), 200, dtype=np.uint8)
+        pipe = A.ReplayCompose([A.Vignetting(p=1.0)], seed=137)
+
+        result = pipe(images=images)
+        assert calls == 1
+        replayed = A.ReplayCompose.replay(result["replay"], images=images)
+        assert calls == 2
+        np.testing.assert_array_equal(replayed["images"], result["images"])
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+    @pytest.mark.parametrize("channels", [1, 3, 5])
+    def test_batch_matches_single_image_and_preserves_input(self, dtype: type, channels: int) -> None:
+        rng = np.random.default_rng(137)
+        if dtype == np.uint8:
+            base = rng.integers(0, 256, size=(8, 24, 24, channels), dtype=np.uint8)
+        else:
+            base = rng.random((8, 24, 24, channels), dtype=np.float32).astype(dtype)
+
+        for batch in (base, base[:, ::-1, :, :], base[::2]):
+            original = batch.copy()
+            got = fpixel.apply_vignette_batch(batch, intensity=0.6, center_x=0.35, center_y=0.65)
+            expected = np.empty_like(batch)
+            for idx in range(batch.shape[0]):
+                expected[idx] = fpixel.apply_vignette(batch[idx], intensity=0.6, center_x=0.35, center_y=0.65)
+
+            np.testing.assert_array_equal(got, expected)
+            np.testing.assert_array_equal(batch, original)
+
+    @pytest.mark.parametrize("shape", [(0, 16, 16, 3), (2, 0, 16, 3), (2, 16, 0, 3)])
+    def test_batch_empty_inputs(self, shape: tuple[int, int, int, int]) -> None:
+        images = np.empty(shape, dtype=np.uint8)
+        result = fpixel.apply_vignette_batch(images, intensity=0.5, center_x=0.5, center_y=0.5)
+        assert result.shape == shape
+        assert result.dtype == np.uint8
+
 
 # ===========================================================================
 # ChannelSwap

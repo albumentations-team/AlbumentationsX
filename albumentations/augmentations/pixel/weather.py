@@ -1154,7 +1154,6 @@ class Spatter(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image
         >>> image = np.ones((300, 300, 3), dtype=np.uint8) * 200  # Light gray background
         >>> # Add some gradient to make effects more visible
         >>> for i in range(300):

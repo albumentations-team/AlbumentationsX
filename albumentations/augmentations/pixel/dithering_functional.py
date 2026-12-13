@@ -605,7 +605,6 @@ def error_diffusion_dither(
     for channel_idx in range(num_channels):
         channel = result[..., channel_idx].copy()
 
-        # Process pixels
         for row_idx in range(height):
             # Determine scan direction
             if serpentine and row_idx % 2 == 1:

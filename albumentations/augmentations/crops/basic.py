@@ -103,7 +103,6 @@ class RandomCrop(BaseCropAndPad):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']  # Will be 64x64
         >>> transformed_mask = transformed['mask']    # Will be 64x64
         >>> transformed_bboxes = transformed['bboxes']  # Bounding boxes adjusted to the cropped area
@@ -276,7 +275,6 @@ class CenterCrop(BaseCropAndPad):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']  # Will be 64x64
         >>> transformed_mask = transformed['mask']    # Will be 64x64
         >>> transformed_bboxes = transformed['bboxes']  # Bounding boxes adjusted to the cropped area
@@ -449,7 +447,6 @@ class Crop(BaseCropAndPad):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']  # Will be 60x60 - cropped from (20,20) to (80,80)
         >>> transformed_mask = transformed['mask']    # Will be 60x60
         >>> transformed_bboxes = transformed['bboxes']  # Bounding boxes adjusted to the cropped area
@@ -548,7 +545,6 @@ class Crop(BaseCropAndPad):
         self.x_max = x_max
         self.y_max = y_max
 
-    # New helper function for computing minimum padding
     def _compute_min_padding(self, image_height: int, image_width: int) -> tuple[int, int, int, int]:
         pad_top = 0
         pad_bottom = max(0, self.y_max - image_height)
@@ -556,7 +552,6 @@ class Crop(BaseCropAndPad):
         pad_right = max(0, self.x_max - image_width)
         return pad_top, pad_bottom, pad_left, pad_right
 
-    # New helper function for distributing and adjusting padding
     def _compute_adjusted_padding(
         self,
         pad_top: int,

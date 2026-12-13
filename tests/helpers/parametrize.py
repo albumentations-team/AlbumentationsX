@@ -66,7 +66,6 @@ def get_transforms_with_categories(
         List of (transform_class, params) tuples
 
     """
-    # Get base transforms
     if transform_type == "2d":
         transforms = get_primary_2d_transform_params(custom_arguments=custom_arguments)
     elif transform_type == "dual":

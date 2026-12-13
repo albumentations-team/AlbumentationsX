@@ -455,7 +455,6 @@ class RandomSizedCrop(_BaseRandomSizedCrop):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']       # Shape: (64, 64, 3)
         >>> transformed_mask = transformed['mask']         # Shape: (64, 64)
         >>> transformed_bboxes = transformed['bboxes']     # Bounding boxes adjusted to new crop and size
@@ -634,7 +633,6 @@ class RandomResizedCrop(_BaseRandomSizedCrop):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed data
         >>> transformed_image = transformed['image']       # Shape: (64, 64, 3)
         >>> transformed_mask = transformed['mask']         # Shape: (64, 64)
         >>> transformed_bboxes = transformed['bboxes']     # Bounding boxes adjusted to new crop and size

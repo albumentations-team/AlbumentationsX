@@ -193,7 +193,6 @@ class RandomScale(_ResizeByScale):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create sample data for demonstration
         >>> image = np.zeros((100, 100, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize scaling effects
         >>> cv2.rectangle(image, (25, 25), (75, 75), (255, 0, 0), -1)  # Red square
@@ -231,7 +230,6 @@ class RandomScale(_ResizeByScale):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed results
         >>> scaled_image = result['image']        # Dimensions will be between 70-150 pixels
         >>> scaled_mask = result['mask']          # Mask scaled proportionally to image
         >>> scaled_bboxes = result['bboxes']      # Bounding boxes adjusted to new dimensions
@@ -447,7 +445,6 @@ class BaseMaxSizeTransform(_ResizeByScale):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get results
         >>> transformed_image = result['image']  # Shape will be approximately (122, 245, 3)
         >>> transformed_mask = result['mask']    # Shape will be approximately (122, 245)
         >>> transformed_bboxes = result['bboxes']
@@ -797,7 +794,6 @@ class Resize(DualTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create sample data for demonstration
         >>> image = np.zeros((100, 100, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize resize effects
         >>> cv2.rectangle(image, (25, 25), (75, 75), (255, 0, 0), -1)  # Red square
@@ -836,7 +832,6 @@ class Resize(DualTransform):
         ...     keypoint_labels=keypoint_labels
         ... )
         >>>
-        >>> # Get the transformed results
         >>> resized_image = result['image']        # Shape will be (224, 224, 3)
         >>> resized_mask = result['mask']          # Shape will be (224, 224)
         >>> resized_bboxes = result['bboxes']      # Bounding boxes scaled to new dimensions

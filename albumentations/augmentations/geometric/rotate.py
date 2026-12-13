@@ -118,14 +118,12 @@ class RandomRotate90(DualTransform):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
-        >>> # Create example data
         >>> image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
         >>> mask = np.random.randint(0, 2, (100, 100), dtype=np.uint8)
         >>> bboxes = np.array([[10, 10, 50, 50], [40, 40, 80, 80]], dtype=np.float32)
         >>> bbox_labels = [1, 2]  # Class labels for bounding boxes
         >>> keypoints = np.array([[20, 30], [60, 70]], dtype=np.float32)
         >>> keypoint_labels = [0, 1]  # Labels for keypoints
-        >>> # Define the transform
         >>> transform = A.Compose([
         ...     A.RandomRotate90(p=1.0),
         ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['bbox_labels']),
@@ -361,14 +359,12 @@ class Rotate(BorderCopyInstances, DualTransform):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
-        >>> # Create example data
         >>> image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
         >>> mask = np.random.randint(0, 2, (100, 100), dtype=np.uint8)
         >>> bboxes = np.array([[10, 10, 50, 50], [40, 40, 80, 80]], dtype=np.float32)
         >>> bbox_labels = [1, 2]  # Class labels for bounding boxes
         >>> keypoints = np.array([[20, 30], [60, 70]], dtype=np.float32)
         >>> keypoint_labels = [0, 1]  # Labels for keypoints
-        >>> # Define the transform
         >>> transform = A.Compose([
         ...     A.Rotate(angle_range=(-45, 45), p=1.0),
         ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['bbox_labels']),
@@ -685,14 +681,12 @@ class SafeRotate(Affine):
     Examples:
         >>> import numpy as np
         >>> import albumentations as A
-        >>> # Create example data
         >>> image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
         >>> mask = np.random.randint(0, 2, (100, 100), dtype=np.uint8)
         >>> bboxes = np.array([[10, 10, 50, 50], [40, 40, 80, 80]], dtype=np.float32)
         >>> bbox_labels = [1, 2]  # Class labels for bounding boxes
         >>> keypoints = np.array([[20, 30], [60, 70]], dtype=np.float32)
         >>> keypoint_labels = [0, 1]  # Labels for keypoints
-        >>> # Define the transform
         >>> transform = A.Compose([
         ...     A.SafeRotate(angle_range=(-45, 45), p=1.0),
         ... ], bbox_params=A.BboxParams(coord_format='pascal_voc', label_fields=['bbox_labels']),

@@ -470,7 +470,6 @@ def test_compose_with_keypoint_noop(keypoints, keypoint_format: str, labels: int
 
 
 def test_compose_with_keypoint_noop_error_label_fields() -> None:
-    # Now with Pydantic validation, the error is caught during Compose creation (fail fast)
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError, match=r"'str' instances are not allowed as a Sequence value"):
@@ -1164,7 +1163,6 @@ def test_keypoint_remap_methods(image_shape, keypoints, distortion_type):
         map_x = transformed[:, 0].reshape(h, w).astype(np.float32)
         map_y = transformed[:, 1].reshape(h, w).astype(np.float32)
 
-    # Get results from both methods
     result_direct = fgeometric.remap_keypoints(keypoints, map_x, map_y, image_shape)
     result_mask = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, image_shape)
 

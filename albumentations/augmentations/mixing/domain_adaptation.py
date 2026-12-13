@@ -303,7 +303,6 @@ class HistogramMatching(BaseDomainAdaptation):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create sample images for demonstration
         >>> # Source image: dark image with low contrast
         >>> source_image = np.ones((100, 100, 3), dtype=np.uint8) * 50  # Dark gray image
         >>> source_image[30:70, 30:70] = 100  # Add slightly brighter square in center
@@ -444,7 +443,6 @@ class FDA(BaseDomainAdaptation):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create sample images for demonstration
         >>> # Source image: synthetic or simulated image (e.g., from a rendered game environment)
         >>> source_img = np.zeros((100, 100, 3), dtype=np.uint8)
         >>> # Create a pattern in the source image
@@ -636,7 +634,6 @@ class PixelDistributionAdaptation(BaseDomainAdaptation):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create sample images for demonstration
         >>> # Source image: simulated image from domain A (e.g., medical scan from one scanner)
         >>> source_image = np.random.normal(100, 20, (100, 100, 3)).clip(0, 255).astype(np.uint8)
         >>>

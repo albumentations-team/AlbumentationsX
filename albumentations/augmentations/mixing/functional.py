@@ -945,7 +945,6 @@ def get_opposite_crop_coords(
         # Should be unreachable due to Literal type hint, but good practice
         raise ValueError(f"Invalid cell_position: {cell_position}")
 
-    # Calculate bottom-right corner
     x_max = x_min + crop_w
     y_max = y_min + crop_h
 

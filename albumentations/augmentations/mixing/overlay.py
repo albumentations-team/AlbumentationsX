@@ -113,7 +113,6 @@ class OverlayElements(DualTransform):
         ...     }
         ... ]
         >>>
-        >>> # Create the transform
         >>> transform = A.Compose([
         ...     A.OverlayElements(p=1.0),
         ... ])

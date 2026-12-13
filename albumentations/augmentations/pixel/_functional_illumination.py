@@ -1046,8 +1046,6 @@ def create_contrast_lut(
     # "pil" method
     scale = max_value / (max_intensity - min_intensity)
     indices = np.arange(256, dtype=np.float32)
-    # Changed: Use np.round to get 128 for middle value
-    # Test expects [0, 128, 255] for range [0, 2]
     lut = np.clip(np.round((indices - min_intensity) * scale), 0, max_value).astype(np.uint8)
     lut[:min_intensity] = 0
     lut[max_intensity + 1 :] = max_value
@@ -1104,7 +1102,6 @@ def get_histogram_bounds(hist: np.ndarray, cutoff: float) -> tuple[int, int]:
             max_intensity = i
             break
 
-    # Handle edge cases
     if min_intensity < 0 or max_intensity < 0 or min_intensity > max_intensity:
         mid_point = (len(hist) - 1) // 2
         return mid_point, mid_point

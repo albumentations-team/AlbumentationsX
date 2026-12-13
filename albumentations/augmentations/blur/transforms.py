@@ -99,7 +99,6 @@ class Blur(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize blur effects
         >>> cv2.rectangle(image, (50, 50), (250, 250), (255, 0, 0), -1)  # Red square
@@ -251,7 +250,6 @@ class MotionBlur(Blur):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize motion blur effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square
@@ -512,7 +510,6 @@ class MedianBlur(Blur):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize blur effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square
@@ -679,7 +676,6 @@ class GaussianBlur(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize blur effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square
@@ -982,7 +978,6 @@ class GlassBlur(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize glass blur effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square
@@ -1201,7 +1196,6 @@ class AdvancedBlur(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize blur effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square
@@ -1501,7 +1495,6 @@ class Defocus(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize defocus effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square
@@ -1643,7 +1636,6 @@ class ZoomBlur(ImageOnlyTransform):
         >>> import albumentations as A
         >>> import cv2
         >>>
-        >>> # Create a sample image for demonstration
         >>> image = np.zeros((300, 300, 3), dtype=np.uint8)
         >>> # Add some shapes to visualize zoom blur effects
         >>> cv2.rectangle(image, (100, 100), (200, 200), (255, 0, 0), -1)  # Red square

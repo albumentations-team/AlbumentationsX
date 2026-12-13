@@ -2090,7 +2090,6 @@ class Compose(BaseCompose, HubMixin):
 
     @strict.setter
     def strict(self, value: bool) -> None:
-        # if value and not self._strict:
         if value:
             # Only validate when enabling strict mode
             self._validate_strict()

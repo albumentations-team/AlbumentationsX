@@ -4,13 +4,14 @@ import numpy as np
 import pytest
 
 import albumentations as A
+import albumentations.augmentations.geometric.functional as fgeometric
 
 
 class TestRandomScaleOBB:
     """Test RandomScale transform with OBB bboxes."""
 
     @pytest.mark.parametrize("scale_range", [(-0.3, 0.3), (0.1, 0.5), (-0.5, -0.1)])
-    @pytest.mark.parametrize("angle", [0, 45, 90, -30, 135, -90])  # Removed 180 (equivalent to -180)
+    @pytest.mark.parametrize("angle", [0, 45, 90, -30, 135, -90])
     def test_random_scale_preserves_obb_angles(self, scale_range, angle):
         """Test that RandomScale preserves OBB angles since it's uniform scaling."""
         image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
@@ -302,26 +303,14 @@ class TestResizeOBB:
 class TestResizeOBBEdgeCases:
     """Test edge cases for OBB resize transforms."""
 
-    def test_resize_very_small_scale_difference(self):
-        """Test that tiny scale differences are treated as uniform."""
-        image = np.random.randint(0, 256, (100, 100, 3), dtype=np.uint8)
-        obb_boxes = np.array([[0.2, 0.3, 0.4, 0.5, 45.0]], dtype=np.float32)
-        bbox_labels = [1]
+    @pytest.mark.parametrize(("side", "expected_angle"), [(20_000_000, 45.0), (10_000_000, np.degrees(np.arctan(0.5)))])
+    def test_resize_uniform_scale_cutoff(self, side: int, expected_angle: float) -> None:
+        # A 1x2 output gives a scale difference of 1/side. At 1e-7 the long edge's slope halves.
+        boxes = np.array([[0.2, 0.4, 0.8, 0.6, 45.0]], dtype=np.float32)
 
-        # Scale to 200x200.001 (almost uniform, should be treated as uniform due to 1e-7 tolerance)
-        transform = A.Compose(
-            [A.Resize(height=200, width=200, p=1.0)],
-            bbox_params=A.BboxParams(
-                coord_format="albumentations",
-                bbox_type="obb",
-                label_fields=["bbox_labels"],
-            ),
-        )
+        result = fgeometric.resize_bboxes(boxes, (side, side), (1, 2), bbox_type="obb")
 
-        result = transform(image=image, bboxes=obb_boxes, bbox_labels=bbox_labels)
-
-        # Should preserve angle exactly
-        np.testing.assert_allclose(result["bboxes"][0][:5], obb_boxes[0][:5], atol=1e-6, rtol=1e-5, equal_nan=False)
+        assert result[0, 4] == pytest.approx(expected_angle, abs=1e-5)
 
     @pytest.mark.parametrize("original_angle", [-180, -90, 0, 90, 180, 270, -270])
     def test_angle_normalization(self, original_angle):

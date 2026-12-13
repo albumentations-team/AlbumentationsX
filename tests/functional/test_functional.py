@@ -3097,7 +3097,6 @@ def test_add_rain_brightness(brightness_coefficient):
         rain_drops=rain_drops,
     )
 
-    # Convert to HSV to check brightness
     original_hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
     result_hsv = cv2.cvtColor(result, cv2.COLOR_RGB2HSV)
 

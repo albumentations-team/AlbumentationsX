@@ -881,9 +881,9 @@ def transform_cube(cube: np.ndarray, index: int) -> np.ndarray:
         2: lambda x: np.rot90(x, k=2, axes=(1, 2)),
         3: lambda x: np.rot90(x, k=3, axes=(1, 2)),
         # Next 4: flip 180° about axis 1, then rotate around axis 0 (indices 4-7)
-        4: lambda x: x[::-1, :, ::-1],  # was: np.flip(x, axis=(0, 2))
+        4: lambda x: x[::-1, :, ::-1],
         5: lambda x: np.rot90(np.rot90(x, k=2, axes=(0, 2)), k=1, axes=(1, 2)),
-        6: lambda x: x[::-1, ::-1, :],  # was: np.flip(x, axis=(0, 1))
+        6: lambda x: x[::-1, ::-1, :],
         7: lambda x: np.rot90(np.rot90(x, k=2, axes=(0, 2)), k=3, axes=(1, 2)),
         # Next 8: split between 90° and 270° about axis 1, then rotate around axis 2 (indices 8-15)
         8: lambda x: np.rot90(x, k=1, axes=(0, 2)),
@@ -904,13 +904,13 @@ def transform_cube(cube: np.ndarray, index: int) -> np.ndarray:
         22: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=2, axes=(0, 2)),
         23: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=3, axes=(0, 2)),
         # Reflected versions (24-47) - same as above but with initial reflection
-        24: lambda x: x[:, :, ::-1],  # was: np.flip(x, axis=2)
+        24: lambda x: x[:, :, ::-1],
         25: lambda x: x.transpose(0, 2, 1, *range(3, x.ndim)),
-        26: lambda x: x[:, ::-1, :],  # was: np.flip(x, axis=1)
+        26: lambda x: x[:, ::-1, :],
         27: lambda x: np.rot90(x[:, :, ::-1], k=3, axes=(1, 2)),
-        28: lambda x: x[::-1, :, :],  # was: np.flip(x, axis=0)
+        28: lambda x: x[::-1, :, :],
         29: lambda x: np.rot90(x[::-1, :, :], k=1, axes=(1, 2)),
-        30: lambda x: x[::-1, ::-1, ::-1],  # was: np.flip(x, axis=(0, 1, 2))
+        30: lambda x: x[::-1, ::-1, ::-1],
         31: lambda x: np.rot90(x[::-1, :, :], k=-1, axes=(1, 2)),
         32: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim)),
         33: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[::-1, :, :],

@@ -604,7 +604,6 @@ def test_obb_rot90_offset_box_analytical(offset_x: float, offset_y: float, k: in
     result_bboxes = fgeometric.bboxes_rot90(bboxes, k_to_group_element[k], bbox_type="obb")
     output_bbox = result_bboxes[0]
 
-    # Compute expected
     obb_array = np.array([input_bbox], dtype=np.float32)
     polygon = obb_to_polygons(obb_array)[0]
 

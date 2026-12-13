@@ -294,7 +294,7 @@ def test_to_tensor_v2_images_masks():
     transformed = transform(
         image=image,
         mask=mask,
-        masks=np.stack([mask] * 2),  # Now passing stacked numpy array
+        masks=np.stack([mask] * 2),
         images=np.stack([image] * 2),  # Stacked numpy array
     )
 
@@ -302,7 +302,7 @@ def test_to_tensor_v2_images_masks():
     assert isinstance(transformed["image"], torch.Tensor)
     assert isinstance(transformed["mask"], torch.Tensor)
     assert isinstance(transformed["masks"], torch.Tensor)
-    assert isinstance(transformed["images"], torch.Tensor)  # Now checking single tensor
+    assert isinstance(transformed["images"], torch.Tensor)
 
     assert transformed["image"].shape == (3, 100, 100)  # (C, H, W)
     assert transformed["mask"].shape == (100, 100)  # (H, W)

@@ -738,7 +738,7 @@ def test_assemble_single_cell(processed_cell_data_1) -> None:
     target_shape_img = (50, 50, 3)  # RGB image
     target_shape_mask = (50, 50)  # 2D Mask
     dtype = np.uint8
-    fill_value = 0  # Define fill value
+    fill_value = 0
 
     # Test for image
     canvas_img = assemble_mosaic_from_processed_cells(
@@ -777,7 +777,7 @@ def test_assemble_multiple_non_overlapping(processed_cell_data_1, processed_cell
     target_shape_img = (120, 120, 3)  # Target canvas size
     target_shape_mask = (120, 120)
     dtype = np.uint8
-    fill_value = 0  # Define fill value
+    fill_value = 0
 
     # Test for image
     canvas_img = assemble_mosaic_from_processed_cells(

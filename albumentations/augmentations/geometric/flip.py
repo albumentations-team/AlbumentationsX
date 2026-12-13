@@ -266,7 +266,6 @@ class HorizontalFlip(DualTransform):
         >>> # Apply the transform
         >>> transformed = transform(image=image, mask=mask, bboxes=bboxes, keypoints=keypoints)
         >>>
-        >>> # Get the transformed data
         >>> flipped_image = transformed["image"]  # Image flipped horizontally
         >>> flipped_mask = transformed["mask"]    # Mask flipped horizontally
         >>> flipped_bboxes = transformed["bboxes"]  # BBox coordinates adjusted for horizontal flip

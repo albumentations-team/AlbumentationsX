@@ -164,7 +164,6 @@ class BaseDropout(DualTransform):
         >>> # Apply the transform
         >>> transformed = transform(image=image, mask=mask, bboxes=bboxes)
         >>>
-        >>> # Get the transformed data
         >>> dropout_image = transformed["image"]      # Image with random holes filled with 0
         >>> dropout_mask = transformed["mask"]        # Mask with same holes filled with 1
         >>> dropout_bboxes = transformed["bboxes"]    # Bboxes filtered by visibility threshold

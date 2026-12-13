@@ -1590,7 +1590,9 @@ class BaseCompose(InvocationRngOwner, Serializable):
         if isinstance(array, torch.Tensor) and isinstance(index, np.ndarray):
             if np.issubdtype(index.dtype, np.bool_):
                 index = np.flatnonzero(index)
-            index_tensor = array.new_tensor(index.tolist()).long()
+            if any(stride < 0 for stride in index.strides):
+                index = np.ascontiguousarray(index)
+            index_tensor = torch.as_tensor(index, dtype=torch.long, device=array.device)
             return array.index_select(axis % array.ndim, index_tensor)
         selection = [slice(None)] * array.ndim
         selection[axis] = index

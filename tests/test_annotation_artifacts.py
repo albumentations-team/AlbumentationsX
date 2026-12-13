@@ -551,3 +551,22 @@ def test_draw_annotation_artifacts_empty_commands_returns_copy(num_channels: int
     result = fannotation.draw_annotation_artifacts(image, [])
     assert result is not image
     np.testing.assert_array_equal(result, image)
+
+
+@pytest.mark.parametrize("num_channels", [1, 3, 4, 5])
+def test_draw_annotation_artifacts_planar_view_preserves_caller_storage(num_channels: int) -> None:
+    planar_view = np.zeros((num_channels, 32, 32), dtype=np.uint8).transpose(1, 2, 0)
+    original = planar_view.copy()
+    artifacts = [
+        {
+            "type": "rectangle",
+            "top_left": (4, 4),
+            "bottom_right": (28, 28),
+            "color": (255,),
+            "thickness": 1,
+            "filled": True,
+        }
+    ]
+    result = fannotation.draw_annotation_artifacts(planar_view, artifacts)
+    np.testing.assert_array_equal(planar_view, original)
+    assert np.any(result != 0)

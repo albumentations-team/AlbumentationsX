@@ -32,7 +32,7 @@ def _normalize_color(color: tuple[int, ...], num_channels: int) -> tuple[int, ..
     return (*color, *([color[-1]] * (num_channels - len(color))))
 
 
-DrawTarget = np.ndarray | list[np.ndarray]
+DrawTarget = NDArray[np.uint8] | list[NDArray[np.uint8]]
 
 
 def _target_shape(target: DrawTarget) -> tuple[int, int]:
@@ -42,7 +42,7 @@ def _target_shape(target: DrawTarget) -> tuple[int, int]:
 def _draw_channelwise(
     image: DrawTarget,
     color: tuple[int, ...],
-    draw_fn: Callable[[np.ndarray, int | tuple[int, ...]], None],
+    draw_fn: Callable[[NDArray[np.uint8], int | tuple[int, ...]], None],
 ) -> None:
     if isinstance(image, list):
         channel_colors = _normalize_color(color, len(image))
@@ -63,7 +63,7 @@ def _draw_solid_line(
     color: tuple[int, ...],
     thickness: int,
 ) -> None:
-    def draw(channel: np.ndarray, channel_color: int | tuple[int, ...]) -> None:
+    def draw(channel: NDArray[np.uint8], channel_color: int | tuple[int, ...]) -> None:
         cv2.line(channel, start, end, channel_color, thickness, cv2.LINE_AA)
 
     _draw_channelwise(image, color, draw)
@@ -156,7 +156,7 @@ def _draw_dotted_line(
     visible_start, visible_end = visible_range
 
     def draw_dot(center: Point) -> None:
-        def draw(channel: np.ndarray, channel_color: int | tuple[int, ...]) -> None:
+        def draw(channel: NDArray[np.uint8], channel_color: int | tuple[int, ...]) -> None:
             cv2.circle(channel, center, radius, channel_color, -1, cv2.LINE_AA)
 
         _draw_channelwise(image, color, draw)
@@ -234,7 +234,7 @@ def _draw_arrow(
         clipped_start = _clip_point(start, shape)
         clipped_end = _clip_point(end, shape)
 
-        def draw(channel: np.ndarray, channel_color: int | tuple[int, ...]) -> None:
+        def draw(channel: NDArray[np.uint8], channel_color: int | tuple[int, ...]) -> None:
             cv2.arrowedLine(channel, clipped_start, clipped_end, channel_color, thickness, cv2.LINE_AA, 0, tip_length)
 
         _draw_channelwise(image, color, draw)
@@ -255,7 +255,7 @@ def _draw_text(
     color = artifact["color"]
     thickness = artifact["thickness"]
 
-    def draw(channel: np.ndarray, channel_color: int | tuple[int, ...]) -> None:
+    def draw(channel: NDArray[np.uint8], channel_color: int | tuple[int, ...]) -> None:
         cv2.putText(channel, text, origin, font, font_scale, channel_color, thickness, cv2.LINE_AA)
 
     _draw_channelwise(image, color, draw)
@@ -272,7 +272,7 @@ def _draw_rectangle(
     thickness = artifact["thickness"]
     line_thickness = -1 if artifact.get("filled", False) else thickness
 
-    def draw(channel: np.ndarray, channel_color: int | tuple[int, ...]) -> None:
+    def draw(channel: NDArray[np.uint8], channel_color: int | tuple[int, ...]) -> None:
         cv2.rectangle(channel, top_left, bottom_right, channel_color, line_thickness, cv2.LINE_AA)
 
     _draw_channelwise(image, color, draw)
@@ -339,7 +339,12 @@ def draw_annotation_artifacts(
         result = working_image.copy() if working_image is image else working_image
         return restore_uint8_working_image(result, input_dtype)
 
-    channels = [np.ascontiguousarray(working_image[..., idx]) for idx in range(working_image.shape[-1])]
+    channels = [
+        np.array(working_image[..., idx], copy=True, order="C")
+        if working_image is image
+        else np.ascontiguousarray(working_image[..., idx])
+        for idx in range(working_image.shape[-1])
+    ]
     for artifact in artifacts:
         draw_fns[artifact["type"]](channels, artifact)
     return restore_uint8_working_image(np.stack(channels, axis=-1), input_dtype)

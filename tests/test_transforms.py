@@ -791,11 +791,16 @@ def test_crop_non_empty_mask_if_exists_handles_cancelling_channels_and_ignore_va
     assert np.any(result["mask"][..., 1] == -1)
     np.testing.assert_array_equal(replayed["mask"], result["mask"])
 
+    coords = np.arange(8 * 8 * 3, dtype=np.uint8).reshape(8, 8, 3)
     ignored = A.Compose([A.CropNonEmptyMaskIfExists(height=2, width=2, ignore_values=[-1], p=1)], seed=137)(
-        image=image,
+        image=coords,
         mask=np.full((8, 8, 1), -1, dtype=np.int16),
     )
-    assert ignored["mask"].shape == (2, 2, 1)
+    control = A.Compose([A.CropNonEmptyMaskIfExists(height=2, width=2, ignore_values=[-1], p=1)], seed=137)(
+        image=coords,
+        mask=np.zeros((8, 8, 1), dtype=np.int16),
+    )
+    np.testing.assert_array_equal(ignored["image"], control["image"])
 
 
 @pytest.mark.parametrize(

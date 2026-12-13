@@ -1,3 +1,4 @@
+import cv2
 import numpy as np
 import pytest
 
@@ -472,3 +473,100 @@ def test_annotation_artifacts_random_angle_has_nonzero_relative_length() -> None
 def test_annotation_artifacts_validation_errors(params: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         A.AnnotationArtifacts(**params)
+
+
+@pytest.mark.parametrize("num_channels", [1, 3, 4, 5])
+def test_draw_annotation_artifacts_matches_per_channel_reference_and_preserves_input(num_channels: int) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.integers(0, 256, (64, 64, num_channels), dtype=np.uint8)
+    view = base[::-1, ::1, :]
+    original = view.copy()
+    artifacts = [
+        {
+            "type": "line",
+            "start": (4, 6),
+            "end": (58, 52),
+            "color": (255, 40, 180, 90),
+            "thickness": 2,
+            "style": "dashed",
+        },
+        {"type": "line", "start": (8, 56), "end": (56, 8), "color": (10, 220, 70), "thickness": 2, "style": "dotted"},
+        {
+            "type": "text",
+            "origin": (6, 36),
+            "text": "AX",
+            "font": cv2.FONT_HERSHEY_SIMPLEX,
+            "font_scale": 0.6,
+            "color": (200, 100, 50, 255),
+            "thickness": 1,
+        },
+        {
+            "type": "rectangle",
+            "top_left": (12, 12),
+            "bottom_right": (44, 40),
+            "color": (15, 25, 35),
+            "thickness": 2,
+            "filled": False,
+        },
+        {
+            "type": "arrow",
+            "start": (10, 50),
+            "end": (50, 10),
+            "color": (240, 200, 30),
+            "thickness": 2,
+            "style": "solid",
+            "tip_length": 0.25,
+        },
+        {
+            "type": "callout",
+            "top_left": (20, 20),
+            "bottom_right": (36, 32),
+            "lines": [((36, 26), (54, 26))],
+            "color": (120, 180, 240),
+            "thickness": 1,
+            "style": "solid",
+            "filled": True,
+        },
+    ]
+
+    result = fannotation.draw_annotation_artifacts(view, artifacts)
+    np.testing.assert_array_equal(view, original)
+
+    # Build per-channel reference using single-channel draw with the normalized channel color
+    ref_channels = []
+    for ch in range(num_channels):
+        plane = np.ascontiguousarray(view[..., ch : ch + 1])
+        ch_artifacts = []
+        for art in artifacts:
+            colors = fannotation._normalize_color(art["color"], num_channels)
+            ch_artifacts.append({**art, "color": (colors[ch],)})
+        ref_channels.append(fannotation.draw_annotation_artifacts(plane, ch_artifacts)[..., 0])
+    expected = np.stack(ref_channels, axis=-1)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("num_channels", [1, 3, 4, 5])
+def test_draw_annotation_artifacts_empty_commands_returns_copy(num_channels: int) -> None:
+    image = np.full((16, 16, num_channels), 137, dtype=np.uint8)
+    result = fannotation.draw_annotation_artifacts(image, [])
+    assert result is not image
+    np.testing.assert_array_equal(result, image)
+
+
+@pytest.mark.parametrize("num_channels", [1, 3, 4, 5])
+def test_draw_annotation_artifacts_planar_view_preserves_caller_storage(num_channels: int) -> None:
+    planar_view = np.zeros((num_channels, 32, 32), dtype=np.uint8).transpose(1, 2, 0)
+    original = planar_view.copy()
+    artifacts = [
+        {
+            "type": "rectangle",
+            "top_left": (4, 4),
+            "bottom_right": (28, 28),
+            "color": (255,),
+            "thickness": 1,
+            "filled": True,
+        }
+    ]
+    result = fannotation.draw_annotation_artifacts(planar_view, artifacts)
+    np.testing.assert_array_equal(planar_view, original)
+    assert np.any(result != 0)

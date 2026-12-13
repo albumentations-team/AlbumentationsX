@@ -764,6 +764,40 @@ def test_crop_non_empty_mask_if_exists_handles_multichannel_find_non_zero_shape(
     np.testing.assert_array_equal(result["mask"], np.array([[[0, 5]]], dtype=np.uint8))
 
 
+@pytest.mark.parametrize("dtype", [np.int16, np.float32])
+def test_crop_non_empty_mask_if_exists_handles_negative_values(dtype: type) -> None:
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    mask = np.zeros((8, 8, 1), dtype=dtype)
+    mask[3, 4, 0] = -1
+    transform = A.ReplayCompose([A.CropNonEmptyMaskIfExists(height=2, width=2, p=1)], seed=137)
+
+    result = transform(image=image, mask=mask)
+    replayed = A.ReplayCompose.replay(result["replay"], image=image, mask=mask)
+
+    assert np.any(result["mask"] == -1)
+    np.testing.assert_array_equal(replayed["mask"], result["mask"])
+
+
+def test_crop_non_empty_mask_if_exists_handles_cancelling_channels_and_ignore_values() -> None:
+    image = np.zeros((8, 8, 3), dtype=np.uint8)
+    mask = np.zeros((8, 8, 2), dtype=np.int16)
+    mask[5, 6] = [1, -1]
+    transform = A.ReplayCompose([A.CropNonEmptyMaskIfExists(height=2, width=2, p=1)], seed=137)
+
+    result = transform(image=image, mask=mask)
+    replayed = A.ReplayCompose.replay(result["replay"], image=image, mask=mask)
+
+    assert np.any(result["mask"][..., 0] == 1)
+    assert np.any(result["mask"][..., 1] == -1)
+    np.testing.assert_array_equal(replayed["mask"], result["mask"])
+
+    ignored = A.Compose([A.CropNonEmptyMaskIfExists(height=2, width=2, ignore_values=[-1], p=1)], seed=137)(
+        image=image,
+        mask=np.full((8, 8, 1), -1, dtype=np.int16),
+    )
+    assert ignored["mask"].shape == (2, 2, 1)
+
+
 @pytest.mark.parametrize(
     "images",
     [

@@ -21,7 +21,6 @@ from ._transforms_shared import (
     model_validator,
     nondecreasing,
     np,
-    reduce_sum,
 )
 from .base import (
     BaseCrop,
@@ -223,11 +222,10 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
 
         mask_height, mask_width = mask.shape[:2]
 
-        if mask.any():
+        non_empty_mask = np.any(mask != 0, axis=-1) if mask.ndim == NUM_MULTI_CHANNEL_DIMENSIONS else (mask != 0)
+        non_zero_xy = cv2.findNonZero(non_empty_mask.view(np.uint8))
+        if non_zero_xy is not None:
             # Find non-zero regions in mask
-            mask_sum = reduce_sum(mask, axis=-1) if mask.ndim == NUM_MULTI_CHANNEL_DIMENSIONS else mask
-            non_empty_mask = np.greater(mask_sum, 0)
-            non_zero_xy = cv2.findNonZero(non_empty_mask)
             non_zero_yx = non_zero_xy.reshape(-1, 2)[:, ::-1]
             y, x = sampling.py_random.choice(non_zero_yx)
 

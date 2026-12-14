@@ -345,4 +345,4 @@ def test_d4_family_keeps_64bit_integer_mask_dtype_and_values(dtype, transform) -
     out = A.Compose([transform], strict=False)(image=image, mask=mask)["mask"]
 
     assert out.dtype == dtype
-    assert out.min() >= 2**40
+    np.testing.assert_array_equal(np.sort(out, axis=None), np.sort(mask, axis=None))

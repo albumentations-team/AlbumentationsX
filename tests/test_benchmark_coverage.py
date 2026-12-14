@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import albumentations
 from tools import benchmark_coverage
 from tools.benchmark_coverage import coverage_details, coverage_diff
 
@@ -551,9 +552,7 @@ def test_benchmark_coverage_diff_reports_catalog_and_case_drift() -> None:
 
 
 def test_catalog_discovery_is_shared_across_setup_calls_and_follows_export_changes(monkeypatch) -> None:
-    import albumentations
-    from benchmarks import catalog
-
+    catalog = importlib.import_module("benchmarks.catalog")
     catalog._class_index.cache_clear()
     catalog._spec_index.cache_clear()
     scans = 0
@@ -585,8 +584,7 @@ def test_catalog_discovery_is_shared_across_setup_calls_and_follows_export_chang
 
 
 def test_catalog_specs_do_not_share_the_returned_mapping() -> None:
-    from benchmarks import catalog
-
+    catalog = importlib.import_module("benchmarks.catalog")
     first = catalog.benchmark_specs()
     first.pop(next(iter(first)))
 

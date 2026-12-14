@@ -238,9 +238,9 @@ def test_storage_owners_and_internal_copies_release(layout: str, transform: str,
         result = pipeline(image=image)
         np.testing.assert_array_equal(result["image"], np.ones((17, 19), np.float32))
         np.testing.assert_array_equal(owner, np.ones_like(owner))
-        if transform == "noop" and layout == "readonly":
+        if transform == "noop":
             assert result["image"] is image
-        if layout == "strided":
+        if layout == "strided" and transform == "blur":
             assert not np.shares_memory(result["image"], owner)
         return [weakref.ref(owner), weakref.ref(image)]
 
@@ -612,3 +612,42 @@ def test_retained_sampling_view_does_not_own_execution_state(temporary_reference
     assert handles[0].random_generator is pipeline.random_generator
     handles.clear()
     _assert_released(temporary_references)
+
+
+def test_skipped_flip_preserves_image_identity() -> None:
+    image = np.arange(72, dtype=np.uint8).reshape((4, 6, 3), order="F")
+    result = A.Compose([A.HorizontalFlip(p=0.5)], seed=0, save_applied_params=True)(image=image)
+
+    assert result["applied_transforms"] == []
+    assert result["image"] is image
+
+
+@pytest.mark.parametrize("mask_ndim", [2, 3])
+def test_image_only_transform_returns_original_fortran_mask(mask_ndim: int) -> None:
+    image = np.arange(4 * 8 * 3, dtype=np.uint8).reshape(4, 8, 3)[:, 1:-1, :]
+    mask = np.zeros((4, 6) if mask_ndim == 2 else (4, 6, 1), dtype=np.uint8, order="F")
+    mask[1:3, 2:5] = 1
+    expected = mask.copy()
+
+    result = A.Compose([A.InvertImg(p=1)])(image=image, mask=mask)
+
+    np.testing.assert_array_equal(result["image"], 255 - image)
+    assert result["mask"] is mask
+    assert result["mask"].flags.f_contiguous
+    np.testing.assert_array_equal(mask, expected)
+
+
+def test_in_place_change_to_a_strided_target_is_not_discarded() -> None:
+    class _ZeroMaskInPlace(A.DualTransform):
+        def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+            return img
+
+        def apply_to_mask(self, mask: np.ndarray, **params: Any) -> np.ndarray:
+            mask[...] = 0
+            return mask
+
+    mask = np.ones((4, 6), dtype=np.uint8, order="F")
+
+    result = A.Compose([_ZeroMaskInPlace(p=1)])(image=np.zeros((4, 6, 3), np.uint8), mask=mask)
+
+    assert not result["mask"].any()

@@ -554,7 +554,7 @@ class GibbsRinging(_FullVolumeNoiseTransform):
         if img.dtype not in (np.uint8, np.float16, np.float32):
             warn_unchanged("GibbsRinging", f"does not support dtype {img.dtype}")
             return img
-        if img.dtype in (np.float16, np.float32) and not np.isfinite(img).all():
+        if img.dtype in (np.float16, np.float32) and not np.isfinite(np.add.reduce(img, axis=None, dtype=np.float64)):
             warn_unchanged("GibbsRinging", "requires finite values")
             return img
         if retained_fraction == 1:

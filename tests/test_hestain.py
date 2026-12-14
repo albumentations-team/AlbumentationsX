@@ -753,3 +753,30 @@ def test_he_stain_sparse_threshold_boundary_matches_dense(tissue_rows: int) -> N
     )
     np.testing.assert_array_equal(sparse_res[:tissue_rows], dense_res[:tissue_rows])
     np.testing.assert_array_equal(sparse_res[tissue_rows:], image[tissue_rows:])
+
+
+def _reference_optical_density(img: np.ndarray, eps: float) -> np.ndarray:
+    max_value = {np.uint8: 255.0, np.float16: 1.0, np.float32: 1.0}[img.dtype.type]
+    pixels = np.ascontiguousarray(img).reshape(-1, 3).astype(np.float32)
+    return -np.log(np.maximum(pixels / np.float32(max_value), np.float32(eps)))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "cropped", "reversed"])
+@pytest.mark.parametrize("eps", [1e-6, 1e-3])
+def test_rgb_to_optical_density_values_layout_and_storage(dtype, layout, eps) -> None:
+    from albumentations.augmentations.medical._functional_histology import rgb_to_optical_density
+
+    rng = np.random.default_rng(0)
+    base = rng.integers(0, 256, (12, 14, 3)).astype(np.float32)
+    base = base.astype(np.uint8) if dtype is np.uint8 else (base / 255.0).astype(dtype)
+    img = {"contiguous": base, "cropped": base[2:-1, 3:-2], "reversed": base[::-1, ::-1]}[layout]
+    before = img.copy()
+
+    out = rgb_to_optical_density(img, eps=eps)
+
+    np.testing.assert_allclose(out, _reference_optical_density(img, eps), rtol=1e-5, atol=1e-6)
+    assert out.dtype == np.float32
+    assert out.flags.c_contiguous
+    assert not np.shares_memory(out, img)
+    np.testing.assert_array_equal(img, before)

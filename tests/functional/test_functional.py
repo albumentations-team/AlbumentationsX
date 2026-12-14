@@ -1616,6 +1616,86 @@ def test_replace_segments_with_mean_counts_labels_once(monkeypatch):
     assert len(unweighted) == 1
 
 
+def _slic_convergence_cases() -> dict[str, tuple[np.ndarray, int, float, int]]:
+    rng = np.random.default_rng(137)
+    return {
+        "zero": (np.zeros((128, 128, 3), np.uint8), 100, 10.0, 10),
+        "flat": (np.full((96, 120, 3), 200, np.uint8), 50, 10.0, 10),
+        "noise": (rng.integers(0, 256, (128, 128, 3), dtype=np.uint8), 100, 10.0, 10),
+        "blocks": (
+            np.kron(rng.integers(0, 256, (8, 8, 3), dtype=np.uint8), np.ones((16, 16, 1), np.uint8)),
+            64,
+            20.0,
+            30,
+        ),
+        "gray": (rng.integers(0, 256, (80, 100, 1), dtype=np.uint8), 30, 5.0, 10),
+        "five": (rng.integers(0, 256, (60, 70, 5), dtype=np.uint8), 20, 10.0, 10),
+        "float": (rng.random((64, 64, 3), dtype=np.float32), 16, 10.0, 10),
+        "tiny": (rng.integers(0, 256, (7, 9, 3), dtype=np.uint8), 50, 10.0, 10),
+    }
+
+
+# Labels of the ten-iteration implementation that never stopped early.
+_SLIC_FULL_ITERATION_HASHES = {
+    "zero": "33d23ef9f044e7c35daed90f3857906aa906002e399cb3b910b3c2aec9b25f2d",
+    "flat": "64b7b850d7d02fa60899eb086d0062558de844e45956b567d72729b0fb10e0ac",
+    "noise": "251c6f211e867c480f07ca0257d249f6daf5e19e5c98fa27d46efd46b4a64b98",
+    "blocks": "38c9d33e3d55b4963f9156b4e6529b7ef07b36b08613ec9831faf745565cde9b",
+    "gray": "3a1989e399c55e7401b3636d09a9080b5763ede64043cd00e67ef71bdb8cd1fc",
+    "five": "c7b52355bf5e0aaef99935b223a600472305cc2de74b8f70ff582e4b0936c5bf",
+    "float": "0c5d848ce2f9e3fd96819dc4f5249ff14dd510b148184259f965cbc8ac6bc9b8",
+    "tiny": "413d7cfd3a071c33af1045719d2d0224258fd3f637479c63f87efdea3fa4ec06",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SLIC_FULL_ITERATION_HASHES))
+def test_slic_early_stop_keeps_the_full_iteration_labels(case):
+    image, n_segments, compactness, max_iterations = _slic_convergence_cases()[case]
+
+    labels = fpixel.slic(image, n_segments, compactness, max_iterations)
+
+    assert hashlib.sha256(labels.tobytes()).hexdigest() == _SLIC_FULL_ITERATION_HASHES[case]
+
+
+def test_slic_stops_updating_once_the_integer_centers_stabilize(monkeypatch):
+    updates = []
+    original = ftorchvision._update_slic_centers
+
+    def counting(*args, **kwargs):
+        updates.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ftorchvision, "_update_slic_centers", counting)
+    cases = _slic_convergence_cases()
+
+    fpixel.slic(cases["zero"][0], 100, 10.0, 10)
+    stabilized_updates = len(updates)
+    updates.clear()
+    fpixel.slic(cases["noise"][0], 100, 10.0, 10)
+
+    assert stabilized_updates <= 4
+    assert len(updates) == 9
+
+
+def test_slic_single_iteration_builds_no_coordinate_vectors(monkeypatch):
+    sizes = []
+    original = ftorchvision._slic_pixel_coordinates
+
+    def recording(height, width, needed):
+        result = original(height, width, needed)
+        sizes.append(len(result[0]))
+        return result
+
+    monkeypatch.setattr(ftorchvision, "_slic_pixel_coordinates", recording)
+    image = np.random.default_rng(137).integers(0, 256, (32, 32, 3), dtype=np.uint8)
+
+    one = fpixel.slic(image, 10, 10.0, 1)
+    two = fpixel.slic(image, 10, 10.0, 2)
+
+    assert sizes == [0, 32 * 32]
+    assert one.shape == two.shape == (32, 32)
+
+
 @pytest.mark.parametrize("channels", [1, 3, 5])
 def test_slic_handles_more_segments_than_pixels(channels):
     image = np.random.default_rng(137).integers(0, 256, (4, 4, channels), dtype=np.uint8)

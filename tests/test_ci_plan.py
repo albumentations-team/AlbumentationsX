@@ -197,3 +197,55 @@ def test_version_only_release_selects_only_preflight(tmp_path: Path) -> None:
 def test_invalid_project_version_fails_closed(version: str) -> None:
     with pytest.raises(ValueError, match="Invalid PEP 440 version"):
         build_plan(["pyproject.toml"], base_version="2.3.2", head_version=version)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["tests/test_instance_binding.py", "tests/test_semantic_mask_label_mapping.py", "tests/test_serialization.py"],
+)
+def test_module_with_pytorch_marked_tests_runs_pytorch_job(path: str) -> None:
+    assert build_plan([path]).checks["pytorch"]
+
+
+def test_pytorch_marker_reach_ignores_commented_out_command(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: |\n"
+        "          # python -m pytest -m pytorch tests/\n"
+        "          python -m pytest -m pytorch tests/test_pytorch.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: python -m pytest -m pytorch tests/\n",
+        encoding="utf-8",
+    )
+    assert not ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_pytorch_marker_reach_ignores_inline_comment(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: |\n"
+        "          echo checking # Run -m pytorch tests/\n"
+        "          python -m pytest -m pytorch tests/test_pytorch.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_pytorch_marker_reach_rejects_exclusion_options(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: "
+        "python -m pytest -m pytorch tests/ --ignore=tests/test_serialization.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")

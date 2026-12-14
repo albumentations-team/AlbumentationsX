@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -171,8 +172,7 @@ def test_pytorch_jobs_include_real_dataloader_contracts(filename: str, job_name:
     job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"][job_name]
     commands = "\n".join(str(step.get("run", "")) for step in job["steps"])
 
-    assert "tests/test_dataloader_determinism.py" in commands
-    assert "-m pytorch" in commands
+    assert re.search(r"-m pytorch\s+tests/(?:\s|$)", commands)
 
 
 def test_dependency_audit_scopes_licenses_to_base_and_keeps_extra_vulnerability_audit() -> None:

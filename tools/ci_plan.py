@@ -13,6 +13,7 @@ from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 3
 
 CHECK_NAMES = (
@@ -75,14 +76,12 @@ BENCHMARK_TOOL_PATHS = {
     "tools/performance_budget.py",
     "tools/select_benchmark_filters.py",
 }
-PYTORCH_TEST_PATHS = {
-    "tests/test_dataloader_determinism.py",
-    "tests/test_additional_targets.py",
-    "tests/test_flip_masks_comprehensive.py",
-    "tests/test_per_worker_seed.py",
-    "tests/test_pytorch.py",
-    "tests/transforms3d/test_pytorch.py",
-}
+_PYTORCH_MARKER = "pytest.mark.pytorch"
+PYTORCH_TEST_PATHS = frozenset(
+    path.relative_to(REPO_ROOT).as_posix()
+    for path in (REPO_ROOT / "tests").rglob("test_*.py")
+    if _PYTORCH_MARKER in path.read_text(encoding="utf-8")
+)
 PYTORCH_ONLY_TEST_PATHS = {
     "tests/test_dataloader_determinism.py",
     "tests/test_pytorch.py",

@@ -732,10 +732,10 @@ def exposure_match_batch(
     if images.dtype == np.uint8 and math.prod(images.shape[-3:]) >= EXPOSURE_LUT_MIN_ITEM_ELEMENTS:
         # One 256-entry table per item beats a per-element multiply once an item is large enough to amortize the loop.
         items = images.reshape(-1, *images.shape[-3:])
-        luts = np.clip(np.rint(_EXPOSURE_RAMP[np.newaxis] * gains.reshape(-1, 1).astype(np.float32)), 0, 255).astype(
-            np.uint8
-        )
-        scaled = np.empty_like(items)
+        work_dtype = np.promote_types(gains.dtype, np.float32)
+        ramp = _EXPOSURE_RAMP.astype(work_dtype)
+        luts = np.clip(np.rint(ramp[np.newaxis] * gains.reshape(-1, 1).astype(work_dtype)), 0, 255).astype(np.uint8)
+        scaled = np.empty(items.shape, dtype=np.uint8)
         for item, lut, dst in zip(items, luts, scaled, strict=True):
             cv2.LUT(item, lut, dst=dst)
         return scaled.reshape(images.shape)

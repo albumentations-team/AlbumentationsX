@@ -5132,24 +5132,54 @@ def test_separable_convolve_matches_the_input_copy_oracle_and_leaves_input_untou
                     np.testing.assert_array_equal(result, _separable_convolve_via_input_copy(source, kernel))
 
 
+def _exposure_multiply_oracle(images: np.ndarray, gains: np.ndarray) -> np.ndarray:
+    flattened = images.reshape(gains.size, -1)
+    return cv2.multiply(flattened, np.broadcast_to(gains.reshape(-1, 1), flattened.shape), dtype=cv2.CV_8U).reshape(
+        images.shape
+    )
+
+
 @pytest.mark.parametrize(
     "shape",
     [(3, 40, 50, 3), (3, 100, 100, 3), (4, 128, 128, 1), (2, 3, 64, 64, 3), (1, 200, 200, 5)],
 )
-def test_exposure_match_batch_uint8_lookup_matches_the_multiply_oracle(shape: tuple[int, ...]) -> None:
+@pytest.mark.parametrize("gain_dtype", [np.float32, np.float64])
+def test_exposure_match_batch_uint8_lookup_matches_the_multiply_oracle(
+    shape: tuple[int, ...], gain_dtype: type
+) -> None:
     rng = np.random.default_rng(0)
     images = rng.integers(0, 256, shape, dtype=np.uint8)
-    count = int(np.prod(shape[:-3]))
-    gains = np.concatenate([rng.uniform(0, 3, count), [0.5, 1.5, 2.5, 0.0, 1.0, 3.99]])[:count]
-    gains = gains.astype(np.float32).reshape(shape[:-3])
+    gains = rng.uniform(0, 3, shape[:-3]).astype(gain_dtype)
     before = images.copy()
 
     result = fcolor.exposure_match_batch(images, gains)
 
-    flattened = images.reshape(gains.size, -1)
-    expected = cv2.multiply(flattened, np.broadcast_to(gains.reshape(-1, 1), flattened.shape), dtype=cv2.CV_8U).reshape(
-        shape
-    )
-    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(result, _exposure_multiply_oracle(images, gains))
     np.testing.assert_array_equal(images, before)
     assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("gain_dtype", [np.float32, np.float64])
+def test_exposure_match_batch_uint8_lookup_rounds_halfway_and_near_halfway_gains_like_multiply(
+    gain_dtype: type,
+) -> None:
+    ramp = np.arange(256, dtype=np.uint8)
+    images = np.tile(ramp, 118)[: 100 * 100 * 3].reshape(1, 100, 100, 3)
+    images = np.repeat(images, 12, axis=0)
+    gains = np.array(
+        [0.5, 1.5, 2.5, 0.0, 1.0, 3.99, 0.25, 0.75, 0.50000002, 0.49999998, 1.0000001, 254 / 255],
+        dtype=gain_dtype,
+    )
+
+    result = fcolor.exposure_match_batch(images, gains)
+
+    np.testing.assert_array_equal(result, _exposure_multiply_oracle(images, gains))
+
+
+def test_exposure_match_batch_uint8_lookup_accepts_fortran_and_strided_input() -> None:
+    rng = np.random.default_rng(0)
+    gains = np.array([0.7, 1.3], dtype=np.float32)
+    base = rng.integers(0, 256, (2, 100, 100, 6), dtype=np.uint8)
+    for images in (np.asfortranarray(base[..., :3]), base[..., ::2]):
+        result = fcolor.exposure_match_batch(images, gains)
+        np.testing.assert_array_equal(result, _exposure_multiply_oracle(np.ascontiguousarray(images), gains))

@@ -41,6 +41,7 @@ _K_SPACE_MIN_ANALYTIC_DEPTH = 16
 _K_SPACE_MIN_ANALYTIC_PLANE_SIZE = 128
 _MOTION_MIN_TORCH_ELEMENTS = 1_048_576
 _RICIAN_MIN_TORCH_ELEMENTS = 1_048_576
+_RICIAN_CHUNK_ELEMENTS = 262_144
 
 
 __all__ = [
@@ -199,6 +200,21 @@ def generate_bias_field(coarse_field: np.ndarray, spatial_shape: tuple[int, ...]
     return albucore_exp(field, out=field)
 
 
+def _rician_leading_chunks(result: np.ndarray, imaginary_noise: np.ndarray) -> list[slice]:
+    """Split the leading axis into slices whose imaginary square stays within one bounded workspace."""
+    depth = result.shape[0] if result.ndim else 1
+    if (
+        result.ndim < 2
+        or depth < 2
+        or imaginary_noise.ndim != result.ndim
+        or imaginary_noise.shape[0] != depth
+        or result.size <= _RICIAN_CHUNK_ELEMENTS
+    ):
+        return [slice(None)]
+    rows = max(1, _RICIAN_CHUNK_ELEMENTS // (result.size // depth))
+    return [slice(start, start + rows) for start in range(0, depth, rows)]
+
+
 def rician_noise(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     real_noise: np.ndarray,
@@ -208,6 +224,9 @@ def rician_noise(
     input_dtype = img.dtype
     img = convert_dtype(img, np.float32)
     result = np.add(img, real_noise)
+    # uint8 conversion saturates, so only float outputs need the explicit [0, 1] clip.
+    needs_clip = input_dtype.type is not np.uint8
+    chunks = _rician_leading_chunks(result, imaginary_noise)
     if (
         result.size >= _RICIAN_MIN_TORCH_ELEMENTS
         and result.dtype == np.float32
@@ -220,12 +239,19 @@ def rician_noise(
         with torch.no_grad():
             # addcmul_ is fused on some CPUs and rounds vector bodies and scalar tails differently, so the result
             # would depend on how Torch splits the array across threads. Separate IEEE ops round identically.
-            working.square_().add_(imaginary.square()).sqrt_().clamp_(0, 1)
+            for chunk in chunks:
+                block = working[chunk].square_().add_(imaginary[chunk].square()).sqrt_()
+                if needs_clip:
+                    block.clamp_(0, 1)
         return convert_dtype(result, input_dtype)
-    np.multiply(result, result, out=result)
-    np.add(result, np.square(imaginary_noise), out=result)
-    np.sqrt(result, out=result)
-    if input_dtype.type is not np.uint8:  # uint8 conversion saturates
+    imaginary_square = np.empty_like(imaginary_noise[chunks[0]])
+    for chunk in chunks:
+        block = result[chunk]
+        square = imaginary_square[: len(block)] if chunk != slice(None) else imaginary_square
+        np.multiply(block, block, out=block)
+        np.add(block, np.square(imaginary_noise[chunk], out=square), out=block)
+        np.sqrt(block, out=block)
+    if needs_clip:
         clip(result, out=result)
     return convert_dtype(result, input_dtype)
 

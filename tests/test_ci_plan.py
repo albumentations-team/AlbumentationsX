@@ -197,3 +197,11 @@ def test_version_only_release_selects_only_preflight(tmp_path: Path) -> None:
 def test_invalid_project_version_fails_closed(version: str) -> None:
     with pytest.raises(ValueError, match="Invalid PEP 440 version"):
         build_plan(["pyproject.toml"], base_version="2.3.2", head_version=version)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["tests/test_instance_binding.py", "tests/test_semantic_mask_label_mapping.py", "tests/test_serialization.py"],
+)
+def test_module_with_pytorch_marked_tests_runs_pytorch_job(path: str) -> None:
+    assert build_plan([path]).checks["pytorch"]

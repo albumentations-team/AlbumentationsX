@@ -601,7 +601,7 @@ def _check_torch_runtime_jobs() -> list[str]:
 
 def _check_pr_workflow() -> list[str]:
     workflow = _load_yaml(PR_WORKFLOW)
-    issues: list[str] = []
+    issues: list[str] = _check_pytorch_marker_reach(PR_WORKFLOW)
 
     ci_versions = _ci_python_versions(workflow)
     missing_versions = set(SUPPORTED_PYTHONS) - ci_versions
@@ -812,8 +812,16 @@ def _workflow_job_run_text(job: dict[str, Any]) -> str:
     return "\n".join(str(step.get("run", "")) for step in steps if isinstance(step, dict))
 
 
+def _check_pytorch_marker_reach(path: Path) -> list[str]:
+    """Require the PyTorch job to collect all of tests/ so no marked file is left unreached."""
+    if re.search(r"-m pytorch\s+tests/(?:\s|$)", _read_text(path)):
+        return []
+    return [f"{path} must run the PyTorch job as `-m pytorch tests/` so every pytorch-marked test is reached"]
+
+
 def _check_nightly_workflow() -> list[str]:
     issues = _check_full_matrix_workflow(NIGHTLY_WORKFLOW)
+    issues.extend(_check_pytorch_marker_reach(NIGHTLY_WORKFLOW))
     issues.extend(_check_lower_bound_install_commands())
     issues.extend(
         _check_text_mentions(
@@ -842,6 +850,7 @@ def _check_nightly_workflow() -> list[str]:
 
 def _check_release_candidate_workflow() -> list[str]:
     issues = _check_full_matrix_workflow(RELEASE_CANDIDATE_WORKFLOW)
+    issues.extend(_check_pytorch_marker_reach(RELEASE_CANDIDATE_WORKFLOW))
     issues.extend(
         _check_text_mentions(
             RELEASE_CANDIDATE_WORKFLOW,

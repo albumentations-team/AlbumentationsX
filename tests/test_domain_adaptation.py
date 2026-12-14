@@ -9,6 +9,7 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     MinMaxScaler,
     StandardScaler,
     adapt_pixel_distribution,
+    adapt_pixel_distribution_images,
     apply_histogram,
     fourier_domain_adaptation,
 )
@@ -840,3 +841,84 @@ def test_fourier_domain_adaptation_keeps_the_source_window_on_a_different_sized_
 
     expected = np.clip(_fda_full_spectrum_reference(source, target, beta), 0, 255).astype(np.uint8)
     assert np.abs(actual.astype(np.int16) - expected).max() <= 1
+
+
+def _alternating_sign_images(dtype) -> np.ndarray:
+    rng = np.random.default_rng(5)
+    base = rng.integers(0, 256, (6, 24, 32, 3), dtype=np.uint8)
+    base[1::2] = 255 - base[1::2, :, :, ::-1]
+    return base if dtype == np.uint8 else (base.astype(np.float32) / 255).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("transform_type", ["pca", "standard", "minmax"])
+@pytest.mark.parametrize("reference_shape", [(24, 32), (10, 13)])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_pda_images_match_per_image_bytes(dtype, transform_type, reference_shape, layout) -> None:
+    rng = np.random.default_rng(7)
+    images = _alternating_sign_images(dtype)
+    if layout == "strided":
+        wide = np.zeros((*images.shape[:2], images.shape[2] + 8, 3), dtype=images.dtype)
+        wide[:, :, 4:-4] = images
+        images = wide[:, :, 4:-4]
+    reference = rng.integers(0, 256, (*reference_shape, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        reference = (reference.astype(np.float32) / 255).astype(dtype)
+    before = images.copy()
+    expected = np.stack([adapt_pixel_distribution(image, reference, transform_type, 0.7) for image in images])
+
+    result = adapt_pixel_distribution_images(images, reference, transform_type, 0.7)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_pda_pca_results_do_not_depend_on_frame_order_or_mutate_the_reference() -> None:
+    images = _alternating_sign_images(np.uint8)
+    reference = np.random.default_rng(8).integers(0, 256, (24, 32, 3), dtype=np.uint8)
+    forward = adapt_pixel_distribution_images(images, reference, "pca", 1.0)
+    backward = adapt_pixel_distribution_images(images[::-1].copy(), reference, "pca", 1.0)
+
+    np.testing.assert_array_equal(forward, backward[::-1], strict=True)
+    signs = set()
+    for image in images:
+        pca = PCA()
+        pca.fit(image.reshape(-1, 3).astype(np.float32) / 255)
+        signs.add(int(np.sign(np.trace(pca.components_))))
+    assert len(signs) > 1, "the frames must exercise both PCA signs"
+
+
+def test_pda_images_fit_the_reference_once_per_batch(monkeypatch) -> None:
+    images = _alternating_sign_images(np.uint8)
+    reference = np.random.default_rng(9).integers(0, 256, (24, 32, 3), dtype=np.uint8)
+    fits = 0
+    original = PCA.fit
+
+    def counting(self, x):
+        nonlocal fits
+        fits += 1
+        return original(self, x)
+
+    monkeypatch.setattr(PCA, "fit", counting)
+    adapt_pixel_distribution_images(images, reference, "pca", 0.5)
+
+    assert fits == len(images) + 1
+
+
+def test_pda_images_reject_mismatched_reference() -> None:
+    images = _alternating_sign_images(np.uint8)
+    with pytest.raises(ValueError, match="same dtype"):
+        adapt_pixel_distribution_images(images, np.zeros((8, 8, 3), dtype=np.float32), "pca", 0.5)
+    with pytest.raises(ValueError, match="same number of channels"):
+        adapt_pixel_distribution_images(images, np.zeros((8, 8, 1), dtype=np.uint8), "pca", 0.5)
+
+
+def test_pda_transform_images_without_a_usable_reference_are_returned_unchanged() -> None:
+    images = _alternating_sign_images(np.uint8)
+
+    result = A.PixelDistributionAdaptation().apply_to_images(images, reference_image=None, blend_ratio=0.5)
+
+    assert result is images

@@ -6,7 +6,7 @@ and pixel distribution matching with various normalization techniques.
 """
 
 import abc
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, Literal, Protocol, cast
 
 import cv2
@@ -24,6 +24,7 @@ from albumentations.augmentations.utils import PCA
 
 __all__ = [
     "adapt_pixel_distribution",
+    "adapt_pixel_distribution_images",
     "apply_histogram",
     "fourier_domain_adaptation",
 ]
@@ -394,10 +395,12 @@ class DomainAdapter:
             and hasattr(source_transformer, "components_")
             and self._pca_sign(target_transformer) != self._pca_sign(source_transformer)
         ):
-            target_transformer.components_ *= -1
+            # Flip a copy: the fitted reference stays immutable, so the result never depends on call order.
+            target_transformer = copy(target_transformer)
+            target_transformer.components_ = -target_transformer.components_
 
         representation = self.source_transformer.transform(pixels)
-        result = self.target_transformer.inverse_transform(representation)
+        result = target_transformer.inverse_transform(representation)
         return self.reconstruct(result, height, width)
 
 
@@ -431,33 +434,84 @@ def adapt_pixel_distribution(
         img = img[..., None]
     if ref.ndim == 2:
         ref = ref[..., None]
-
-    if img.dtype != ref.dtype:
-        raise ValueError("Input image and reference image must have the same dtype.")
-    img_num_channels = get_num_channels(img)
-    ref_num_channels = get_num_channels(ref)
-
-    if img_num_channels != ref_num_channels:
-        raise ValueError("Input image and reference image must have the same number of channels.")
+    _check_pixel_reference(img, ref)
 
     original_dtype = img.dtype
-    half_reference_aligned = original_dtype == np.float16 and img.shape == ref.shape
-    if half_reference_aligned:
-        img = convert_dtype(img, np.dtype(np.uint8))
-        ref = convert_dtype(ref, np.dtype(np.uint8))
-    elif original_dtype == np.float16:
-        img = convert_dtype(img, np.float32)
-        ref = convert_dtype(ref, np.float32)
+    half_reference_aligned = _is_half_reference_aligned(img.shape, ref.shape, original_dtype)
+    adapter = _fit_pixel_reference(ref, img.shape, transform_type)
+    output = _adapt_pixel_image(img, adapter, half_reference_aligned, weight)
+    return output[..., 0] if is_channel_less else output
 
-    if img.shape != ref.shape:
-        ref = fgeometric.resize(ref, cast("tuple[int, int]", img.shape[:2]), cv2.INTER_AREA)
 
-    if original_dtype == np.float32 or (original_dtype == np.float16 and not half_reference_aligned):
-        img = convert_dtype(img, np.dtype(np.uint8))
+def adapt_pixel_distribution_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    ref: np.ndarray,
+    transform_type: Literal["pca", "standard", "minmax"],
+    weight: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `adapt_pixel_distribution` to a same-shape (N, H, W, C) batch that shares one reference.
+
+    The reference is converted, resized and fitted once. Each frame still fits its own source transformer, and the
+    fitted reference is never modified, so a frame's output does not depend on the frames before it.
+    """
+    if ref.ndim == 2:
+        ref = ref[..., None]
+    frame_shape = images.shape[1:]
+    _check_pixel_reference(images[0], ref)
+    half_reference_aligned = _is_half_reference_aligned(frame_shape, ref.shape, images.dtype)
+    adapter = _fit_pixel_reference(ref, frame_shape, transform_type)
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        destination[...] = _adapt_pixel_image(source, adapter, half_reference_aligned, weight)
+    return result
+
+
+def _check_pixel_reference(img: np.ndarray, ref: np.ndarray) -> None:
+    if img.dtype != ref.dtype:
+        raise ValueError("Input image and reference image must have the same dtype.")
+    if get_num_channels(img) != get_num_channels(ref):
+        raise ValueError("Input image and reference image must have the same number of channels.")
+
+
+def _is_half_reference_aligned(image_shape: tuple[int, ...], ref_shape: tuple[int, ...], dtype: np.dtype) -> bool:
+    return dtype == np.float16 and image_shape == ref_shape
+
+
+def _fit_pixel_reference(
+    ref: np.ndarray,
+    image_shape: tuple[int, ...],
+    transform_type: Literal["pca", "standard", "minmax"],
+) -> DomainAdapter:
+    """Convert the reference to the uint8 working range, resize it to the image, and fit the target transformer."""
+    original_dtype = ref.dtype
+    if original_dtype == np.float16:
+        if _is_half_reference_aligned(image_shape, ref.shape, original_dtype):
+            ref = convert_dtype(ref, np.dtype(np.uint8))
+        else:
+            ref = convert_dtype(ref, np.float32)
+
+    if ref.shape != image_shape:
+        ref = fgeometric.resize(ref, cast("tuple[int, int]", image_shape[:2]), cv2.INTER_AREA)
+
+    if ref.dtype != np.uint8:
         ref = convert_dtype(ref, np.dtype(np.uint8))
 
     transformer = {"pca": PCA, "standard": StandardScaler, "minmax": MinMaxScaler}[transform_type]()
-    adapter = DomainAdapter(transformer=transformer, ref_img=ref)
+    return DomainAdapter(transformer=transformer, ref_img=ref)
+
+
+def _adapt_pixel_image(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    adapter: DomainAdapter,
+    half_reference_aligned: bool,
+    weight: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    original_dtype = img.dtype
+    if original_dtype == np.float16 and not half_reference_aligned:
+        img = convert_dtype(img, np.float32)
+    if original_dtype != np.uint8:
+        img = convert_dtype(img, np.dtype(np.uint8))
+
     image_uint8 = cast("NDArray[np.uint8]", img)
     transformed = cast("NDArray[np.uint8]", adapter(image_uint8))
     if original_dtype == np.uint8:
@@ -467,10 +521,7 @@ def adapt_pixel_distribution(
         image_float32 = convert_dtype(image_uint8, np.float32)
         transformed_float32 = convert_dtype(transformed, np.float32)
     result = add_weighted(image_float32, 1 - weight, transformed_float32, weight)
-    output: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] = (
-        clip(result, out=result) if original_dtype == np.float32 else clip(result, original_dtype)
-    )
-    return output[..., 0] if is_channel_less else output
+    return clip(result, out=result) if original_dtype == np.float32 else clip(result, original_dtype)
 
 
 def low_freq_mutate(amp_src: np.ndarray, amp_trg: np.ndarray, beta: float) -> np.ndarray:

@@ -25,6 +25,7 @@ from albumentations.augmentations.utils import PCA
 __all__ = [
     "adapt_pixel_distribution",
     "apply_histogram",
+    "apply_histogram_images",
     "fourier_domain_adaptation",
 ]
 
@@ -639,29 +640,83 @@ def apply_histogram(
         - The function clips its output to the valid range and retains the input shape.
 
     """
+    reference_uint8 = _prepare_histogram_reference(img.shape, img.dtype, reference_image)
+    return _match_and_blend_histogram(
+        img,
+        reference_uint8,
+        blend_ratio,
+        reference_is_half=reference_image.dtype == np.float16,
+        shapes_match=img.shape == reference_image.shape,
+    )
+
+
+def apply_histogram_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    blend_ratio: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `apply_histogram` to a same-shape (N, H, W, C) batch that shares one reference image.
+
+    The reference is converted, resized and quantized to uint8 once. Each frame still matches its own histogram.
+    """
+    frame_shape = images.shape[1:]
+    reference_uint8 = _prepare_histogram_reference(frame_shape, images.dtype, reference_image)
+    reference_is_half = reference_image.dtype == np.float16
+    shapes_match = frame_shape == reference_image.shape
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        destination[...] = _match_and_blend_histogram(
+            source,
+            reference_uint8,
+            blend_ratio,
+            reference_is_half=reference_is_half,
+            shapes_match=shapes_match,
+        )
+    return result
+
+
+def _prepare_histogram_reference(
+    image_shape: tuple[int, ...],
+    image_dtype: np.dtype,
+    reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+) -> NDArray[np.uint8]:
+    """Resize the reference to the image and quantize it to the uint8 range `match_histograms` works in."""
+    if image_dtype == np.float16 and reference_image.dtype == np.float16:
+        if image_shape == reference_image.shape:
+            return convert_dtype(reference_image, np.dtype(np.uint8))
+        reference_image = convert_dtype(reference_image, np.float32)
+
+    if image_shape[:2] != reference_image.shape[:2]:
+        reference_image = fgeometric.resize(reference_image, cast("tuple[int, int]", image_shape[:2]), cv2.INTER_LINEAR)
+
+    reference_image = reference_image.reshape(image_shape)
+    if reference_image.dtype == np.uint8:
+        return cast("NDArray[np.uint8]", reference_image)
+    return convert_dtype(reference_image, np.dtype(np.uint8))
+
+
+def _match_and_blend_histogram(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    reference_uint8: NDArray[np.uint8],
+    blend_ratio: float,
+    *,
+    reference_is_half: bool,
+    shapes_match: bool,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Match one image to the prepared uint8 reference and blend; float16 pairs keep their float32 blend."""
     original_dtype = img.dtype
-    if original_dtype == np.float16 and reference_image.dtype == np.float16:
+    if original_dtype == np.float16 and reference_is_half:
         image_float32 = convert_dtype(img, np.float32)
-        if img.shape == reference_image.shape:
+        if shapes_match:
             image_uint8 = convert_dtype(img, np.dtype(np.uint8))
-            reference_uint8 = convert_dtype(reference_image, np.dtype(np.uint8))
             matched_uint8 = match_histograms(image_uint8, reference_uint8)
-            del image_uint8, reference_uint8
+            del image_uint8
             matched_float32 = convert_dtype(matched_uint8, np.float32)
             half_result = add_weighted(matched_float32, blend_ratio, image_float32, 1 - blend_ratio)
             return clip(half_result, original_dtype)
         img = image_float32
-        reference_image = convert_dtype(reference_image, np.float32)
 
-    if img.shape[:2] != reference_image.shape[:2]:
-        reference_image = fgeometric.resize(reference_image, cast("tuple[int, int]", img.shape[:2]), cv2.INTER_LINEAR)
-
-    reference_image = reference_image.reshape(img.shape)
-
-    # Match histograms between the images
-    matched = match_histograms(img, reference_image)
-
-    # Blend the original image and the matched image
+    matched = match_histograms(img, reference_uint8)
     result = add_weighted(matched, blend_ratio, img, 1 - blend_ratio)
     return result if result.dtype == np.uint8 else clip(result, original_dtype)
 

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import albumentations as A
+from albumentations.augmentations.geometric import _functional_distortion as fdistortion
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.core.invocation import SamplingContext
 from tests.utils import make_sampling_args
@@ -320,3 +321,71 @@ def test_zero_range_applies_active_label_mappings() -> None:
     np.testing.assert_array_equal(result["mask"], expected_mask)
     np.testing.assert_array_equal(result["keypoints"], keypoints[::-1])
     assert result["keypoint_labels"] == ["left_eye", "right_eye"]
+
+
+def _uncached_expand(control: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    row_basis = fdistortion._build_spline_axis_basis(shape[0], control.shape[0])
+    column_basis = fdistortion._build_spline_axis_basis(shape[1], control.shape[1])
+    return np.einsum("hr,rcd,wc->dhw", row_basis, control, column_basis, optimize=True)
+
+
+@pytest.mark.parametrize("shape", [(16, 16), (17, 13), (1, 40), (40, 1), (97, 113), (300, 500), (1200, 900)])
+@pytest.mark.parametrize("coefficient_shape", [(4, 4), (7, 7), (6, 9)])
+def test_expand_control_grid_shared_bases_match_fresh_bases_bytes(shape, coefficient_shape) -> None:
+    control = np.random.default_rng(137).random((*coefficient_shape, 2), dtype=np.float32) - 0.5
+
+    result = fgeometric.expand_control_grid(control, shape)
+    again = fgeometric.expand_control_grid(control, shape)
+
+    expected = _uncached_expand(control, shape)
+    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32), strict=True)
+    np.testing.assert_array_equal(again.view(np.uint32), expected.view(np.uint32), strict=True)
+
+
+def test_spline_axis_basis_is_shared_read_only_and_bounded() -> None:
+    fdistortion._cached_spline_axis_basis.cache_clear()
+
+    first = fdistortion._spline_axis_basis(128, 7)
+    second = fdistortion._spline_axis_basis(128, 7)
+    assert first is second
+    assert not first.flags.writeable
+    with pytest.raises(ValueError, match="read-only"):
+        first[0, 0] = 1.0
+
+    large = fdistortion._spline_axis_basis(100_000, 7)
+    assert large.flags.writeable
+    assert fdistortion._cached_spline_axis_basis.cache_info().currsize == 1
+
+    for length in range(20, 20 + 200):
+        fdistortion._spline_axis_basis(length, 7)
+    info = fdistortion._cached_spline_axis_basis.cache_info()
+    assert info.currsize == info.maxsize == 64
+
+
+def test_expand_control_grid_builds_each_distinct_axis_basis_once(monkeypatch) -> None:
+    fdistortion._cached_spline_axis_basis.cache_clear()
+    built: list[tuple[int, int]] = []
+    original = fdistortion._build_spline_axis_basis
+
+    def counting(length: int, count: int) -> np.ndarray:
+        built.append((length, count))
+        return original(length, count)
+
+    monkeypatch.setattr(fdistortion, "_build_spline_axis_basis", counting)
+    control = np.zeros((7, 7, 2), dtype=np.float32)
+
+    for _ in range(3):
+        fgeometric.expand_control_grid(control, (128, 128))
+
+    assert built == [(128, 7)]
+
+
+def test_expand_control_grid_shared_bases_do_not_alias_between_calls() -> None:
+    control = np.random.default_rng(1).random((7, 7, 2), dtype=np.float32)
+    first = fgeometric.expand_control_grid(control, (32, 32))
+    snapshot = first.copy()
+
+    first += 5.0
+    second = fgeometric.expand_control_grid(control, (32, 32))
+
+    np.testing.assert_array_equal(second, snapshot)

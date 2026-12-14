@@ -161,12 +161,8 @@ def expand_control_grid(
         raise ValueError("control_coefficients must have shape (rows >= 4, columns >= 4, 2)")
 
     height, width = output_shape
-    row_indices, row_weights = _spline_axis_parameters(height, control.shape[0])
-    column_indices, column_weights = _spline_axis_parameters(width, control.shape[1])
-    row_basis = np.zeros((height, control.shape[0]), dtype=np.float32)
-    column_basis = np.zeros((width, control.shape[1]), dtype=np.float32)
-    row_basis[np.arange(height)[:, None], row_indices] = row_weights
-    column_basis[np.arange(width)[:, None], column_indices] = column_weights
+    row_basis = _spline_axis_basis(height, control.shape[0])
+    column_basis = _spline_axis_basis(width, control.shape[1])
     return np.einsum(
         "hr,rcd,wc->dhw",
         row_basis,
@@ -174,6 +170,31 @@ def expand_control_grid(
         column_basis,
         optimize=True,
     )
+
+
+# Dense axis bases are deterministic in (length, coefficient count) and read-only, so identical axes share one array.
+# Only small bases are retained: with 64 entries of at most 256 KiB the cache holds at most 16 MiB per process.
+_SPLINE_BASIS_CACHE_MAX_BYTES = 256 * 1024
+
+
+def _build_spline_axis_basis(output_length: int, coefficient_count: int) -> np.ndarray:
+    indices, weights = _spline_axis_parameters(output_length, coefficient_count)
+    basis = np.zeros((output_length, coefficient_count), dtype=np.float32)
+    basis[np.arange(output_length)[:, None], indices] = weights
+    return basis
+
+
+@lru_cache(maxsize=64)
+def _cached_spline_axis_basis(output_length: int, coefficient_count: int) -> np.ndarray:
+    basis = _build_spline_axis_basis(output_length, coefficient_count)
+    basis.flags.writeable = False
+    return basis
+
+
+def _spline_axis_basis(output_length: int, coefficient_count: int) -> np.ndarray:
+    if output_length * coefficient_count * np.dtype(np.float32).itemsize > _SPLINE_BASIS_CACHE_MAX_BYTES:
+        return _build_spline_axis_basis(output_length, coefficient_count)
+    return _cached_spline_axis_basis(output_length, coefficient_count)
 
 
 def _spline_axis_parameters(

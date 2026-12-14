@@ -651,7 +651,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
             one_of, invocation, force_apply=force_apply
         ):
             return data
-        index = invocation.random_generator.choice(len(one_of.transforms), p=one_of.transforms_ps)
+        index = one_of.select_index(invocation.random_generator)
         return cls._apply_unactivated_node(one_of.transforms[index], data, invocation, force_apply=True)
 
     @classmethod
@@ -3980,6 +3980,15 @@ class OneOf(BaseCompose):
         if transforms_ps and s == 0:
             raise ValueError("OneOf requires at least one transform with p > 0, got all zero weights")
         self.transforms_ps = [t / s for t in transforms_ps]
+        # The cumulative distribution NumPy's `Generator.choice(p=...)` rebuilds on every call.
+        selection_cdf = np.cumsum(self.transforms_ps, dtype=np.float64)
+        if len(selection_cdf):
+            selection_cdf /= selection_cdf[-1]
+        self._selection_cdf = selection_cdf
+
+    def select_index(self, random_generator: np.random.Generator) -> int:
+        """Draw one child index by weight, with the same selection and generator stream as `choice(p=...)`."""
+        return int(self._selection_cdf.searchsorted(random_generator.random(), side="right"))
 
     def __call__(self, *args: Any, force_apply: bool = False, **data: Any) -> dict[str, Any]:
         """Apply the OneOf composition to the input data. Selects one transform by weight,
@@ -4038,7 +4047,7 @@ class OneOf(BaseCompose):
             self._emit_trace_skip(trace, _TRACE_STATUS_SKIPPED_PROBABILITY)
             return data
 
-        idx = invocation.random_generator.choice(len(self.transforms), p=self.transforms_ps)
+        idx = self.select_index(invocation.random_generator)
         if trace is not None:
             self._emit_unselected_trace_children(trace, self, {idx})
         data = self._execute_child(

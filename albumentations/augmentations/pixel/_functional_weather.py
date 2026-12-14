@@ -413,6 +413,84 @@ def add_fog(
     return restore_uint8_working_image(clip(result, out=result), input_dtype)
 
 
+def fog_coverage_counts(
+    image_shape: tuple[int, int],
+    fog_particle_positions: list[tuple[int, int]],
+    fog_particle_radiuses: list[int],
+) -> np.ndarray:
+    """Count how many fog circles cover each pixel of an (H, W) image.
+
+    Circles are rasterized with `cv2.circle` into their image-clipped bounding boxes, the same pixels `add_fog` blends.
+    The count map is uint16 unless there are more than 65535 particles.
+    """
+    height, width = image_shape
+    count_type = cv2.CV_16U if len(fog_particle_positions) <= np.iinfo(np.uint16).max else cv2.CV_32S
+    counts = np.zeros((height, width), dtype=np.uint16 if count_type == cv2.CV_16U else np.int32)
+    for (x, y), radius in zip(fog_particle_positions, fog_particle_radiuses, strict=True):
+        y_min, y_max = max(0, y - radius), min(height, y + radius + 1)
+        x_min, x_max = max(0, x - radius), min(width, x + radius + 1)
+        if y_min >= y_max or x_min >= x_max:
+            continue
+        disk = np.zeros((y_max - y_min, x_max - x_min), dtype=np.uint8)
+        cv2.circle(disk, (x - x_min, y - y_min), radius, 1, -1)
+        region = counts[y_min:y_max, x_min:x_max]
+        cv2.add(region, disk, dst=region, dtype=count_type)
+    return counts
+
+
+def fog_blend_tables(alpha: float, max_count: int) -> np.ndarray:
+    """Return a (K + 1, 256) uint8 table whose row k is one fog blend repeated k times, with K <= max_count.
+
+    Row 0 is the identity. One blend is computed by `cv2.addWeighted` itself, so each row reproduces k sequential
+    blends of a white overlay exactly, including the rounding of every intermediate step. Repeated blending converges
+    to a fixed point, after which the rows stop changing and K is cut short; a larger count reuses the last row.
+    """
+    levels = np.arange(256, dtype=np.uint8).reshape(1, 256)
+    white = np.full_like(levels, 255)
+    rows = [levels[0]]
+    for _ in range(max_count):
+        blended = cv2.addWeighted(white, alpha, rows[-1].reshape(1, 256), 1 - alpha, 0)[0]
+        if np.array_equal(blended, rows[-1]):
+            break
+        rows.append(blended)
+    return np.stack(rows)
+
+
+def add_fog_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    fog_intensity: float,
+    alpha_coef: float,
+    fog_particle_positions: list[tuple[int, int]],
+    fog_particle_radiuses: list[int],
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Add the same fog to every image of a same-shape (N, H, W, C) batch with one or three channels.
+
+    Particle centers, radii and opacity are shared, so the circles are rasterized once into a coverage-count map.
+    Each pixel is then blended `count` times through a precomputed table, which gives the same bytes as `add_fog`.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    height, width = working.shape[1:3]
+    alpha = alpha_coef * fog_intensity
+    counts = fog_coverage_counts((height, width), fog_particle_positions, fog_particle_radiuses)
+    tables = fog_blend_tables(alpha, int(counts.max()))
+    index_type = np.uint16 if tables.size <= np.iinfo(np.uint16).max + 1 else np.int32
+    row_offsets = np.minimum(counts, len(tables) - 1).astype(index_type)
+    row_offsets *= 256
+    flat_tables = tables.reshape(-1)
+
+    blur_size = max(3, min(height, width) // 30)
+    if blur_size % 2 == 0:
+        blur_size += 1
+
+    result = np.empty_like(working)
+    for source, destination in zip(working, result, strict=True):
+        for channel in range(source.shape[-1]):
+            destination[..., channel] = flat_tables[row_offsets + source[..., channel]]
+        blur_view = destination[..., 0] if destination.shape[-1] == 1 else destination
+        cv2.GaussianBlur(blur_view, (blur_size, blur_size), 0, dst=blur_view)
+    return restore_uint8_working_image(result, input_dtype)
+
+
 def _grow_bounds(bounds: list[int], x: int, y: int, radius: int, width: int, height: int) -> None:
     """Extend [x_min, y_min, x_max, y_max] by the image-clipped box of a circle, with a one-pixel margin."""
     bounds[0] = min(bounds[0], max(0, x - radius - 1))
@@ -1110,6 +1188,7 @@ def apply_atmospheric_fog(
 
 __all__ = [
     "add_fog",
+    "add_fog_images",
     "add_gravel",
     "add_rain",
     "add_shadow",
@@ -1119,6 +1198,8 @@ __all__ = [
     "add_sun_flare_overlay",
     "add_sun_flare_physics_based",
     "apply_atmospheric_fog",
+    "fog_blend_tables",
+    "fog_coverage_counts",
     "generate_snow_textures",
     "get_fog_particle_radiuses",
     "get_mud_params",

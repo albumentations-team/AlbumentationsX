@@ -1074,3 +1074,44 @@ def test_mask_dropout_with_boolean_mask_is_seed_stable_end_to_end() -> None:
 
     np.testing.assert_array_equal(first["image"], second["image"], strict=True)
     np.testing.assert_array_equal(first["mask"], second["mask"], strict=True)
+
+
+@pytest.mark.parametrize("num_selected", [0, 1, 5, 11, 12, 13, 40])
+@pytest.mark.parametrize("num_labels", [40, 60])
+def test_select_labels_matches_one_equality_pass_per_label(num_selected: int, num_labels: int) -> None:
+    rng = np.random.default_rng(num_selected + num_labels)
+    label_image = rng.integers(0, num_labels + 1, (37, 41), dtype=np.int32)
+    selected = [int(v) for v in rng.choice(np.arange(1, num_labels + 1), size=num_selected, replace=False)]
+
+    result = fdropout.select_labels(label_image, selected, num_labels)
+
+    expected = np.zeros(label_image.shape, dtype=bool)
+    for label_index in selected:
+        expected |= label_image == label_index
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+def test_select_labels_all_selected_equals_foreground() -> None:
+    label_image = np.random.default_rng(0).integers(0, 31, (20, 20), dtype=np.int32)
+
+    result = fdropout.select_labels(label_image, list(range(1, 31)), 30)
+
+    np.testing.assert_array_equal(result, label_image > 0, strict=True)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns", "random"])
+def test_fill_masked_holes_does_not_modify_the_input_and_keeps_unmasked_pixels(dtype, fill: str) -> None:
+    rng = np.random.default_rng(5)
+    base = rng.random((40, 50, 3), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+    dropout_mask = rng.random((40, 50)) < 0.15
+
+    result = fdropout.fill_masked_holes(image, np.array([[0, 0, 50, 40]]), dropout_mask, fill, np.random.default_rng(1))
+
+    np.testing.assert_array_equal(image, before, strict=True)
+    assert not np.shares_memory(result, image)
+    np.testing.assert_array_equal(result[~dropout_mask], image[~dropout_mask], strict=True)
+    assert result.shape == image.shape
+    assert result.dtype == image.dtype

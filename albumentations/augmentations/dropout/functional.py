@@ -8,6 +8,7 @@ keypoints, with support for different filling methods and hole generation strate
 
 import math
 import warnings
+from collections.abc import Sequence
 from typing import Literal, cast
 
 import cv2
@@ -51,6 +52,7 @@ __all__ = [
     "generate_grid_mask_holes",
     "generate_random_fill",
     "mask_to_rects",
+    "select_labels",
 ]
 
 
@@ -276,6 +278,22 @@ def fill_masked_pixels(
     return result
 
 
+# Below this many selected labels, one equality pass per label beats gathering through a lookup table.
+_LABEL_LOOKUP_MIN_SELECTED = 12
+
+
+def select_labels(label_image: NDArray[np.int32], selected: Sequence[int], num_labels: int) -> NDArray[np.bool_]:
+    """Return a boolean mask of the pixels whose label is one of `selected` (labels are 1..num_labels)."""
+    if len(selected) < _LABEL_LOOKUP_MIN_SELECTED:
+        mask = np.zeros(label_image.shape, dtype=bool)
+        for label_index in selected:
+            mask |= label_image == label_index
+        return mask
+    lookup = np.zeros(num_labels + 1, dtype=bool)
+    lookup[list(selected)] = True
+    return lookup[label_image]
+
+
 def fill_masked_holes(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     holes: np.ndarray,
@@ -287,13 +305,14 @@ def fill_masked_holes(
     if not isinstance(fill, str):
         return fill_masked_pixels(img, dropout_mask, fill)
     if fill in {"inpaint_telea", "inpaint_ns"}:
-        return apply_inpainting_to_mask(img.copy(), dropout_mask, fill)
+        return apply_inpainting_to_mask(img, dropout_mask, fill)
     if fill == "grayscale":
         return fill_mask_with_grayscale(img, dropout_mask)
 
     result = img.copy()
     if fill == "random":
-        result[dropout_mask] = generate_random_fill(result.dtype, result[dropout_mask].shape, random_generator)
+        masked_shape = (int(np.count_nonzero(dropout_mask)), *result.shape[dropout_mask.ndim :])
+        result[dropout_mask] = generate_random_fill(result.dtype, masked_shape, random_generator)
         return result
     if fill != "random_uniform":
         raise ValueError(f"Unsupported string fill: {fill}")

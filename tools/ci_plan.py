@@ -354,6 +354,11 @@ def build_plan(
     elif version_only_release:
         checks = _new_checks()
     checks["release_preflight"] = version_change == "increase"
+    # Release preflight builds the same revision with `uv build` and runs the same packaged-legal and twine checks,
+    # so selecting `package` beside it would build and verify the distributions twice.
+    package_covered_by_preflight = checks["release_preflight"] and checks["package"]
+    if package_covered_by_preflight:
+        checks["package"] = False
     if draft and not force_full:
         _disable_selected_checks(checks)
 
@@ -368,6 +373,10 @@ def build_plan(
     ]
     if version_only_release:
         reasons.append("Version-only release bump selects only release preflight outside always-run pre-commit jobs.")
+    if package_covered_by_preflight:
+        reasons.append(
+            "Release preflight already builds and verifies the distributions, so the package job is skipped."
+        )
 
     return CIPlan(
         schema_version=SCHEMA_VERSION,

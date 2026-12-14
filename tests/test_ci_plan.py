@@ -249,3 +249,44 @@ def test_pytorch_marker_reach_rejects_exclusion_options(tmp_path) -> None:
         encoding="utf-8",
     )
     assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_combined_version_increase_builds_distributions_once_in_release_preflight() -> None:
+    plan = build_plan(["pyproject.toml", "albumentations/core/utils.py"], base_version="2.7.3", head_version="2.7.4")
+
+    assert plan.checks["release_preflight"]
+    assert not plan.checks["package"]
+    assert plan.checks["legal"]
+    assert plan.checks["dependency_audit"]
+    assert plan.checks["compatibility"]
+    assert plan.checks["pytorch"]
+    assert any("package job is skipped" in reason for reason in plan.reasons)
+
+
+def test_packaging_change_without_version_increase_keeps_the_package_job() -> None:
+    plan = build_plan(["pyproject.toml"], base_version="2.7.3", head_version="2.7.3")
+
+    assert plan.checks["package"]
+    assert not plan.checks["release_preflight"]
+
+
+def test_forced_full_with_version_increase_runs_preflight_instead_of_package() -> None:
+    plan = build_plan(["docs/index.md"], base_version="2.7.3", head_version="2.7.4", force_full=True)
+
+    assert plan.checks["release_preflight"]
+    assert not plan.checks["package"]
+    assert plan.checks["legal"]
+
+
+def test_forced_full_without_version_increase_keeps_the_package_job() -> None:
+    plan = build_plan(["docs/index.md"], force_full=True)
+
+    assert plan.checks["package"]
+    assert not plan.checks["release_preflight"]
+
+
+def test_draft_version_increase_defers_preflight_and_package() -> None:
+    plan = build_plan(["pyproject.toml"], base_version="2.7.3", head_version="2.7.4", draft=True)
+
+    assert not plan.checks["release_preflight"]
+    assert not plan.checks["package"]

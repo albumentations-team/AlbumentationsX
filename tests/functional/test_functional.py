@@ -5074,3 +5074,16 @@ def test_ordered_dither_matches_the_digest_recorded_before_the_matrix_level_offs
                 digest.update(ordered_dither(rng.random(shape, dtype=np.float32), n_colors, matrix_size).tobytes())
 
     assert digest.hexdigest()[:12] == "379ef9d2972e"
+
+
+def test_vignette_mask_matches_the_digest_recorded_before_the_in_place_form() -> None:
+    digest = hashlib.sha256()
+    for height, width in ((1, 1), (1, 7), (7, 1), (33, 41), (100, 100), (480, 640), (1000, 3)):
+        for intensity in (0.0, 0.3, 0.5, 1.0):
+            for center_x, center_y in ((0.5, 0.5), (0.0, 1.0), (0.3, 0.8), (1.0, 0.0)):
+                mask = fillumination._create_vignette_mask(height, width, intensity, center_x, center_y)
+                assert mask.dtype == np.float32
+                assert mask.shape == (height, width)
+                digest.update(mask.tobytes() + str(mask.dtype).encode() + str(mask.shape).encode())
+
+    assert digest.hexdigest()[:12] == "da7193695590"

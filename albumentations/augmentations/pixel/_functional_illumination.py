@@ -1227,13 +1227,18 @@ def _create_vignette_mask(
     norm_x = (pixel_cols - center_col) / (width * 0.5)
     norm_y = (pixel_rows - center_row) / (height * 0.5)
 
-    dist_sq = norm_y[:, np.newaxis] ** 2 + norm_x[np.newaxis, :] ** 2
+    squared_y = norm_y**2
+    squared_x = norm_x**2
+    dist_sq = squared_y[:, np.newaxis] + squared_x[np.newaxis, :]
 
-    max_dist_sq = float(np.max(dist_sq))
+    # Rounding to nearest is monotone, so the maximum of the sums is the sum of the per-axis maxima.
+    max_dist_sq = float(np.max(squared_y) + np.max(squared_x))
     if max_dist_sq > 0:
         dist_sq /= max_dist_sq
 
-    return (1.0 - intensity * dist_sq).astype(np.float32)
+    dist_sq *= -intensity
+    dist_sq += 1.0
+    return dist_sq
 
 
 def apply_vignette(

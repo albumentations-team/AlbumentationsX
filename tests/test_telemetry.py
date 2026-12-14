@@ -931,3 +931,68 @@ class TestTelemetryIntegration:
 
         # Should produce identical results
         np.testing.assert_array_equal(result1["image"], result2["image"])
+
+
+def test_pipeline_info_collects_names_in_order_through_every_nested_compose_type() -> None:
+    from albumentations.core.analytics.collectors import collect_pipeline_info
+
+    pipeline = A.Compose(
+        [
+            A.OneOf(
+                [
+                    A.Compose([A.HorizontalFlip(), A.Lambda()]),
+                    A.SomeOf([A.Blur(), A.Sequential([A.VerticalFlip()])], n=1),
+                ]
+            ),
+            A.OneOrOther(A.Blur(), A.HorizontalFlip()),
+            A.RandomOrder([A.Blur(), A.CLAHE()]),
+            A.ReplayCompose([A.RandomRotate90()]),
+            A.Lambda(),
+            A.SelectiveChannelTransform([A.Blur()]),
+        ],
+        telemetry=False,
+    )
+
+    info = collect_pipeline_info(pipeline)
+
+    assert info["transforms"] == [
+        "OneOf",
+        "Compose",
+        "HorizontalFlip",
+        "SomeOf",
+        "Blur",
+        "Sequential",
+        "VerticalFlip",
+        "OneOrOther",
+        "Blur",
+        "HorizontalFlip",
+        "RandomOrder",
+        "Blur",
+        "CLAHE",
+        "ReplayCompose",
+        "RandomRotate90",
+        "SelectiveChannelTransform",
+        "Blur",
+    ]
+    assert info["targets"] == "None"
+    assert info["pipeline_hash"] == collect_pipeline_info(pipeline)["pipeline_hash"]
+
+
+def test_pipeline_info_uses_one_shared_frozenset_and_visits_each_node_once(monkeypatch) -> None:
+    from albumentations.core.analytics import collectors
+
+    assert isinstance(collectors._COMPOSE_CLASS_NAMES, frozenset)
+    pipeline = A.Compose([A.HorizontalFlip(), A.Blur(), A.CLAHE()] * 34, telemetry=False)
+    names_seen_at_visit = []
+    original_extract = collectors._extract_transform_names
+
+    def recording(transform, transforms):
+        names_seen_at_visit.append(len(transforms))
+        return original_extract(transform, transforms)
+
+    monkeypatch.setattr(collectors, "_extract_transform_names", recording)
+
+    info = collectors.collect_pipeline_info(pipeline)
+
+    assert len(info["transforms"]) == 102
+    assert names_seen_at_visit == list(range(102))

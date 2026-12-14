@@ -1003,3 +1003,74 @@ def test_mask_dropout_inpaints_thin_image(dtype, channels, fill):
     if working.dtype != dtype:
         expected = np.where(mask[..., None] != 0, expected.astype(np.float32) / 255, image)
     np.testing.assert_allclose(result, expected, atol=1e-6, rtol=0)
+
+
+def _reference_label(mask, return_num=False, connectivity=2):
+    """Class discovery through unique and an equality copy, kept as an independent oracle."""
+    values = np.unique(mask[mask != 0])
+    if not values.size:
+        labeled = np.zeros_like(mask, dtype=np.int32)
+        return (labeled, 0) if return_num else labeled
+    cv2_connectivity = 4 if connectivity == 1 else 8
+    num_labels, labels = cv2.connectedComponents(mask == values[0], connectivity=cv2_connectivity)
+    labeled = labels.reshape(mask.shape)
+    return (labeled, num_labels - 1) if return_num else labeled
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 50), (50, 1), (64, 64), (129, 257)])
+@pytest.mark.parametrize("density", [0.0, 0.01, 0.3, 0.9, 1.0])
+@pytest.mark.parametrize("view", ["plain", "flipped_rows", "flipped_columns", "fortran"])
+@pytest.mark.parametrize("connectivity", [1, 2])
+def test_boolean_label_matches_class_discovery_bytes(shape, density, view, connectivity) -> None:
+    mask = np.random.default_rng(137).random(shape) < density
+    mask = {
+        "plain": mask,
+        "flipped_rows": mask[::-1],
+        "flipped_columns": mask[:, ::-1],
+        "fortran": np.asfortranarray(mask),
+    }[view]
+    before = mask.copy()
+
+    labeled, count = cv_label(mask, return_num=True, connectivity=connectivity)
+
+    expected, expected_count = _reference_label(mask, return_num=True, connectivity=connectivity)
+    np.testing.assert_array_equal(labeled, expected, strict=True)
+    assert count == expected_count
+    assert labeled.dtype == np.int32
+    np.testing.assert_array_equal(mask, before, strict=True)
+    np.testing.assert_array_equal(cv_label(mask, connectivity=connectivity), expected, strict=True)
+
+
+def test_boolean_label_skips_class_discovery_but_integer_masks_keep_it(monkeypatch) -> None:
+    unique_calls = []
+    original = np.unique
+
+    def recording(*args, **kwargs):
+        unique_calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np, "unique", recording)
+    boolean = np.random.default_rng(1).random((32, 32)) < 0.3
+
+    cv_label(boolean)
+    assert unique_calls == []
+
+    classes = np.zeros((32, 32), dtype=np.uint8)
+    classes[:8, :8] = 1
+    classes[16:, 16:] = 2
+    labeled, count = cv_label(classes, return_num=True)
+    assert unique_calls == [1]
+    assert count == 2
+    assert set(np.unique(labeled)) == {0, 1, 2}
+
+
+def test_mask_dropout_with_boolean_mask_is_seed_stable_end_to_end() -> None:
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 255, (96, 96, 3), dtype=np.uint8)
+    mask = rng.random((96, 96)) < 0.1
+
+    first = A.Compose([A.MaskDropout(p=1)], seed=137)(image=image, mask=mask)
+    second = A.Compose([A.MaskDropout(p=1)], seed=137)(image=image, mask=mask)
+
+    np.testing.assert_array_equal(first["image"], second["image"], strict=True)
+    np.testing.assert_array_equal(first["mask"], second["mask"], strict=True)

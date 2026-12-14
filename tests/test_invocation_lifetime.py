@@ -797,3 +797,42 @@ def test_replay_does_not_convert_a_sampling_only_foreign_byte_order_mask() -> No
     assert capture["mask"] is not mask
     assert replay_orders is None
     assert replay["mask"] is mask
+
+
+def test_replay_compose_keeps_the_sampled_parameter_and_skips_byte_order_conversion(monkeypatch) -> None:
+    class MaskOffset(A.ImageOnlyTransform):
+        @property
+        def targets_as_params(self) -> list[str]:
+            return ["mask"]
+
+        def sample_parameters(
+            self, params: dict[str, Any], data: dict[str, Any], targets: TargetSet, sampling: SamplingContext
+        ) -> SampledParams:
+            return SampledParams(params={"offset": int(data["mask"].sum())})
+
+        def apply(self, img: NDArray[np.uint8], offset: int, **params: object) -> NDArray[np.uint8]:
+            return img + np.uint8(offset)
+
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    capture_mask = np.ones((4, 4), dtype=">f4")
+    replay_mask = np.full((4, 4), 5, dtype=">f4")
+    conversions: list[tuple[str, bool]] = []
+    original = transforms_interface._prepare_foreign_float_inputs
+
+    def spy(transform, data, **kwargs):
+        prepared, byte_orders, passthrough = original(transform, data, **kwargs)
+        conversions.append(("mask", byte_orders is not None and "mask" in byte_orders))
+        return prepared, byte_orders, passthrough
+
+    monkeypatch.setattr(transforms_interface, "_prepare_foreign_float_inputs", spy)
+    captured = A.ReplayCompose([MaskOffset(p=1)])(image=image, mask=capture_mask)
+    conversions.clear()
+
+    replayed = A.ReplayCompose.replay(captured["replay"], image=image, mask=replay_mask)
+
+    assert captured["mask"] is capture_mask
+    assert int(captured["image"][0, 0, 0]) == 16
+    np.testing.assert_array_equal(replayed["image"], captured["image"])
+    assert replayed["mask"] is replay_mask
+    assert conversions
+    assert not any(converted for _, converted in conversions)

@@ -284,15 +284,15 @@ def _k_space_spike_volume(
         amplitude = np.float32(intensity * max_channel_mean * (1 if self_conjugate else 2))
         depth_factors[:, 2 * index] = factors[0].real
         depth_factors[:, 2 * index + 1] = factors[0].imag
-        plane_factors[2 * index] = (plane.real * amplitude).reshape(-1)
-        plane_factors[2 * index + 1] = (plane.imag * -amplitude).reshape(-1)
+        np.multiply(plane.real, amplitude, out=plane_factors[2 * index].reshape(plane.shape))
+        np.multiply(plane.imag, -amplitude, out=plane_factors[2 * index + 1].reshape(plane.shape))
 
     result = np.empty_like(volume, order="C")
     channels_per_block = min(volume.shape[-1], spatial_shape[1])
     rows_per_block = max(1, spatial_shape[1] // channels_per_block)
     for depth in range(spatial_shape[0]):
         noise = matmul(depth_factors[depth : depth + 1], plane_factors).reshape(*spatial_shape[1:], 1)
-        # add() allocates; keep its output no larger than one XY plane.
+        # Add noise block by block directly into the output, one XY plane at a time.
         for channel in range(0, volume.shape[-1], channels_per_block):
             for row in range(0, spatial_shape[1], rows_per_block):
                 block = (
@@ -301,7 +301,7 @@ def _k_space_spike_volume(
                     slice(None),
                     slice(channel, channel + channels_per_block),
                 )
-                result[block] = add(volume[block], noise[row : row + rows_per_block])
+                add(volume[block], noise[row : row + rows_per_block], out=result[block])
     return clip(result, out=result)
 
 

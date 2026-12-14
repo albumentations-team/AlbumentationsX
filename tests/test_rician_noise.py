@@ -196,7 +196,12 @@ def test_chunked_rician_noise_matches_the_unchunked_bytes(use_torch, dtype, shap
 
     result = fmedical.rician_noise(image, real, imaginary)
 
-    expected = _reference_rician_noise(image, real, imaginary)
+    if use_torch:
+        # Torch may fuse the multiply-add on some CPUs, so compare with the same route without chunking.
+        monkeypatch.setattr(fmedical, "_RICIAN_CHUNK_ELEMENTS", 10**12)
+        expected = fmedical.rician_noise(image, real, imaginary)
+    else:
+        expected = _reference_rician_noise(image, real, imaginary)
     np.testing.assert_array_equal(
         result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
     )

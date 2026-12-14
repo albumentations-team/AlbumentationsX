@@ -897,19 +897,19 @@ class Mosaic(DualTransform):
             donor_dtypes = [cell["masks"].dtype for cell in processed_cells.values() if len(cell.get("masks", ()))]
             if donor_dtypes:
                 dtype = np.result_type(*donor_dtypes)
+        # Mirror the bbox survival decision onto masks so `len(masks) == len(bboxes)` going
+        # into the next transform. Without instance binding, each cell keeps its input mask rows.
+        keep_mask = None
+        if mosaic_survival is not None and mosaic_survival.get("surviving_instance_ids") is not None:
+            keep_mask = mosaic_survival["keep_mask"]
         assembled = fmixing.assemble_mosaic_instance_masks_stack(
             processed_cells=processed_cells,
             canvas_hw=canvas_hw,
             dtype=dtype,
             fill=fill_mask,
             channels=masks.shape[-1],
+            keep=keep_mask,
         )
-        # Mirror the bbox survival decision onto masks so `len(masks) == len(bboxes)` going
-        # into the next transform. Without instance binding, each cell keeps its input mask rows.
-        if mosaic_survival is not None and mosaic_survival.get("surviving_instance_ids") is not None:
-            keep_mask = mosaic_survival["keep_mask"]
-            if assembled.shape[0] == keep_mask.shape[0]:
-                assembled = assembled[keep_mask]
         return StackedMasks4D(assembled)
 
     def apply_to_bboxes(

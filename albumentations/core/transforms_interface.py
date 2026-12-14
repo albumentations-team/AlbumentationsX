@@ -117,14 +117,17 @@ def _restore_float_byte_order(value: Any, byte_order: Any) -> Any:
 def _prepare_foreign_float_inputs(
     transform: Any,
     data: dict[str, Any],
+    *,
+    include_sampling_inputs: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, frozenset[str]]:
+    """Convert foreign-byte-order float targets to native order; replay skips inputs that only a sampler reads."""
     if isinstance(transform, NoOp):
         return data, None, frozenset()
 
     records: list[tuple[str, Any, Any, bool]] | None = None
     for key, value in data.items():
         handled = key in transform._key2func  # noqa: SLF001
-        if not handled and key not in transform.targets_as_params:
+        if not handled and not (include_sampling_inputs and key in transform.targets_as_params):
             continue
         if isinstance(value, np.ndarray):
             if value.dtype.isnative or value.dtype.type not in (np.float16, np.float32):
@@ -1049,7 +1052,9 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if isinstance(single_target, np.ndarray) and single_target.dtype.isnative:
             return self._apply_replay_in_route(state, replay_params, **kwargs)
         if not isinstance(single_target, torch.Tensor):
-            native_data, byte_orders, passthrough = _prepare_foreign_float_inputs(self, kwargs)
+            native_data, byte_orders, passthrough = _prepare_foreign_float_inputs(
+                self, kwargs, include_sampling_inputs=False
+            )
             if byte_orders:
                 result = self._apply_replay(state, invocation=invocation, **native_data)
                 return _restore_foreign_float_outputs(result, kwargs, byte_orders, passthrough)

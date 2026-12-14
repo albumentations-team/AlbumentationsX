@@ -12,10 +12,12 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+from numpy.typing import NDArray
 
 import albumentations as A
 import albumentations.core.composition as composition_module
 import albumentations.core.invocation as invocation_module
+from albumentations.core import transforms_interface
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetSet
 from tests.helpers.lifetime import watch_array_references
@@ -691,7 +693,7 @@ def test_object_dtype_user_data_with_array_elements_does_not_raise_when_skipped(
     assert all(np.array_equal(a, b) for a, b in zip(result["user_data"], user_data, strict=True))
 
 
-def _fortran_mask(shape: tuple[int, int]) -> np.ndarray:
+def _fortran_mask(shape: tuple[int, int]) -> NDArray[np.uint8]:
     mask = np.zeros(shape, dtype=np.uint8, order="F")
     mask[1:3, 2:5] = 1
     return mask
@@ -734,7 +736,7 @@ def test_applied_transform_still_receives_c_contiguous_inputs(order: str) -> Non
     seen: list[bool] = []
 
     class Probe(A.ImageOnlyTransform):
-        def apply(self, img: np.ndarray, **params: object) -> np.ndarray:
+        def apply(self, img: NDArray[np.uint8], **params: object) -> NDArray[np.uint8]:
             seen.append(bool(img.flags.c_contiguous))
             return img
 
@@ -771,3 +773,27 @@ def test_replay_reuses_parameters_and_passes_the_untouched_mask_through() -> Non
     assert captured["mask"] is capture_mask
     assert replayed["mask"] is replay_mask
     np.testing.assert_array_equal(replayed["image"], captured["image"])
+
+
+def test_replay_does_not_convert_a_sampling_only_foreign_byte_order_mask() -> None:
+    class ReadsMask(A.ImageOnlyTransform):
+        @property
+        def targets_as_params(self) -> list[str]:
+            return ["mask"]
+
+        def apply(self, img: NDArray[np.uint8], **params: object) -> NDArray[np.uint8]:
+            return img
+
+    transform = ReadsMask(p=1)
+    mask = np.zeros((6, 6), dtype=">f4")
+    data = {"image": np.zeros((6, 6, 3), dtype=np.uint8), "mask": mask}
+
+    capture, capture_orders, _ = transforms_interface._prepare_foreign_float_inputs(transform, data)
+    replay, replay_orders, _ = transforms_interface._prepare_foreign_float_inputs(
+        transform, data, include_sampling_inputs=False
+    )
+
+    assert capture_orders is not None
+    assert capture["mask"] is not mask
+    assert replay_orders is None
+    assert replay["mask"] is mask

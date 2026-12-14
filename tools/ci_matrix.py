@@ -816,7 +816,8 @@ def _check_pytorch_marker_reach(path: Path, job_name: str) -> list[str]:
     """Require the PyTorch job to collect all of tests/ so no marked file is left unreached."""
     job = _workflow_jobs(path).get(job_name)
     run_text = _workflow_job_run_text(job) if isinstance(job, dict) else ""
-    if re.search(r"-m pytorch\s+tests/(?:\s|$)", run_text):
+    commands = "\n".join(line for line in run_text.splitlines() if not line.lstrip().startswith("#"))
+    if re.search(r"-m pytorch\s+tests/(?:\s|$)", commands):
         return []
     return [f"{path} job {job_name} must run `-m pytorch tests/` so every pytorch-marked test is reached"]
 

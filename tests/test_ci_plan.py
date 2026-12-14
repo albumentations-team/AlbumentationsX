@@ -205,3 +205,22 @@ def test_invalid_project_version_fails_closed(version: str) -> None:
 )
 def test_module_with_pytorch_marked_tests_runs_pytorch_job(path: str) -> None:
     assert build_plan([path]).checks["pytorch"]
+
+
+def test_pytorch_marker_reach_ignores_commented_out_command(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: |\n"
+        "          # python -m pytest -m pytorch tests/\n"
+        "          python -m pytest -m pytorch tests/test_pytorch.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: python -m pytest -m pytorch tests/\n",
+        encoding="utf-8",
+    )
+    assert not ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")

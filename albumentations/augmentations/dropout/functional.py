@@ -518,12 +518,13 @@ def cutout(
         random_generator (np.random.Generator): Random number generator for random fills
 
     """
+    # Inpainting works on its own uint8 working image and never writes into `img`.
+    if isinstance(fill, str) and fill in {"inpaint_telea", "inpaint_ns"}:
+        return apply_inpainting(img, holes, fill)
+
     img = img.copy()
 
-    # Handle inpainting methods
     if isinstance(fill, str):
-        if fill in {"inpaint_telea", "inpaint_ns"}:
-            return apply_inpainting(img, holes, fill)
         if fill == "random":
             return fill_holes_with_random(img, holes, random_generator, uniform=False)
         if fill == "random_uniform":

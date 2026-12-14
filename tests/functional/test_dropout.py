@@ -1115,3 +1115,25 @@ def test_fill_masked_holes_does_not_modify_the_input_and_keeps_unmasked_pixels(d
     np.testing.assert_array_equal(result[~dropout_mask], image[~dropout_mask], strict=True)
     assert result.shape == image.shape
     assert result.dtype == image.dtype
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns"])
+def test_cutout_inpainting_leaves_the_input_untouched_and_returns_new_storage(dtype, channels: int, fill: str) -> None:
+    rng = np.random.default_rng(channels)
+    base = rng.random((48, 52, channels), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+    holes = np.array([[3, 4, 20, 18], [30, 10, 50, 40]])
+
+    result = fdropout.cutout(image, holes, fill, np.random.default_rng(0))
+
+    np.testing.assert_array_equal(image, before, strict=True)
+    assert not np.shares_memory(result, image)
+    assert result.shape == image.shape
+    assert result.dtype == image.dtype
+    outside = np.ones(image.shape[:2], dtype=bool)
+    for x_min, y_min, x_max, y_max in holes:
+        outside[y_min:y_max, x_min:x_max] = False
+    np.testing.assert_array_equal(result[outside], image[outside], strict=True)

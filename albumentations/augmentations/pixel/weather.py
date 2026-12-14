@@ -674,6 +674,24 @@ class RandomFog(ImageOnlyTransform):
             radiuses,
         )
 
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        particle_positions: list[tuple[int, int]],
+        radiuses: list[int],
+        intensity: float,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomFog", images, (NUM_RGB_CHANNELS,)):
+            return images
+        return fpixel.add_fog_images(
+            images,
+            intensity,
+            self.alpha_coef,
+            particle_positions,
+            radiuses,
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],

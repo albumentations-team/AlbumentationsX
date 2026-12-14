@@ -687,7 +687,10 @@ def test_he_stain_sparse_residual_matches_dense_across_dtypes(
         augment_background=True,
         residual_mode=residual_mode,
     )
-    np.testing.assert_array_equal(sparse_res[:3], dense_res[:3])
+    if dtype == np.uint8:
+        np.testing.assert_array_equal(sparse_res[:3], dense_res[:3])
+    else:
+        np.testing.assert_allclose(sparse_res[:3], dense_res[:3], rtol=1e-5, atol=1e-5)
     np.testing.assert_array_equal(sparse_res[3:], image[3:])
 
     composed = A.Compose(

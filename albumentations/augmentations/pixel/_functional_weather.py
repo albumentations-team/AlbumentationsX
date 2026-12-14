@@ -13,6 +13,7 @@ from ._functional_color import (
 )
 from ._functional_shared import (
     MAX_VALUES_BY_DTYPE,
+    NUM_RGB_CHANNELS,
     ImageUInt8,
     add,
     add_weighted,
@@ -30,6 +31,7 @@ from ._functional_sharpness import (
 )
 
 _maybe_process_in_chunks = cast("Any", maybe_process_in_chunks)
+_SUN_FLARE_CHUNK_ELEMENTS = 2 * 1024 * 1024
 # Keep sustained-batch chunks on Albucore's large-array route while bounding temporary conversion memory.
 _FROM_FLOAT_BATCH_MIN_CHUNK_ELEMENTS = 512 * 1024
 
@@ -644,6 +646,64 @@ def add_sun_flare_overlay(
     return restore_uint8_working_image(output, input_dtype)
 
 
+def render_sun_flare_physics_layer(
+    height: int,
+    width: int,
+    flare_center: tuple[int, int],
+    src_radius: int,
+    src_color: tuple[int, ...],
+    circles: list[Any],
+) -> NDArray[np.float32]:
+    """Render the (H, W, 3) float32 flare layer of `add_sun_flare_physics_based`.
+
+    The layer depends only on the image shape and the flare parameters, not on pixel values, so one layer serves
+    every image of a same-shape batch.
+    """
+    flare_layer = np.zeros((height, width, NUM_RGB_CHANNELS), dtype=np.float32)
+
+    cv2.circle(flare_layer, flare_center, src_radius, src_color, -1)
+
+    # Add lens diffraction spikes
+    for angle in [0, 45, 90, 135]:
+        end_point = (
+            int(flare_center[0] + np.cos(np.radians(angle)) * max(width, height)),
+            int(flare_center[1] + np.sin(np.radians(angle)) * max(width, height)),
+        )
+        cv2.line(flare_layer, flare_center, end_point, src_color, 2)
+
+    # Add flare circles
+    for _, center, size, color in circles:
+        cv2.circle(flare_layer, center, int(size**0.33), color, -1)
+
+    flare_layer = cast("NDArray[np.float32]", cv2.GaussianBlur(flare_layer, (0, 0), sigmaX=15, sigmaY=15))
+
+    y = np.arange(height, dtype=np.float32)[:, np.newaxis] - flare_center[1]
+    x = np.arange(width, dtype=np.float32)[np.newaxis, :] - flare_center[0]
+    mask = cast("NDArray[np.float32]", x * x + y * y)
+    mask = albucore_sqrt(mask, out=mask)
+    mask *= np.float32(1 / (max(width, height) * 0.7))
+    np.clip(mask, 0, 1, out=mask)
+    np.subtract(1, mask, out=mask)
+
+    flare_layer *= mask[..., np.newaxis]
+
+    # Add chromatic aberration
+    channels = list(cv2.split(flare_layer))
+    channels[0] = cv2.GaussianBlur(
+        channels[0],
+        (0, 0),
+        sigmaX=3,
+        sigmaY=3,
+    )  # Blue channel
+    channels[2] = cv2.GaussianBlur(
+        channels[2],
+        (0, 0),
+        sigmaX=5,
+        sigmaY=5,
+    )  # Red channel
+    return cast("NDArray[np.float32]", cv2.merge(channels))
+
+
 def add_sun_flare_physics_based(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     flare_center: tuple[int, int],
@@ -716,55 +776,35 @@ def add_sun_flare_physics_based(
     img, input_dtype = to_uint8_working_image(img)
     output = img.copy()
     height, width = img.shape[:2]
-
-    flare_layer = np.zeros_like(img, dtype=np.float32)
-
-    # Add the main sun
-    cv2.circle(flare_layer, flare_center, src_radius, src_color, -1)
-
-    # Add lens diffraction spikes
-    for angle in [0, 45, 90, 135]:
-        end_point = (
-            int(flare_center[0] + np.cos(np.radians(angle)) * max(width, height)),
-            int(flare_center[1] + np.sin(np.radians(angle)) * max(width, height)),
-        )
-        cv2.line(flare_layer, flare_center, end_point, src_color, 2)
-
-    # Add flare circles
-    for _, center, size, color in circles:
-        cv2.circle(flare_layer, center, int(size**0.33), color, -1)
-
-    flare_layer = cast("NDArray[np.float32]", cv2.GaussianBlur(flare_layer, (0, 0), sigmaX=15, sigmaY=15))
-
-    y = np.arange(height, dtype=np.float32)[:, np.newaxis] - flare_center[1]
-    x = np.arange(width, dtype=np.float32)[np.newaxis, :] - flare_center[0]
-    mask = x * x + y * y
-    mask = albucore_sqrt(mask, out=mask)
-    mask *= np.float32(1 / (max(width, height) * 0.7))
-    np.clip(mask, 0, 1, out=mask)
-    np.subtract(1, mask, out=mask)
-
-    flare_layer *= mask[..., np.newaxis]
-
-    # Add chromatic aberration
-    channels = list(cv2.split(flare_layer))
-    channels[0] = cv2.GaussianBlur(
-        channels[0],
-        (0, 0),
-        sigmaX=3,
-        sigmaY=3,
-    )  # Blue channel
-    channels[2] = cv2.GaussianBlur(
-        channels[2],
-        (0, 0),
-        sigmaX=5,
-        sigmaY=5,
-    )  # Red channel
-    flare_layer = cast("NDArray[np.float32]", cv2.merge(channels))
+    flare_layer = render_sun_flare_physics_layer(height, width, flare_center, src_radius, src_color, circles)
 
     # Blend the flare with the original image using screen blending
     result = 255 - ((255 - output) * (255 - flare_layer) / 255)
     return restore_uint8_working_image(clip(result, np.dtype(np.uint8)), input_dtype)
+
+
+def add_sun_flare_physics_based_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    flare_center: tuple[int, int],
+    src_radius: int,
+    src_color: tuple[int, ...],
+    circles: list[Any],
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `add_sun_flare_physics_based` to every image of a same-shape (N, H, W, 3) batch.
+
+    The flare layer and its screen-blend complement are rendered once and broadcast over frame chunks.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    height, width = working.shape[1:3]
+    flare_layer = render_sun_flare_physics_layer(height, width, flare_center, src_radius, src_color, circles)
+    complement = 255 - flare_layer
+    frames_per_chunk = max(1, _SUN_FLARE_CHUNK_ELEMENTS // working[0].size)
+    result = np.empty_like(working)
+    for start in range(0, len(working), frames_per_chunk):
+        stop = start + frames_per_chunk
+        blended = 255 - ((255 - working[start:stop]) * complement / 255)
+        result[start:stop] = clip(blended, np.dtype(np.uint8))
+    return restore_uint8_working_image(result, input_dtype)
 
 
 def add_shadow(
@@ -1254,6 +1294,7 @@ __all__ = [
     "add_snow_texture",
     "add_sun_flare_overlay",
     "add_sun_flare_physics_based",
+    "add_sun_flare_physics_based_images",
     "apply_atmospheric_fog",
     "apply_atmospheric_fog_images",
     "atmospheric_fog_terms",
@@ -1264,6 +1305,7 @@ __all__ = [
     "get_mud_params",
     "get_rain_params",
     "render_rain_layer",
+    "render_sun_flare_physics_layer",
     "spatter_mud",
     "spatter_mud_batch",
     "spatter_rain",

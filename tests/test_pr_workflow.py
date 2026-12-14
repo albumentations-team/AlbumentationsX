@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
 
+from tests.helpers.workflow_files import workflow_text, workflow_yaml
 from tools.ci_matrix import SUPPORTED_PYTHONS, TIER_1_OSES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -18,11 +18,11 @@ SECURITY_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "security.yml"
 
 
 def _workflow() -> dict[str, Any]:
-    return yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    return workflow_yaml(WORKFLOW_PATH)
 
 
 def test_pr_workflow_exposes_stable_required_contexts_and_routing_gate() -> None:
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
     trigger = text.split("permissions:", maxsplit=1)[0]
     jobs = _workflow()["jobs"]
 
@@ -55,7 +55,7 @@ def test_pr_workflow_exposes_stable_required_contexts_and_routing_gate() -> None
 
 
 def test_pr_plan_keeps_version_comparison_for_release_preflight() -> None:
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
     plan = _workflow()["jobs"]["plan"]
 
     assert plan["outputs"]["release_preflight"] == "${{ steps.plan.outputs.release_preflight }}"
@@ -88,7 +88,7 @@ def test_compatibility_exercises_installed_hub_before_the_base_suite() -> None:
 
 
 def test_test_handoffs_are_portable() -> None:
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
     compatibility = text.split("\n  compatibility:\n", maxsplit=1)[1].split("\n  targeted:\n", maxsplit=1)[0]
     targeted = text.split("\n  targeted:\n", maxsplit=1)[1].split("\n  pytorch:\n", maxsplit=1)[0]
 
@@ -99,7 +99,7 @@ def test_test_handoffs_are_portable() -> None:
 
 
 def test_coverage_only_and_duplicate_product_paths_are_removed() -> None:
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
 
     for retired in ("codecov/", "CODECOV_TOKEN", "--cov=", "\n  coverage:\n", "\n  primary:\n", "\n  install_smoke:\n"):
         assert retired not in text
@@ -108,7 +108,7 @@ def test_coverage_only_and_duplicate_product_paths_are_removed() -> None:
 
 
 def test_pre_commit_hooks_are_partitioned_without_direct_tool_bypasses() -> None:
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
 
     for command in (
         "pre-commit run ruff --all-files --show-diff-on-failure",
@@ -169,7 +169,7 @@ def test_release_preflight_retains_clean_install_and_strict_release_evidence() -
 )
 def test_pytorch_jobs_include_real_dataloader_contracts(filename: str, job_name: str) -> None:
     path = WORKFLOW_PATH.with_name(filename)
-    job = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"][job_name]
+    job = workflow_yaml(path)["jobs"][job_name]
     commands = "\n".join(str(step.get("run", "")) for step in job["steps"])
 
     assert re.search(r"-m pytorch\s+tests/(?:\s|$)", commands)
@@ -178,7 +178,7 @@ def test_pytorch_jobs_include_real_dataloader_contracts(filename: str, job_name:
 def test_dependency_audit_scopes_licenses_to_base_and_keeps_extra_vulnerability_audit() -> None:
     pr_job = _workflow()["jobs"]["dependency_audit"]
     pr_steps = {step["name"]: step for step in pr_job["steps"] if "name" in step}
-    security_workflow = yaml.safe_load(SECURITY_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    security_workflow = workflow_yaml(SECURITY_WORKFLOW_PATH)
     security_steps = {
         step["name"]: step for step in security_workflow["jobs"]["dependency_audit"]["steps"] if "name" in step
     }

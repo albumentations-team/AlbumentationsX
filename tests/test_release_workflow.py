@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
+from tests.helpers.workflow_files import workflow_text, workflow_yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "upload_to_pypi.yml"
@@ -14,13 +14,13 @@ RELEASE_TAG_PATH = REPO_ROOT / ".github" / "workflows" / "release-tag.yml"
 
 
 def _workflow() -> dict[str, Any]:
-    return yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    return workflow_yaml(WORKFLOW_PATH)
 
 
 def test_release_workflow_resolves_bundle_by_tag_version_and_source_digest() -> None:
     workflow = _workflow()
     job = workflow["jobs"]["resolve_release_bundle"]
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
 
     assert job["permissions"] == {"actions": "read", "contents": "read"}
     assert "tools.release_bundle metadata" in text
@@ -37,7 +37,7 @@ def test_release_workflow_can_recover_an_existing_tag_from_main() -> None:
     workflow = _workflow()
     triggers = workflow.get("on", workflow.get(True, {}))
     recovery_input = triggers["workflow_dispatch"]["inputs"]["release_tag"]
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
 
     assert recovery_input["required"] is True
     assert recovery_input["type"] == "string"
@@ -51,7 +51,7 @@ def test_release_workflow_can_recover_an_existing_tag_from_main() -> None:
 
 
 def test_release_workflow_contains_only_identity_and_delivery_steps() -> None:
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    text = workflow_text(WORKFLOW_PATH)
     forbidden_commands = (
         "uv build",
         "twine check",
@@ -83,8 +83,8 @@ def test_release_workflow_delivers_one_verified_bundle_to_both_destinations() ->
     assert pypi_job["needs"] == "attach_release_assets"
     assert pypi_job["permissions"] == {"actions": "read", "contents": "read", "id-token": "write"}
     assert handoff_step["with"]["include-hidden-files"] is True
-    assert "verified-release-bundle" in WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert "packages-dir: release-bundle/dist" in WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "verified-release-bundle" in workflow_text(WORKFLOW_PATH)
+    assert "packages-dir: release-bundle/dist" in workflow_text(WORKFLOW_PATH)
 
 
 def test_only_pypi_job_receives_oidc_permission() -> None:
@@ -96,7 +96,7 @@ def test_only_pypi_job_receives_oidc_permission() -> None:
 
 
 def test_release_candidate_core_profiles_do_not_require_dedicated_tensor_coverage() -> None:
-    text = RELEASE_CANDIDATE_PATH.read_text(encoding="utf-8")
+    text = workflow_text(RELEASE_CANDIDATE_PATH)
 
     assert text.count("python -m tools.performance_budget summarize") == 2
     assert "python tools/performance_budget.py" not in text
@@ -104,7 +104,7 @@ def test_release_candidate_core_profiles_do_not_require_dedicated_tensor_coverag
 
 
 def test_release_tag_workflow_handles_merge_and_ci_completion_using_trusted_code() -> None:
-    workflow = yaml.safe_load(RELEASE_TAG_PATH.read_text(encoding="utf-8"))
+    workflow = workflow_yaml(RELEASE_TAG_PATH)
     triggers = workflow.get("on", workflow.get(True, {}))
     assert triggers["pull_request_target"] == {"types": ["closed"], "branches": ["main"], "paths": ["pyproject.toml"]}
     assert triggers["workflow_run"] == {"workflows": ["PR"], "types": ["completed"]}

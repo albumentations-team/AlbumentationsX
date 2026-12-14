@@ -150,40 +150,11 @@ def chromatic_aberration(
     """
     img, input_dtype = to_uint8_working_image(img)
     height, width = img.shape[:2]
-
-    # Build camera matrix
-    camera_mat = np.eye(3, dtype=np.float32)
-    camera_mat[0, 0] = width
-    camera_mat[1, 1] = height
-    camera_mat[0, 2] = width / 2.0
-    camera_mat[1, 2] = height / 2.0
-
-    # Build distortion coefficients
-    distortion_coeffs_red = np.array(
-        [primary_distortion_red, secondary_distortion_red, 0, 0],
-        dtype=np.float32,
-    )
-    distortion_coeffs_blue = np.array(
-        [primary_distortion_blue, secondary_distortion_blue, 0, 0],
-        dtype=np.float32,
-    )
-
-    # Distort the red and blue channels
     red_distorted = _distort_channel(
-        img[..., 0],
-        camera_mat,
-        distortion_coeffs_red,
-        height,
-        width,
-        interpolation,
+        img[..., 0], _channel_maps(height, width, primary_distortion_red, secondary_distortion_red), interpolation
     )
     blue_distorted = _distort_channel(
-        img[..., 2],
-        camera_mat,
-        distortion_coeffs_blue,
-        height,
-        width,
-        interpolation,
+        img[..., 2], _channel_maps(height, width, primary_distortion_blue, secondary_distortion_blue), interpolation
     )
 
     green = cv2.extractChannel(img, 1)
@@ -191,22 +162,57 @@ def chromatic_aberration(
     return restore_uint8_working_image(result, input_dtype)
 
 
-def _distort_channel(
-    channel: np.ndarray,
-    camera_mat: np.ndarray,
-    distortion_coeffs: np.ndarray,
-    height: int,
-    width: int,
+def chromatic_aberration_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    primary_distortion_red: float,
+    secondary_distortion_red: float,
+    primary_distortion_blue: float,
+    secondary_distortion_blue: float,
     interpolation: int,
-) -> np.ndarray:
-    map_x, map_y = cv2.initUndistortRectifyMap(
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `chromatic_aberration` to a same-shape (N, H, W, 3) batch with shared coefficients.
+
+    The red and blue remap pairs depend only on the image shape and coefficients, so each is built once and
+    applied to every image before the next pair is built; only one pair is alive at a time.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    height, width = working.shape[1:3]
+    result = np.empty_like(working)
+    result[..., 1] = working[..., 1]
+    for channel, primary, secondary in (
+        (0, primary_distortion_red, secondary_distortion_red),
+        (2, primary_distortion_blue, secondary_distortion_blue),
+    ):
+        maps = _channel_maps(height, width, primary, secondary)
+        for index in range(working.shape[0]):
+            result[index, ..., channel] = _distort_channel(working[index, ..., channel], maps, interpolation)
+        del maps
+    return restore_uint8_working_image(result, input_dtype)
+
+
+def _channel_maps(height: int, width: int, primary: float, secondary: float) -> tuple[np.ndarray, np.ndarray]:
+    """Build one channel's remap pair, which depends only on the image shape and distortion coefficients."""
+    camera_mat = np.eye(3, dtype=np.float32)
+    camera_mat[0, 0] = width
+    camera_mat[1, 1] = height
+    camera_mat[0, 2] = width / 2.0
+    camera_mat[1, 2] = height / 2.0
+    return cv2.initUndistortRectifyMap(
         cameraMatrix=camera_mat,
-        distCoeffs=distortion_coeffs,
+        distCoeffs=np.array([primary, secondary, 0, 0], dtype=np.float32),
         R=None,
         newCameraMatrix=camera_mat,
         size=(width, height),
         m1type=cv2.CV_32FC1,
     )
+
+
+def _distort_channel(
+    channel: np.ndarray,
+    maps: tuple[np.ndarray, np.ndarray],
+    interpolation: int,
+) -> np.ndarray:
+    map_x, map_y = maps
     return remap(
         channel[..., None],
         map_x,
@@ -455,6 +461,7 @@ __all__ = [
     "_distort_channel",
     "_get_planckian_coeffs",
     "chromatic_aberration",
+    "chromatic_aberration_images",
     "convolve",
     "create_stochastic_convolution_kernel",
     "pixel_dropout",

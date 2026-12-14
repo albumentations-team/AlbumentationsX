@@ -1190,8 +1190,19 @@ def test_chromatic_aberration_matches_strided_channel_reference(dtype: type[np.g
     camera = np.array([[width, 0, width / 2], [0, height, height / 2], [0, 0, 1]], dtype=np.float32)
     red_coeffs = np.array([0.1, 0.06, 0, 0], dtype=np.float32)
     blue_coeffs = np.array([-0.1, -0.06, 0, 0], dtype=np.float32)
-    red = fsharpness._distort_channel(working[..., 0], camera, red_coeffs, height, width, cv2.INTER_LINEAR)
-    blue = fsharpness._distort_channel(working[..., 2], camera, blue_coeffs, height, width, cv2.INTER_LINEAR)
+
+    def maps_for(coeffs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return cv2.initUndistortRectifyMap(
+            cameraMatrix=camera,
+            distCoeffs=coeffs,
+            R=None,
+            newCameraMatrix=camera,
+            size=(width, height),
+            m1type=cv2.CV_32FC1,
+        )
+
+    red = fsharpness._distort_channel(working[..., 0], maps_for(red_coeffs), cv2.INTER_LINEAR)
+    blue = fsharpness._distort_channel(working[..., 2], maps_for(blue_coeffs), cv2.INTER_LINEAR)
     expected = convert_dtype(np.dstack((red, working[..., 1], blue)), dtype)
 
     result = fpixel.chromatic_aberration(image, 0.1, 0.06, -0.1, -0.06, cv2.INTER_LINEAR)
@@ -1200,6 +1211,38 @@ def test_chromatic_aberration_matches_strided_channel_reference(dtype: type[np.g
         result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
     )
     np.testing.assert_array_equal(image, before, strict=True)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_chromatic_aberration_images_matches_per_image_and_builds_maps_once(dtype, layout, monkeypatch) -> None:
+    base = np.random.default_rng(137).integers(0, 256, (5, 40, 60, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-4] if layout == "strided" else base.copy()
+    before = images.copy()
+    expected = np.stack(
+        [fpixel.chromatic_aberration(image, 0.1, 0.06, -0.1, -0.06, cv2.INTER_LINEAR) for image in images]
+    )
+
+    builds = 0
+    original = cv2.initUndistortRectifyMap
+
+    def counting(*args, **kwargs):
+        nonlocal builds
+        builds += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "initUndistortRectifyMap", counting)
+    result = fpixel.chromatic_aberration_images(images, 0.1, 0.06, -0.1, -0.06, cv2.INTER_LINEAR)
+
+    assert builds == 2
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])

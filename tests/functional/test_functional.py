@@ -5057,3 +5057,20 @@ def test_add_snow_bleach_uint8_covers_every_lightness_value() -> None:
     result = fweather.add_snow_bleach(image, 0.5, 1.8)
 
     np.testing.assert_array_equal(result, _snow_bleach_reference(image, 0.5, 1.8), strict=True)
+
+
+def test_ordered_dither_matches_the_digest_recorded_before_the_matrix_level_offset() -> None:
+    from albumentations.augmentations.pixel.dithering_functional import ordered_dither, ordered_dither_uint8
+
+    rng = np.random.default_rng(0)
+    digest = hashlib.sha256()
+    for shape in ((5, 7, 3), (33, 17, 1), (64, 64, 3), (40, 50, 5), (700, 900, 3)):
+        for n_colors in (2, 3, 4, 16):
+            for matrix_size in (2, 4, 8, 16):
+                image = rng.integers(0, 256, shape, dtype=np.uint8)
+                before = image.copy()
+                digest.update(ordered_dither_uint8(image, n_colors, matrix_size).tobytes())
+                np.testing.assert_array_equal(image, before, strict=True)
+                digest.update(ordered_dither(rng.random(shape, dtype=np.float32), n_colors, matrix_size).tobytes())
+
+    assert digest.hexdigest()[:12] == "379ef9d2972e"

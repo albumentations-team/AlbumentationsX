@@ -655,7 +655,9 @@ def volume_channel_shuffle(volume: np.ndarray, channels_shuffled: Sequence[int])
         if order == (2, 1, 0) and volume.size and volume.dtype in (np.uint8, np.float16, np.float32):
             source, shape = _reshape_xhwc_for_opencv(volume)
             return _restore_xhwc_from_opencv(_swap_rgb_channels(source), shape)
-    return volume.copy()[..., channels_shuffled]
+    # Fancy indexing already allocates the result; the copy only keeps the layout of a non-C-contiguous input.
+    source = volume if volume.flags.c_contiguous else volume.copy()
+    return source[..., channels_shuffled]
 
 
 def get_exposure_gains(
@@ -1077,9 +1079,14 @@ def to_gray_desaturation(
         if img.shape[-1] == 1:
             return img
         if img.ndim > NUM_MULTI_CHANNEL_DIMENSIONS:
-            wide_max = np.max(img, axis=-1, keepdims=True).astype(np.uint16)
-            wide_min = np.min(img, axis=-1, keepdims=True).astype(np.uint16)
-            return ((wide_max + wide_min) >> 1).astype(np.uint8)
+            uint8_batch = cast("ImageUInt8", img)
+            channel_max = np.max(uint8_batch, axis=-1, keepdims=True)
+            channel_min = np.min(uint8_batch, axis=-1, keepdims=True)
+            # floor((a + b) / 2) without widening: a & b holds the shared bits, (a ^ b) >> 1 half the differing ones.
+            midpoint = channel_max & channel_min
+            np.right_shift(channel_max ^ channel_min, 1, out=channel_max)
+            midpoint += channel_max
+            return midpoint
         channels = split_channels(img)
         ch_max = channels[0]
         ch_min = channels[0]

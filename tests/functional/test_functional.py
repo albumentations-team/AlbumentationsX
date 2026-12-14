@@ -11,6 +11,7 @@ from sklearn.decomposition import NMF
 import albumentations as A
 import albumentations.augmentations.blur.functional as fblur
 import albumentations.augmentations.geometric.functional as fgeometric
+import albumentations.augmentations.pixel._functional_color as fcolor
 import albumentations.augmentations.pixel._functional_illumination as fillumination
 import albumentations.augmentations.pixel._functional_sharpness as fsharpness
 import albumentations.augmentations.pixel._functional_torchvision as ftorchvision
@@ -4969,3 +4970,48 @@ def test_random_sun_flare_batch_unsupported_channels_returns_input(method):
     result = A.RandomSunFlare(method=method, p=1).apply_to_images(images, flare_center=(5, 5), circles=[])
 
     assert result is images
+
+
+def test_uint8_desaturation_midpoint_is_exact_for_every_channel_pair() -> None:
+    values = np.arange(256, dtype=np.uint8)
+    first, second = np.meshgrid(values, values)
+    volume = np.stack([first, second], axis=-1)[None]
+
+    result = fcolor.to_gray_desaturation(volume)
+
+    expected = ((first.astype(np.uint16) + second) >> 1).astype(np.uint8)[None, ..., None]
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+@pytest.mark.parametrize("channels", [3, 4, 7])
+def test_batch_desaturation_matches_the_widened_midpoint(channels: int) -> None:
+    batch = np.random.default_rng(channels).integers(0, 256, (3, 17, 19, channels), dtype=np.uint8)
+    before = batch.copy()
+
+    result = fcolor.to_gray_desaturation(batch)
+
+    wide = batch.max(axis=-1, keepdims=True).astype(np.uint16) + batch.min(axis=-1, keepdims=True)
+    np.testing.assert_array_equal(result, (wide >> 1).astype(np.uint8), strict=True)
+    np.testing.assert_array_equal(batch, before, strict=True)
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+def test_volume_channel_shuffle_matches_copy_then_index_with_the_same_layout(layout: str, dtype) -> None:
+    rng = np.random.default_rng(7)
+    base = rng.random((5, 9, 11, 5), dtype=np.float32)
+    volume = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    if layout == "F":
+        volume = np.asfortranarray(volume)
+    elif layout == "strided":
+        volume = np.concatenate([volume, volume], axis=2)[:, :, ::2]
+    order = [3, 0, 4, 1, 2]
+    before = volume.copy()
+
+    result = fcolor.volume_channel_shuffle(volume, order)
+
+    expected = volume.copy()[..., order]
+    np.testing.assert_array_equal(result, expected, strict=True)
+    assert result.strides == expected.strides
+    assert not np.shares_memory(result, volume)
+    np.testing.assert_array_equal(volume, before, strict=True)

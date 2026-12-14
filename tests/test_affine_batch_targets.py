@@ -51,4 +51,24 @@ def test_affine_batch_masks_without_pixels_pass_through_compose() -> None:
 
     assert result["images"].shape == images.shape
     assert result["masks"].shape == masks.shape
-    assert not result["masks"].any()
+
+
+def test_affine_apply_to_masks_guards_planes_without_pixels() -> None:
+    # Compose passes pixel-less masks through, so the `masks.size` guard is covered by a direct call.
+    masks = np.zeros((2, 0, 0, 1), dtype=np.uint8)
+
+    result = A.Affine(rotate=(10, 10), p=1).apply_to_masks(masks, np.eye(3)[:2], (4, 5))
+
+    assert result.shape == (2, 4, 5, 1)
+    assert result.dtype == np.uint8
+    assert np.count_nonzero(result) == 0
+    assert result.size == 2 * 4 * 5
+
+
+def test_affine_apply_to_masks_fills_pixels_mapped_from_outside_with_the_mask_fill() -> None:
+    masks = np.ones((2, 6, 6, 1), dtype=np.uint8)
+    far_translation = np.array([[1.0, 0.0, 100.0], [0.0, 1.0, 100.0]])
+
+    result = A.Affine(fill_mask=5, border_mode=cv2.BORDER_CONSTANT, p=1).apply_to_masks(masks, far_translation, (6, 6))
+
+    np.testing.assert_array_equal(result, np.full((2, 6, 6, 1), 5, dtype=np.uint8), strict=True)

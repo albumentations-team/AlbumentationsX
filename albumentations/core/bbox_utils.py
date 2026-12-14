@@ -1404,6 +1404,8 @@ def bboxes_from_masks(masks: np.ndarray) -> np.ndarray:
     rows = np.any(masks, axis=-1)
     cols = np.any(masks, axis=1)
     height, width = rows.shape[1], cols.shape[1]
+    if height == 0 or width == 0:
+        return np.full((masks.shape[0], 4), -1, dtype=np.int32)
 
     # The first and last occupied row/column come from argmax on the flags and on their reverse.
     y_min = rows.argmax(axis=1)

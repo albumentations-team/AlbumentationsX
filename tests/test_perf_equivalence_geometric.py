@@ -438,7 +438,9 @@ def _bboxes_from_masks_reference(masks: np.ndarray) -> np.ndarray:
     return bboxes
 
 
-@pytest.mark.parametrize("shape", [(1, 5, 7), (10, 40, 50), (3, 1, 9), (4, 9, 1), (2, 1, 1)])
+@pytest.mark.parametrize(
+    "shape", [(1, 5, 7), (10, 40, 50), (3, 1, 9), (4, 9, 1), (2, 1, 1), (1, 0, 8), (2, 6, 0), (3, 0, 0), (0, 4, 4)]
+)
 @pytest.mark.parametrize("density", [0.0, 0.001, 0.05, 0.5, 1.0])
 @pytest.mark.parametrize("dtype", [np.uint8, np.bool_, np.float32])
 def test_bboxes_from_masks_matches_the_per_mask_scan(shape: tuple[int, ...], density: float, dtype: type) -> None:

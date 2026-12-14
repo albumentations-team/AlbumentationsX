@@ -5015,3 +5015,45 @@ def test_volume_channel_shuffle_matches_copy_then_index_with_the_same_layout(lay
     assert result.strides == expected.strides
     assert not np.shares_memory(result, volume)
     np.testing.assert_array_equal(volume, before, strict=True)
+
+
+def _snow_bleach_reference(img: np.ndarray, snow_point: float, brightness_coeff: float) -> np.ndarray:
+    """Per-pixel bleach through a float32 lightness plane, as `add_snow_bleach` did before the lookup table."""
+    input_dtype = img.dtype
+    if input_dtype == np.float16:
+        img = convert_dtype(img, np.float32)
+    max_value = MAX_VALUES_BY_DTYPE[np.dtype(img.dtype)]
+    threshold = (snow_point * max_value / 2) + (max_value / 3)
+    hls = cv2.cvtColor(img, cv2.COLOR_RGB2HLS)
+    lightness = hls[:, :, 1].astype(np.float32)
+    lightness[lightness < threshold] *= brightness_coeff
+    hls[:, :, 1] = clip(lightness, img.dtype)
+    result = cv2.cvtColor(hls, cv2.COLOR_HLS2RGB)
+    return convert_dtype(result, input_dtype) if input_dtype == np.float16 else result
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("snow_point", [0.0, 0.3, 0.5, 1.0])
+@pytest.mark.parametrize("brightness_coeff", [0.7, 1.0, 1.5, 2.5])
+def test_add_snow_bleach_matches_the_per_pixel_reference_and_keeps_the_input(
+    dtype: type, snow_point: float, brightness_coeff: float
+) -> None:
+    rng = np.random.default_rng(11)
+    base = rng.random((37, 41, 3), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+
+    result = fweather.add_snow_bleach(image, snow_point, brightness_coeff)
+
+    np.testing.assert_array_equal(result, _snow_bleach_reference(image, snow_point, brightness_coeff), strict=True)
+    np.testing.assert_array_equal(image, before, strict=True)
+    assert not np.shares_memory(result, image)
+
+
+def test_add_snow_bleach_uint8_covers_every_lightness_value() -> None:
+    ramp = np.arange(256, dtype=np.uint8)
+    image = np.stack([ramp, ramp, ramp], axis=-1)[None]
+
+    result = fweather.add_snow_bleach(image, 0.5, 1.8)
+
+    np.testing.assert_array_equal(result, _snow_bleach_reference(image, 0.5, 1.8), strict=True)

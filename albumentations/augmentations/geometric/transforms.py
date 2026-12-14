@@ -825,14 +825,16 @@ class Affine(BorderCopyInstances, DualTransform):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         height, width = output_shape
         result = np.empty((len(images), height, width, images.shape[-1]), dtype=images.dtype)
+        border_value = fit_fill(self.fill, images.shape[-1], "fill")
         for i, image in enumerate(images):
-            result[i] = warp_affine(
+            warp_affine(
                 image,
                 matrix,
                 dsize=(width, height),
                 flags=self.interpolation,
                 border_mode=self.border_mode,
-                border_value=fit_fill(self.fill, image.shape[-1], "fill"),
+                border_value=border_value,
+                dst=result[i],
             )
         return fgeometric.clip_if_interpolation_can_overshoot(
             cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result),
@@ -869,14 +871,16 @@ class Affine(BorderCopyInstances, DualTransform):
         height, width = output_shape
         result = np.zeros((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
         # OpenCV cannot sample a plane without pixels; such masks stay background.
+        border_value = fit_fill(self.fill_mask, masks.shape[-1], "fill_mask") if masks.size else 0
         for i, mask in enumerate(masks if masks.size else ()):
-            result[i] = warp_affine(
+            warp_affine(
                 mask,
                 matrix,
                 flags=self.mask_interpolation,
                 border_mode=self.border_mode,
-                border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
+                border_value=border_value,
                 dsize=(width, height),
+                dst=result[i],
             )
         return StackedMasks4D(result)
 

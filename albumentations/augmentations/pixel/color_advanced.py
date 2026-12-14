@@ -308,6 +308,26 @@ class ChromaticAberration(ImageOnlyTransform):
             self.interpolation,
         )
 
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        primary_distortion_red: float,
+        secondary_distortion_red: float,
+        primary_distortion_blue: float,
+        secondary_distortion_blue: float,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("ChromaticAberration", images, (NUM_RGB_CHANNELS,)):
+            return images
+        return fpixel.chromatic_aberration_images(
+            images,
+            primary_distortion_red,
+            secondary_distortion_red,
+            primary_distortion_blue,
+            secondary_distortion_blue,
+            self.interpolation,
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],

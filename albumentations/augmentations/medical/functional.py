@@ -64,6 +64,13 @@ __all__ = [
 ]
 
 
+def _unchanged_intensities(img: NDArray[Any]) -> NDArray[Any]:
+    """Return an owned copy of `img` with float values clipped to [0, 1], without a float32 round trip."""
+    if img.dtype == np.uint8:
+        return img.copy()
+    return clip(img, img.dtype)
+
+
 def gibbs_ringing(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], retained_fraction: float
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
@@ -74,12 +81,12 @@ def gibbs_ringing(
     Strong truncation transforms only retained last-axis frequencies over the remaining axes.
     The full owned spectrum is reused before the final real inverse, limiting temporary storage.
     """
-    input_dtype = img.dtype
-    img = convert_dtype(img, np.float32)
     spatial_shape = img.shape[:-1]
     cutoffs = tuple(int(retained_fraction * size / 2) for size in spatial_shape)
     if all(cutoff >= size // 2 for cutoff, size in zip(cutoffs, spatial_shape, strict=True)):
-        return convert_dtype(clip(img, img.dtype), input_dtype)
+        return _unchanged_intensities(img)
+    input_dtype = img.dtype
+    img = convert_dtype(img, np.float32)
 
     axes = tuple(range(len(spatial_shape)))
     if retained_fraction <= 0.5:
@@ -299,10 +306,10 @@ def _k_space_spike_fft(
     ndim: int,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
     """Reconstruct general spike layouts with the original dtype-normalized real FFT operation."""
+    if intensity == 0 or not injections:
+        return img if img.dtype == np.float32 else img.copy()
     input_dtype = img.dtype
     img = convert_dtype(img, np.float32)
-    if intensity == 0 or not injections:
-        return convert_dtype(img, input_dtype)
     is_batch = img.ndim == ndim + 2
     axes = tuple(range(1, ndim + 1)) if is_batch else tuple(range(ndim))
     axis_sizes = tuple(img.shape[axis] for axis in axes)
@@ -384,13 +391,13 @@ def ghosting_artifact(
     The plane mask depends only on the selected spatial frequency. Transforms of the other axes cancel,
     so one axis-wise real FFT implements the full 3D spectral-plane filter without full-volume complex FFTs.
     """
-    input_dtype = volume.dtype
-    volume = convert_dtype(volume, np.float32)
     length = volume.shape[axis]
     cutoff = int(restore * length / 2)
     start = (cutoff // num_ghosts + 1) * num_ghosts
     if intensity == 0 or start > length // 2:
-        return convert_dtype(clip(volume, volume.dtype), input_dtype)
+        return _unchanged_intensities(volume)
+    input_dtype = volume.dtype
+    volume = convert_dtype(volume, np.float32)
 
     spectrum = fft.rfft(volume, axis=axis, workers=1)
     index = [slice(None)] * volume.ndim
@@ -415,11 +422,11 @@ def motion_artifact(
     Large writable single-channel volumes use CPU Tensor FFTs. Only one moved volume and its spectrum
     are retained at a time, and the combined spectrum is reused for the inverse.
     """
-    input_dtype = volume.dtype
-    volume = convert_dtype(volume, np.float32)
     identity = np.eye(4, dtype=np.float32)
     if matrices.size == 0 or np.all(matrices == identity):
-        return convert_dtype(clip(volume, volume.dtype), input_dtype)
+        return _unchanged_intensities(volume)
+    input_dtype = volume.dtype
+    volume = convert_dtype(volume, np.float32)
 
     spatial_shape = volume.shape[:3]
     use_torch = (

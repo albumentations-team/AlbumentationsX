@@ -1,5 +1,6 @@
 """Independent Fourier and Dirichlet-kernel references for rectangular k-space truncation."""
 
+import warnings
 from itertools import pairwise
 
 import numpy as np
@@ -256,3 +257,98 @@ def test_unsupported_dtype_is_returned_unchanged(dtype: type[np.generic]) -> Non
         result = A.Compose([A.GibbsRinging(p=1)], strict=True)(image=image)["image"]
 
     np.testing.assert_array_equal(result, image, strict=True)
+
+
+def _float32_round_trip(img: np.ndarray) -> np.ndarray:
+    from albumentations.augmentations.medical.functional import clip, convert_dtype
+
+    working = convert_dtype(img, np.float32)
+    return convert_dtype(clip(working, working.dtype), img.dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("shape", [(5, 5, 5, 1), (4, 6, 7, 3)])
+def test_identity_gibbs_and_motion_match_float32_round_trip(dtype, shape) -> None:
+    from albumentations.augmentations.medical import functional as fmedical
+
+    rng = np.random.default_rng(0)
+    img = (
+        rng.integers(0, 256, shape, dtype=np.uint8)
+        if dtype is np.uint8
+        else (rng.random(shape) * 1.6 - 0.3).astype(dtype)
+    )
+    expected = _float32_round_trip(img)
+
+    full_bins = fmedical.gibbs_ringing(img, 1.0)
+    no_motion = fmedical.motion_artifact(img, np.empty((0, 4, 4), np.float32), (0,), 0, 1)
+    identity_motion = fmedical.motion_artifact(img, np.eye(4, dtype=np.float32)[None], (0,), 0, 1)
+
+    for out in (full_bins, no_motion, identity_motion):
+        assert out.dtype == dtype
+        np.testing.assert_array_equal(out, expected)
+        assert not np.shares_memory(out, img)
+
+
+def test_nonidentity_motion_is_not_short_circuited() -> None:
+    from albumentations.augmentations.medical import functional as fmedical
+
+    img = np.zeros((6, 6, 6, 1), np.float32)
+    img[2:4, 2:4, 2:4] = 1.0
+    matrix = np.eye(4, dtype=np.float32)
+    matrix[0, 3] = 1.0
+
+    out = fmedical.motion_artifact(img, matrix[None], (3,), 0, 1)
+
+    assert not np.array_equal(out, img)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_non_finite_values_pass_through_with_warning(dtype, bad) -> None:
+    img = np.full((6, 6, 1), 0.5, dtype=dtype)
+    img[2, 3, 0] = bad
+
+    with pytest.warns(UserWarning, match="requires finite values"):
+        out = A.GibbsRinging(retained_fraction_range=(0.5, 0.5), p=1)(image=img)["image"]
+
+    np.testing.assert_array_equal(out, img)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_large_finite_values_are_not_reported_as_non_finite(dtype) -> None:
+    img = np.full((6, 6, 1), np.finfo(dtype).max, dtype=dtype)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        A.GibbsRinging(retained_fraction_range=(0.5, 0.5), p=1)(image=img)
+
+
+def test_gibbs_ringing_full_bin_grid_at_fraction_below_one() -> None:
+    from albumentations.augmentations.medical import functional as fmedical
+
+    img = np.random.default_rng(0).random((5, 5, 5, 1)).astype(np.float32)
+
+    np.testing.assert_array_equal(fmedical.gibbs_ringing(img, 0.9), np.clip(img, 0, 1))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+def test_ghosting_beyond_nyquist_and_empty_spikes_keep_values_and_ownership(dtype) -> None:
+    from albumentations.augmentations.medical import functional as fmedical
+
+    rng = np.random.default_rng(0)
+    vol = (
+        rng.integers(0, 256, (6, 6, 6, 1), dtype=np.uint8)
+        if dtype is np.uint8
+        else (rng.random((6, 6, 6, 1)) * 1.6 - 0.3).astype(dtype)
+    )
+    expected = _float32_round_trip(vol)
+
+    ghost = fmedical.ghosting_artifact(vol, num_ghosts=8, intensity=0.5, axis=0, restore=0.0)
+
+    assert ghost.dtype == dtype
+    np.testing.assert_array_equal(ghost, expected)
+    assert not np.shares_memory(ghost, vol)
+
+    spikes = fmedical._k_space_spike_fft(vol, [], 0.5, 3)
+    assert spikes.dtype == dtype
+    np.testing.assert_array_equal(spikes, vol)

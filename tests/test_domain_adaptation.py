@@ -14,6 +14,7 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     apply_histogram,
     apply_histogram_images,
     fourier_domain_adaptation,
+    fourier_domain_adaptation_images,
 )
 from albumentations.augmentations.mixing.domain_adaptation_functional import match_histograms as our_match_histograms
 from albumentations.core.tensor import numpy_to_tensor_spatial, tensor_to_numpy_spatial
@@ -960,6 +961,89 @@ def test_fourier_domain_adaptation_keeps_the_source_window_on_a_different_sized_
 
     expected = np.clip(_fda_full_spectrum_reference(source, target, beta), 0, 255).astype(np.uint8)
     assert np.abs(actual.astype(np.int16) - expected).max() <= 1
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("shape", [(5, 32, 48, 3), (4, 31, 47, 3), (3, 20, 20, 1)])
+@pytest.mark.parametrize("beta", [0.0, 0.01, 0.05, 0.3, 0.5])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_fda_images_match_per_image_bytes(dtype, shape, beta, layout) -> None:
+    rng = np.random.default_rng(137)
+    padded = rng.integers(0, 256, (*shape[:2], shape[2] + 6, shape[3]), dtype=np.uint8)
+    target = rng.integers(0, 256, (shape[1], shape[2], shape[3]), dtype=np.uint8)
+    if dtype != np.uint8:
+        padded = (padded.astype(np.float32) / 255).astype(dtype)
+        target = (target.astype(np.float32) / 255).astype(dtype)
+    images = padded[:, :, 3:-3] if layout == "strided" else padded[:, :, :-6].copy()
+    before = images.copy()
+    expected = np.stack([fourier_domain_adaptation(image, target, beta) for image in images])
+
+    result = fourier_domain_adaptation_images(images, target, beta)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_fda_images_accept_a_smaller_target_that_covers_the_window() -> None:
+    rng = np.random.default_rng(1)
+    images = rng.integers(0, 256, (3, 40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (30, 34, 3), dtype=np.uint8)
+    expected = np.stack([fourier_domain_adaptation(image, target, 0.2) for image in images])
+
+    np.testing.assert_array_equal(fourier_domain_adaptation_images(images, target, 0.2), expected)
+    with pytest.raises(ValueError, match="does not fit the target image"):
+        fourier_domain_adaptation_images(images, target, 0.5)
+
+
+@pytest.mark.parametrize(("beta", "target_ffts"), [(0.0, 0), (0.01, 0), (0.1, 1)])
+def test_fda_images_transform_the_target_at_most_once_per_batch(beta, target_ffts, monkeypatch) -> None:
+    rng = np.random.default_rng(2)
+    images = rng.integers(0, 256, (6, 40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (40, 40, 3), dtype=np.uint8)
+    forward_ffts = 0
+    original = fda_functional.fft.fft2
+
+    def counting(*args, **kwargs):
+        nonlocal forward_ffts
+        forward_ffts += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fft, "fft2", counting)
+    fourier_domain_adaptation_images(images, target, beta)
+
+    assert forward_ffts == len(images) + target_ffts
+
+
+def test_fda_single_image_skips_the_target_fft_for_an_empty_window(monkeypatch) -> None:
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 256, (40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
+    forward_ffts = 0
+    original = fda_functional.fft.fft2
+
+    def counting(*args, **kwargs):
+        nonlocal forward_ffts
+        forward_ffts += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fft, "fft2", counting)
+
+    fourier_domain_adaptation(image, target, 0.0)
+
+    assert forward_ffts == 1
+
+
+def test_fda_transform_images_without_a_usable_reference_are_returned_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+    pipeline = A.Compose([A.FDA(p=1.0, beta_range=(0.1, 0.1))], seed=1)
+
+    with pytest.warns(UserWarning, match="holds no reference images"):
+        result = pipeline(images=images, fda_metadata=[])["images"]
+
+    np.testing.assert_array_equal(result, images)
 
 
 def _cast_to(values: np.ndarray, dtype) -> np.ndarray:

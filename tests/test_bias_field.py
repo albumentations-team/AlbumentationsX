@@ -332,3 +332,71 @@ def test_direct_float32_batch_shares_one_volume_field(is_batch: bool, mocker) ->
     np.testing.assert_array_equal(volumes, original)
     assert not np.shares_memory(result, volumes)
     streaming.assert_not_called()
+
+
+def _reference_gain(img: np.ndarray, field: np.ndarray) -> np.ndarray:
+    """Allocate-then-assign gain used before results were written into the output."""
+    working = fmedical.convert_dtype(img, np.float32)
+    result = fmedical.multiply(working, field)
+    fmedical.clip(result, out=result)
+    return result if img.dtype == np.float32 else fmedical.convert_dtype(result, dtype=img.dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("layout", ["contiguous", "fortran", "strided"])
+def test_apply_bias_gain_into_out_matches_allocating_result_bytes(dtype, channels, layout) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.random((6, 20, 24, channels))
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    image = {
+        "contiguous": image,
+        "fortran": np.asfortranarray(image),
+        "strided": np.repeat(image, 2, axis=2)[:, :, ::2],
+    }[layout]
+    field = rng.uniform(0.5, 2.5, image.shape[1:]).astype(np.float32)
+    before = image.copy()
+
+    for item in image:
+        out = np.empty_like(item)
+        returned = fmedical._apply_bias_gain(item, field, out=out)
+        expected = _reference_gain(item, field)
+        assert returned is out
+        np.testing.assert_array_equal(out.view(f"u{out.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True)
+
+    np.testing.assert_array_equal(image, before, strict=True)
+
+
+def test_bias_field_uint8_batch_matches_the_allocating_gain_bytes() -> None:
+    rng = np.random.default_rng(5)
+    images = rng.integers(0, 256, (6, 33, 41, 3), dtype=np.uint8)
+    coarse = rng.normal(0, 0.3, (4, 4, 3)).astype(np.float32)
+    before = images.copy()
+
+    result = fmedical.bias_field(images, coarse, is_batch=True)
+
+    field = fmedical.generate_bias_field(coarse, images.shape[1:3])
+    expected = np.stack([_reference_gain(item, field) for item in images])
+    np.testing.assert_array_equal(result, expected, strict=True)
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+def test_bias_field_streamed_volume_matches_the_allocating_gain_bytes(channels) -> None:
+    rng = np.random.default_rng(5)
+    volume = rng.random((16, 128, 128, channels), dtype=np.float32)
+    coarse = rng.normal(0, 0.3, (4, 5, 5, channels)).astype(np.float32)
+    before = volume.copy()
+
+    result = fmedical.bias_field(volume, coarse)
+
+    coarse_shape = (volume.shape[0], coarse.shape[1], coarse.shape[-2])
+    depth_field = fmedical.resize3d(coarse, coarse_shape, fmedical.cv2.INTER_LINEAR)
+    planes = []
+    for depth, coefficients in enumerate(depth_field):
+        field = fmedical.fgeometric.resize(coefficients, volume.shape[1:3], interpolation=fmedical.cv2.INTER_LINEAR)
+        planes.append(_reference_gain(volume[depth], fmedical.albucore_exp(field, out=field)))
+    np.testing.assert_array_equal(result, np.stack(planes), strict=True)
+    np.testing.assert_array_equal(volume, before, strict=True)
+    assert not np.shares_memory(result, volume)

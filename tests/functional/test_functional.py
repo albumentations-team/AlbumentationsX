@@ -1524,6 +1524,178 @@ def test_slic_output_regression(channels, expected_hash):
     assert hashlib.sha256(labels.tobytes()).hexdigest() == expected_hash
 
 
+def _reference_replace_segments_with_mean(image, segments, replace_samples):
+    """The unique-based algorithm, kept as an independent oracle."""
+    unique_labels = np.unique(segments)
+    replace_start = 1 if unique_labels[0] == 0 else 0
+    num_replaceable = len(unique_labels) - replace_start
+    if num_replaceable == 0:
+        return image.copy()
+    num_labels = int(unique_labels[-1]) + 1
+    replace_by_label = np.zeros(num_labels, dtype=bool)
+    replace_by_label[unique_labels[replace_start:]] = np.resize(
+        np.asarray(replace_samples, dtype=bool), num_replaceable
+    )
+    labels_flat = segments.reshape(-1)
+    replace_mask = replace_by_label[labels_flat]
+    result = image.copy()
+    result_flat = result.reshape(-1, result.shape[-1])
+    counts = np.bincount(labels_flat, minlength=num_labels)
+    nonempty = counts > 0
+    means = np.empty(num_labels, dtype=np.uint8)
+    for channel in range(result.shape[-1]):
+        sums = np.bincount(labels_flat, weights=result_flat[:, channel], minlength=num_labels)
+        means[nonempty] = np.rint(sums[nonempty] / counts[nonempty]).astype(np.uint8)
+        result_flat[replace_mask, channel] = means[labels_flat[replace_mask]]
+    return result
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("kind", ["constant", "constant_zero", "sparse_ids", "dense_ids", "no_zero_with_gaps", "two"])
+@pytest.mark.parametrize("replace_samples", [[True], [False], [True, False], [False, False, True], [True, True, False]])
+def test_replace_segments_with_mean_matches_the_unique_based_algorithm(channels, kind, replace_samples):
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 256, (24, 31, channels), dtype=np.uint8)
+    segments = {
+        "constant": np.full((24, 31), 7),
+        "constant_zero": np.zeros((24, 31)),
+        "sparse_ids": rng.choice(np.array([0, 3, 9, 40, 41]), (24, 31)),
+        "dense_ids": rng.integers(0, 60, (24, 31)),
+        "no_zero_with_gaps": rng.integers(1, 20, (24, 31)) * 2,
+        "two": rng.random((24, 31)) > 0.5,
+    }[kind].astype(np.int32)
+
+    result = ftorchvision._replace_segments_with_mean(image, segments, replace_samples)
+
+    expected = _reference_replace_segments_with_mean(image, segments, replace_samples)
+    np.testing.assert_array_equal(result, expected, strict=True)
+    assert result is not image
+    assert not np.shares_memory(result, image)
+
+
+def test_replace_segments_with_mean_skips_channel_sums_when_nothing_is_selected(monkeypatch):
+    image = np.random.default_rng(137).integers(0, 256, (16, 16, 3), dtype=np.uint8)
+    segments = np.random.default_rng(1).integers(1, 9, (16, 16)).astype(np.int32)
+    calls = []
+    original = np.bincount
+
+    def counting(*args, **kwargs):
+        calls.append(kwargs.get("weights") is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np, "bincount", counting)
+
+    result = ftorchvision._replace_segments_with_mean(image, segments, [False])
+
+    np.testing.assert_array_equal(result, image)
+    assert calls == [False]
+
+
+def test_replace_segments_with_mean_counts_labels_once(monkeypatch):
+    image = np.random.default_rng(137).integers(0, 256, (16, 16, 3), dtype=np.uint8)
+    segments = np.random.default_rng(1).integers(0, 9, (16, 16)).astype(np.int32)
+    unique_calls = []
+    unweighted = []
+    original_unique, original_bincount = np.unique, np.bincount
+
+    def counting_unique(*args, **kwargs):
+        unique_calls.append(1)
+        return original_unique(*args, **kwargs)
+
+    def counting_bincount(*args, **kwargs):
+        if kwargs.get("weights") is None:
+            unweighted.append(1)
+        return original_bincount(*args, **kwargs)
+
+    monkeypatch.setattr(np, "unique", counting_unique)
+    monkeypatch.setattr(np, "bincount", counting_bincount)
+
+    ftorchvision._replace_segments_with_mean(image, segments, [True])
+
+    assert unique_calls == []
+    assert len(unweighted) == 1
+
+
+def _slic_convergence_cases() -> dict[str, tuple[np.ndarray, int, float, int]]:
+    rng = np.random.default_rng(137)
+    return {
+        "zero": (np.zeros((128, 128, 3), np.uint8), 100, 10.0, 10),
+        "flat": (np.full((96, 120, 3), 200, np.uint8), 50, 10.0, 10),
+        "noise": (rng.integers(0, 256, (128, 128, 3), dtype=np.uint8), 100, 10.0, 10),
+        "blocks": (
+            np.kron(rng.integers(0, 256, (8, 8, 3), dtype=np.uint8), np.ones((16, 16, 1), np.uint8)),
+            64,
+            20.0,
+            30,
+        ),
+        "gray": (rng.integers(0, 256, (80, 100, 1), dtype=np.uint8), 30, 5.0, 10),
+        "five": (rng.integers(0, 256, (60, 70, 5), dtype=np.uint8), 20, 10.0, 10),
+        "float": (rng.random((64, 64, 3), dtype=np.float32), 16, 10.0, 10),
+        "tiny": (rng.integers(0, 256, (7, 9, 3), dtype=np.uint8), 50, 10.0, 10),
+    }
+
+
+# Labels of the ten-iteration implementation that never stopped early.
+_SLIC_FULL_ITERATION_HASHES = {
+    "zero": "33d23ef9f044e7c35daed90f3857906aa906002e399cb3b910b3c2aec9b25f2d",
+    "flat": "64b7b850d7d02fa60899eb086d0062558de844e45956b567d72729b0fb10e0ac",
+    "noise": "251c6f211e867c480f07ca0257d249f6daf5e19e5c98fa27d46efd46b4a64b98",
+    "blocks": "38c9d33e3d55b4963f9156b4e6529b7ef07b36b08613ec9831faf745565cde9b",
+    "gray": "3a1989e399c55e7401b3636d09a9080b5763ede64043cd00e67ef71bdb8cd1fc",
+    "five": "c7b52355bf5e0aaef99935b223a600472305cc2de74b8f70ff582e4b0936c5bf",
+    "float": "0c5d848ce2f9e3fd96819dc4f5249ff14dd510b148184259f965cbc8ac6bc9b8",
+    "tiny": "413d7cfd3a071c33af1045719d2d0224258fd3f637479c63f87efdea3fa4ec06",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SLIC_FULL_ITERATION_HASHES))
+def test_slic_early_stop_keeps_the_full_iteration_labels(case):
+    image, n_segments, compactness, max_iterations = _slic_convergence_cases()[case]
+
+    labels = fpixel.slic(image, n_segments, compactness, max_iterations)
+
+    assert hashlib.sha256(labels.tobytes()).hexdigest() == _SLIC_FULL_ITERATION_HASHES[case]
+
+
+def test_slic_stops_updating_once_the_integer_centers_stabilize(monkeypatch):
+    updates = []
+    original = ftorchvision._update_slic_centers
+
+    def counting(*args, **kwargs):
+        updates.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ftorchvision, "_update_slic_centers", counting)
+    cases = _slic_convergence_cases()
+
+    fpixel.slic(cases["zero"][0], 100, 10.0, 10)
+    stabilized_updates = len(updates)
+    updates.clear()
+    fpixel.slic(cases["noise"][0], 100, 10.0, 10)
+
+    assert stabilized_updates <= 4
+    assert len(updates) == 9
+
+
+def test_slic_single_iteration_builds_no_coordinate_vectors(monkeypatch):
+    sizes = []
+    original = ftorchvision._slic_pixel_coordinates
+
+    def recording(height, width, needed):
+        result = original(height, width, needed)
+        sizes.append(len(result[0]))
+        return result
+
+    monkeypatch.setattr(ftorchvision, "_slic_pixel_coordinates", recording)
+    image = np.random.default_rng(137).integers(0, 256, (32, 32, 3), dtype=np.uint8)
+
+    one = fpixel.slic(image, 10, 10.0, 1)
+    two = fpixel.slic(image, 10, 10.0, 2)
+
+    assert sizes == [0, 32 * 32]
+    assert one.shape == two.shape == (32, 32)
+
+
 @pytest.mark.parametrize("channels", [1, 3, 5])
 def test_slic_handles_more_segments_than_pixels(channels):
     image = np.random.default_rng(137).integers(0, 256, (4, 4, channels), dtype=np.uint8)

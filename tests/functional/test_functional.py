@@ -19,6 +19,7 @@ import albumentations.augmentations.pixel._functional_weather as fweather
 import albumentations.augmentations.pixel.functional as fpixel
 from albumentations.augmentations.medical import functional as fmedical
 from albumentations.augmentations.pixel._functional_shared import apply_cv2_filter
+from albumentations.augmentations.pixel.color_basic import _volume_collection_exposure_gains
 from albumentations.core.type_definitions import d4_group_elements
 from tests.conftest import (
     IMAGES,
@@ -5213,4 +5214,32 @@ def test_brightness_contrast_batch_uint8_applies_one_table_per_image(channels: i
     assert not np.shares_memory(result, images)
     tables = result.reshape(3, -1)[:, :256]
     expected = np.take_along_axis(tables, images.reshape(3, -1), axis=1).reshape(images.shape)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float16])
+@pytest.mark.parametrize("shape", [(0, 4, 8, 8, 3), (1, 3, 9, 7, 1), (3, 5, 16, 16, 3), (2, 4, 10, 10, 5)])
+@pytest.mark.parametrize("gain_range", [None, (0.5, 2.0)])
+def test_volume_collection_exposure_gains_match_the_float64_sum_oracle(
+    dtype: type, shape: tuple[int, ...], gain_range: tuple[float, float] | None
+) -> None:
+    rng = np.random.default_rng(0)
+    if dtype is np.uint8:
+        volumes = rng.integers(0, 256, shape, dtype=np.uint8)
+    else:
+        volumes = rng.random(shape, dtype=np.float32).astype(dtype)
+
+    result = _volume_collection_exposure_gains(volumes, 0.45, gain_range)
+
+    item_count, depth, height, width, channels = shape
+    if item_count == 0:
+        expected = np.ones(depth, dtype=np.float32)
+    else:
+        sums = np.sum(volumes, axis=(0, 2, 3, 4), dtype=np.float64)
+        means = sums / (item_count * height * width * channels * MAX_VALUES_BY_DTYPE[volumes.dtype])
+        expected = 0.45 / np.maximum(means, 1e-6)
+        if gain_range is not None:
+            expected = np.clip(expected, *gain_range)
+        expected = expected.astype(np.float32)
+    assert result.dtype == np.float32
     np.testing.assert_array_equal(result, expected)

@@ -83,25 +83,27 @@ def _replace_segments_with_mean(
     segments: np.ndarray,
     replace_samples: Sequence[bool],
 ) -> np.ndarray:
-    unique_labels = np.unique(segments)
-    replace_start = 1 if unique_labels[0] == 0 else 0
-    num_replaceable = len(unique_labels) - replace_start
+    labels_flat = segments.reshape(-1)
+    counts = np.bincount(labels_flat)
+    present_labels = np.flatnonzero(counts)
+    replace_start = 1 if present_labels[0] == 0 else 0
+    num_replaceable = len(present_labels) - replace_start
     if num_replaceable == 0:
         return image.copy()
 
-    num_labels = int(unique_labels[-1]) + 1
+    num_labels = len(counts)
     replace_by_label = np.zeros(num_labels, dtype=bool)
-    replace_by_label[unique_labels[replace_start:]] = np.resize(
+    replace_by_label[present_labels[replace_start:]] = np.resize(
         np.asarray(replace_samples, dtype=bool),
         num_replaceable,
     )
-    labels_flat = segments.reshape(-1)
     replace_mask = replace_by_label[labels_flat]
+    if not replace_mask.any():
+        return image.copy()
     replace_labels = labels_flat[replace_mask]
 
     result = image.copy()
     result_flat = result.reshape(-1, result.shape[-1])
-    counts = np.bincount(labels_flat, minlength=num_labels)
     nonempty = counts > 0
     segment_means = np.empty(num_labels, dtype=np.uint8)
 

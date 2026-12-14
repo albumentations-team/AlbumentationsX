@@ -1120,20 +1120,48 @@ def apply_atmospheric_fog(
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Image with fog applied.
 
     """
-    num_channels = img.shape[-1]
+    transmission, fog_term = atmospheric_fog_terms(density, fog_color, depth_map, img.shape[-1])
+    result = np.multiply(img, transmission, dtype=np.float32)
+    np.add(result, fog_term, out=result)
+    return clip(result, img.dtype)
+
+
+def atmospheric_fog_terms(
+    density: float,
+    fog_color: tuple[float, ...],
+    depth_map: np.ndarray,
+    num_channels: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Return the image-independent terms of atmospheric fog: transmission (H, W, 1) and fog_color * (1 - transmission).
+
+    Both depend only on the depth map, density and color, so one pair serves every image of a same-shape batch.
+    """
     transmission = np.multiply(depth_map, np.float32(-density), dtype=np.float32)
-    transmission = albucore_exp(transmission, out=transmission)[:, :, np.newaxis]
+    transmission = cast("NDArray[np.float32]", albucore_exp(transmission, out=transmission))[:, :, np.newaxis]
 
     fog_array = np.array(fog_color, dtype=np.float32)
     if len(fog_array) < num_channels:
         fog_array = np.pad(fog_array, (0, num_channels - len(fog_array)), mode="edge")
     fog_array = fog_array[:num_channels].reshape(1, 1, -1)
 
-    result = np.multiply(img, transmission, dtype=np.float32)
-    np.subtract(np.float32(1.0), transmission, out=transmission)
-    np.add(result, fog_array * transmission, out=result)
+    complement = np.subtract(np.float32(1.0), transmission, dtype=np.float32)
+    return transmission, np.multiply(fog_array, complement, dtype=np.float32)
 
-    return clip(result, img.dtype)
+
+def apply_atmospheric_fog_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    density: float,
+    fog_color: tuple[float, ...],
+    depth_map: np.ndarray,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `apply_atmospheric_fog` to a same-shape (N, H, W, C) batch, computing the exponential once."""
+    transmission, fog_term = atmospheric_fog_terms(density, fog_color, depth_map, images.shape[-1])
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        blended = np.multiply(source, transmission, dtype=np.float32)
+        np.add(blended, fog_term, out=blended)
+        destination[...] = clip(blended, images.dtype)
+    return result
 
 
 __all__ = [
@@ -1148,6 +1176,8 @@ __all__ = [
     "add_sun_flare_overlay",
     "add_sun_flare_physics_based",
     "apply_atmospheric_fog",
+    "apply_atmospheric_fog_images",
+    "atmospheric_fog_terms",
     "generate_snow_textures",
     "get_fog_particle_radiuses",
     "get_mud_params",

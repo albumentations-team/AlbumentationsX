@@ -1495,9 +1495,16 @@ class AtmosphericFog(ImageOnlyTransform):
         return fpixel.apply_atmospheric_fog(img, density, fog_color_scaled, depth_map)
 
     def apply_to_images(
-        self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        density: float,
+        depth_map: np.ndarray,
+        fog_color_scaled: tuple[float, ...] | None,
+        **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return self._apply_to_batch_same_shape(images, lambda image: self.apply(image, **params))
+        if fog_color_scaled is None:
+            return images
+        return fpixel.apply_atmospheric_fog_images(images, density, fog_color_scaled, depth_map)
 
     def sample_parameters(
         self,

@@ -542,6 +542,23 @@ def _standard_3d_segments(
     return tuple(segments)
 
 
+@lru_cache(maxsize=128)
+def _cached_standard_3d_segments(
+    depth: int,
+    height: int,
+    width: int,
+    ratio: float,
+    lower: float,
+    upper: float,
+) -> tuple[tuple[float, float, float, float, float, float], ...]:
+    """Return the immutable sampling segments for one shape, ratio and log-volume interval.
+
+    The segments depend only on these arguments, never on a random draw, so repeated shapes skip the polygon sections.
+    """
+    planes, critical_points = _ratio_polytope(depth, height, width, ratio)
+    return _standard_3d_segments(planes, critical_points, log(ratio), lower, upper)
+
+
 def _sample_standard_3d_volume(
     segments: tuple[tuple[float, float, float, float, float, float], ...],
     random_value: float,
@@ -677,7 +694,7 @@ def sample_3d_crop_shape(
         volume_max = exp(upper)
         log_volume = log(volume_min + py_random.random() * (volume_max - volume_min))
     else:
-        segments = _standard_3d_segments(planes, critical_points, log(ratio), lower, upper)
+        segments = _cached_standard_3d_segments(depth, height, width, ratio, lower, upper)
         log_volume = _sample_standard_3d_volume(segments, py_random.random()) if segments else (lower + upper) / 2.0
 
     polygon = _shape_polygon(planes, log(ratio), log_volume)

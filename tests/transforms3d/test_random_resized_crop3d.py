@@ -294,3 +294,67 @@ def test_ratio_polytope_mixed_shapes_beyond_the_cache_bound_keep_the_seeded_draw
 
     assert cold == warm
     assert sampling_module._ratio_polytope.cache_info().currsize == 128
+
+
+def _draw_standard(shape: tuple[int, int, int], seed: int) -> tuple[int, int, int] | None:
+    return sample_3d_crop_shape(*shape, (4, 48, 48), (0.2, 0.8), 1.2, "standard", random.Random(seed))
+
+
+@pytest.mark.parametrize("shape", [(32, 32, 32), (64, 64, 64), (48, 64, 80)])
+def test_standard_3d_segments_cache_never_changes_seeded_draws(shape: tuple[int, int, int], monkeypatch) -> None:
+    sampling_module._cached_standard_3d_segments.cache_clear()
+    warm = [_draw_standard(shape, seed) for seed in range(30)]
+    warm_again = [_draw_standard(shape, seed) for seed in range(30)]
+
+    monkeypatch.setattr(
+        sampling_module,
+        "_cached_standard_3d_segments",
+        lambda depth, height, width, ratio, lower, upper: sampling_module._standard_3d_segments(
+            *sampling_module._ratio_polytope(depth, height, width, ratio),
+            math.log(ratio),
+            lower,
+            upper,
+        ),
+    )
+    uncached = [_draw_standard(shape, seed) for seed in range(30)]
+
+    assert warm == uncached
+    assert warm_again == uncached
+
+
+def test_standard_3d_segments_cache_hits_repeated_shapes_and_stays_bounded() -> None:
+    cached = sampling_module._cached_standard_3d_segments
+    cached.cache_clear()
+
+    for seed in range(5):
+        _draw_standard((32, 32, 32), seed)
+    info = cached.cache_info()
+    assert (info.misses, info.hits) == (1, 4)
+
+    for size in range(24, 24 + 3 * cached.cache_info().maxsize):
+        sample_3d_crop_shape(size, 40, 50, (4, 48, 48), (0.2, 0.8), 1.2, "standard", random.Random(size))
+    assert cached.cache_info().currsize <= cached.cache_info().maxsize == 128
+
+
+def test_standard_3d_segments_cache_is_immutable_and_skipped_by_other_sampling_paths() -> None:
+    cached = sampling_module._cached_standard_3d_segments
+    cached.cache_clear()
+
+    sample_3d_crop_shape(40, 50, 60, (4, 48, 48), (0.2, 0.8), 1.2, "uniform_scale", random.Random(1))
+    sample_3d_crop_shape(40, 50, 60, (4, 48, 48), (0.2, 0.8), None, "standard", random.Random(1))
+    sample_3d_crop_shape(8, 64, 64, (4, 48, 48), (0.2, 0.8), 1.2, "standard", random.Random(1))
+    assert cached.cache_info().currsize == 0
+
+    _draw_standard((40, 50, 60), 1)
+    assert cached.cache_info().currsize == 1
+    segments = cached(40, 50, 60, 1.2, *_cached_interval((40, 50, 60)))
+    assert isinstance(segments, tuple)
+    assert all(isinstance(segment, tuple) for segment in segments)
+
+
+def _cached_interval(shape: tuple[int, int, int]) -> tuple[float, float]:
+    _, critical_points = sampling_module._ratio_polytope(*shape, 1.2)
+    volume = shape[0] * shape[1] * shape[2]
+    lower = max(math.log(0.2 * volume), critical_points[0])
+    upper = min(math.log(0.8 * volume), critical_points[-1])
+    return lower, upper

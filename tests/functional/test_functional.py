@@ -5191,3 +5191,26 @@ def test_exposure_match_batch_uint8_lookup_accepts_fortran_and_strided_input() -
     for images in (np.asfortranarray(base[..., :3]), base[..., ::2]):
         result = fcolor.exposure_match_batch(images, gains)
         np.testing.assert_array_equal(result, _exposure_multiply_oracle(np.ascontiguousarray(images), gains))
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5, 128, 129])
+@pytest.mark.parametrize("ensure_safe_output", [False, True])
+def test_brightness_contrast_batch_uint8_applies_one_table_per_image(channels: int, ensure_safe_output: bool) -> None:
+    rng = np.random.default_rng(0)
+    ramp = np.arange(256, dtype=np.uint8)
+    images = rng.integers(0, 256, (3, 64, 64, channels), dtype=np.uint8)
+    flat = images.reshape(3, -1)
+    flat[:, :256] = ramp  # every input value occurs, so the table can be read back from the output
+    before = images.copy()
+
+    result = ftorchvision.apply_brightness_contrast_torchvision_batch(
+        images, 1.3, 0.7, ensure_safe_output=ensure_safe_output
+    )
+
+    assert result.dtype == np.uint8
+    assert result.shape == images.shape
+    np.testing.assert_array_equal(images, before)
+    assert not np.shares_memory(result, images)
+    tables = result.reshape(3, -1)[:, :256]
+    expected = np.take_along_axis(tables, images.reshape(3, -1), axis=1).reshape(images.shape)
+    np.testing.assert_array_equal(result, expected)

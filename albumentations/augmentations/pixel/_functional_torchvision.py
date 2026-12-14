@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 from ._functional_shared import (
     MAX_VALUES_BY_DTYPE,
+    OPENCV_MAX_CHANNELS,
     ImageUInt8,
     add_weighted,
     apply_hsv_shift,
@@ -597,11 +598,17 @@ def _apply_brightness_contrast_batch_uint8(
         np.floor(tables, out=tables)
         np.multiply(tables, brightness_factor, out=tables)
         np.clip(tables, 0, 255, out=tables)
-    flat_images = images.reshape(len(images), -1)
-    return cast(
-        "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
-        np.take_along_axis(tables.astype(np.uint8), flat_images, axis=1).reshape(images.shape),
-    )
+    tables_uint8 = tables.astype(np.uint8)
+    if images.shape[-1] > OPENCV_MAX_CHANNELS:
+        flat_images = images.reshape(len(images), -1)
+        return cast(
+            "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
+            np.take_along_axis(tables_uint8, flat_images, axis=1).reshape(images.shape),
+        )
+    result = np.empty(images.shape, dtype=np.uint8)
+    for image, table, dst in zip(images, tables_uint8, result, strict=True):
+        cv2.LUT(image, table, dst=dst)
+    return result
 
 
 def apply_brightness_contrast_torchvision_batch(

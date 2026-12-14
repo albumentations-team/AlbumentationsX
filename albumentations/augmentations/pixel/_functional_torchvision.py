@@ -63,6 +63,25 @@ def _validate_slic_params(n_segments: int, max_iterations: int) -> None:
         raise ValueError(msg)
 
 
+def _slic_pixel_coordinates(height: int, width: int, needed: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Return flat float32 x and y pixel coordinates, or empty vectors when no center update will run."""
+    if not needed:
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty
+    return (
+        np.tile(np.arange(width, dtype=np.float32), height),
+        np.repeat(np.arange(height, dtype=np.float32), width),
+    )
+
+
+def _slic_spatial_distances(grid_step: int, compactness: float) -> np.ndarray:
+    offsets_squared = np.arange(-grid_step, grid_step + 1, dtype=np.float32)
+    np.square(offsets_squared, out=offsets_squared)
+    spatial_distances = np.add.outer(offsets_squared, offsets_squared)
+    spatial_distances *= np.float32(compactness / (grid_step * grid_step))
+    return spatial_distances
+
+
 def _update_slic_centers(
     labels: np.ndarray,
     centers: np.ndarray,
@@ -83,25 +102,27 @@ def _replace_segments_with_mean(
     segments: np.ndarray,
     replace_samples: Sequence[bool],
 ) -> np.ndarray:
-    unique_labels = np.unique(segments)
-    replace_start = 1 if unique_labels[0] == 0 else 0
-    num_replaceable = len(unique_labels) - replace_start
+    labels_flat = segments.reshape(-1)
+    counts = np.bincount(labels_flat)
+    present_labels = np.flatnonzero(counts)
+    replace_start = 1 if present_labels[0] == 0 else 0
+    num_replaceable = len(present_labels) - replace_start
     if num_replaceable == 0:
         return image.copy()
 
-    num_labels = int(unique_labels[-1]) + 1
+    num_labels = len(counts)
     replace_by_label = np.zeros(num_labels, dtype=bool)
-    replace_by_label[unique_labels[replace_start:]] = np.resize(
+    replace_by_label[present_labels[replace_start:]] = np.resize(
         np.asarray(replace_samples, dtype=bool),
         num_replaceable,
     )
-    labels_flat = segments.reshape(-1)
     replace_mask = replace_by_label[labels_flat]
+    if not replace_mask.any():
+        return image.copy()
     replace_labels = labels_flat[replace_mask]
 
     result = image.copy()
     result_flat = result.reshape(-1, result.shape[-1])
-    counts = np.bincount(labels_flat, minlength=num_labels)
     nonempty = counts > 0
     segment_means = np.empty(num_labels, dtype=np.uint8)
 
@@ -724,8 +745,7 @@ def slic(
 
     labels = np.full((height, width), -1, dtype=np.int32)
 
-    x_coordinates_flat = np.tile(np.arange(width, dtype=np.float32), height)
-    y_coordinates_flat = np.repeat(np.arange(height, dtype=np.float32), width)
+    x_coordinates_flat, y_coordinates_flat = _slic_pixel_coordinates(height, width, max_iterations > 1)
     distances = np.empty((height, width), dtype=np.float32)
 
     max_window_height, max_window_width = min(height, 2 * grid_step + 1), min(width, 2 * grid_step + 1)
@@ -737,17 +757,13 @@ def slic(
     distance_buffer = np.empty((max_window_height, max_window_width), dtype=np.float32)
     update_mask_buffer = np.empty((max_window_height, max_window_width), dtype=bool)
 
-    offsets_squared = np.arange(-grid_step, grid_step + 1, dtype=np.float32)
-    np.square(offsets_squared, out=offsets_squared)
-    spatial_distances = np.add.outer(offsets_squared, offsets_squared)
-    spatial_distances *= np.float32(compactness / (grid_step * grid_step))
+    spatial_distances = _slic_spatial_distances(grid_step, compactness)
 
     for iteration in range(max_iterations):
         # Compare pixels only with the cluster centers from the current k-means iteration.
         distances.fill(np.inf)
-        for center_index, center in enumerate(centers):
-            center_y, center_x = int(center[1]), int(center[0])
-
+        sampling_centers = centers.astype(np.intp)
+        for center_index, (center_x, center_y) in enumerate(sampling_centers.tolist()):
             y_low, y_high = max(0, center_y - grid_step), min(height, center_y + grid_step + 1)
             x_low, x_high = max(0, center_x - grid_step), min(width, center_x + grid_step + 1)
             window_height, window_width = y_high - y_low, x_high - x_low
@@ -788,6 +804,9 @@ def slic(
             break
 
         _update_slic_centers(labels, centers, x_coordinates_flat, y_coordinates_flat)
+        # Windows and center colors depend only on the integer centers, so unchanged integers repeat this assignment.
+        if np.array_equal(centers.astype(np.intp), sampling_centers):
+            break
 
     return labels
 

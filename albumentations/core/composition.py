@@ -3981,7 +3981,7 @@ class OneOf(BaseCompose):
             raise ValueError("OneOf requires at least one transform with p > 0, got all zero weights")
         self.transforms_ps = [t / s for t in transforms_ps]
         # The cumulative distribution NumPy's `Generator.choice(p=...)` rebuilds on every call.
-        selection_cdf = np.cumsum(self.transforms_ps)
+        selection_cdf = np.cumsum(self.transforms_ps, dtype=np.float64)
         if len(selection_cdf):
             selection_cdf /= selection_cdf[-1]
         self._selection_cdf = selection_cdf

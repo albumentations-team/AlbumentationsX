@@ -4217,7 +4217,18 @@ def test_dropout_box_filtering_ignores_nan_coded_label_columns() -> None:
     assert len(kept) == 1
 
 
-@pytest.mark.parametrize("weights", [[1.0, 1.0], [0.1, 0.9, 0.3], [1.0] * 7, [0.2], [0.5, 0.0, 0.5], [1e-9, 1.0]])
+@pytest.mark.parametrize(
+    "weights",
+    [
+        [1.0, 1.0],
+        [0.1, 0.9, 0.3],
+        [1.0] * 7,
+        [0.2],
+        [0.5, 0.0, 0.5],
+        [1e-9, 1.0],
+        np.array([0.5, 2**-12, 0.5 - 2**-12], dtype=np.float16),
+    ],
+)
 @pytest.mark.parametrize("seed", [0, 1, 137])
 def test_one_of_select_index_matches_generator_choice_and_stream(weights: list[float], seed: int) -> None:
     one_of = A.OneOf([A.NoOp(p=w) for w in weights], p=1.0)
@@ -4241,6 +4252,21 @@ def test_one_of_in_compose_keeps_seeded_selection() -> None:
         save_applied_params=True,
     )
 
-    applied = [[type(t).__name__ for t in pipeline(image=image)["applied_transforms"]] for _ in range(40)]
+    applied = [[name for name, _ in pipeline(image=image)["applied_transforms"]] for _ in range(60)]
 
-    assert len({tuple(names) for names in applied}) > 1
+    assert len({name for names in applied for name in names}) > 1
+
+
+def test_one_of_selection_cdf_is_float64_for_low_precision_weights() -> None:
+    weights = np.array([0.5, 2**-12, 0.5 - 2**-12], dtype=np.float16)
+    children = [A.NoOp(p=1.0) for _ in weights]
+    for child, weight in zip(children, weights, strict=True):
+        child.p = weight
+    one_of = A.OneOf(children, p=1.0)
+
+    expected = np.cumsum(np.asarray(one_of.transforms_ps, dtype=np.float64))
+    expected /= expected[-1]
+
+    assert one_of._selection_cdf.dtype == np.float64
+    np.testing.assert_array_equal(one_of._selection_cdf, expected, strict=True)
+    assert np.all(np.diff(one_of._selection_cdf) > 0)

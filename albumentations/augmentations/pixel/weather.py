@@ -497,6 +497,28 @@ class RandomRain(ImageOnlyTransform):
             rain_drops,
         )
 
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        slant: float,
+        drop_length: int,
+        rain_drops: np.ndarray,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomRain", images, (NUM_RGB_CHANNELS,)):
+            return images
+
+        return fpixel.add_rain_images(
+            images,
+            slant,
+            drop_length,
+            self.drop_width,
+            self.drop_color,
+            self.blur_value,
+            self.brightness_coefficient,
+            rain_drops,
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -1491,9 +1513,16 @@ class AtmosphericFog(ImageOnlyTransform):
         return fpixel.apply_atmospheric_fog(img, density, fog_color_scaled, depth_map)
 
     def apply_to_images(
-        self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        density: float,
+        depth_map: np.ndarray,
+        fog_color_scaled: tuple[float, ...] | None,
+        **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return self._apply_to_batch_same_shape(images, lambda image: self.apply(image, **params))
+        if fog_color_scaled is None:
+            return images
+        return fpixel.apply_atmospheric_fog_images(images, density, fog_color_scaled, depth_map)
 
     def sample_parameters(
         self,

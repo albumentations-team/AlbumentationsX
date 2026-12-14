@@ -1413,8 +1413,26 @@ def apply_lens_flare(
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Image with lens flare applied.
 
     """
-    height, width = img.shape[:2]
-    max_val = MAX_VALUES_BY_DTYPE[img.dtype]
+    flare_layer = render_lens_flare_layer(
+        img.shape[0], img.shape[1], flare_center, ghosts, starburst_angles, starburst_intensity, bloom_radius
+    )
+    return blend_lens_flare_layer(img, flare_layer)
+
+
+def render_lens_flare_layer(
+    height: int,
+    width: int,
+    flare_center: tuple[int, int],
+    ghosts: list[tuple[int, int, int, float]],
+    starburst_angles: np.ndarray,
+    starburst_intensity: float,
+    bloom_radius: int,
+) -> NDArray[np.float32]:
+    """Render the clipped (H, W) float32 flare layer in [0, 1].
+
+    The layer depends only on the image shape and flare parameters, not on pixel values, so one layer serves
+    every image of a same-shape batch.
+    """
     flare_layer = np.zeros((height, width), dtype=np.float32)
 
     fx, fy = flare_center
@@ -1439,9 +1457,15 @@ def apply_lens_flare(
         flare_layer += ghost * galpha
 
     np.clip(flare_layer, 0, 1, out=flare_layer)
+    return flare_layer
 
-    flare_3d = flare_layer[..., None] * max_val
 
+def blend_lens_flare_layer(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    flare_layer: NDArray[np.float32],
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Add a rendered flare layer to an image in float32 and clip to the input dtype range."""
+    flare_3d = flare_layer[..., None] * MAX_VALUES_BY_DTYPE[img.dtype]
     return clip(np.add(img, flare_3d, dtype=np.float32), img.dtype)
 
 
@@ -1518,6 +1542,7 @@ __all__ = [
     "apply_vignette",
     "apply_vignette_batch",
     "auto_contrast",
+    "blend_lens_flare_layer",
     "create_contrast_lut",
     "create_corner_illumination_gradient",
     "create_directional_gradient",
@@ -1530,4 +1555,5 @@ __all__ = [
     "get_drop_mask",
     "get_histogram_bounds",
     "prepare_drop_values",
+    "render_lens_flare_layer",
 ]

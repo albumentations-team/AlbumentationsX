@@ -3089,7 +3089,7 @@ class Compose(BaseCompose, HubMixin):
                 and value.shape == original.shape
                 and value.dtype == original.dtype
                 and np.may_share_memory(value, contiguous)
-                and np.array_equal(value, original)
+                and np.array_equal(value, original, equal_nan=original.dtype.kind == "f")
             ):
                 result[key] = original
         return result

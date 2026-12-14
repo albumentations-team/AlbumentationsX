@@ -651,3 +651,28 @@ def test_in_place_change_to_a_strided_target_is_not_discarded() -> None:
     result = A.Compose([_ZeroMaskInPlace(p=1)])(image=np.zeros((4, 6, 3), np.uint8), mask=mask)
 
     assert not result["mask"].any()
+
+
+def test_untouched_strided_float_target_with_nan_is_restored_and_changed_nan_is_not() -> None:
+    gradient = np.arange(48, dtype=np.float32).reshape((4, 6, 2), order="F")
+    gradient[1, 2, 0] = np.nan
+
+    untouched = A.Compose([A.HorizontalFlip(p=0)])(image=np.zeros((4, 6, 3), np.uint8), gradient=gradient)
+    assert untouched["gradient"] is gradient
+
+    class _MoveNan(A.DualTransform):
+        def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+            return img
+
+        def apply_to_mask(self, mask: np.ndarray, **params: Any) -> np.ndarray:
+            mask[1, 2, 0] = 0.0
+            mask[0, 0, 0] = np.nan
+            return mask
+
+    mask = np.arange(48, dtype=np.float32).reshape((4, 6, 2), order="F")
+    mask[1, 2, 0] = np.nan
+    result = A.Compose([_MoveNan(p=1)])(image=np.zeros((4, 6, 3), np.uint8), mask=mask)
+
+    assert result["mask"] is not mask
+    assert np.isnan(result["mask"][0, 0, 0])
+    assert result["mask"][1, 2, 0] == 0.0

@@ -441,3 +441,33 @@ def test_assemble_mosaic_masks_ignores_a_keep_vector_of_the_wrong_length() -> No
     )
 
     np.testing.assert_array_equal(mismatched, full, strict=True)
+
+
+def _sample_centers_with_full_coordinate_vectors(
+    eligible_mask: np.ndarray, num_holes: int, random_generator: np.random.Generator
+) -> np.ndarray:
+    ys, xs = np.nonzero(eligible_mask)
+    indices = random_generator.integers(0, len(ys), size=num_holes)
+    return np.column_stack((xs[indices], ys[indices])).astype(np.int32)
+
+
+@pytest.mark.parametrize(
+    ("shape", "density"),
+    [((1, 1), 1.0), ((7, 3), 0.5), ((64, 48), 0.9), ((100, 100), 0.05), ((33, 129), 1.0)],
+)
+@pytest.mark.parametrize("num_holes", [1, 5, 40])
+def test_guided_coarse_dropout_uniform_centers_match_the_full_coordinate_oracle(
+    shape: tuple[int, int], density: float, num_holes: int
+) -> None:
+    rng = np.random.default_rng(0)
+    eligible = rng.random(shape) < density
+    eligible.flat[rng.integers(0, eligible.size)] = True
+
+    actual_generator = np.random.default_rng(7)
+    expected_generator = np.random.default_rng(7)
+    actual = A.GuidedCoarseDropout._sample_centers_uniform(eligible, num_holes, actual_generator)
+    expected = _sample_centers_with_full_coordinate_vectors(eligible, num_holes, expected_generator)
+
+    assert actual.dtype == np.int32
+    np.testing.assert_array_equal(actual, expected)
+    assert actual_generator.integers(0, 2**32) == expected_generator.integers(0, 2**32)  # identical stream consumption

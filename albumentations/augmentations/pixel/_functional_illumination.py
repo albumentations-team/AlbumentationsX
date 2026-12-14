@@ -1321,6 +1321,32 @@ def apply_film_grain(
     return clip(result, out=result) if img.dtype in (np.float16, np.float32) else result
 
 
+def _draw_halftone_cell_masks(
+    canvas: np.ndarray,
+    cell_colors: np.ndarray,
+    radii_rows: list[list[int]],
+    y_starts: np.ndarray,
+    y_ends: np.ndarray,
+    column_bounds: list[tuple[int, int]],
+) -> None:
+    """Paint dots of canvases with more than four channels through cell-local stencils shared per distinct
+    cell height, width and radius within the call.
+    """
+    stencils: dict[tuple[int, int, int], np.ndarray] = {}
+    for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
+        cell_height = y_end - y_start
+        for col, (x_start, x_end) in enumerate(column_bounds):
+            cell_width = x_end - x_start
+            radius = radii_rows[row][col]
+            key = (cell_height, cell_width, radius)
+            stencil = stencils.get(key)
+            if stencil is None:
+                dot_mask = np.zeros((cell_height, cell_width), dtype=np.uint8)
+                cv2.circle(dot_mask, (cell_width // 2, cell_height // 2), radius, 255, -1, lineType=cv2.LINE_AA)
+                stencil = stencils[key] = dot_mask > 0
+            canvas[y_start:y_end, x_start:x_end][stencil] = cell_colors[row, col].astype(canvas.dtype)
+
+
 def apply_halftone(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     dot_size: int,
@@ -1361,24 +1387,21 @@ def apply_halftone(
     cell_radii = np.maximum(1, (dot_size * 0.5 * (cell_lum / cell_counts)).astype(np.int64))
 
     canvas = np.zeros_like(img)
-    use_cell_mask = num_channels > 4
-    for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
-        for col, (x_start, x_end) in enumerate(zip(x_starts.tolist(), x_ends.tolist(), strict=True)):
-            radius = int(cell_radii[row, col])
-            color = cell_colors[row, col]
-            if use_cell_mask:
-                # Cell-local mask: avoids O(N_cells * H * W) allocation
-                dot_mask = np.zeros((y_end - y_start, x_end - x_start), dtype=np.uint8)
-                cv2.circle(
-                    dot_mask, ((x_end - x_start) // 2, (y_end - y_start) // 2), radius, 255, -1, lineType=cv2.LINE_AA
-                )
-                canvas[y_start:y_end, x_start:x_end][dot_mask > 0] = color.astype(img.dtype)
-            else:
+    column_bounds = list(zip(x_starts.tolist(), x_ends.tolist(), strict=True))
+    radii_rows = cell_radii.tolist()
+    if num_channels > 4:
+        _draw_halftone_cell_masks(canvas, cell_colors, radii_rows, y_starts, y_ends, column_bounds)
+    else:
+        # One conversion per row instead of one per dot; a single channel uses a scalar color.
+        color_rows = cell_colors[..., 0].tolist() if num_channels == 1 else cell_colors.tolist()
+        for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
+            center_y = (y_start + y_end) // 2
+            for (x_start, x_end), radius, color in zip(column_bounds, radii_rows[row], color_rows[row], strict=True):
                 cv2.circle(
                     canvas,
-                    ((x_start + x_end) // 2, (y_start + y_end) // 2),
+                    ((x_start + x_end) // 2, center_y),
                     radius,
-                    tuple(color.tolist()) if num_channels > 1 else int(color[0]),
+                    tuple(color) if num_channels > 1 else color,
                     -1,
                     lineType=cv2.LINE_AA,
                 )

@@ -4866,3 +4866,106 @@ def test_halftone_shares_one_stencil_per_distinct_cell_size_and_radius(monkeypat
 
     assert len(circles) == len(set(circles))
     assert len(circles) < 5 * 7
+
+
+def _sun_flare_circles(height, width, count, seed):
+    rng = np.random.default_rng(seed)
+    return [
+        (
+            float(rng.uniform(0.05, 0.2)),
+            (int(rng.integers(0, width)), int(rng.integers(0, height))),
+            int(rng.integers(20, 3000)),
+            tuple(int(v) for v in rng.integers(180, 256, 3)),
+        )
+        for _ in range(count)
+    ]
+
+
+def _sun_flare_batch(dtype, shape, seed):
+    base = np.random.default_rng(seed).random(shape, dtype=np.float32)
+    return (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("shape", [(1, 64, 64, 3), (4, 97, 131, 3), (3, 40, 200, 3), (5, 128, 128, 3)])
+@pytest.mark.parametrize("src_radius", [10, 40, 150])
+def test_sun_flare_physics_images_match_per_image_bytes(dtype, shape, src_radius):
+    images = _sun_flare_batch(dtype, shape, seed=shape[1])
+    before = images.copy()
+    height, width = shape[1:3]
+    center = (width // 3, height // 2)
+    color = (255, 240, 200)
+    circles = _sun_flare_circles(height, width, 6, seed=src_radius)
+
+    result = fweather.add_sun_flare_physics_based_images(images, center, src_radius, color, circles)
+
+    expected = np.stack(
+        [fweather.add_sun_flare_physics_based(frame, center, src_radius, color, circles) for frame in images]
+    )
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_sun_flare_physics_images_chunking_does_not_change_bytes(monkeypatch):
+    images = _sun_flare_batch(np.uint8, (7, 50, 60, 3), seed=3)
+    circles = _sun_flare_circles(50, 60, 4, seed=1)
+    whole = fweather.add_sun_flare_physics_based_images(images, (20, 25), 30, (255, 255, 200), circles)
+
+    monkeypatch.setattr(fweather, "_SUN_FLARE_CHUNK_ELEMENTS", 1)
+    chunked = fweather.add_sun_flare_physics_based_images(images, (20, 25), 30, (255, 255, 200), circles)
+
+    np.testing.assert_array_equal(chunked, whole, strict=True)
+
+
+def test_sun_flare_physics_images_render_the_flare_layer_once(monkeypatch):
+    images = _sun_flare_batch(np.uint8, (6, 40, 40, 3), seed=4)
+    calls = []
+    original = fweather.render_sun_flare_physics_layer
+
+    def spy(*args, **kwargs):
+        calls.append(args[:2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fweather, "render_sun_flare_physics_layer", spy)
+
+    fweather.add_sun_flare_physics_based_images(images, (10, 10), 20, (255, 255, 255), [])
+
+    assert calls == [(40, 40)]
+
+
+@pytest.mark.parametrize("method", ["overlay", "physics_based"])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_random_sun_flare_batch_matches_per_image_functional(method, dtype, seed, monkeypatch):
+    images = _sun_flare_batch(dtype, (5, 96, 120, 3), seed=seed)
+    transform = A.RandomSunFlare(method=method, p=1)
+    sampled = []
+    batch_name = "add_sun_flare_physics_based_images" if method == "physics_based" else "add_sun_flare_overlay"
+    original = getattr(fpixel, batch_name)
+
+    def record(images, center, src_radius, src_color, circles):
+        sampled.append((center, src_radius, src_color, circles))
+        return original(images, center, src_radius, src_color, circles)
+
+    monkeypatch.setattr(fpixel, batch_name, record)
+
+    result = A.Compose([transform], seed=seed)(images=images.copy())["images"]
+
+    center, src_radius, src_color, circles = sampled[0]
+    per_image = fpixel.add_sun_flare_physics_based if method == "physics_based" else fpixel.add_sun_flare_overlay
+    expected = np.stack([per_image(frame, center, src_radius, src_color, circles) for frame in images])
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+
+
+@pytest.mark.parametrize("method", ["overlay", "physics_based"])
+def test_random_sun_flare_batch_unsupported_channels_returns_input(method):
+    images = np.random.default_rng(0).integers(0, 256, (3, 32, 32, 1), dtype=np.uint8)
+
+    result = A.RandomSunFlare(method=method, p=1).apply_to_images(images, flare_center=(5, 5), circles=[])
+
+    assert result is images

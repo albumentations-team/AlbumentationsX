@@ -676,3 +676,15 @@ def test_untouched_strided_float_target_with_nan_is_restored_and_changed_nan_is_
     assert result["mask"] is not mask
     assert np.isnan(result["mask"][0, 0, 0])
     assert result["mask"][1, 2, 0] == 0.0
+
+
+def test_object_dtype_user_data_with_array_elements_does_not_raise_when_skipped() -> None:
+    elements = np.empty(4, dtype=object)
+    for index in range(4):
+        elements[index] = np.array([1, 2])
+    user_data = elements[::2]
+
+    result = A.Compose([A.HorizontalFlip(p=0)])(image=np.zeros((4, 4, 3), dtype=np.uint8), user_data=user_data)
+
+    assert result["user_data"].shape == user_data.shape
+    assert all(np.array_equal(a, b) for a, b in zip(result["user_data"], user_data, strict=True))

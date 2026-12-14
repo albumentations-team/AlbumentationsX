@@ -3088,6 +3088,7 @@ class Compose(BaseCompose, HubMixin):
                 isinstance(value, np.ndarray)
                 and value.shape == original.shape
                 and value.dtype == original.dtype
+                and not original.dtype.hasobject
                 and np.may_share_memory(value, contiguous)
                 and np.array_equal(value, original, equal_nan=original.dtype.kind == "f")
             ):

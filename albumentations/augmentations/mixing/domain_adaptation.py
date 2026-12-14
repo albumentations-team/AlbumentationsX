@@ -21,6 +21,7 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     adapt_pixel_distribution,
     adapt_pixel_distribution_images,
     apply_histogram,
+    apply_histogram_images,
     fourier_domain_adaptation,
     fourier_domain_adaptation_images,
 )
@@ -391,6 +392,17 @@ class HistogramMatching(BaseDomainAdaptation):
         if reference_image is None:
             return img
         return apply_histogram(img, reference_image, blend_ratio)
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
+        blend_ratio: float,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if reference_image is None:
+            return images
+        return apply_histogram_images(images, reference_image, blend_ratio)
 
 
 class FDA(BaseDomainAdaptation):

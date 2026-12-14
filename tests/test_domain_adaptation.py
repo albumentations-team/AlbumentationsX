@@ -12,6 +12,7 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     adapt_pixel_distribution,
     adapt_pixel_distribution_images,
     apply_histogram,
+    apply_histogram_images,
     fourier_domain_adaptation,
     fourier_domain_adaptation_images,
 )
@@ -1043,3 +1044,70 @@ def test_fda_transform_images_without_a_usable_reference_are_returned_unchanged(
         result = pipeline(images=images, fda_metadata=[])["images"]
 
     np.testing.assert_array_equal(result, images)
+
+
+def _cast_to(values: np.ndarray, dtype) -> np.ndarray:
+    return values if dtype == np.uint8 else (values.astype(np.float32) / 255).astype(dtype)
+
+
+@pytest.mark.parametrize("image_dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("reference_dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("reference_size", [(24, 32), (11, 17)])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_histogram_images_match_per_image_bytes(image_dtype, reference_dtype, channels, reference_size, layout) -> None:
+    rng = np.random.default_rng(11)
+    wide = _cast_to(rng.integers(0, 256, (5, 24, 40, channels), dtype=np.uint8), image_dtype)
+    images = wide[:, :, 4:36] if layout == "strided" else wide[:, :, :32].copy()
+    reference = _cast_to(rng.integers(0, 256, (*reference_size, channels), dtype=np.uint8), reference_dtype)
+    before = images.copy()
+    expected = np.stack([apply_histogram(image, reference, 0.6) for image in images])
+
+    result = apply_histogram_images(images, reference, 0.6)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_histogram_images_accept_a_channel_less_reference_and_follow_reference_changes() -> None:
+    rng = np.random.default_rng(12)
+    images = rng.integers(0, 256, (4, 20, 20, 1), dtype=np.uint8)
+    first = rng.integers(0, 256, (20, 20), dtype=np.uint8)
+    second = rng.integers(0, 128, (20, 20), dtype=np.uint8)
+
+    first_result = apply_histogram_images(images, first, 1.0)
+    second_result = apply_histogram_images(images, second, 1.0)
+
+    np.testing.assert_array_equal(first_result, np.stack([apply_histogram(image, first, 1.0) for image in images]))
+    np.testing.assert_array_equal(second_result, np.stack([apply_histogram(image, second, 1.0) for image in images]))
+    assert not np.array_equal(first_result, second_result)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+def test_histogram_images_prepare_the_reference_once_per_batch(dtype, monkeypatch) -> None:
+    rng = np.random.default_rng(13)
+    images = _cast_to(rng.integers(0, 256, (6, 20, 20, 3), dtype=np.uint8), dtype)
+    reference = _cast_to(rng.integers(0, 256, (9, 12, 3), dtype=np.uint8), dtype)
+    resizes = 0
+    original = fda_functional.fgeometric.resize
+
+    def counting(*args, **kwargs):
+        nonlocal resizes
+        resizes += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fgeometric, "resize", counting)
+    apply_histogram_images(images, reference, 0.5)
+
+    assert resizes == 1
+
+
+def test_histogram_transform_images_without_a_reference_are_returned_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+
+    result = A.HistogramMatching().apply_to_images(images, reference_image=None, blend_ratio=0.5)
+
+    assert result is images

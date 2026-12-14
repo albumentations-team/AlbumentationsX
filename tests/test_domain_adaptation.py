@@ -4,6 +4,7 @@ from skimage.exposure import match_histograms as skimage_match_histograms
 from skimage.metrics import structural_similarity as ssim
 
 import albumentations as A
+import albumentations.augmentations.mixing.domain_adaptation_functional as fda_functional
 from albumentations.augmentations.mixing.domain_adaptation_functional import (
     PCA,
     MinMaxScaler,
@@ -12,6 +13,7 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     adapt_pixel_distribution_images,
     apply_histogram,
     fourier_domain_adaptation,
+    fourier_domain_adaptation_images,
 )
 from albumentations.augmentations.mixing.domain_adaptation_functional import match_histograms as our_match_histograms
 from albumentations.core.tensor import numpy_to_tensor_spatial, tensor_to_numpy_spatial
@@ -922,3 +924,122 @@ def test_pda_transform_images_without_a_usable_reference_are_returned_unchanged(
     result = A.PixelDistributionAdaptation().apply_to_images(images, reference_image=None, blend_ratio=0.5)
 
     assert result is images
+
+
+def test_fourier_domain_adaptation_rejects_a_target_smaller_than_the_window():
+    source = np.zeros((64, 64, 3), dtype=np.uint8)
+    target = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="does not fit the target"):
+        fourier_domain_adaptation(source, target, 0.1)
+
+
+def test_fourier_domain_adaptation_is_finite_for_tiny_source_amplitudes():
+    source = np.full((8, 8, 1), 1e-40, dtype=np.float32)
+    target = np.ones((8, 8, 1), dtype=np.float32)
+
+    result = fourier_domain_adaptation(source, target, 0.3)
+
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize(
+    ("source_shape", "target_shape"),
+    [((11, 13, 3), (9, 17, 3)), ((64, 64, 3), (80, 70, 3)), ((40, 40, 1), (31, 52, 1))],
+)
+@pytest.mark.parametrize("beta", [0.05, 0.1, 0.2])
+def test_fourier_domain_adaptation_keeps_the_source_window_on_a_different_sized_target(
+    source_shape, target_shape, beta
+):
+    """The window is sized and placed from the source and read from the target's own shifted spectrum."""
+    rng = np.random.default_rng(137)
+    source = rng.integers(0, 256, source_shape, dtype=np.uint8)
+    target = rng.integers(0, 256, target_shape, dtype=np.uint8)
+
+    actual = fourier_domain_adaptation(source, target, beta)
+
+    expected = np.clip(_fda_full_spectrum_reference(source, target, beta), 0, 255).astype(np.uint8)
+    assert np.abs(actual.astype(np.int16) - expected).max() <= 1
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("shape", [(5, 32, 48, 3), (4, 31, 47, 3), (3, 20, 20, 1)])
+@pytest.mark.parametrize("beta", [0.0, 0.01, 0.05, 0.3, 0.5])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_fda_images_match_per_image_bytes(dtype, shape, beta, layout) -> None:
+    rng = np.random.default_rng(137)
+    padded = rng.integers(0, 256, (*shape[:2], shape[2] + 6, shape[3]), dtype=np.uint8)
+    target = rng.integers(0, 256, (shape[1], shape[2], shape[3]), dtype=np.uint8)
+    if dtype != np.uint8:
+        padded = (padded.astype(np.float32) / 255).astype(dtype)
+        target = (target.astype(np.float32) / 255).astype(dtype)
+    images = padded[:, :, 3:-3] if layout == "strided" else padded[:, :, :-6].copy()
+    before = images.copy()
+    expected = np.stack([fourier_domain_adaptation(image, target, beta) for image in images])
+
+    result = fourier_domain_adaptation_images(images, target, beta)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_fda_images_accept_a_smaller_target_that_covers_the_window() -> None:
+    rng = np.random.default_rng(1)
+    images = rng.integers(0, 256, (3, 40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (30, 34, 3), dtype=np.uint8)
+    expected = np.stack([fourier_domain_adaptation(image, target, 0.2) for image in images])
+
+    np.testing.assert_array_equal(fourier_domain_adaptation_images(images, target, 0.2), expected)
+    with pytest.raises(ValueError, match="does not fit the target image"):
+        fourier_domain_adaptation_images(images, target, 0.5)
+
+
+@pytest.mark.parametrize(("beta", "target_ffts"), [(0.0, 0), (0.01, 0), (0.1, 1)])
+def test_fda_images_transform_the_target_at_most_once_per_batch(beta, target_ffts, monkeypatch) -> None:
+    rng = np.random.default_rng(2)
+    images = rng.integers(0, 256, (6, 40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (40, 40, 3), dtype=np.uint8)
+    forward_ffts = 0
+    original = fda_functional.fft.fft2
+
+    def counting(*args, **kwargs):
+        nonlocal forward_ffts
+        forward_ffts += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fft, "fft2", counting)
+    fourier_domain_adaptation_images(images, target, beta)
+
+    assert forward_ffts == len(images) + target_ffts
+
+
+def test_fda_single_image_skips_the_target_fft_for_an_empty_window(monkeypatch) -> None:
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 256, (40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
+    forward_ffts = 0
+    original = fda_functional.fft.fft2
+
+    def counting(*args, **kwargs):
+        nonlocal forward_ffts
+        forward_ffts += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fft, "fft2", counting)
+
+    fourier_domain_adaptation(image, target, 0.0)
+
+    assert forward_ffts == 1
+
+
+def test_fda_transform_images_without_a_usable_reference_are_returned_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+    pipeline = A.Compose([A.FDA(p=1.0, beta_range=(0.1, 0.1))], seed=1)
+
+    with pytest.warns(UserWarning, match="holds no reference images"):
+        result = pipeline(images=images, fda_metadata=[])["images"]
+
+    np.testing.assert_array_equal(result, images)

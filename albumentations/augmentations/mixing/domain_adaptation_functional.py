@@ -27,6 +27,7 @@ __all__ = [
     "adapt_pixel_distribution_images",
     "apply_histogram",
     "fourier_domain_adaptation",
+    "fourier_domain_adaptation_images",
 ]
 
 
@@ -605,50 +606,96 @@ def fourier_domain_adaptation(
         img = img[..., None]
     if target_img.ndim == 2:
         target_img = target_img[..., None]
-    src_img = convert_dtype(img, np.float32) if img.dtype.type is np.float16 else img.astype(np.float32)
-    trg_img = (
-        convert_dtype(target_img, np.float32) if target_img.dtype.type is np.float16 else target_img.astype(np.float32)
-    )
+    height, width = img.shape[:2]
+    window = _fda_low_frequency_window(height, width, beta)
+    reference_amplitude = None if window is None else _fda_reference_amplitude(target_img, window, height, width)
+    result = _fda_adapt_image(img, window, reference_amplitude)
+    return result[..., 0] if is_channel_less else result
 
-    height, width = src_img.shape[:2]
-    fft_src = fft.fft2(src_img, axes=(0, 1))
-    fft_trg = fft.fft2(trg_img, axes=(0, 1))
 
-    # Only the centered low-frequency window changes. Map it back to unshifted FFT coordinates
-    # instead of shifting the whole spectrum.
+def fourier_domain_adaptation_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    target_img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    beta: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `fourier_domain_adaptation` to a same-shape (N, H, W, C) batch that shares one target image.
+
+    The low-frequency window and the target amplitude block depend only on the shape, beta and target, so the target FFT
+    runs once for the batch, and not at all when the window is empty. Each frame still takes its own FFT round trip.
+    """
+    if target_img.ndim == 2:
+        target_img = target_img[..., None]
+    height, width = images.shape[1:3]
+    window = _fda_low_frequency_window(height, width, beta)
+    reference_amplitude = None if window is None else _fda_reference_amplitude(target_img, window, height, width)
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        destination[...] = _fda_adapt_image(source, window, reference_amplitude)
+    return result
+
+
+def _fda_low_frequency_window(height: int, width: int, beta: float) -> tuple[int, int, int, int] | None:
+    """Return the centered low-frequency window (h1, h2, w1, w2) that FDA replaces, or None when it is empty."""
     border = int(np.floor(min(height, width) * beta))
     center_x, center_y = fgeometric.center((height, width))
     h1, h2 = max(0, int(center_y - border)), min(int(center_y + border), height)
     w1, w2 = max(0, int(center_x - border)), min(int(center_x + border), width)
-    if h2 > h1 and w2 > w1:
-        window = np.ix_((np.arange(h1, h2) - height // 2) % height, (np.arange(w1, w2) - width // 2) % width)
-        trg_height, trg_width = trg_img.shape[:2]
-        if h2 > trg_height or w2 > trg_width:
-            raise ValueError(
-                f"The adaptation window ({h2 - h1}, {w2 - w1}) does not fit the target image of shape "
-                f"{(trg_height, trg_width)}",
-            )
-        trg_window = np.ix_(
-            (np.arange(h1, h2) - trg_height // 2) % trg_height,
-            (np.arange(w1, w2) - trg_width // 2) % trg_width,
+    return (h1, h2, w1, w2) if h2 > h1 and w2 > w1 else None
+
+
+def _fda_reference_amplitude(
+    target_img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    window: tuple[int, int, int, int],
+    height: int,
+    width: int,
+) -> NDArray[np.float32]:
+    """Amplitude of the target spectrum over the source window, in unshifted FFT order of the window."""
+    h1, h2, w1, w2 = window
+    trg_height, trg_width = target_img.shape[:2]
+    if h2 > trg_height or w2 > trg_width:
+        raise ValueError(
+            f"The adaptation window ({h2 - h1}, {w2 - w1}) does not fit the target image of shape "
+            f"{(trg_height, trg_width)}",
         )
-        block = fft_src[window]
+    trg_img = (
+        convert_dtype(target_img, np.float32) if target_img.dtype.type is np.float16 else target_img.astype(np.float32)
+    )
+    trg_window = np.ix_(
+        (np.arange(h1, h2) - trg_height // 2) % trg_height,
+        (np.arange(w1, w2) - trg_width // 2) % trg_width,
+    )
+    return np.abs(fft.fft2(trg_img, axes=(0, 1))[trg_window])
+
+
+def _fda_adapt_image(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    window: tuple[int, int, int, int] | None,
+    reference_amplitude: NDArray[np.float32] | None,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Swap the low-frequency amplitude window of one (H, W, C) image for the reference amplitude, keeping its phase."""
+    src_img = convert_dtype(img, np.float32) if img.dtype.type is np.float16 else img.astype(np.float32)
+    height, width = src_img.shape[:2]
+    fft_src = fft.fft2(src_img, axes=(0, 1))
+
+    # Only the centered low-frequency window changes. Map it back to unshifted FFT coordinates
+    # instead of shifting the whole spectrum.
+    if window is not None and reference_amplitude is not None:
+        h1, h2, w1, w2 = window
+        index = np.ix_((np.arange(h1, h2) - height // 2) % height, (np.arange(w1, w2) - width // 2) % width)
+        block = fft_src[index]
         amp_src = np.abs(block)
-        amp_trg = np.abs(fft_trg[trg_window])
         # Keep the source phase; a zero source amplitude has phase 0, so it takes the target amplitude as is.
         # The ratio can exceed float32 range for tiny nonzero source amplitudes, so form it in float64.
         scale = np.divide(
-            amp_trg.astype(np.float64),
+            reference_amplitude.astype(np.float64),
             amp_src.astype(np.float64),
             out=np.zeros(amp_src.shape, dtype=np.float64),
             where=amp_src > 0,
         )
-        fft_src[window] = np.where(amp_src > 0, block.astype(np.complex128) * scale, amp_trg)
+        fft_src[index] = np.where(amp_src > 0, block.astype(np.complex128) * scale, reference_amplitude)
 
     src_in_trg = fft.ifft2(fft_src, axes=(0, 1)).real
-
-    result = clip(src_in_trg, img.dtype)
-    return result[..., 0] if is_channel_less else result
+    return clip(src_in_trg, img.dtype)
 
 
 def apply_histogram(

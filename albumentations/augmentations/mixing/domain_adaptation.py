@@ -22,6 +22,7 @@ from albumentations.augmentations.mixing.domain_adaptation_functional import (
     adapt_pixel_distribution_images,
     apply_histogram,
     fourier_domain_adaptation,
+    fourier_domain_adaptation_images,
 )
 from albumentations.augmentations.utils import warn_unchanged
 from albumentations.core.invocation import SamplingContext
@@ -571,13 +572,24 @@ class FDA(BaseDomainAdaptation):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        target_image: np.ndarray | None,
+        target_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
         beta: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         if target_image is None:
             return img
         return fourier_domain_adaptation(img, target_image, beta)
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        target_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
+        beta: float,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if target_image is None:
+            return images
+        return fourier_domain_adaptation_images(images, target_image, beta)
 
 
 class PixelDistributionAdaptation(BaseDomainAdaptation):

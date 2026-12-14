@@ -18,10 +18,10 @@ def test_text_and_yaml_are_loaded_once_per_path(monkeypatch: pytest.MonkeyPatch)
     reads = 0
     original = Path.read_text
 
-    def counting(self: Path, *args: object, **kwargs: object) -> str:
+    def counting(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
         nonlocal reads
         reads += 1
-        return original(self, *args, **kwargs)  # type: ignore[arg-type]
+        return original(self, encoding=encoding, errors=errors)
 
     monkeypatch.setattr(Path, "read_text", counting)
 

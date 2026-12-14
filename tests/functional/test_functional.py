@@ -8,11 +8,13 @@ import pytest
 from albucore import MAX_VALUES_BY_DTYPE, clip, convert_dtype, get_opencv_max_channels
 from sklearn.decomposition import NMF
 
+import albumentations as A
 import albumentations.augmentations.blur.functional as fblur
 import albumentations.augmentations.geometric.functional as fgeometric
 import albumentations.augmentations.pixel._functional_illumination as fillumination
 import albumentations.augmentations.pixel._functional_sharpness as fsharpness
 import albumentations.augmentations.pixel._functional_torchvision as ftorchvision
+import albumentations.augmentations.pixel._functional_weather as fweather
 import albumentations.augmentations.pixel.functional as fpixel
 from albumentations.augmentations.medical import functional as fmedical
 from albumentations.core.type_definitions import d4_group_elements
@@ -1242,6 +1244,52 @@ def test_chromatic_aberration_images_matches_per_image_and_builds_maps_once(dtyp
     )
     np.testing.assert_array_equal(images, before, strict=True)
     assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_apply_atmospheric_fog_images_matches_per_image_and_computes_exp_once(
+    dtype, channels, layout, monkeypatch
+) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.integers(0, 256, (5, 30, 50, channels), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255 * (255 if dtype == np.float16 else 1)).astype(dtype)
+    images = base[:, :, 5:-5] if layout == "strided" else base[:, :, :40].copy()
+    before = images.copy()
+    depth_map = rng.random((30, 40)).astype(np.float32)
+    fog_color = (200.0, 190.0, 180.0)
+    expected = np.stack([fpixel.apply_atmospheric_fog(image, 1.7, fog_color, depth_map) for image in images])
+
+    exp_calls = 0
+    original = fweather.albucore_exp
+
+    def counting(*args, **kwargs):
+        nonlocal exp_calls
+        exp_calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fweather, "albucore_exp", counting)
+    result = fpixel.apply_atmospheric_fog_images(images, 1.7, fog_color, depth_map)
+
+    assert exp_calls == 1
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_atmospheric_fog_batch_returns_unsupported_dtype_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+
+    result = A.AtmosphericFog().apply_to_images(
+        images, density=1.0, depth_map=np.zeros((16, 16), dtype=np.float32), fog_color_scaled=None
+    )
+
+    assert result is images
 
 
 @pytest.mark.parametrize("shape", [(100, 100, 3), (100, 100, 1), (100, 100, 5)])

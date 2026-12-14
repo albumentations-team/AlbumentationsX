@@ -480,22 +480,21 @@ def ordered_dither_uint8(
     # Generate Bayer matrix scaled to [0, 255]
     bayer = (generate_bayer_matrix(matrix_size) * 255).astype(np.uint8)
 
-    # Tile the matrix to cover the image
     height, width = img.shape[:2]
-    tiles_height = (height + matrix_size - 1) // matrix_size
-    tiles_width = (width + matrix_size - 1) // matrix_size
-    tiled = np.tile(bayer, (tiles_height, tiles_width))[:height, :width]
+    tile_count = ((height + matrix_size - 1) // matrix_size, (width + matrix_size - 1) // matrix_size)
 
     if n_colors == 2:
+        tiled = np.tile(bayer, tile_count)[:height, :width]
         return np.multiply(img > tiled[..., None], 255, dtype=np.uint8)
-    # Multi-level: Create LUT once outside channel loop
+    # Multi-level: the offset depends on the matrix cell only, so it is computed once on the small matrix.
+    offset = np.tile((bayer.astype(np.int16) - 128) // n_colors, tile_count)[:height, :width]
     levels = np.linspace(0, 255, n_colors).astype(np.uint8)
 
     lut = levels[np.minimum(np.arange(256) * n_colors // 256, n_colors - 1)]
 
     if _should_vectorize_ordered_dither(height, width, img.shape[-1]):
         dithered = img.astype(np.int16)
-        dithered += ((tiled.astype(np.int16) - 128) // n_colors)[..., None]
+        dithered += offset[..., None]
         np.clip(dithered, 0, 255, out=dithered)
         return apply_uint8_lut(dithered.astype(np.uint8), lut)
 
@@ -503,7 +502,7 @@ def ordered_dither_uint8(
     for channel_idx in range(img.shape[-1]):
         channel = img[..., channel_idx]
         # Add dither pattern and quantize
-        dithered = channel.astype(np.int16) + (tiled.astype(np.int16) - 128) // n_colors
+        dithered = channel.astype(np.int16) + offset
         np.clip(dithered, 0, 255, out=dithered)
 
         # Reuse the same LUT for all channels
@@ -536,21 +535,15 @@ def ordered_dither(
     # Generate Bayer matrix
     bayer = generate_bayer_matrix(matrix_size)
 
-    # Tile the matrix to cover the image
     height, width = img.shape[:2]
-    tiles_height = (height + matrix_size - 1) // matrix_size
-    tiles_width = (width + matrix_size - 1) // matrix_size
-    tiled = np.tile(bayer, (tiles_height, tiles_width))[:height, :width]
-
-    # Expand for color channels
-    tiled = tiled[..., None]
+    tile_count = ((height + matrix_size - 1) // matrix_size, (width + matrix_size - 1) // matrix_size)
 
     if n_colors == 2:
-        return (img > tiled).astype(np.float32)
+        return (img > np.tile(bayer, tile_count)[:height, :width, None]).astype(np.float32)
 
     # For multiple levels, use the Bayer matrix to add noise then quantize
-    # The Bayer matrix values are in [0, 1], center them around 0
-    dither_noise = (tiled - 0.5) / n_colors
+    # The Bayer matrix values are in [0, 1], center them around 0; the noise is computed on the small matrix.
+    dither_noise = np.tile((bayer - 0.5) / n_colors, tile_count)[:height, :width, None]
 
     # Add dither noise to the image
     dithered = img + dither_noise

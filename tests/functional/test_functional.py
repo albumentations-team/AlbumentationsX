@@ -18,6 +18,7 @@ import albumentations.augmentations.pixel._functional_torchvision as ftorchvisio
 import albumentations.augmentations.pixel._functional_weather as fweather
 import albumentations.augmentations.pixel.functional as fpixel
 from albumentations.augmentations.medical import functional as fmedical
+from albumentations.augmentations.pixel._functional_shared import apply_cv2_filter
 from albumentations.core.type_definitions import d4_group_elements
 from tests.conftest import (
     IMAGES,
@@ -5097,11 +5098,24 @@ def test_vignette_mask_is_float32_for_numpy_scalar_centers(center_type: type) ->
     assert mask.shape == (33, 41)
 
 
-def test_separable_convolve_matches_digest_and_leaves_input_untouched() -> None:
+def _separable_convolve_via_input_copy(img: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Oracle: the previous implementation, which filtered in place inside a copy of the input."""
+    input_dtype = img.dtype
+    is_half = input_dtype.type is np.float16
+    working = np.array(img, dtype=np.float32 if is_half else input_dtype.newbyteorder("="), copy=True, order="C")
+    apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    result = np.clip(working, 0, 255 if input_dtype.type is np.uint8 else 1, out=working if not is_half else None)
+    if is_half:
+        result = result.astype(np.float16)
+    if not input_dtype.isnative:
+        result = result.astype(input_dtype)
+    return result
+
+
+def test_separable_convolve_matches_the_input_copy_oracle_and_leaves_input_untouched() -> None:
     rng = np.random.default_rng(0)
     gaussian = cv2.getGaussianKernel(5, 1.0).astype(np.float32).ravel()
     sharpen = np.array([-1, 0, 3, 0, -1], np.float32)
-    digest = hashlib.sha256()
     for dtype in (np.uint8, np.float32, np.float16, ">f4"):
         for channels in (1, 3, 5, 9):
             if dtype is np.uint8:
@@ -5114,6 +5128,5 @@ def test_separable_convolve_matches_digest_and_leaves_input_untouched() -> None:
                     result = fpixel.separable_convolve(source, kernel)
                     np.testing.assert_array_equal(source, before)
                     assert not np.shares_memory(result, source)
-                    digest.update(np.ascontiguousarray(result).view(np.uint8).tobytes() + str(result.dtype).encode())
-
-    assert digest.hexdigest()[:12] == "cb32823e7a57"
+                    assert result.dtype == source.dtype
+                    np.testing.assert_array_equal(result, _separable_convolve_via_input_copy(source, kernel))

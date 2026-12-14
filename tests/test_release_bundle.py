@@ -560,3 +560,77 @@ def test_release_tag_ignores_other_workflow_runs(field: str, value: str) -> None
         )
         == []
     )
+
+
+def _count_hashes(monkeypatch: pytest.MonkeyPatch) -> dict[Path, int]:
+    from tools import release_bundle
+
+    reads: dict[Path, int] = {}
+    original = release_bundle._hash_file
+
+    def counting(path: Path) -> str:
+        reads[path] = reads.get(path, 0) + 1
+        return original(path)
+
+    monkeypatch.setattr(release_bundle, "_hash_file", counting)
+    return reads
+
+
+def test_finalize_and_verify_hash_each_file_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    repository = _repository(tmp_path)
+    bundle = _bundle(repository)
+    now = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    reads = _count_hashes(monkeypatch)
+
+    manifest = finalize_bundle(bundle, repository, checks=REQUIRED_CHECKS, now=now)
+
+    assert reads
+    assert set(reads.values()) == {1}
+    expected_lines = {
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
+        for path in (
+            *(bundle / "dist").iterdir(),
+            *(p for p in (bundle / "public").iterdir() if p.name != "SHA256SUMS.txt"),
+        )
+    }
+    assert set((bundle / "public" / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()) == expected_lines
+
+    reads.clear()
+    verify_bundle(
+        bundle,
+        expected_version="2.3.3",
+        expected_source_digest=source_digest(repository),
+        now=now,
+    )
+
+    assert set(reads.values()) == {1}
+    assert set(reads) == {bundle / relative for relative in manifest["artifacts"]}
+
+
+def test_verify_bundle_rejects_extra_and_missing_files(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    bundle = _bundle(repository)
+    finalize_bundle(bundle, repository, checks=REQUIRED_CHECKS)
+    digest = source_digest(repository)
+
+    (bundle / "evidence" / "extra.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(BundleError, match="payload does not exactly match"):
+        verify_bundle(bundle, expected_version="2.3.3", expected_source_digest=digest)
+    (bundle / "evidence" / "extra.json").unlink()
+
+    next((bundle / "public").glob("*sbom*")).unlink()
+    with pytest.raises(BundleError, match=r"missing or is not regular|missing its regular"):
+        verify_bundle(bundle, expected_version="2.3.3", expected_source_digest=digest)
+
+
+def test_verify_bundle_rejects_tampered_checksum_file(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    bundle = _bundle(repository)
+    finalize_bundle(bundle, repository, checks=REQUIRED_CHECKS)
+    checksums = bundle / "public" / "SHA256SUMS.txt"
+    checksums.write_text(checksums.read_text(encoding="utf-8").replace("0", "1", 1), encoding="utf-8")
+
+    with pytest.raises(BundleError, match="digest mismatch"):
+        verify_bundle(bundle, expected_version="2.3.3", expected_source_digest=source_digest(repository))

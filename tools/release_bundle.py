@@ -297,12 +297,14 @@ def _required_publish_files(bundle_dir: Path, version: str) -> tuple[Path, ...]:
     return wheel, sdist, sbom, report, checksums
 
 
-def _checksum_text(paths: tuple[Path, ...]) -> str:
+def _checksum_text(paths: tuple[Path, ...], digests: Mapping[Path, str] | None = None) -> str:
+    """Return SHA256SUMS lines, reusing `digests` already computed for these exact bytes in this operation."""
     basenames = [path.name for path in paths]
     if len(basenames) != len(set(basenames)):
         msg = "Published release files must have unique basenames"
         raise BundleError(msg)
-    return "".join(f"{_hash_file(path).removeprefix('sha256:')}  {path.name}\n" for path in paths)
+    known = digests or {}
+    return "".join(f"{(known.get(path) or _hash_file(path)).removeprefix('sha256:')}  {path.name}\n" for path in paths)
 
 
 def _payload_files(bundle_dir: Path) -> dict[str, Path]:
@@ -358,7 +360,9 @@ def finalize_bundle(
     manifest_path.unlink(missing_ok=True)
     wheel, sdist, sbom, report, checksums = _required_publish_files(bundle_dir, metadata.version)
     checksums.parent.mkdir(parents=True, exist_ok=True)
-    checksums.write_text(_checksum_text((wheel, sdist, sbom, report)), encoding="utf-8")
+    hashed_publish_files = (wheel, sdist, sbom, report)
+    digests = {path: _hash_file(path) for path in hashed_publish_files}
+    checksums.write_text(_checksum_text(hashed_publish_files, digests), encoding="utf-8")
     publish_paths = (wheel, sdist, sbom, report, checksums)
     payload = _payload_files(bundle_dir)
     generated_at = _utc_now(now)
@@ -373,7 +377,7 @@ def finalize_bundle(
         "expires_at": _format_timestamp(generated_at + timedelta(days=retention_days)),
         "checks": dict.fromkeys(sorted(REQUIRED_CHECKS), "ok"),
         "publish_files": sorted(path.relative_to(bundle_dir).as_posix() for path in publish_paths),
-        "artifacts": {relative: _hash_file(path) for relative, path in sorted(payload.items())},
+        "artifacts": {relative: digests.get(path) or _hash_file(path) for relative, path in sorted(payload.items())},
     }
     temporary_manifest = manifest_path.with_suffix(".json.tmp")
     temporary_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -493,7 +497,9 @@ def _validate_manifest_payload(bundle_dir: Path, manifest: dict[str, Any], versi
     if manifest["publish_files"] != expected_publish_files:
         msg = "Release manifest publish_files do not match the required release artifacts"
         raise BundleError(msg)
-    if checksums.read_text(encoding="utf-8") != _checksum_text((wheel, sdist, sbom, report)):
+    hashed_publish_files = (wheel, sdist, sbom, report)
+    digests = {path: validated_artifacts[path.relative_to(bundle_dir).as_posix()] for path in hashed_publish_files}
+    if checksums.read_text(encoding="utf-8") != _checksum_text(hashed_publish_files, digests):
         msg = "Release checksum manifest does not match the publishable files"
         raise BundleError(msg)
 

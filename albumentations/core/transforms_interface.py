@@ -854,6 +854,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         """Run one applied leaf through its Tensor-aware or NumPy fallback route."""
         if type(self) is NoOp and invocation is not None and invocation.has_tensor_inputs is False:
             return self._apply_sampled_in_route(state, collect_applied, invocation, **kwargs)
+        kwargs = self._with_c_order_targets(kwargs)
         single_target = kwargs.get("image") if len(kwargs) == 1 else None
         if single_target is None and len(kwargs) == 1:
             single_target = next(iter(kwargs.values()))
@@ -1041,6 +1042,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             invocation.replay_params[self.invocation_key] = deepcopy(replay_params)
         if type(self) is NoOp and invocation is not None and invocation.has_tensor_inputs is False:
             return self._apply_replay_in_route(state, replay_params, **kwargs)
+        kwargs = self._with_c_order_targets(kwargs)
         single_target = kwargs.get("image") if len(kwargs) == 1 else None
         if single_target is None and len(kwargs) == 1:
             single_target = next(iter(kwargs.values()))
@@ -1217,6 +1219,22 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if invocation is None or invocation.frame_state is None:
             return self._additional_targets
         return {**self._additional_targets, **invocation.frame_state.routes}
+
+    def _with_c_order_targets(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Return `data` with each non-C-contiguous NumPy target this applied transform handles replaced by a C-ordered
+        copy. Targets it ignores or passes through keep their identity, so an untouched array is never copied.
+        """
+        if type(self) is NoOp:
+            return data
+        converted = {
+            key: np.ascontiguousarray(value)
+            for key, value in data.items()
+            if isinstance(value, np.ndarray)
+            and not value.flags.c_contiguous
+            and key in self._key2func
+            and not self._passes_through(key, value)
+        }
+        return {**data, **converted} if converted else data
 
     def _passes_through(self, key: str, value: Any) -> bool:
         """Return whether a target keeps its input: it is absent, or it is a mask with a zero height or width."""

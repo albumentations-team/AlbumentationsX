@@ -2347,10 +2347,7 @@ class Compose(BaseCompose, HubMixin):
             return data
         if not preprocess_before_draw:
             self.preprocess(prepared_data, tensor_boundary_state)
-        replaced = self._ensure_contiguous(prepared_data)
-        result = self.postprocess(
-            self._restore_untouched_arrays(self._apply_children(prepared_data, invocation), replaced),
-        )
+        result = self.postprocess(self._apply_children(prepared_data, invocation))
         if not self.main_compose and not self.transforms:
             # postprocess skips channel restoration on a Compose previously registered as a child.
             self._remove_grayscale_channels(result)
@@ -2399,12 +2396,11 @@ class Compose(BaseCompose, HubMixin):
         and containers receive `invocation` directly, so activating it would only
         add two `ContextVar` operations and make repeated training slower.
         """
-        replaced = self._ensure_contiguous(data)
         if self._unactivated_basic_children is not None:
             for transform in self._unactivated_basic_children:
                 data = transform.apply_in_invocation(invocation, force_apply=False, **data)
-            return self._restore_untouched_arrays(data, replaced)
-        return self._restore_untouched_arrays(self._apply_unactivated_children(self, data, invocation), replaced)
+            return data
+        return self._apply_unactivated_children(self, data, invocation)
 
     def _should_apply_in_context(self, context: InvocationContext, *, force_apply: bool) -> bool:
         """Evaluates root probability against the call-local Python stream, so concurrent calls never read a configured
@@ -3063,37 +3059,6 @@ class Compose(BaseCompose, HubMixin):
             if bbox_processor.params.check_each_transform:
                 self._align_bound_masks(data, binding, bboxes, len(bboxes))
             self._resync_instance_ids(data)
-
-    def _ensure_contiguous(self, data: dict[str, Any]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-        """Replace non-C-contiguous arrays with C-contiguous copies and return `{key: (original, copy)}`."""
-        replaced: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        if not self.transforms:
-            return replaced
-        for key, value in data.items():
-            if isinstance(value, np.ndarray) and not value.flags["C_CONTIGUOUS"]:
-                replaced[key] = (value, np.ascontiguousarray(value))
-        for key, (_, contiguous) in replaced.items():
-            data[key] = contiguous
-        return replaced
-
-    @staticmethod
-    def _restore_untouched_arrays(
-        result: dict[str, Any],
-        replaced: dict[str, tuple[np.ndarray, np.ndarray]],
-    ) -> dict[str, Any]:
-        """Return the caller's original array for each target the pipeline passed through with its pixels unchanged."""
-        for key, (original, contiguous) in replaced.items():
-            value = result.get(key)
-            if (
-                isinstance(value, np.ndarray)
-                and value.shape == original.shape
-                and value.dtype == original.dtype
-                and not original.dtype.hasobject
-                and np.may_share_memory(value, contiguous)
-                and np.array_equal(value, original, equal_nan=original.dtype.kind == "f")
-            ):
-                result[key] = original
-        return result
 
     def _add_grayscale_channels(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import tracemalloc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -688,3 +689,85 @@ def test_object_dtype_user_data_with_array_elements_does_not_raise_when_skipped(
 
     assert result["user_data"].shape == user_data.shape
     assert all(np.array_equal(a, b) for a, b in zip(result["user_data"], user_data, strict=True))
+
+
+def _fortran_mask(shape: tuple[int, int]) -> np.ndarray:
+    mask = np.zeros(shape, dtype=np.uint8, order="F")
+    mask[1:3, 2:5] = 1
+    return mask
+
+
+def test_untouched_non_contiguous_targets_keep_identity_and_layout() -> None:
+    image = np.arange(4 * 8 * 3, dtype=np.uint8).reshape(4, 8, 3)[:, 1:-1, :]
+    mask = _fortran_mask(image.shape[:2])
+    expected_mask = mask.copy()
+
+    empty = A.Compose([])(image=image, mask=mask)
+    inverted = A.Compose([A.InvertImg(p=1)])(image=image, mask=mask)
+
+    assert empty["image"] is image
+    assert empty["mask"] is mask
+    np.testing.assert_array_equal(inverted["image"], 255 - image)
+    assert inverted["mask"] is mask
+    assert mask.flags.f_contiguous
+    np.testing.assert_array_equal(mask, expected_mask)
+
+
+def test_skipped_flip_preserves_image_identity() -> None:
+    image = np.arange(72, dtype=np.uint8).reshape((4, 6, 3), order="F")
+    flip = A.Compose([A.HorizontalFlip(p=0.5)], seed=0, save_applied_params=True)
+
+    result = flip(image=image)
+
+    assert result["applied_transforms"] == []
+    assert result["image"] is image
+
+
+@pytest.mark.parametrize("order", ["F", "strided"])
+def test_applied_transform_still_receives_c_contiguous_inputs(order: str) -> None:
+    base = np.random.default_rng(0).integers(0, 256, (16, 20, 3), dtype=np.uint8)
+    image = (
+        np.asfortranarray(base)
+        if order == "F"
+        else np.random.default_rng(0).integers(0, 256, (16, 40, 3), dtype=np.uint8)[:, ::2]
+    )
+    seen: list[bool] = []
+
+    class Probe(A.ImageOnlyTransform):
+        def apply(self, img: np.ndarray, **params: object) -> np.ndarray:
+            seen.append(bool(img.flags.c_contiguous))
+            return img
+
+    A.Compose([Probe(p=1)])(image=image)
+
+    assert seen == [True]
+
+
+def test_unused_fortran_mask_is_not_copied_by_an_applied_image_transform() -> None:
+    image = np.zeros((1080, 1920, 1), dtype=np.uint8)
+    mask = np.zeros((1080, 1920), dtype=np.uint8, order="F")
+    pipeline = A.Compose([A.InvertImg(p=1)])
+    pipeline(image=image, mask=mask)
+    tracemalloc.start()
+    live_before = tracemalloc.get_traced_memory()[0]
+    tracemalloc.reset_peak()
+    result = pipeline(image=image, mask=mask)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+
+    assert result["mask"] is mask
+    # The inverted image output is the only array-sized allocation.
+    assert peak - live_before < image.nbytes + mask.nbytes
+
+
+def test_replay_reuses_parameters_and_passes_the_untouched_mask_through() -> None:
+    image = np.random.default_rng(1).integers(0, 256, (8, 10, 3), dtype=np.uint8)
+    capture_mask = _fortran_mask((8, 10))
+    replay_mask = np.ones((8, 10), dtype=np.uint8, order="F")
+
+    captured = A.ReplayCompose([A.InvertImg(p=1)])(image=image, mask=capture_mask)
+    replayed = A.ReplayCompose.replay(captured["replay"], image=image, mask=replay_mask)
+
+    assert captured["mask"] is capture_mask
+    assert replayed["mask"] is replay_mask
+    np.testing.assert_array_equal(replayed["image"], captured["image"])

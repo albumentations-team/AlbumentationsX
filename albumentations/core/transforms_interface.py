@@ -1360,6 +1360,8 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         result_shape = (len(batch), *first_result.shape)
         result = np.empty(result_shape, dtype=first_result.dtype)
         result[0] = first_result
+        # Drop the only reference so owned first results do not stay live while the remaining items run.
+        del first_result
 
         for i in range(1, len(batch)):
             result[i] = apply_fn(batch[i])
@@ -1384,6 +1386,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
         result = torch.empty((len(batch), *first.shape), dtype=first.dtype, device=first.device)
         result[0].copy_(first)
+        del first
         for index in range(1, len(batch)):
             result[index].copy_(apply_fn(batch[index]))
         return result

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -698,6 +699,11 @@ def get_exposure_gains(
     return float(gains) if gains.ndim == 0 else gains
 
 
+# Per-item element count from which a lookup table per image is faster than multiplying every element.
+EXPOSURE_LUT_MIN_ITEM_ELEMENTS = 8192
+_EXPOSURE_RAMP = np.arange(256, dtype=np.float32)
+
+
 def exposure_match_batch(
     images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], gains: np.ndarray
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
@@ -722,6 +728,17 @@ def exposure_match_batch(
 
     if gains.size == 0:
         return images.copy()
+
+    if images.dtype == np.uint8 and math.prod(images.shape[-3:]) >= EXPOSURE_LUT_MIN_ITEM_ELEMENTS:
+        # One 256-entry table per item beats a per-element multiply once an item is large enough to amortize the loop.
+        items = images.reshape(-1, *images.shape[-3:])
+        luts = np.clip(np.rint(_EXPOSURE_RAMP[np.newaxis] * gains.reshape(-1, 1).astype(np.float32)), 0, 255).astype(
+            np.uint8
+        )
+        scaled = np.empty_like(items)
+        for item, lut, dst in zip(items, luts, scaled, strict=True):
+            cv2.LUT(item, lut, dst=dst)
+        return scaled.reshape(images.shape)
 
     if images.dtype == np.uint8:
         flattened_images = images.reshape(gains.size, -1)

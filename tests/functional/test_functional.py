@@ -5130,3 +5130,26 @@ def test_separable_convolve_matches_the_input_copy_oracle_and_leaves_input_untou
                     assert not np.shares_memory(result, source)
                     assert result.dtype == source.dtype
                     np.testing.assert_array_equal(result, _separable_convolve_via_input_copy(source, kernel))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(3, 40, 50, 3), (3, 100, 100, 3), (4, 128, 128, 1), (2, 3, 64, 64, 3), (1, 200, 200, 5)],
+)
+def test_exposure_match_batch_uint8_lookup_matches_the_multiply_oracle(shape: tuple[int, ...]) -> None:
+    rng = np.random.default_rng(0)
+    images = rng.integers(0, 256, shape, dtype=np.uint8)
+    count = int(np.prod(shape[:-3]))
+    gains = np.concatenate([rng.uniform(0, 3, count), [0.5, 1.5, 2.5, 0.0, 1.0, 3.99]])[:count]
+    gains = gains.astype(np.float32).reshape(shape[:-3])
+    before = images.copy()
+
+    result = fcolor.exposure_match_batch(images, gains)
+
+    flattened = images.reshape(gains.size, -1)
+    expected = cv2.multiply(flattened, np.broadcast_to(gains.reshape(-1, 1), flattened.shape), dtype=cv2.CV_8U).reshape(
+        shape
+    )
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(images, before)
+    assert not np.shares_memory(result, images)

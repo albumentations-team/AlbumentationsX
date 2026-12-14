@@ -5095,3 +5095,25 @@ def test_vignette_mask_is_float32_for_numpy_scalar_centers(center_type: type) ->
 
     assert mask.dtype == np.float32
     assert mask.shape == (33, 41)
+
+
+def test_separable_convolve_matches_digest_and_leaves_input_untouched() -> None:
+    rng = np.random.default_rng(0)
+    gaussian = cv2.getGaussianKernel(5, 1.0).astype(np.float32).ravel()
+    sharpen = np.array([-1, 0, 3, 0, -1], np.float32)
+    digest = hashlib.sha256()
+    for dtype in (np.uint8, np.float32, np.float16, ">f4"):
+        for channels in (1, 3, 5, 9):
+            if dtype is np.uint8:
+                image = (rng.random((40, 50, channels)) * 255).astype(np.uint8)
+            else:
+                image = rng.random((40, 50, channels), dtype=np.float32).astype(dtype)
+            for kernel in (gaussian, sharpen):
+                for source in (image, image[:, ::2]):
+                    before = source.copy()
+                    result = fpixel.separable_convolve(source, kernel)
+                    np.testing.assert_array_equal(source, before)
+                    assert not np.shares_memory(result, source)
+                    digest.update(np.ascontiguousarray(result).view(np.uint8).tobytes() + str(result.dtype).encode())
+
+    assert digest.hexdigest()[:12] == "cb32823e7a57"

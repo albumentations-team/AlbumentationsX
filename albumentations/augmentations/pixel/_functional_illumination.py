@@ -1238,7 +1238,8 @@ def _create_vignette_mask(
 
     dist_sq *= -intensity
     dist_sq += 1.0
-    return dist_sq
+    # NumPy float64 centers promote the plane; the documented result is float32 (no copy when it already is).
+    return dist_sq.astype(np.float32, copy=False)
 
 
 def apply_vignette(

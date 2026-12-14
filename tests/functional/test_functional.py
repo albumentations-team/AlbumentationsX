@@ -5087,3 +5087,11 @@ def test_vignette_mask_matches_the_digest_recorded_before_the_in_place_form() ->
                 digest.update(mask.tobytes() + str(mask.dtype).encode() + str(mask.shape).encode())
 
     assert digest.hexdigest()[:12] == "da7193695590"
+
+
+@pytest.mark.parametrize("center_type", [float, np.float32, np.float64])
+def test_vignette_mask_is_float32_for_numpy_scalar_centers(center_type: type) -> None:
+    mask = fillumination._create_vignette_mask(33, 41, 0.5, center_type(0.3), center_type(0.8))
+
+    assert mask.dtype == np.float32
+    assert mask.shape == (33, 41)

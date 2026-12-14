@@ -817,7 +817,8 @@ def _check_pytorch_marker_reach(path: Path, job_name: str) -> list[str]:
     job = _workflow_jobs(path).get(job_name)
     run_text = _workflow_job_run_text(job) if isinstance(job, dict) else ""
     pytest_command = r"(?m)^\s*(?:uv run )?python -m pytest\b[^#\n]*?-m pytorch\s+tests/(?=\s|$)"
-    if re.search(pytest_command, run_text):
+    exclusion = r"--(?:ignore|ignore-glob|deselect)\b"
+    if any(not re.search(exclusion, match.group(0)) for match in re.finditer(pytest_command + r"[^\n]*", run_text)):
         return []
     return [f"{path} job {job_name} must run `-m pytorch tests/` so every pytorch-marked test is reached"]
 

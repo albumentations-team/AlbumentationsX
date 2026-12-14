@@ -1292,6 +1292,62 @@ def test_atmospheric_fog_batch_returns_unsupported_dtype_unchanged() -> None:
     assert result is images
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize("center", [(30, 20), (59, 39)])
+def test_lens_flare_batch_matches_per_image_and_renders_the_layer_once(dtype, layout, center, monkeypatch) -> None:
+    base = np.random.default_rng(137).integers(0, 256, (5, 40, 70, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-6] if layout == "strided" else base[:, :, :60].copy()
+    before = images.copy()
+    ghosts = [(center[0] - 5, center[1], 9, 0.5), (center[0] + 6, center[1] - 3, 4, 0.3), (0, 0, 2, 0.2)]
+    angles = np.array([0.3, 1.2, 2.5], dtype=np.float32)
+    expected = np.stack([fpixel.apply_lens_flare(image, center, ghosts, angles, 0.6, 3) for image in images])
+
+    blurs = 0
+    original_blur = cv2.GaussianBlur
+
+    def counting_blur(*args, **kwargs):
+        nonlocal blurs
+        blurs += 1
+        return original_blur(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "GaussianBlur", counting_blur)
+    result = A.LensFlare().apply_to_images(
+        images,
+        flare_center=center,
+        ghosts=ghosts,
+        starburst_angles=angles,
+        starburst_intensity=0.6,
+        bloom_radius=3,
+    )
+
+    assert blurs == 1 + 2  # one bloom blur and two ghosts with radius above 2, for the whole batch
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_lens_flare_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    with pytest.warns(UserWarning):
+        result = A.LensFlare().apply_to_images(
+            images,
+            flare_center=(4, 4),
+            ghosts=[],
+            starburst_angles=np.array([0.5], dtype=np.float32),
+            starburst_intensity=0.5,
+            bloom_radius=0,
+        )
+
+    assert result is images
+
+
 @pytest.mark.parametrize("shape", [(100, 100, 3), (100, 100, 1), (100, 100, 5)])
 def test_fancy_pca_mean_preservation(shape):
     image = np.random.rand(*shape).astype(np.float32)

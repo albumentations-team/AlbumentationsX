@@ -964,12 +964,18 @@ def label(mask: np.ndarray, return_num: bool = False, connectivity: int = 2) -> 
         assigned the same integer value. If return_num is True, it also returns the number of labels.
 
     """
+    cv2_connectivity = 4 if connectivity == 1 else 8
+    if mask.dtype == np.bool_:
+        # True is the only possible foreground class, so skip the class discovery and the comparison copy.
+        num_labels, labels = cv2.connectedComponents(mask, connectivity=cv2_connectivity)
+        labeled = labels.reshape(mask.shape)
+        return (labeled, num_labels - 1) if return_num else labeled
+
     values = np.unique(mask[mask != 0])
     if not values.size:
         labeled = np.zeros_like(mask, dtype=np.int32)
         return (labeled, 0) if return_num else labeled
 
-    cv2_connectivity = 4 if connectivity == 1 else 8
     num_labels, labels = cv2.connectedComponents(mask == values[0], connectivity=cv2_connectivity)
     labeled = labels.reshape(mask.shape)
     num_labels -= 1

@@ -1348,6 +1348,51 @@ def test_lens_flare_batch_returns_unsupported_channel_counts_unchanged() -> None
     assert result is images
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize("num_drops", [0, 1, 40])
+@pytest.mark.parametrize("brightness", [1.0, 0.7])
+def test_add_rain_images_matches_per_image_and_rasterizes_once(
+    dtype, layout, num_drops, brightness, monkeypatch
+) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.integers(0, 256, (5, 48, 70, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-6] if layout == "strided" else base[:, :, :60].copy()
+    before = images.copy()
+    drops = np.column_stack((rng.integers(0, 60, num_drops), rng.integers(0, 48, num_drops))).astype(np.float64)
+    args = (3.0, 12, 1, (200, 200, 200), 3, brightness, drops)
+    expected = np.stack([fpixel.add_rain(image, *args) for image in images])
+
+    polylines_calls = 0
+    original = cv2.polylines
+
+    def counting(*call_args, **call_kwargs):
+        nonlocal polylines_calls
+        polylines_calls += 1
+        return original(*call_args, **call_kwargs)
+
+    monkeypatch.setattr(cv2, "polylines", counting)
+    result = fpixel.add_rain_images(images, *args)
+
+    assert polylines_calls == (1 if num_drops else 0)
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_random_rain_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    result = A.RandomRain().apply_to_images(images, slant=1.0, drop_length=5, rain_drops=np.zeros((1, 2)))
+
+    assert result is images
+
+
 @pytest.mark.parametrize("shape", [(100, 100, 3), (100, 100, 1), (100, 100, 5)])
 def test_fancy_pca_mean_preservation(shape):
     image = np.random.rand(*shape).astype(np.float32)

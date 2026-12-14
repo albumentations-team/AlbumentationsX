@@ -295,38 +295,66 @@ def add_rain(
 
     """
     img, input_dtype = to_uint8_working_image(img)
-    if not rain_drops.size:
-        return restore_uint8_working_image(img.copy(), input_dtype)
-
+    rain_layer = render_rain_layer(img.shape, slant, drop_length, drop_width, drop_color, blur_value, rain_drops)
     img = img.copy()
+    if rain_layer is not None:
+        _blend_rain_layer(img, rain_layer, brightness_coefficient)
+    return restore_uint8_working_image(img, input_dtype)
 
-    # Pre-allocate rain layer
-    rain_layer = np.zeros_like(img, dtype=np.uint8)
 
-    end_points = rain_drops + np.array([[slant, drop_length]])  # This creates correct shape
+def add_rain_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    slant: float,
+    drop_length: int,
+    drop_width: int,
+    drop_color: tuple[int, int, int],
+    blur_value: int,
+    brightness_coefficient: float,
+    rain_drops: np.ndarray,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Add the same rain to every image of a same-shape (N, H, W, C) batch.
 
-    # Stack arrays properly - both must be same shape arrays
-    lines = np.stack((rain_drops, end_points), axis=1)  # Use tuple and proper axis
-
-    cv2.polylines(
-        rain_layer,
-        [line.astype(np.int32) for line in lines],
-        False,
-        drop_color,
-        drop_width,
-        lineType=cv2.LINE_4,
+    The rain layer depends only on the image shape and the drops, so it is rasterized and blurred once. Each frame is
+    then saturated-added and brightness-scaled on its own, exactly as `add_rain` does for a single image.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    working = working.copy() if working is images else working
+    rain_layer = render_rain_layer(
+        working.shape[1:], slant, drop_length, drop_width, drop_color, blur_value, rain_drops
     )
+    if rain_layer is not None:
+        for frame in working:
+            _blend_rain_layer(frame, rain_layer, brightness_coefficient)
+    return restore_uint8_working_image(working, input_dtype)
 
+
+def render_rain_layer(
+    image_shape: tuple[int, ...],
+    slant: float,
+    drop_length: int,
+    drop_width: int,
+    drop_color: tuple[int, int, int],
+    blur_value: int,
+    rain_drops: np.ndarray,
+) -> np.ndarray | None:
+    """Rasterize and blur the uint8 rain layer for an (H, W, C) shape, or return None when there are no drops."""
+    if not rain_drops.size:
+        return None
+    rain_layer = np.zeros(image_shape, dtype=np.uint8)
+    end_points = rain_drops + np.array([[slant, drop_length]])
+    lines = np.stack((rain_drops, end_points), axis=1).astype(np.int32)
+    cv2.polylines(rain_layer, list(lines), False, drop_color, drop_width, lineType=cv2.LINE_4)
     if blur_value > 1:
         cv2.blur(rain_layer, (blur_value, blur_value), dst=rain_layer)
+    return rain_layer
 
+
+def _blend_rain_layer(img: np.ndarray, rain_layer: np.ndarray, brightness_coefficient: float) -> None:
+    """Saturated-add the rain layer into `img` in place, then scale brightness, as a uint8 working image."""
     cv2.add(img, rain_layer, dst=img)
-
     if brightness_coefficient != 1.0:
         multiply = cast("Any", cv2.multiply)
         multiply(img, brightness_coefficient, dst=img, dtype=cv2.CV_8U)
-
-    return restore_uint8_working_image(img, input_dtype)
 
 
 def get_fog_particle_radiuses(
@@ -1140,6 +1168,7 @@ __all__ = [
     "add_fog",
     "add_gravel",
     "add_rain",
+    "add_rain_images",
     "add_shadow",
     "add_shadow_batch",
     "add_snow_bleach",
@@ -1153,6 +1182,7 @@ __all__ = [
     "get_fog_particle_radiuses",
     "get_mud_params",
     "get_rain_params",
+    "render_rain_layer",
     "spatter_mud",
     "spatter_mud_batch",
     "spatter_rain",

@@ -497,6 +497,28 @@ class RandomRain(ImageOnlyTransform):
             rain_drops,
         )
 
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        slant: float,
+        drop_length: int,
+        rain_drops: np.ndarray,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomRain", images, (NUM_RGB_CHANNELS,)):
+            return images
+
+        return fpixel.add_rain_images(
+            images,
+            slant,
+            drop_length,
+            self.drop_width,
+            self.drop_color,
+            self.blur_value,
+            self.brightness_coefficient,
+            rain_drops,
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],

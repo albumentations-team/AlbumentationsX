@@ -388,6 +388,39 @@ def _round_3d_shape(
     )
 
 
+# Coefficients of the log-volume (u), width/height (a) and depth/height (b) variables in each halfspace. They never
+# change; only the limits depend on the volume shape and ratio.
+_PLANE_NORMALS: tuple[tuple[float, float, float], ...] = (
+    (0.0, -1.0, 0.0),
+    (0.0, 1.0, 0.0),
+    (0.0, 0.0, -1.0),
+    (0.0, 0.0, 1.0),
+    (0.0, 1.0, -1.0),
+    (0.0, -1.0, 1.0),
+    (1.0, -1.0, -1.0),
+    (1.0, 2.0, -1.0),
+    (-1.0, 1.0, -2.0),
+    (-1.0, 1.0, 1.0),
+    (-1.0, -2.0, 1.0),
+    (1.0, -1.0, 2.0),
+)
+
+
+def _nonsingular_plane_triples() -> tuple[np.ndarray, np.ndarray]:
+    """Return the plane index triples with a nonsingular system, in combination order, and their stacked matrices."""
+    normals = np.asarray(_PLANE_NORMALS, dtype=np.float64)
+    triples = [
+        indices
+        for indices in combinations(range(len(normals)), 3)
+        if abs(np.linalg.det(normals[list(indices)])) > _EPSILON
+    ]
+    triple_array = np.asarray(triples, dtype=np.intp)
+    return triple_array, normals[triple_array]
+
+
+_NONSINGULAR_TRIPLES, _TRIPLE_MATRICES = _nonsingular_plane_triples()
+
+
 @lru_cache(maxsize=128)
 def _ratio_polytope(
     depth: int,
@@ -398,27 +431,25 @@ def _ratio_polytope(
     """Return log-volume/shape halfspaces and their feasible-vertex breakpoints."""
     log_ratio = log(ratio)
     lower_log = log(_LOWER_EDGE)
-    planes = (
-        (0.0, -1.0, 0.0, log_ratio),
-        (0.0, 1.0, 0.0, log_ratio),
-        (0.0, 0.0, -1.0, log_ratio),
-        (0.0, 0.0, 1.0, log_ratio),
-        (0.0, 1.0, -1.0, log_ratio),
-        (0.0, -1.0, 1.0, log_ratio),
-        (1.0, -1.0, -1.0, 3.0 * log(height + _LOWER_EDGE)),
-        (1.0, 2.0, -1.0, 3.0 * log(width + _LOWER_EDGE)),
-        (-1.0, 1.0, -2.0, -3.0 * lower_log),
-        (-1.0, 1.0, 1.0, -3.0 * lower_log),
-        (-1.0, -2.0, 1.0, -3.0 * lower_log),
-        (1.0, -1.0, 2.0, 3.0 * log(depth + _LOWER_EDGE)),
+    limits = (
+        log_ratio,
+        log_ratio,
+        log_ratio,
+        log_ratio,
+        log_ratio,
+        log_ratio,
+        3.0 * log(height + _LOWER_EDGE),
+        3.0 * log(width + _LOWER_EDGE),
+        -3.0 * lower_log,
+        -3.0 * lower_log,
+        -3.0 * lower_log,
+        3.0 * log(depth + _LOWER_EDGE),
     )
+    planes = tuple((*normal, limit) for normal, limit in zip(_PLANE_NORMALS, limits, strict=True))
     plane_array = np.asarray(planes, dtype=np.float64)
+    points = np.linalg.solve(_TRIPLE_MATRICES, plane_array[_NONSINGULAR_TRIPLES, 3][..., np.newaxis])[..., 0]
     breakpoints: set[float] = set()
-    for indices in combinations(range(len(planes)), 3):
-        matrix = plane_array[list(indices), :3]
-        if abs(np.linalg.det(matrix)) <= _EPSILON:
-            continue
-        point = np.linalg.solve(matrix, plane_array[list(indices), 3])
+    for point in points:
         if np.all(plane_array[:, :3] @ point <= plane_array[:, 3] + _EPSILON):
             breakpoints.add(float(point[0]))
     return planes, tuple(sorted(breakpoints))

@@ -4783,3 +4783,86 @@ def test_grayscale_producers_preserve_explicit_channel(operation, shape, dtype):
     assert result.dtype == source.dtype
     assert np.isfinite(result).all()
     np.testing.assert_array_equal(source, original)
+
+
+def _reference_apply_halftone(img, dot_size, blend):
+    """The per-dot conversion implementation with one stencil per cell, kept as an independent oracle."""
+    img, input_dtype = fillumination.to_uint8_working_image(img)
+    img = np.ascontiguousarray(img)
+    height, width = img.shape[:2]
+    num_channels = img.shape[-1]
+    luminance = (
+        np.asarray(fillumination.mean(img, axis=-1)).astype(np.float32) / 255
+        if num_channels > 1
+        else img[..., 0].astype(np.float32) / 255
+    )
+    y_starts = np.arange(0, height, dot_size)
+    x_starts = np.arange(0, width, dot_size)
+    y_ends = np.minimum(y_starts + dot_size, height)
+    x_ends = np.minimum(x_starts + dot_size, width)
+    cell_counts = (y_ends - y_starts)[:, None] * (x_ends - x_starts)[None, :]
+    cell_colors = np.add.reduceat(np.add.reduceat(img.astype(np.uint32), y_starts, axis=0), x_starts, axis=1)
+    cell_colors //= cell_counts[..., None].astype(np.uint32)
+    cell_lum = np.add.reduceat(np.add.reduceat(luminance.astype(np.float64), y_starts, axis=0), x_starts, axis=1)
+    cell_radii = np.maximum(1, (dot_size * 0.5 * (cell_lum / cell_counts)).astype(np.int64))
+    canvas = np.zeros_like(img)
+    for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
+        for col, (x_start, x_end) in enumerate(zip(x_starts.tolist(), x_ends.tolist(), strict=True)):
+            radius = int(cell_radii[row, col])
+            color = cell_colors[row, col]
+            if num_channels > 4:
+                dot_mask = np.zeros((y_end - y_start, x_end - x_start), dtype=np.uint8)
+                cv2.circle(
+                    dot_mask, ((x_end - x_start) // 2, (y_end - y_start) // 2), radius, 255, -1, lineType=cv2.LINE_AA
+                )
+                canvas[y_start:y_end, x_start:x_end][dot_mask > 0] = color.astype(img.dtype)
+            else:
+                cv2.circle(
+                    canvas,
+                    ((x_start + x_end) // 2, (y_start + y_end) // 2),
+                    radius,
+                    tuple(color.tolist()) if num_channels > 1 else int(color[0]),
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
+    if blend > 0:
+        return fillumination.restore_uint8_working_image(
+            fillumination.add_weighted(img, blend, canvas, 1.0 - blend), input_dtype
+        )
+    return fillumination.restore_uint8_working_image(canvas, input_dtype)
+
+
+@pytest.mark.parametrize("channels", [1, 2, 3, 4, 5, 7])
+@pytest.mark.parametrize("shape", [(64, 64), (97, 131), (33, 50), (8, 300)])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("dot_size", [2, 5, 8, 16, 40])
+@pytest.mark.parametrize("blend", [0.0, 0.4])
+def test_halftone_matches_the_per_dot_reference_bytes(channels, shape, dtype, dot_size, blend):
+    base = np.random.default_rng(137).random((*shape, channels), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+
+    result = fillumination.apply_halftone(image, dot_size, blend)
+
+    expected = _reference_apply_halftone(image, dot_size, blend)
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(image, before, strict=True)
+
+
+def test_halftone_shares_one_stencil_per_distinct_cell_size_and_radius(monkeypatch):
+    image = np.random.default_rng(1).integers(0, 256, (50, 70, 6), dtype=np.uint8)
+    circles = []
+    original = cv2.circle
+
+    def recording(img, center, radius, *args, **kwargs):
+        circles.append((img.shape, radius))
+        return original(img, center, radius, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "circle", recording)
+
+    fillumination.apply_halftone(image, 10, 0.0)
+
+    assert len(circles) == len(set(circles))
+    assert len(circles) < 5 * 7

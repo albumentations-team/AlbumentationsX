@@ -282,7 +282,7 @@ def fill_masked_pixels(
 _LABEL_LOOKUP_MIN_SELECTED = 12
 
 
-def select_labels(label_image: np.ndarray, selected: Sequence[int], num_labels: int) -> np.ndarray:
+def select_labels(label_image: NDArray[np.int32], selected: Sequence[int], num_labels: int) -> NDArray[np.bool_]:
     """Return a boolean mask of the pixels whose label is one of `selected` (labels are 1..num_labels)."""
     if len(selected) < _LABEL_LOOKUP_MIN_SELECTED:
         mask = np.zeros(label_image.shape, dtype=bool)

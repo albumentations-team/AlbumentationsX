@@ -399,3 +399,45 @@ def test_mask_dropout_inpaints_one_float32_channel_without_rounding() -> None:
     result = A.Compose([A.MaskDropout(fill="inpaint_ns", p=1)], seed=137)(image=image, mask=mask)["image"]
 
     np.testing.assert_array_equal(result[..., 0], cv2.inpaint(image, mask, 3, cv2.INPAINT_NS))
+
+
+def _mosaic_cells(dtype: type, counts: tuple[int, ...]) -> dict[tuple[int, int, int, int], dict[str, np.ndarray]]:
+    rng = np.random.default_rng(len(counts))
+    corners = [(0, 0, 20, 20), (20, 0, 40, 20), (0, 20, 20, 40), (20, 20, 40, 40)]
+    return {
+        corner: {"masks": (rng.random((count, 20, 20, 1)) * 9).astype(dtype)}
+        for corner, count in zip(corners, counts, strict=False)
+    }
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("fill", [0, 3])
+@pytest.mark.parametrize("counts", [(3, 0, 2, 4), (1, 1, 1, 1), (5,)])
+@pytest.mark.parametrize("pattern", ["all", "none", "alternating", "random"])
+def test_assemble_mosaic_masks_with_keep_equals_assembling_then_selecting(
+    dtype: type, fill: int, counts: tuple[int, ...], pattern: str
+) -> None:
+    cells = _mosaic_cells(dtype, counts)
+    total = sum(counts)
+    keep = {
+        "all": np.ones(total, dtype=bool),
+        "none": np.zeros(total, dtype=bool),
+        "alternating": np.arange(total) % 2 == 0,
+        "random": np.random.default_rng(total).random(total) > 0.5,
+    }[pattern]
+
+    full = fmixing.assemble_mosaic_instance_masks_stack(cells, (40, 40), np.dtype(dtype), fill, 1)
+    filtered = fmixing.assemble_mosaic_instance_masks_stack(cells, (40, 40), np.dtype(dtype), fill, 1, keep=keep)
+
+    np.testing.assert_array_equal(filtered, full[keep], strict=True)
+
+
+def test_assemble_mosaic_masks_ignores_a_keep_vector_of_the_wrong_length() -> None:
+    cells = _mosaic_cells(np.uint8, (3, 2))
+
+    full = fmixing.assemble_mosaic_instance_masks_stack(cells, (40, 40), np.dtype(np.uint8), 0, 1)
+    mismatched = fmixing.assemble_mosaic_instance_masks_stack(
+        cells, (40, 40), np.dtype(np.uint8), 0, 1, keep=np.ones(4, dtype=bool)
+    )
+
+    np.testing.assert_array_equal(mismatched, full, strict=True)

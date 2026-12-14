@@ -1199,6 +1199,7 @@ def assemble_mosaic_instance_masks_stack(
     dtype: np.dtype,
     fill: float | tuple[float, ...] | None,
     channels: int = 1,
+    keep: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build one full-canvas mask per instance from per-cell stacks; output preserves the
     canonical 4-D `(N, H, W, C)` mask-stack shape brand.
@@ -1206,7 +1207,8 @@ def assemble_mosaic_instance_masks_stack(
     Iteration order over `processed_cells` matches `Mosaic.apply_to_bboxes` /
     `apply_to_masks` (dict insertion order). Output is always `(N, H, W, C)` to preserve the
     canonical 4-D mask-stack shape Compose sets up via `_add_grayscale_channels`. `channels` shapes
-    the output when no cell has instances.
+    the output when no cell has instances. A boolean `keep` with one flag per instance, in that order,
+    allocates and fills only the kept canvases; a length that does not match the instance count is ignored.
     """
     canvas_h, canvas_w = canvas_hw
     actual_fill = fill if fill is not None else 0
@@ -1225,12 +1227,20 @@ def assemble_mosaic_instance_masks_stack(
         placed_stacks.append((placement_coords, stack))
     fill_value = cycle_to_channels(fill_value.ravel(), channels, "Mosaic fill_mask")
 
-    count = sum(len(stack) for _, stack in placed_stacks)
+    total = sum(len(stack) for _, stack in placed_stacks)
+    if keep is not None and (keep.shape != (total,) or keep.all()):
+        keep = None
+    count = total if keep is None else int(np.count_nonzero(keep))
     canvas = np.zeros((count, canvas_h, canvas_w, channels), dtype=dtype)
     if canvas.size and fill_value.any():
         canvas[...] = fill_value
     start = 0
-    for (tgt_x1, tgt_y1, tgt_x2, tgt_y2), stack in placed_stacks:
+    source_start = 0
+    for (tgt_x1, tgt_y1, tgt_x2, tgt_y2), placed in placed_stacks:
+        stack = placed
+        if keep is not None:
+            stack = placed[keep[source_start : source_start + len(placed)]]
+            source_start += len(placed)
         canvas[start : start + len(stack), tgt_y1:tgt_y2, tgt_x1:tgt_x2] = stack
         start += len(stack)
     return canvas

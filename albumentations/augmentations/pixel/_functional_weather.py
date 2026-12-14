@@ -100,16 +100,18 @@ def add_snow_bleach(
     snow_point = (snow_point * max_value / 2) + (max_value / 3)
 
     image_hls = cv2.cvtColor(img, cv2.COLOR_RGB2HLS)
-    lightness_channel = image_hls[:, :, 1].astype(np.float32)
-
-    mask = lightness_channel < snow_point
-    lightness_channel[mask] *= brightness_coeff
-
-    image_hls[:, :, 1] = (
-        clip(lightness_channel, out=lightness_channel)
-        if img.dtype == np.float32
-        else clip(lightness_channel, img.dtype)
-    )
+    if img.dtype == np.uint8:
+        # Lightness takes 256 values, so the threshold, scaling and clipping run once per value, not per pixel.
+        levels = np.arange(256, dtype=np.float32)
+        levels[levels < snow_point] *= brightness_coeff
+        lightness_lut = clip(levels, np.uint8)
+        # H and S pass through unchanged; one interleaved lookup touches only the lightness plane's values.
+        identity = np.arange(256, dtype=np.uint8)
+        image_hls = cv2.LUT(image_hls, np.stack([identity, lightness_lut, identity], axis=-1)[:, None, :])
+    else:
+        lightness_channel = image_hls[:, :, 1]
+        np.multiply(lightness_channel, brightness_coeff, out=lightness_channel, where=lightness_channel < snow_point)
+        np.clip(lightness_channel, 0, max_value, out=lightness_channel)
 
     result = cast(
         "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", cv2.cvtColor(image_hls, cv2.COLOR_HLS2RGB)

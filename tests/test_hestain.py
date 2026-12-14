@@ -693,7 +693,7 @@ def test_he_stain_sparse_residual_matches_dense_across_dtypes(
         np.testing.assert_allclose(sparse_res[:3], dense_res[:3], rtol=1e-5, atol=1e-5)
     np.testing.assert_array_equal(sparse_res[3:], image[3:])
 
-    composed = A.Compose(
+    composed_sparse = A.Compose(
         [
             A.HEStain(
                 method="custom",
@@ -705,5 +705,51 @@ def test_he_stain_sparse_residual_matches_dense_across_dtypes(
         ],
         seed=137,
     )(image=image)["image"]
-    assert composed.dtype == dtype
-    np.testing.assert_array_equal(composed[3:], image[3:])
+    composed_dense = A.Compose(
+        [
+            A.HEStain(
+                method="custom",
+                stain_matrix=CUSTOM_STAIN_MATRIX,
+                residual_mode=residual_mode,
+                augment_background=True,
+                p=1.0,
+            )
+        ],
+        seed=137,
+    )(image=image)["image"]
+    assert composed_sparse.dtype == dtype
+    if dtype == np.uint8:
+        np.testing.assert_array_equal(composed_sparse[:3], composed_dense[:3])
+    else:
+        np.testing.assert_allclose(composed_sparse[:3], composed_dense[:3], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(composed_sparse[3:], image[3:])
+
+
+@pytest.mark.parametrize("tissue_rows", [6, 7])
+def test_he_stain_sparse_threshold_boundary_matches_dense(tissue_rows: int) -> None:
+    from albumentations.augmentations.medical import _functional_histology as fh
+
+    # 16 rows total: 6/16 = 0.375 <= 0.4 (_SPARSE_TISSUE_MAX_FRACTION), 7/16 = 0.4375 > 0.4
+    image = np.full((16, 16, 3), 245, dtype=np.uint8)
+    image[:tissue_rows, :, :] = 100
+    scales = np.array([1.1, 0.9, 1.0], dtype=np.float32)
+    shifts = np.array([0.02, -0.02, 0.0], dtype=np.float32)
+
+    sparse_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode="preserve",
+    )
+    dense_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=True,
+        residual_mode="preserve",
+    )
+    np.testing.assert_array_equal(sparse_res[:tissue_rows], dense_res[:tissue_rows])
+    np.testing.assert_array_equal(sparse_res[tissue_rows:], image[tissue_rows:])

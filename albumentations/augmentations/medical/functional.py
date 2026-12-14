@@ -146,7 +146,7 @@ def bias_field(
     if is_batch and img.dtype == np.uint8:
         result = np.empty_like(img)
         for index, item in enumerate(img):
-            result[index] = _apply_bias_gain(item, field)
+            _apply_bias_gain(item, field, out=result[index])
         return result
     return _apply_bias_gain(img, field)
 
@@ -160,21 +160,27 @@ def _bias_field_volume(
     result = np.empty_like(img)
     for depth, coefficients in enumerate(depth_field):
         field = fgeometric.resize(coefficients, img.shape[1:3], interpolation=cv2.INTER_LINEAR)
-        result[depth] = _apply_bias_gain(img[depth], albucore_exp(field, out=field))
+        _apply_bias_gain(img[depth], albucore_exp(field, out=field), out=result[depth])
     return result
 
 
 def _apply_bias_gain(
-    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], field: np.ndarray
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    field: np.ndarray,
+    *,
+    out: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None = None,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    """Multiply normalized float32 intensities, clip, and restore the source dtype."""
+    """Multiply normalized float32 intensities, clip, and restore the source dtype, into `out` when given."""
     input_dtype = img.dtype
     working = convert_dtype(img, np.float32)
+    if input_dtype == np.float32:
+        result = multiply(working, field, out=cast("NDArray[np.float32] | None", out))
+        clip(result, out=result)
+        return result
     result = multiply(working, field)
     clip(result, out=result)
-    if input_dtype == np.float32:
-        return result
-    return convert_dtype(result, dtype=input_dtype)
+    restored = convert_dtype(result, dtype=cast("Any", input_dtype), out=cast("Any", out))
+    return cast("NDArray[np.uint8] | NDArray[np.float16]", restored)
 
 
 def generate_bias_field(coarse_field: np.ndarray, spatial_shape: tuple[int, ...]) -> np.ndarray:
@@ -284,15 +290,15 @@ def _k_space_spike_volume(
         amplitude = np.float32(intensity * max_channel_mean * (1 if self_conjugate else 2))
         depth_factors[:, 2 * index] = factors[0].real
         depth_factors[:, 2 * index + 1] = factors[0].imag
-        plane_factors[2 * index] = (plane.real * amplitude).reshape(-1)
-        plane_factors[2 * index + 1] = (plane.imag * -amplitude).reshape(-1)
+        np.multiply(plane.real, amplitude, out=plane_factors[2 * index].reshape(plane.shape))
+        np.multiply(plane.imag, -amplitude, out=plane_factors[2 * index + 1].reshape(plane.shape))
 
     result = np.empty_like(volume, order="C")
     channels_per_block = min(volume.shape[-1], spatial_shape[1])
     rows_per_block = max(1, spatial_shape[1] // channels_per_block)
     for depth in range(spatial_shape[0]):
         noise = matmul(depth_factors[depth : depth + 1], plane_factors).reshape(*spatial_shape[1:], 1)
-        # add() allocates; keep its output no larger than one XY plane.
+        # Add noise block by block directly into the output, one XY plane at a time.
         for channel in range(0, volume.shape[-1], channels_per_block):
             for row in range(0, spatial_shape[1], rows_per_block):
                 block = (
@@ -301,7 +307,7 @@ def _k_space_spike_volume(
                     slice(None),
                     slice(channel, channel + channels_per_block),
                 )
-                result[block] = add(volume[block], noise[row : row + rows_per_block])
+                add(volume[block], noise[row : row + rows_per_block], out=result[block])
     return clip(result, out=result)
 
 

@@ -3,6 +3,7 @@
 import json
 import math
 import random
+from itertools import combinations
 from unittest.mock import Mock
 
 import numpy as np
@@ -205,6 +206,94 @@ def test_random_resized_crop3d_preserves_cpu_tensor_layout() -> None:
     assert isinstance(result, torch.Tensor)
     assert result.shape == (2, 32, 64, 64)
     assert result.dtype == torch.float32
+
+
+def _reference_ratio_polytope(depth: int, height: int, width: int, ratio: float) -> tuple[tuple, tuple[float, ...]]:
+    """The original per-triple determinant check and solve, kept as an independent oracle."""
+    log_ratio = math.log(ratio)
+    lower_log = math.log(0.5)
+    planes = (
+        (0.0, -1.0, 0.0, log_ratio),
+        (0.0, 1.0, 0.0, log_ratio),
+        (0.0, 0.0, -1.0, log_ratio),
+        (0.0, 0.0, 1.0, log_ratio),
+        (0.0, 1.0, -1.0, log_ratio),
+        (0.0, -1.0, 1.0, log_ratio),
+        (1.0, -1.0, -1.0, 3.0 * math.log(height + 0.5)),
+        (1.0, 2.0, -1.0, 3.0 * math.log(width + 0.5)),
+        (-1.0, 1.0, -2.0, -3.0 * lower_log),
+        (-1.0, 1.0, 1.0, -3.0 * lower_log),
+        (-1.0, -2.0, 1.0, -3.0 * lower_log),
+        (1.0, -1.0, 2.0, 3.0 * math.log(depth + 0.5)),
+    )
+    plane_array = np.asarray(planes, dtype=np.float64)
+    breakpoints: set[float] = set()
+    for indices in combinations(range(len(planes)), 3):
+        matrix = plane_array[list(indices), :3]
+        if abs(np.linalg.det(matrix)) <= 1e-12:
+            continue
+        point = np.linalg.solve(matrix, plane_array[list(indices), 3])
+        if np.all(plane_array[:, :3] @ point <= plane_array[:, 3] + 1e-12):
+            breakpoints.add(float(point[0]))
+    return planes, tuple(sorted(breakpoints))
+
+
+@pytest.mark.parametrize("ratio", [1.01, 1.2, 4.0 / 3.0, 2.0, 10.0])
+def test_ratio_polytope_matches_the_per_triple_reference(ratio: float) -> None:
+    for depth in (1, 2, 3, 8, 17, 32, 64, 200):
+        for height in (1, 5, 32, 48, 300):
+            for width in (1, 7, 64, 80, 257):
+                sampling_module._ratio_polytope.cache_clear()
+                assert sampling_module._ratio_polytope(depth, height, width, ratio) == _reference_ratio_polytope(
+                    depth,
+                    height,
+                    width,
+                    ratio,
+                )
+
+
+def test_ratio_polytope_checks_determinants_once_and_solves_in_one_batch(monkeypatch) -> None:
+    sampling_module._ratio_polytope.cache_clear()
+    determinants = 0
+    solves = 0
+    original_det = np.linalg.det
+    original_solve = np.linalg.solve
+
+    def counting_det(*args, **kwargs):
+        nonlocal determinants
+        determinants += 1
+        return original_det(*args, **kwargs)
+
+    def counting_solve(*args, **kwargs):
+        nonlocal solves
+        solves += 1
+        return original_solve(*args, **kwargs)
+
+    monkeypatch.setattr(np.linalg, "det", counting_det)
+    monkeypatch.setattr(np.linalg, "solve", counting_solve)
+
+    sampling_module._ratio_polytope(48, 64, 80, 1.2)
+
+    assert determinants == 0
+    assert solves == 1
+    assert len(sampling_module._NONSINGULAR_TRIPLES) == 128
+
+
+def test_ratio_polytope_mixed_shapes_beyond_the_cache_bound_keep_the_seeded_draws() -> None:
+    shapes = [(24 + index, 30 + index % 17, 40 + index % 23) for index in range(300)]
+
+    def draws() -> list[tuple[int, int, int] | None]:
+        return [
+            sample_3d_crop_shape(*shape, (4, 48, 48), (0.2, 0.8), 1.2, "standard", random.Random(index))
+            for index, shape in enumerate(shapes)
+        ]
+
+    sampling_module._ratio_polytope.cache_clear()
+    cold = draws()
+    warm = draws()
+
+    assert cold == warm
+    assert sampling_module._ratio_polytope.cache_info().currsize == 128
 
 
 def _draw_standard(shape: tuple[int, int, int], seed: int) -> tuple[int, int, int] | None:

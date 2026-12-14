@@ -5141,7 +5141,15 @@ def _exposure_multiply_oracle(images: np.ndarray, gains: np.ndarray) -> np.ndarr
 
 @pytest.mark.parametrize(
     "shape",
-    [(3, 40, 50, 3), (3, 100, 100, 3), (4, 128, 128, 1), (2, 3, 64, 64, 3), (1, 200, 200, 5)],
+    [
+        (3, 40, 50, 3),
+        (3, 100, 100, 3),
+        (4, 128, 128, 1),
+        (2, 3, 64, 64, 3),
+        (1, 200, 200, 5),
+        (2, 100, 100, 128),
+        (2, 100, 100, 129),
+    ],
 )
 @pytest.mark.parametrize("gain_dtype", [np.float32, np.float64])
 def test_exposure_match_batch_uint8_lookup_matches_the_multiply_oracle(

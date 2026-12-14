@@ -729,7 +729,11 @@ def exposure_match_batch(
     if gains.size == 0:
         return images.copy()
 
-    if images.dtype == np.uint8 and math.prod(images.shape[-3:]) >= EXPOSURE_LUT_MIN_ITEM_ELEMENTS:
+    if (
+        images.dtype == np.uint8
+        and images.shape[-1] <= OPENCV_MAX_CHANNELS
+        and math.prod(images.shape[-3:]) >= EXPOSURE_LUT_MIN_ITEM_ELEMENTS
+    ):
         # One 256-entry table per item beats a per-element multiply once an item is large enough to amortize the loop.
         items = images.reshape(-1, *images.shape[-3:])
         work_dtype = np.promote_types(gains.dtype, np.float32)

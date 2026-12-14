@@ -43,8 +43,12 @@ def test_affine_batch_targets_match_the_per_frame_results_and_keep_inputs(
     np.testing.assert_array_equal(batch["masks"][0], single["mask"], strict=True)
 
 
-def test_affine_batch_masks_without_pixels_stay_background() -> None:
+def test_affine_batch_masks_without_pixels_pass_through_compose() -> None:
+    images = np.zeros((2, 8, 9, 3), dtype=np.uint8)
     masks = np.zeros((2, 0, 0, 1), dtype=np.uint8)
-    result = A.Affine(rotate=(10, 10), p=1).apply_to_masks(masks, np.eye(3)[:2], (4, 5))
-    assert result.shape == (2, 4, 5, 1)
-    assert not result.any()
+
+    result = A.Compose([A.Affine(rotate=(10, 10), p=1)], seed=1)(images=images, masks=masks)
+
+    assert result["images"].shape == images.shape
+    assert result["masks"].shape == masks.shape
+    assert not result["masks"].any()

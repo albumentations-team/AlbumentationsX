@@ -160,7 +160,7 @@ _GROUPS: tuple[tuple[str, dict[str, int]], ...] = (
             "augmentations.geometric._functional_images.morphology": 1,
             "augmentations.geometric._functional_keypoints.keypoints_d4": 1,
             "augmentations.medical._functional_histology._validate_stain_augmentation_inputs": 7,
-            "augmentations.mixing.domain_adaptation_functional.adapt_pixel_distribution": 2,
+            "augmentations.mixing.domain_adaptation_functional._check_pixel_reference": 2,
             "augmentations.mixing.domain_adaptation_functional.fourier_domain_adaptation": 1,
             "augmentations.mixing.functional.get_opposite_crop_coords": 2,
             "augmentations.pixel._functional_color._check_preconditions": 2,

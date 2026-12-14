@@ -17,6 +17,9 @@ from ._functional_shared import (
 
 _TPS_GRID_BASIS_MAX_BYTES = 8 * 1024 * 1024
 _TPS_AFFINE_COLUMNS = 3
+# Pixel blocks that are whole multiples of 64 keep the blocked GEMM rounding equal to the unblocked product.
+_TPS_BLOCK_PIXEL_MULTIPLE = 64
+_TPS_BLOCK_MIN_PIXELS = 4096
 
 
 def generate_inverse_distortion_map(
@@ -601,12 +604,21 @@ def tps_transform(
     return _apply_tps_basis(basis, nonlinear_weights, affine_weights)
 
 
-def _tps_grid_basis(shape: tuple[int, int], control_points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _tps_grid_points(shape: tuple[int, int], first_pixel: int = 0, last_pixel: int | None = None) -> np.ndarray:
+    """Return float32 normalized (x, y) points for row-major pixels `first_pixel:last_pixel`, shape `(count, 2)`."""
     height, width = shape
-    points = np.empty((height * width, 2), dtype=np.float32)
-    points[:, 0] = np.tile(np.arange(width, dtype=np.float32) / width, height)
-    points[:, 1] = np.repeat(np.arange(height, dtype=np.float32) / height, width)
-    return _tps_basis(points, control_points)
+    pixels = np.arange(first_pixel, height * width if last_pixel is None else last_pixel, dtype=np.intp)
+    rows, columns = np.divmod(pixels, width)
+    points = np.empty((len(pixels), 2), dtype=np.float32)
+    points[:, 0] = columns
+    points[:, 0] /= np.float32(width)
+    points[:, 1] = rows
+    points[:, 1] /= np.float32(height)
+    return points
+
+
+def _tps_grid_basis(shape: tuple[int, int], control_points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    return _tps_basis(_tps_grid_points(shape), control_points)
 
 
 @lru_cache(maxsize=2)
@@ -627,12 +639,20 @@ def _tps_transform_grid(
 ) -> np.ndarray:
     height, width = shape
     basis_bytes = height * width * (len(control_points) + _TPS_AFFINE_COLUMNS) * np.dtype(np.float32).itemsize
-    basis = (
-        _cached_tps_grid_basis(shape, num_control_points)
-        if basis_bytes <= _TPS_GRID_BASIS_MAX_BYTES
-        else _tps_grid_basis(shape, control_points)
-    )
-    return _apply_tps_basis(basis, nonlinear_weights, affine_weights)
+    if basis_bytes <= _TPS_GRID_BASIS_MAX_BYTES:
+        return _apply_tps_basis(_cached_tps_grid_basis(shape, num_control_points), nonlinear_weights, affine_weights)
+
+    # Above the cache cap the full basis would dominate peak memory, so evaluate pixel blocks into the final grid.
+    pixel_bytes = (len(control_points) + _TPS_AFFINE_COLUMNS) * np.dtype(np.float32).itemsize
+    block_pixels = max(_TPS_BLOCK_MIN_PIXELS, _TPS_GRID_BASIS_MAX_BYTES // pixel_bytes)
+    block_pixels -= block_pixels % _TPS_BLOCK_PIXEL_MULTIPLE
+    pixel_count = height * width
+    transformed = np.empty((pixel_count, 2), dtype=np.float32)
+    for first_pixel in range(0, pixel_count, block_pixels):
+        last_pixel = min(first_pixel + block_pixels, pixel_count)
+        block_basis = _tps_basis(_tps_grid_points(shape, first_pixel, last_pixel), control_points)
+        transformed[first_pixel:last_pixel] = _apply_tps_basis(block_basis, nonlinear_weights, affine_weights)
+    return transformed
 
 
 def get_camera_matrix_distortion_maps(

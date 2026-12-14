@@ -224,3 +224,16 @@ def test_pytorch_marker_reach_ignores_commented_out_command(tmp_path) -> None:
         encoding="utf-8",
     )
     assert not ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_pytorch_marker_reach_ignores_inline_comment(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: |\n"
+        "          echo checking # Run -m pytorch tests/\n"
+        "          python -m pytest -m pytorch tests/test_pytorch.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")

@@ -19,6 +19,7 @@ from pydantic.functional_validators import AfterValidator
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.mixing.domain_adaptation_functional import (
     adapt_pixel_distribution,
+    adapt_pixel_distribution_images,
     apply_histogram,
     apply_histogram_images,
     fourier_domain_adaptation,
@@ -778,6 +779,22 @@ class PixelDistributionAdaptation(BaseDomainAdaptation):
             return img
         return adapt_pixel_distribution(
             img,
+            ref=reference_image,
+            weight=blend_ratio,
+            transform_type=self.transform_type,
+        )
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
+        blend_ratio: float,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if reference_image is None:
+            return images
+        return adapt_pixel_distribution_images(
+            images,
             ref=reference_image,
             weight=blend_ratio,
             transform_type=self.transform_type,

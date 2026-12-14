@@ -1292,6 +1292,193 @@ def test_atmospheric_fog_batch_returns_unsupported_dtype_unchanged() -> None:
     assert result is images
 
 
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize("center", [(30, 20), (59, 39)])
+def test_lens_flare_batch_matches_per_image_and_renders_the_layer_once(dtype, layout, center, monkeypatch) -> None:
+    base = np.random.default_rng(137).integers(0, 256, (5, 40, 70, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-6] if layout == "strided" else base[:, :, :60].copy()
+    before = images.copy()
+    ghosts = [(center[0] - 5, center[1], 9, 0.5), (center[0] + 6, center[1] - 3, 4, 0.3), (0, 0, 2, 0.2)]
+    angles = np.array([0.3, 1.2, 2.5], dtype=np.float32)
+    expected = np.stack([fpixel.apply_lens_flare(image, center, ghosts, angles, 0.6, 3) for image in images])
+
+    blurs = 0
+    original_blur = cv2.GaussianBlur
+
+    def counting_blur(*args, **kwargs):
+        nonlocal blurs
+        blurs += 1
+        return original_blur(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "GaussianBlur", counting_blur)
+    result = A.LensFlare().apply_to_images(
+        images,
+        flare_center=center,
+        ghosts=ghosts,
+        starburst_angles=angles,
+        starburst_intensity=0.6,
+        bloom_radius=3,
+    )
+
+    assert blurs == 1 + 2  # one bloom blur and two ghosts with radius above 2, for the whole batch
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_lens_flare_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    with pytest.warns(UserWarning):
+        result = A.LensFlare().apply_to_images(
+            images,
+            flare_center=(4, 4),
+            ghosts=[],
+            starburst_angles=np.array([0.5], dtype=np.float32),
+            starburst_intensity=0.5,
+            bloom_radius=0,
+        )
+
+    assert result is images
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize("num_drops", [0, 1, 40])
+@pytest.mark.parametrize("brightness", [1.0, 0.7])
+def test_add_rain_images_matches_per_image_and_rasterizes_once(
+    dtype, layout, num_drops, brightness, monkeypatch
+) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.integers(0, 256, (5, 48, 70, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-6] if layout == "strided" else base[:, :, :60].copy()
+    before = images.copy()
+    drops = np.column_stack((rng.integers(0, 60, num_drops), rng.integers(0, 48, num_drops))).astype(np.float64)
+    args = (3.0, 12, 1, (200, 200, 200), 3, brightness, drops)
+    expected = np.stack([fpixel.add_rain(image, *args) for image in images])
+
+    polylines_calls = 0
+    original = cv2.polylines
+
+    def counting(*call_args, **call_kwargs):
+        nonlocal polylines_calls
+        polylines_calls += 1
+        return original(*call_args, **call_kwargs)
+
+    monkeypatch.setattr(cv2, "polylines", counting)
+    result = fpixel.add_rain_images(images, *args)
+
+    assert polylines_calls == (1 if num_drops else 0)
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_random_rain_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    result = A.RandomRain().apply_to_images(images, slant=1.0, drop_length=5, rain_drops=np.zeros((1, 2)))
+
+    assert result is images
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize(
+    ("alpha", "num_particles"),
+    [(0.08, 12), (0.3, 60), (0.9, 200), (1.0, 20), (0.0, 20), (0.02, 3000)],
+)
+def test_add_fog_images_matches_per_image_for_every_pixel_value(alpha, num_particles, layout, channels) -> None:
+    rng = np.random.default_rng(137)
+    height, width = 36, 44
+    # every uint8 value appears in every channel; particles hang over all four borders and repeat their centers
+    shape = (4, height, width + 8, channels)
+    base = np.resize(np.arange(256, dtype=np.uint8), shape)
+    images = base[:, :, 4:-4] if layout == "strided" else base[:, :, :width].copy()
+    before = images.copy()
+    positions = [
+        (int(x), int(y))
+        for x, y in zip(
+            rng.integers(-6, width + 6, num_particles), rng.integers(-6, height + 6, num_particles), strict=True
+        )
+    ]
+    positions[: num_particles // 4] = [positions[0]] * (num_particles // 4)
+    radiuses = [int(r) for r in rng.integers(1, 9, num_particles)]
+    expected = np.stack([fpixel.add_fog(image, 0.5, alpha / 0.5, positions, radiuses) for image in images])
+
+    result = fpixel.add_fog_images(images, 0.5, alpha / 0.5, positions, radiuses)
+
+    np.testing.assert_array_equal(result, expected, strict=True)
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_add_fog_images_matches_per_image_for_float_inputs(dtype) -> None:
+    rng = np.random.default_rng(3)
+    images = rng.random((3, 30, 40, 3)).astype(dtype)
+    positions = [(5, 5), (20, 15), (39, 29), (20, 15)]
+    radiuses = [4, 6, 5, 3]
+    expected = np.stack([fpixel.add_fog(image, 0.7, 0.4, positions, radiuses) for image in images])
+
+    result = fpixel.add_fog_images(images, 0.7, 0.4, positions, radiuses)
+
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+def test_add_fog_images_rasterizes_each_particle_once_for_the_whole_batch(monkeypatch) -> None:
+    images = np.random.default_rng(0).integers(0, 256, (6, 32, 32, 3), dtype=np.uint8)
+    circle_calls = 0
+    original = cv2.circle
+
+    def counting(*args, **kwargs):
+        nonlocal circle_calls
+        circle_calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "circle", counting)
+    fpixel.add_fog_images(images, 0.5, 0.3, [(8, 8), (20, 20), (31, 0)], [3, 4, 2])
+
+    assert circle_calls == 3
+
+
+def test_fog_coverage_counts_widens_to_int32_beyond_uint16_particles() -> None:
+    num_particles = np.iinfo(np.uint16).max + 1
+
+    counts = fpixel.fog_coverage_counts((3, 3), [(1, 1)] * num_particles, [1] * num_particles)
+
+    assert counts.dtype == np.int32
+    assert counts[1, 1] == num_particles
+
+
+def test_fog_blend_tables_stop_at_the_fixed_point() -> None:
+    tables = fpixel.fog_blend_tables(0.5, max_count=1000)
+
+    np.testing.assert_array_equal(tables[0], np.arange(256, dtype=np.uint8))
+    assert len(tables) < 1000
+    assert tables[-1, 255] == 255
+    np.testing.assert_array_equal(fpixel.fog_blend_tables(0.0, max_count=5), tables[:1])
+
+
+def test_random_fog_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    result = A.RandomFog().apply_to_images(images, particle_positions=[(4, 4)], radiuses=[3], intensity=0.5)
+
+    assert result is images
+
+
 @pytest.mark.parametrize("shape", [(100, 100, 3), (100, 100, 1), (100, 100, 5)])
 def test_fancy_pca_mean_preservation(shape):
     image = np.random.rand(*shape).astype(np.float32)

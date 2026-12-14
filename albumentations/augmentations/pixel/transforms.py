@@ -1664,9 +1664,27 @@ class LensFlare(ImageOnlyTransform):
         )
 
     def apply_to_images(
-        self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        flare_center: tuple[int, int],
+        ghosts: list[tuple[int, int, int, float]],
+        starburst_angles: np.ndarray,
+        starburst_intensity: float,
+        bloom_radius: int,
+        **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return self._apply_to_batch_same_shape(images, lambda image: self.apply(image, **params))
+        if not has_supported_channels("LensFlare", images, (NUM_RGB_CHANNELS,)):
+            return images
+        flare_layer = fpixel.render_lens_flare_layer(
+            images.shape[-3],
+            images.shape[-2],
+            flare_center,
+            ghosts,
+            starburst_angles,
+            starburst_intensity,
+            bloom_radius,
+        )
+        return self._apply_to_batch_same_shape(images, lambda image: fpixel.blend_lens_flare_layer(image, flare_layer))
 
     def sample_parameters(
         self,

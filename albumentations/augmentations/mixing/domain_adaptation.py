@@ -571,7 +571,7 @@ class FDA(BaseDomainAdaptation):
     def apply(
         self,
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        target_image: np.ndarray | None,
+        target_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
         beta: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
@@ -582,7 +582,7 @@ class FDA(BaseDomainAdaptation):
     def apply_to_images(
         self,
         images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-        target_image: np.ndarray | None,
+        target_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None,
         beta: float,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:

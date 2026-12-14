@@ -919,7 +919,9 @@ def test_fda_single_image_skips_the_target_fft_for_an_empty_window(monkeypatch) 
 
 def test_fda_transform_images_without_a_usable_reference_are_returned_unchanged() -> None:
     images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+    pipeline = A.Compose([A.FDA(p=1.0, beta_range=(0.1, 0.1))], seed=1)
 
-    result = A.FDA().apply_to_images(images, target_image=None, beta=0.1)
+    with pytest.warns(UserWarning, match="holds no reference images"):
+        result = pipeline(images=images, fda_metadata=[])["images"]
 
-    assert result is images
+    np.testing.assert_array_equal(result, images)

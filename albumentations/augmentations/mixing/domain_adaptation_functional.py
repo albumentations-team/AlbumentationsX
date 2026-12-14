@@ -593,11 +593,11 @@ def _fda_low_frequency_window(height: int, width: int, beta: float) -> tuple[int
 
 
 def _fda_reference_amplitude(
-    target_img: np.ndarray,
+    target_img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     window: tuple[int, int, int, int],
     height: int,
     width: int,
-) -> np.ndarray:
+) -> NDArray[np.float32]:
     """Amplitude of the target spectrum over the source window, in unshifted FFT order of the window."""
     h1, h2, w1, w2 = window
     trg_height, trg_width = target_img.shape[:2]
@@ -619,7 +619,7 @@ def _fda_reference_amplitude(
 def _fda_adapt_image(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     window: tuple[int, int, int, int] | None,
-    reference_amplitude: np.ndarray | None,
+    reference_amplitude: NDArray[np.float32] | None,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
     """Swap the low-frequency amplitude window of one (H, W, C) image for the reference amplitude, keeping its phase."""
     src_img = convert_dtype(img, np.float32) if img.dtype.type is np.float16 else img.astype(np.float32)

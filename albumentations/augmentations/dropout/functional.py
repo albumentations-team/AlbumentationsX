@@ -391,8 +391,9 @@ def fill_mask_with_grayscale(
     if num_channels == 1:
         return img
 
-    grayscale = grayscale_to_multichannel(to_gray_average(img), num_channels)
-    img[dropout_mask] = grayscale[dropout_mask]
+    selected = img[dropout_mask]
+    gray = to_gray_average(selected[:, np.newaxis, :])
+    img[dropout_mask] = np.broadcast_to(gray.reshape(-1, 1), selected.shape)
     return img
 
 

@@ -518,12 +518,27 @@ def _apply_project_stain_affine(
 
 def _apply_residual_stain_affine(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-    optical_density: np.ndarray,
     reconstruction_matrix: np.ndarray,
     scale_factors: np.ndarray,
     shift_values: np.ndarray,
     augment_background: bool,
 ) -> np.ndarray:
+    if augment_background:
+        deconvolution_matrix = np.linalg.inv(reconstruction_matrix).T
+        augmented_affine = _build_stain_affine_matrix(
+            reconstruction_matrix,
+            deconvolution_matrix,
+            scale_factors,
+            shift_values,
+        )
+        return _apply_stain_affine(rgb_to_optical_density(img), augmented_affine)
+
+    tissue_mask = get_tissue_mask(img)
+    tissue_count = np.count_nonzero(tissue_mask)
+    image_matrix = img.reshape(-1, 3)
+    if tissue_count == 0:
+        return image_matrix.copy()
+
     deconvolution_matrix = np.linalg.inv(reconstruction_matrix).T
     augmented_affine = _build_stain_affine_matrix(
         reconstruction_matrix,
@@ -531,21 +546,15 @@ def _apply_residual_stain_affine(
         scale_factors,
         shift_values,
     )
-    if augment_background:
-        return _apply_stain_affine(optical_density, augmented_affine)
-
-    tissue_mask = get_tissue_mask(img)
-    tissue_count = np.count_nonzero(tissue_mask)
-    image_matrix = img.reshape(-1, 3)
     if tissue_count == tissue_mask.size:
-        return _apply_stain_affine(optical_density, augmented_affine)
+        return _apply_stain_affine(rgb_to_optical_density(img), augmented_affine)
     if tissue_count <= tissue_mask.size * _SPARSE_TISSUE_MAX_FRACTION:
         result = image_matrix.copy()
-        if tissue_count:
-            result[tissue_mask] = _apply_stain_affine(optical_density[tissue_mask], augmented_affine)
+        tissue_od = rgb_to_optical_density(image_matrix[tissue_mask])
+        result[tissue_mask] = _apply_stain_affine(tissue_od, augmented_affine)
         return result
 
-    result = _apply_stain_affine(optical_density, augmented_affine)
+    result = _apply_stain_affine(rgb_to_optical_density(img), augmented_affine)
     background_mask = ~tissue_mask
     result[background_mask] = image_matrix[background_mask]
     return result
@@ -624,11 +633,10 @@ def apply_he_stain_augmentation(
         reconstruction_matrix = stain_matrix
     else:
         reconstruction_matrix = _build_residual_stain_matrix(stain_matrix, regularization)
-    optical_density = rgb_to_optical_density(img)
-
     # Suppress numerical warnings for edge cases with extreme optical densities
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         if reconstruction_matrix is None:
+            optical_density = rgb_to_optical_density(img)
             component_slice = slice(None) if residual_mode == "project" else slice(2)
             rgb_result = _apply_project_stain_affine(
                 img,
@@ -642,7 +650,6 @@ def apply_he_stain_augmentation(
         else:
             rgb_result = _apply_residual_stain_affine(
                 img,
-                optical_density,
                 reconstruction_matrix,
                 scale_factors,
                 shift_values,

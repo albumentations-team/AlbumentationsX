@@ -1,4 +1,5 @@
 import json
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -610,3 +611,96 @@ def test_hestain_custom_matrix_supports_all_image_targets(
     assert result.shape == shape
     assert result.dtype == dtype
     assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize("residual_mode", ["preserve", "augment"])
+def test_he_stain_residual_skips_optical_density_on_empty_and_sparse_tissue(
+    monkeypatch: pytest.MonkeyPatch,
+    residual_mode: Literal["preserve", "augment"],
+) -> None:
+    from albumentations.augmentations.medical import _functional_histology as fh
+
+    recorded_sizes: list[int] = []
+    original = fh.rgb_to_optical_density
+
+    def counted(arr, *args, **kwargs):
+        recorded_sizes.append(arr.reshape(-1, 3).shape[0])
+        return original(arr, *args, **kwargs)
+
+    monkeypatch.setattr(fh, "rgb_to_optical_density", counted)
+    scales = np.array([1.1, 0.9, 1.05], dtype=np.float32)
+    shifts = np.array([0.02, -0.02, 0.01], dtype=np.float32)
+
+    empty_tissue = np.full((16, 16, 3), 245, dtype=np.uint8)
+    empty_out = fh.apply_he_stain_augmentation(
+        empty_tissue,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode=residual_mode,
+    )
+    assert recorded_sizes == []
+    np.testing.assert_array_equal(empty_out, empty_tissue)
+
+    sparse_tissue = np.full((16, 16, 3), 245, dtype=np.uint8)
+    sparse_tissue[:2, :, :] = 100  # 32 / 256 = 12.5% <= 0.4
+    sparse_out = fh.apply_he_stain_augmentation(
+        sparse_tissue,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode=residual_mode,
+    )
+    assert recorded_sizes == [32]
+    assert sparse_out.shape == sparse_tissue.shape
+    np.testing.assert_array_equal(sparse_out[2:], sparse_tissue[2:])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("residual_mode", ["preserve", "augment"])
+def test_he_stain_sparse_residual_matches_dense_across_dtypes(
+    dtype: type[np.generic],
+    residual_mode: Literal["preserve", "augment"],
+) -> None:
+    from albumentations.augmentations.medical import _functional_histology as fh
+
+    image = np.full((16, 16, 3), 245 if dtype == np.uint8 else 0.96, dtype=dtype)
+    image[:3, :, :] = 100 if dtype == np.uint8 else 0.4
+    scales = np.array([1.1, 0.9, 1.0], dtype=np.float32)
+    shifts = np.array([0.02, -0.02, 0.0], dtype=np.float32)
+
+    sparse_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode=residual_mode,
+    )
+    dense_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=True,
+        residual_mode=residual_mode,
+    )
+    np.testing.assert_array_equal(sparse_res[:3], dense_res[:3])
+    np.testing.assert_array_equal(sparse_res[3:], image[3:])
+
+    composed = A.Compose(
+        [
+            A.HEStain(
+                method="custom",
+                stain_matrix=CUSTOM_STAIN_MATRIX,
+                residual_mode=residual_mode,
+                augment_background=False,
+                p=1.0,
+            )
+        ],
+        seed=137,
+    )(image=image)["image"]
+    assert composed.dtype == dtype
+    np.testing.assert_array_equal(composed[3:], image[3:])

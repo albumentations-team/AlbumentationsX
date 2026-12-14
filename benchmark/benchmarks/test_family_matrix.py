@@ -559,6 +559,93 @@ class TimeVolumetricFullMatrix:
         self.transform(**self.data)
 
 
+RANDOM_RESIZED_CROP3D_SAMPLING_SHAPES: Mapping[str, tuple[bool, tuple[int, int, int]]] = {
+    "fallback_8x64x64": (False, (8, 64, 64)),
+    "fallback_16x128x128": (False, (16, 128, 128)),
+    "feasible_32x32x32": (True, (32, 32, 32)),
+    "feasible_48x64x80": (True, (48, 64, 80)),
+}
+RANDOM_RESIZED_CROP3D_SAMPLING_CASES = tuple(RANDOM_RESIZED_CROP3D_SAMPLING_SHAPES)
+RANDOM_RESIZED_CROP3D_GEOMETRY_CACHES = ("_ratio_polytope", "_cached_standard_3d_segments")
+RANDOM_RESIZED_CROP3D_SIZE = (4, 48, 48)
+RANDOM_RESIZED_CROP3D_SCALE = (0.2, 0.8)
+RANDOM_RESIZED_CROP3D_RATIO = 1.2
+
+
+class TimeRandomResizedCrop3DSampling:
+    """RandomResizedCrop3D on shapes where the standard sampler is feasible and on the center-crop fallback.
+
+    The default catalog and `random_resized_crop3d` case keep their settings; at those settings both historical sizes
+    fall back to a center crop, so the segment builder is never exercised there. Setup asserts which branch each case
+    takes, outside the timed region. Cold geometry (polytope and segments rebuilt) is timed apart from steady draws.
+    """
+
+    params = (RANDOM_RESIZED_CROP3D_SAMPLING_CASES,)
+    param_names = ("case_id",)
+
+    def setup(self, case_id: str) -> None:
+        from random import Random
+
+        from albumentations.augmentations.crops import _sampling
+
+        feasible, shape = RANDOM_RESIZED_CROP3D_SAMPLING_SHAPES[case_id]
+        self._sampling = _sampling
+        self.shape = shape
+        probe = _sampling.sample_3d_crop_shape(
+            *shape,
+            RANDOM_RESIZED_CROP3D_SIZE,
+            RANDOM_RESIZED_CROP3D_SCALE,
+            RANDOM_RESIZED_CROP3D_RATIO,
+            "standard",
+            Random(137),
+        )
+        if (probe is not None) != feasible:
+            msg = f"{case_id} must take the {'standard' if feasible else 'fallback'} sampling branch"
+            raise AssertionError(msg)
+        self.random = Random(137)
+        self.transform = albumentations.Compose(
+            [
+                albumentations.RandomResizedCrop3D(
+                    size=RANDOM_RESIZED_CROP3D_SIZE,
+                    scale=RANDOM_RESIZED_CROP3D_SCALE,
+                    ratio=RANDOM_RESIZED_CROP3D_RATIO,
+                    p=1.0,
+                ),
+            ],
+            seed=137,
+            strict=True,
+        )
+        self.volume = make_volume_from_shape(shape)
+        self.transform(volume=self.volume)
+
+    def _draw(self) -> None:
+        self._sampling.sample_3d_crop_shape(
+            *self.shape,
+            RANDOM_RESIZED_CROP3D_SIZE,
+            RANDOM_RESIZED_CROP3D_SCALE,
+            RANDOM_RESIZED_CROP3D_RATIO,
+            "standard",
+            self.random,
+        )
+
+    def time_steady_draw(self, case_id: str) -> None:
+        self._draw()
+
+    def time_cold_geometry(self, case_id: str) -> None:
+        for cache_name in RANDOM_RESIZED_CROP3D_GEOMETRY_CACHES:
+            getattr(self._sampling, cache_name).cache_clear()
+        self._draw()
+
+    def time_compose(self, case_id: str) -> None:
+        self.transform(volume=self.volume)
+
+
+def make_volume_from_shape(shape: tuple[int, int, int]) -> np.ndarray:
+    """Create a deterministic single-channel uint8 volume of an explicit depth, height and width."""
+    rng = np.random.default_rng(137 + sum(shape))
+    return rng.integers(0, 256, (*shape, 1), dtype=np.uint8)
+
+
 class PeakMemoryHotPaths:
     """Memory checks for allocation-heavy representative paths."""
 

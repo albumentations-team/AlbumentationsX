@@ -937,6 +937,30 @@ class RandomSunFlare(ImageOnlyTransform):
             circles,
         )
 
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        flare_center: tuple[int, int],
+        circles: list[Any],
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomSunFlare", images, (NUM_RGB_CHANNELS,)):
+            return images
+        if self.method == "overlay":
+            # Sequential ROI blends and cv2.circle span fills are already memory-bound per frame; the batched
+            # masked paint was 7-10x slower, so the overlay method keeps the per-frame path.
+            return self._apply_to_batch_same_shape(
+                images,
+                lambda image: self.apply(image, flare_center, circles, **params),
+            )
+        return fpixel.add_sun_flare_physics_based_images(
+            images,
+            flare_center,
+            self.src_radius,
+            self.src_color,
+            circles,
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],

@@ -12,7 +12,6 @@ from albumentations.core.utils import call_with_channel_axis
 from ._functional_shared import (
     NUM_MULTI_CHANNEL_DIMENSIONS,
     OPENCV_MAX_CHANNELS,
-    ImageFloat32,
     ImageUInt8,
     apply_cv2_filter,
     apply_uint8_lut,
@@ -432,15 +431,20 @@ def separable_convolve(
     """
     input_dtype = img.dtype
     is_half = input_dtype.type is np.float16
-    working = (
-        convert_dtype(img, np.float32)
-        if is_half and img.flags.c_contiguous
-        else cast(
+    working: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]
+    if is_half and img.flags.c_contiguous:
+        working = convert_dtype(img, np.float32)
+        apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    elif not is_half and input_dtype.isnative and img.flags.c_contiguous:
+        # Filter straight into a fresh buffer instead of copying the input first.
+        working = np.empty_like(img)
+        apply_cv2_filter(cv2.sepFilter2D, img, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    else:
+        working = cast(
             "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
             np.array(img, dtype=np.float32 if is_half else input_dtype.newbyteorder("="), copy=True, order="C"),
         )
-    )
-    apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+        apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
     result: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]
     if input_dtype.type is np.uint8:
         uint8_working = cast("ImageUInt8", working)
@@ -448,8 +452,7 @@ def separable_convolve(
     elif is_half:
         result = clip(working, dtype=np.dtype(np.float16))
     else:
-        float32_working = cast("ImageFloat32", working)
-        result = clip(float32_working, out=float32_working)
+        result = clip(working, out=working)
     if not input_dtype.isnative:
         result.byteswap(inplace=True)
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result.view(input_dtype))

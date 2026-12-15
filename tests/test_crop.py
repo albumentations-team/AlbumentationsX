@@ -674,3 +674,18 @@ def test_bbox_safe_crop_erodes_a_single_box_like_a_union_of_boxes(
     assert any(x_min > 10 or y_min > 10 or x_max < 90 or y_max < 90 for x_min, y_min, x_max, y_max in single)
     if transform is not A.BBoxSubsetSafeRandomCrop:  # a subset draws random numbers per box
         assert single == crops([box, box])
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 9), (9, 1), (17, 23), (40, 31)])
+@pytest.mark.parametrize("density", [0.02, 0.4, 1.0])
+def test_kth_non_zero_yx_matches_the_row_major_coordinate_list(shape: tuple[int, int], density: float) -> None:
+    from albumentations.augmentations.crops.special import _kth_non_zero_yx
+
+    rng = np.random.default_rng(4)
+    mask = rng.random(shape) < density
+    mask.flat[0] = True
+    expected = cv2.findNonZero(mask.view(np.uint8)).reshape(-1, 2)[:, ::-1]
+
+    actual = [_kth_non_zero_yx(mask, index) for index in range(len(expected))]
+
+    assert actual == [tuple(coordinates) for coordinates in expected.tolist()]

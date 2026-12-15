@@ -30,6 +30,14 @@ from .base import (
 _MaskDType = TypeVar("_MaskDType", np.uint8, np.float32)
 
 
+def _kth_non_zero_yx(non_empty_mask: NDArray[np.bool_], index: int) -> tuple[int, int]:
+    """Return the (y, x) of the `index`-th True pixel in row-major order."""
+    row_ends = np.cumsum(np.count_nonzero(non_empty_mask, axis=1))
+    y = int(np.searchsorted(row_ends, index, side="right"))
+    row_start = int(row_ends[y - 1]) if y else 0
+    return y, int(np.flatnonzero(non_empty_mask[y])[index - row_start])
+
+
 class CropNonEmptyMaskIfExists(BaseCropAndPad):
     """Crop a region containing non-empty mask pixels; if mask empty or missing, fall back to
     random crop. Good for segmentation to focus on labeled regions.
@@ -223,11 +231,10 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
         mask_height, mask_width = mask.shape[:2]
 
         non_empty_mask = np.any(mask != 0, axis=-1) if mask.ndim == NUM_MULTI_CHANNEL_DIMENSIONS else (mask != 0)
-        non_zero_xy = cv2.findNonZero(non_empty_mask.view(np.uint8))
-        if non_zero_xy is not None:
-            # Find non-zero regions in mask
-            non_zero_yx = non_zero_xy.reshape(-1, 2)[:, ::-1]
-            y, x = sampling.py_random.choice(non_zero_yx)
+        non_zero_count = cv2.countNonZero(non_empty_mask.view(np.uint8))
+        if non_zero_count:
+            # The same draw as choosing from the row-major coordinate list, without building that list.
+            y, x = _kth_non_zero_yx(non_empty_mask, sampling.py_random.randrange(non_zero_count))
 
             x_min = x - sampling.py_random.randint(0, self.width - 1)
             y_min = y - sampling.py_random.randint(0, self.height - 1)

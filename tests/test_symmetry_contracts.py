@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import albumentations as A
+from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.transforms3d import functional as f3d
 from albumentations.core.bbox_utils import obb_to_polygons
 from albumentations.core.transforms_interface import BasicTransform
@@ -312,3 +313,36 @@ def test_cubic_symmetry_table_preserves_target_alignment_and_element_order(index
 
     np.testing.assert_array_equal(current_volume, volume)
     np.testing.assert_array_equal(current_keypoints, keypoints)
+
+
+_D4_NUMPY_REFERENCE = {
+    "r90": lambda m: np.rot90(m, 1),
+    "r180": lambda m: np.rot90(m, 2),
+    "r270": lambda m: np.rot90(m, 3),
+    "t": lambda m: m.transpose(1, 0, 2),
+    "hvt": lambda m: np.rot90(m, 2).transpose(1, 0, 2),
+}
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+@pytest.mark.parametrize("channels", [1, 3, 4])
+@pytest.mark.parametrize("member", list(_D4_NUMPY_REFERENCE))
+def test_d4_keeps_64bit_integer_masks_exact(dtype, channels, member) -> None:
+    mask = (np.arange(24 * channels).reshape(4, 6, channels) + 2**40).astype(dtype)
+
+    out = fgeometric.d4(mask, member)
+
+    assert out.dtype == dtype
+    np.testing.assert_array_equal(out, _D4_NUMPY_REFERENCE[member](mask))
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+@pytest.mark.parametrize("transform", [A.Transpose(p=1), A.RandomRotate90(p=1), A.D4(p=1)])
+def test_d4_family_keeps_64bit_integer_mask_dtype_and_values(dtype, transform) -> None:
+    image = np.zeros((4, 6, 3), dtype=np.uint8)
+    mask = (np.arange(24).reshape(4, 6) + 2**40).astype(dtype)
+
+    out = A.Compose([transform], strict=False)(image=image, mask=mask)["mask"]
+
+    assert out.dtype == dtype
+    np.testing.assert_array_equal(np.sort(out, axis=None), np.sort(mask, axis=None))

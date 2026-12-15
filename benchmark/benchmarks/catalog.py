@@ -11,6 +11,8 @@ import inspect
 import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -143,10 +145,16 @@ class TransformBenchmarkSpec:
     reason: str = ""
 
 
-def _public_transform_classes() -> dict[str, type[BasicTransform]]:
+def _exports_signature() -> tuple[tuple[str, int], ...]:
+    """Identify the current public exports so cached discovery follows any export change."""
+    return tuple((name, id(obj)) for name, obj in vars(albumentations).items() if not name.startswith("_"))
+
+
+@lru_cache(maxsize=1)
+def _class_index(signature: tuple[tuple[str, int], ...]) -> Mapping[str, type[BasicTransform]]:
     transforms: dict[str, type[BasicTransform]] = {}
-    for name in dir(albumentations):
-        if name.startswith("_") or name in ABSTRACT_TRANSFORM_NAMES:
+    for name, _ in signature:
+        if name in ABSTRACT_TRANSFORM_NAMES:
             continue
         obj = getattr(albumentations, name)
         if not inspect.isclass(obj):
@@ -156,7 +164,11 @@ def _public_transform_classes() -> dict[str, type[BasicTransform]]:
         if not obj.__module__.startswith("albumentations"):
             continue
         transforms[name] = obj
-    return dict(sorted(transforms.items()))
+    return MappingProxyType(dict(sorted(transforms.items())))
+
+
+def _public_transform_classes() -> Mapping[str, type[BasicTransform]]:
+    return _class_index(_exports_signature())
 
 
 def public_transform_names() -> tuple[str, ...]:
@@ -182,10 +194,10 @@ def _route_for_transform(name: str, transform_cls: type[BasicTransform]) -> str:
     return "crop_bbox" if name == "RandomCropNearBBox" else "image"
 
 
-def benchmark_specs() -> dict[str, TransformBenchmarkSpec]:
-    """Return the benchmark route for every public transform."""
+@lru_cache(maxsize=1)
+def _spec_index(signature: tuple[tuple[str, int], ...]) -> Mapping[str, TransformBenchmarkSpec]:
     specs: dict[str, TransformBenchmarkSpec] = {}
-    for name, transform_cls in _public_transform_classes().items():
+    for name, transform_cls in _class_index(signature).items():
         route = _route_for_transform(name, transform_cls)
         benchmark = route != "dedicated_tensor"
         specs[name] = TransformBenchmarkSpec(
@@ -196,7 +208,12 @@ def benchmark_specs() -> dict[str, TransformBenchmarkSpec]:
             benchmark=benchmark,
             reason=DEDICATED_TENSOR_BENCHMARK_TRANSFORMS.get(name, ""),
         )
-    return specs
+    return MappingProxyType(specs)
+
+
+def benchmark_specs() -> dict[str, TransformBenchmarkSpec]:
+    """Return the benchmark route for every public transform."""
+    return dict(_spec_index(_exports_signature()))
 
 
 def asv_case_ids() -> tuple[str, ...]:

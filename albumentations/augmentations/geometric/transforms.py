@@ -825,14 +825,16 @@ class Affine(BorderCopyInstances, DualTransform):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         height, width = output_shape
         result = np.empty((len(images), height, width, images.shape[-1]), dtype=images.dtype)
+        border_value = fit_fill(self.fill, images.shape[-1], "fill")
         for i, image in enumerate(images):
-            result[i] = warp_affine(
+            warp_affine(
                 image,
                 matrix,
                 dsize=(width, height),
                 flags=self.interpolation,
                 border_mode=self.border_mode,
-                border_value=fit_fill(self.fill, image.shape[-1], "fill"),
+                border_value=border_value,
+                dst=result[i],
             )
         return fgeometric.clip_if_interpolation_can_overshoot(
             cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result),
@@ -869,14 +871,16 @@ class Affine(BorderCopyInstances, DualTransform):
         height, width = output_shape
         result = np.zeros((len(masks), height, width, masks.shape[-1]), dtype=masks.dtype)
         # OpenCV cannot sample a plane without pixels; such masks stay background.
+        border_value = fit_fill(self.fill_mask, masks.shape[-1], "fill_mask") if masks.size else 0
         for i, mask in enumerate(masks if masks.size else ()):
-            result[i] = warp_affine(
+            warp_affine(
                 mask,
                 matrix,
                 flags=self.mask_interpolation,
                 border_mode=self.border_mode,
-                border_value=fit_fill(self.fill_mask, mask.shape[-1], "fill_mask"),
+                border_value=border_value,
                 dsize=(width, height),
+                dst=result[i],
             )
         return StackedMasks4D(result)
 
@@ -1262,6 +1266,42 @@ def _materialize_grid_elastic_params(
     return {**params, "generated_mesh": prepare_grid_elastic_geometry(params["generated_mesh"])}
 
 
+def _grid_elastic_pull_map(generated_mesh: Any, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the seam-marked (map_x, map_y) pull map of a GridElasticDeform mesh over a (height, width) frame."""
+    map_x = np.full((height, width), np.nan, dtype=np.float32)
+    map_y = np.full_like(map_x, np.nan)
+    owner = np.full((height, width), -1, dtype=np.int32)
+    geometry = prepare_grid_elastic_geometry(generated_mesh)
+    for cell_index, (matrix, contour) in enumerate(
+        zip(geometry.matrices, geometry.destination_contours, strict=True),
+    ):
+        try:
+            inverse = np.asarray(np.linalg.inv(np.asarray(matrix, dtype=np.float32)), dtype=np.float32)
+        except np.linalg.LinAlgError:
+            continue
+        polygon = contour.astype(np.int32, copy=False)
+        # A cell only owns pixels inside its contour, so projection and rasterization run on its clipped bounds.
+        left, top, box_width, box_height = cv2.boundingRect(polygon)
+        right, bottom = min(left + box_width, width), min(top + box_height, height)
+        left, top = max(left, 0), max(top, 0)
+        if right <= left or bottom <= top:
+            continue
+        window = (slice(top, bottom), slice(left, right))
+        source_x, source_y, finite = _project_points_2d(
+            inverse,
+            np.arange(left, right, dtype=np.float32)[np.newaxis, :],
+            np.arange(top, bottom, dtype=np.float32)[:, np.newaxis],
+        )
+        cell_mask = np.zeros((bottom - top, right - left), dtype=np.uint8)
+        cv2.fillConvexPoly(cell_mask, polygon - np.array([left, top], dtype=np.int32), 1)
+        active = (cell_mask != 0) & finite
+        map_x[window][active] = source_x[active]
+        map_y[window][active] = source_y[active]
+        owner[window][active] = cell_index
+    map_x, map_y = _mark_pull_map_seams(map_x, map_y, owner)
+    return map_x, map_y
+
+
 class GridElasticDeform(DualTransform):
     """Elastic deformations via a grid: displace control points and interpolate. num_grid_xy
     and magnitude control density and strength. Good for local stretching.
@@ -1457,28 +1497,8 @@ class GridElasticDeform(DualTransform):
         )
 
     def _apply_vector_field_target(self, target: str, field: np.ndarray, **params: Any) -> np.ndarray:
-        generated_mesh = params["generated_mesh"]
         height, width = field.shape[-3:-1] if field.ndim == 4 else field.shape[:2]
-        output_y, output_x = np.mgrid[:height, :width].astype(np.float32)
-        map_x = np.full((height, width), np.nan, dtype=np.float32)
-        map_y = np.full_like(map_x, np.nan)
-        owner = np.full((height, width), -1, dtype=np.int32)
-        geometry = prepare_grid_elastic_geometry(generated_mesh)
-        for cell_index, (matrix, contour) in enumerate(
-            zip(geometry.matrices, geometry.destination_contours, strict=True),
-        ):
-            try:
-                inverse = np.asarray(np.linalg.inv(np.asarray(matrix, dtype=np.float32)), dtype=np.float32)
-            except np.linalg.LinAlgError:
-                continue
-            source_x, source_y, finite = _project_points_2d(inverse, output_x, output_y)
-            cell_mask = np.zeros((height, width), dtype=np.uint8)
-            cv2.fillConvexPoly(cell_mask, contour.astype(np.int32, copy=False), 1)
-            active = (cell_mask != 0) & finite
-            map_x[active] = source_x[active]
-            map_y[active] = source_y[active]
-            owner[active] = cell_index
-        map_x, map_y = _mark_pull_map_seams(map_x, map_y, owner)
+        map_x, map_y = _grid_elastic_pull_map(params["generated_mesh"], height, width)
         return warp_vector_field_from_pull_map_2d(field, map_x, map_y, semantics=target)
 
 

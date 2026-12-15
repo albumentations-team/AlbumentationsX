@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 from albucore import exp as albucore_exp
 from numpy.typing import NDArray
@@ -37,15 +37,14 @@ def rgb_to_optical_density(
 
     """
     max_value = MAX_VALUES_BY_DTYPE[img.dtype]
-    pixels = img.reshape(-1, 3)
-    pixel_matrix = (
-        convert_dtype(pixels, np.float32)
-        if img.dtype.type is np.float16 and pixels.flags.c_contiguous
-        else np.ascontiguousarray(pixels).astype(np.float32, copy=True)
-    )
+    if img.dtype.type is np.float16 and img.flags.c_contiguous:
+        pixel_matrix = convert_dtype(img.reshape(-1, 3), np.float32)
+    else:
+        pixel_matrix = img.astype(np.float32, order="C").reshape(-1, 3)
     multiply = cast("_Cv2InPlaceOp", cv2.multiply)
     max_op = cast("_Cv2InPlaceOp", cv2.max)
-    multiply(pixel_matrix, 1.0 / max_value, dst=pixel_matrix)
+    if max_value != 1.0:
+        multiply(pixel_matrix, 1.0 / max_value, dst=pixel_matrix)
     max_op(pixel_matrix, eps, dst=pixel_matrix)
     cv2.log(pixel_matrix, dst=pixel_matrix)
     multiply(pixel_matrix, -1.0, dst=pixel_matrix)
@@ -480,65 +479,48 @@ def _build_residual_stain_matrix(stain_matrix: np.ndarray, tolerance: float) -> 
     return reconstruction_matrix
 
 
-def _apply_project_stain_affine(
-    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-    optical_density: np.ndarray,
+class StainAugmentationPlan(NamedTuple):
+    """Image-independent stain algebra for one basis and one set of perturbations.
+
+    `reconstruction_matrix` is None for the regularized two-stain "project" model, which also needs `base_affine`
+    (unperturbed) for pixels outside the tissue mask.
+    """
+
+    augmented_affine: np.ndarray
+    base_affine: np.ndarray | None
+    reconstruction_matrix: np.ndarray | None
+    augment_background: bool
+
+
+def _build_project_plan(
     stain_matrix: np.ndarray,
     scale_factors: np.ndarray,
     shift_values: np.ndarray,
     augment_background: bool,
     regularization: float,
-) -> np.ndarray:
+) -> StainAugmentationPlan:
     stain_correlation = stain_matrix @ stain_matrix.T + regularization * np.eye(2)
     deconvolution_matrix = np.linalg.solve(stain_correlation, stain_matrix)
-    augmented_affine = _build_stain_affine_matrix(
-        stain_matrix,
-        deconvolution_matrix,
-        scale_factors,
-        shift_values,
+    augmented_affine = _build_stain_affine_matrix(stain_matrix, deconvolution_matrix, scale_factors, shift_values)
+    base_affine = (
+        None
+        if augment_background
+        else _build_stain_affine_matrix(
+            stain_matrix,
+            deconvolution_matrix,
+            np.ones_like(scale_factors),
+            np.zeros_like(shift_values),
+        )
     )
-    if augment_background:
-        return _apply_stain_affine(optical_density, augmented_affine)
-
-    tissue_mask = get_tissue_mask(img)
-    if np.all(tissue_mask):
-        return _apply_stain_affine(optical_density, augmented_affine)
-
-    base_affine = _build_stain_affine_matrix(
-        stain_matrix,
-        deconvolution_matrix,
-        np.ones_like(scale_factors),
-        np.zeros_like(shift_values),
-    )
-    result = _apply_stain_affine(optical_density, base_affine)
-    if np.any(tissue_mask):
-        result[tissue_mask] = _apply_stain_affine(optical_density[tissue_mask], augmented_affine)
-    return result
+    return StainAugmentationPlan(augmented_affine, base_affine, None, augment_background)
 
 
-def _apply_residual_stain_affine(
-    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+def _build_residual_plan(
     reconstruction_matrix: np.ndarray,
     scale_factors: np.ndarray,
     shift_values: np.ndarray,
     augment_background: bool,
-) -> np.ndarray:
-    if augment_background:
-        deconvolution_matrix = np.linalg.inv(reconstruction_matrix).T
-        augmented_affine = _build_stain_affine_matrix(
-            reconstruction_matrix,
-            deconvolution_matrix,
-            scale_factors,
-            shift_values,
-        )
-        return _apply_stain_affine(rgb_to_optical_density(img), augmented_affine)
-
-    tissue_mask = get_tissue_mask(img)
-    tissue_count = np.count_nonzero(tissue_mask)
-    image_matrix = img.reshape(-1, 3)
-    if tissue_count == 0:
-        return image_matrix.copy()
-
+) -> StainAugmentationPlan:
     deconvolution_matrix = np.linalg.inv(reconstruction_matrix).T
     augmented_affine = _build_stain_affine_matrix(
         reconstruction_matrix,
@@ -546,18 +528,133 @@ def _apply_residual_stain_affine(
         scale_factors,
         shift_values,
     )
+    return StainAugmentationPlan(augmented_affine, None, reconstruction_matrix, augment_background)
+
+
+def _apply_project_stain_affine(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    optical_density: np.ndarray,
+    plan: StainAugmentationPlan,
+) -> np.ndarray:
+    if plan.augment_background:
+        return _apply_stain_affine(optical_density, plan.augmented_affine)
+
+    tissue_mask = get_tissue_mask(img)
+    if np.all(tissue_mask):
+        return _apply_stain_affine(optical_density, plan.augmented_affine)
+
+    result = _apply_stain_affine(optical_density, cast("np.ndarray", plan.base_affine))
+    if np.any(tissue_mask):
+        result[tissue_mask] = _apply_stain_affine(optical_density[tissue_mask], plan.augmented_affine)
+    return result
+
+
+def _apply_residual_stain_affine(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    plan: StainAugmentationPlan,
+) -> np.ndarray:
+    if plan.augment_background:
+        return _apply_stain_affine(rgb_to_optical_density(img), plan.augmented_affine)
+
+    tissue_mask = get_tissue_mask(img)
+    tissue_count = np.count_nonzero(tissue_mask)
+    image_matrix = img.reshape(-1, 3)
+    if tissue_count == 0:
+        return image_matrix.copy()
+
     if tissue_count == tissue_mask.size:
-        return _apply_stain_affine(rgb_to_optical_density(img), augmented_affine)
+        return _apply_stain_affine(rgb_to_optical_density(img), plan.augmented_affine)
     if tissue_count <= tissue_mask.size * _SPARSE_TISSUE_MAX_FRACTION:
         result = image_matrix.copy()
         tissue_od = rgb_to_optical_density(image_matrix[tissue_mask])
-        result[tissue_mask] = _apply_stain_affine(tissue_od, augmented_affine)
+        result[tissue_mask] = _apply_stain_affine(tissue_od, plan.augmented_affine)
         return result
 
-    result = _apply_stain_affine(rgb_to_optical_density(img), augmented_affine)
+    result = _apply_stain_affine(rgb_to_optical_density(img), plan.augmented_affine)
     background_mask = ~tissue_mask
     result[background_mask] = image_matrix[background_mask]
     return result
+
+
+def prepare_he_stain_augmentation(
+    stain_matrix: np.ndarray,
+    scale_factors: np.ndarray,
+    shift_values: np.ndarray,
+    augment_background: bool,
+    residual_mode: Literal["project", "preserve", "augment"] = "project",
+) -> StainAugmentationPlan:
+    """Validate a stain basis and perturbations and build the image-independent affine algebra once.
+
+    Pass the result to `apply_he_stain_plan` for every image that shares the basis. Arguments and errors are those of
+    `apply_he_stain_augmentation`.
+
+    Args:
+        stain_matrix (np.ndarray): Optical-density basis with shape `(2, 3)` or `(3, 3)`.
+        scale_factors (np.ndarray): Per-component multiplicative factors.
+        shift_values (np.ndarray): Per-component additive shifts.
+        augment_background (bool): Whether to adjust concentrations outside the tissue mask.
+        residual_mode (Literal['project', 'preserve', 'augment']): Third-component policy.
+
+    Returns:
+        StainAugmentationPlan: Matrices that do not depend on image content.
+
+    Raises:
+        ValueError: If the stain matrix, residual mode, or adjustment-vector shapes are invalid.
+
+    """
+    stain_matrix, scale_factors, shift_values = _validate_stain_augmentation_inputs(
+        stain_matrix,
+        scale_factors,
+        shift_values,
+        residual_mode,
+    )
+    regularization = 1e-6
+    if residual_mode == "project":
+        reconstruction_matrix = None
+    elif stain_matrix.shape == (3, 3):
+        reconstruction_matrix = stain_matrix
+    else:
+        reconstruction_matrix = _build_residual_stain_matrix(stain_matrix, regularization)
+    # Suppress numerical warnings for edge cases with extreme optical densities
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        if reconstruction_matrix is None:
+            component_slice = slice(None) if residual_mode == "project" else slice(2)
+            return _build_project_plan(
+                stain_matrix,
+                scale_factors[component_slice],
+                shift_values[component_slice],
+                augment_background,
+                regularization,
+            )
+        return _build_residual_plan(reconstruction_matrix, scale_factors, shift_values, augment_background)
+
+
+def apply_he_stain_plan(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    plan: StainAugmentationPlan,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply a prepared stain augmentation to one RGB image, keeping optical density and tissue selection local.
+
+    Args:
+        img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): RGB image with values in the dtype's
+            standard range.
+        plan (StainAugmentationPlan): Result of `prepare_he_stain_augmentation`.
+
+    Returns:
+        NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: RGB image with the input shape and dtype.
+
+    """
+    input_dtype = img.dtype
+    img = convert_dtype(img, np.float32)
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        if plan.reconstruction_matrix is None:
+            rgb_result = _apply_project_stain_affine(img, rgb_to_optical_density(img), plan)
+        else:
+            rgb_result = _apply_residual_stain_affine(img, plan)
+
+    result = rgb_result.reshape(img.shape)
+    result = result if input_dtype == np.float32 else convert_dtype(result, dtype=input_dtype)
+    return result if input_dtype == np.uint8 else clip(result, input_dtype)
 
 
 def apply_he_stain_augmentation(
@@ -618,60 +715,24 @@ def apply_he_stain_augmentation(
         ... )
 
     """
-    input_dtype = img.dtype
-    img = convert_dtype(img, np.float32)
-    stain_matrix, scale_factors, shift_values = _validate_stain_augmentation_inputs(
-        stain_matrix,
-        scale_factors,
-        shift_values,
-        residual_mode,
-    )
-    regularization = 1e-6
-    if residual_mode == "project":
-        reconstruction_matrix = None
-    elif stain_matrix.shape == (3, 3):
-        reconstruction_matrix = stain_matrix
-    else:
-        reconstruction_matrix = _build_residual_stain_matrix(stain_matrix, regularization)
-    # Suppress numerical warnings for edge cases with extreme optical densities
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        if reconstruction_matrix is None:
-            optical_density = rgb_to_optical_density(img)
-            component_slice = slice(None) if residual_mode == "project" else slice(2)
-            rgb_result = _apply_project_stain_affine(
-                img,
-                optical_density,
-                stain_matrix,
-                scale_factors[component_slice],
-                shift_values[component_slice],
-                augment_background,
-                regularization,
-            )
-        else:
-            rgb_result = _apply_residual_stain_affine(
-                img,
-                reconstruction_matrix,
-                scale_factors,
-                shift_values,
-                augment_background,
-            )
-
-    result = rgb_result.reshape(img.shape)
-    result = result if input_dtype == np.float32 else convert_dtype(result, dtype=input_dtype)
-    return result if input_dtype == np.uint8 else clip(result, input_dtype)
+    plan = prepare_he_stain_augmentation(stain_matrix, scale_factors, shift_values, augment_background, residual_mode)
+    return apply_he_stain_plan(img, plan)
 
 
 __all__ = [
     "STAIN_MATRICES",
     "MacenkoNormalizer",
     "SimpleNMF",
+    "StainAugmentationPlan",
     "StainNormalizer",
     "VahadaneNormalizer",
     "apply_he_stain_augmentation",
+    "apply_he_stain_plan",
     "get_normalizer",
     "get_tissue_mask",
     "normalize_vectors",
     "order_stains_combined",
+    "prepare_he_stain_augmentation",
     "rgb_to_optical_density",
 ]
 

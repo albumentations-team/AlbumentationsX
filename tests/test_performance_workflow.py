@@ -7,14 +7,14 @@ import re
 from pathlib import Path
 from typing import Any
 
-import yaml
+from tests.helpers.workflow_files import workflow_text, workflow_yaml
 
 PERFORMANCE_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "performance.yml"
 REPO_ROOT = PERFORMANCE_WORKFLOW.parents[2]
 
 
 def _performance_jobs() -> dict[str, dict[str, Any]]:
-    workflow = yaml.safe_load(PERFORMANCE_WORKFLOW.read_text())
+    workflow = workflow_yaml(PERFORMANCE_WORKFLOW)
     return workflow["jobs"]
 
 
@@ -23,7 +23,7 @@ def _job_run_text(job: dict[str, Any]) -> str:
 
 
 def test_performance_workflow_has_no_routine_pr_asv_or_false_green_paths() -> None:
-    text = PERFORMANCE_WORKFLOW.read_text()
+    text = workflow_text(PERFORMANCE_WORKFLOW)
     jobs = _performance_jobs()
 
     assert not {"benchmark_evidence", "pr_core_comparison"} & set(jobs)
@@ -56,14 +56,14 @@ def test_scheduled_release_comparison_is_bounded_and_strict() -> None:
     assert "git describe --tags --abbrev=0 --match '[0-9]*' HEAD^" in run_text
     assert "--require-comparison" in run_text
     assert "--fail-on-release-blockers" in run_text
-    assert not re.search(r"HEAD\^!", PERFORMANCE_WORKFLOW.read_text())
+    assert not re.search(r"HEAD\^!", workflow_text(PERFORMANCE_WORKFLOW))
 
 
 def test_pytorch_performance_is_manual_only() -> None:
     workflow_path = REPO_ROOT / ".github" / "workflows" / "pytorch-performance.yml"
-    workflow = yaml.safe_load(workflow_path.read_text())
+    workflow = workflow_yaml(workflow_path)
     trigger = workflow.get("on", workflow.get(True, {}))
-    text = workflow_path.read_text()
+    text = workflow_text(workflow_path)
 
     assert set(trigger) == {"workflow_dispatch"}
     assert 'CANDIDATE_REF="${INPUT_CANDIDATE_REF:-HEAD}"' in text
@@ -88,7 +88,7 @@ def test_asv_install_commands_are_separate_cpu_torch_steps() -> None:
 
 
 def test_every_asv_job_explicitly_uses_the_cpu_torch_runtime() -> None:
-    workflow = yaml.safe_load(PERFORMANCE_WORKFLOW.read_text())
+    workflow = workflow_yaml(PERFORMANCE_WORKFLOW)
     for job_name in ("asv_comparison", "scheduled_core_comparison"):
         setup_step = next(
             step for step in workflow["jobs"][job_name]["steps"] if step.get("uses") == "./.github/actions/setup-ci"

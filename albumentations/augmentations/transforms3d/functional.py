@@ -8,7 +8,7 @@ specifically designed for 3D data.
 
 import math
 import random
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from typing import Any, Literal, cast
 
@@ -290,21 +290,15 @@ def _normalized_axis(length: int) -> np.ndarray:
     return axis
 
 
-def _add_elastic_plane(
-    sampling_grid: np.ndarray,
+def _scaled_elastic_plane(
     control_coefficients: np.ndarray,
     dense_shape: tuple[int, int],
-    broadcast_axis: int,
-    coordinate_axes: tuple[int, int],
     component_scales: tuple[np.float32, np.float32],
-) -> None:
+) -> tuple[np.ndarray, np.ndarray]:
     dense_plane = fgeometric.expand_control_grid(control_coefficients, dense_shape)
-    for component_index in range(2):
-        dense_plane[component_index] *= component_scales[component_index]
-        sampling_grid[..., coordinate_axes[component_index]] += np.expand_dims(
-            dense_plane[component_index],
-            axis=broadcast_axis,
-        )
+    dense_plane[0] *= component_scales[0]
+    dense_plane[1] *= component_scales[1]
+    return dense_plane[0], dense_plane[1]
 
 
 def _as_elastic_control_coefficients(control_coefficients: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -329,41 +323,29 @@ def create_elastic_grid_3d(
     control_coefficients = _as_elastic_control_coefficients(control_coefficients)
     depth, height, width = volume_shape
     sampling_grid = np.empty((depth, height, width, 3), dtype=np.float32)
-    sampling_grid[..., 0] = _normalized_axis(width)
-    sampling_grid[..., 1] = _normalized_axis(height)[np.newaxis, :, np.newaxis]
-    sampling_grid[..., 2] = _normalized_axis(depth)[:, np.newaxis, np.newaxis]
+    x_axis = _normalized_axis(width)
+    y_axis = _normalized_axis(height)
+    z_axis = _normalized_axis(depth)
 
     if not control_coefficients:
+        sampling_grid[..., 0] = x_axis
+        sampling_grid[..., 1] = y_axis[np.newaxis, :, np.newaxis]
+        sampling_grid[..., 2] = z_axis[:, np.newaxis, np.newaxis]
         return sampling_grid
 
     plane_count = np.float32(3)
     depth_scale = np.float32(2.0 / (depth * plane_count))
     height_scale = np.float32(2.0 / (height * plane_count))
     width_scale = np.float32(2.0 / (width * plane_count))
-    _add_elastic_plane(
-        sampling_grid,
-        control_coefficients["xy"],
-        sampling_grid.shape[1:3],
-        0,
-        (0, 1),
-        (width_scale, height_scale),
-    )
-    _add_elastic_plane(
-        sampling_grid,
-        control_coefficients["xz"],
-        (sampling_grid.shape[0], sampling_grid.shape[-2]),
-        1,
-        (0, 2),
-        (width_scale, depth_scale),
-    )
-    _add_elastic_plane(
-        sampling_grid,
-        control_coefficients["yz"],
-        sampling_grid.shape[:2],
-        2,
-        (1, 2),
-        (height_scale, depth_scale),
-    )
+    xy_x, xy_y = _scaled_elastic_plane(control_coefficients["xy"], (height, width), (width_scale, height_scale))
+    xz_x, xz_z = _scaled_elastic_plane(control_coefficients["xz"], (depth, width), (width_scale, depth_scale))
+    yz_y, yz_z = _scaled_elastic_plane(control_coefficients["yz"], (depth, height), (height_scale, depth_scale))
+
+    # Each coordinate channel is its axis ramp plus two broadcast planes; the additions keep the original order
+    # (ramp, then the first plane, then the second) so the float32 result is unchanged, but every voxel is written once.
+    np.add(x_axis + xy_x, xz_x[:, np.newaxis, :], out=sampling_grid[..., 0])
+    np.add((y_axis[:, np.newaxis] + xy_y)[np.newaxis], yz_y[:, :, np.newaxis], out=sampling_grid[..., 1])
+    np.add((z_axis[:, np.newaxis] + xz_z)[:, np.newaxis, :], yz_z[:, :, np.newaxis], out=sampling_grid[..., 2])
     return sampling_grid
 
 
@@ -732,6 +714,27 @@ def _pad_3d_per_channel(
     return cast("VolumeType", result)
 
 
+def _constant_pad_3d(
+    volume: NDArray[np.generic], padding: tuple[int, int, int, int, int, int], value: float
+) -> NDArray[np.generic]:
+    """Pad a DHWC array with a constant by writing only the border slabs and one interior copy."""
+    front, back, top, bottom, left, right = padding
+    depth, height, width = volume.shape[:3]
+    # Cast like np.pad does, so out-of-range fills wrap instead of raising on assignment.
+    fill_value = np.asarray(value).astype(volume.dtype)
+    padded = np.empty(
+        (depth + front + back, height + top + bottom, width + left + right, *volume.shape[3:]), dtype=volume.dtype
+    )
+    padded[:front] = fill_value
+    padded[depth + front :] = fill_value
+    padded[front : depth + front, :top] = fill_value
+    padded[front : depth + front, height + top :] = fill_value
+    padded[front : depth + front, top : height + top, :left] = fill_value
+    padded[front : depth + front, top : height + top, width + left :] = fill_value
+    padded[front : depth + front, top : height + top, left : width + left] = volume
+    return padded
+
+
 def pad_3d_with_params(
     volume: VolumeType | torch.Tensor,
     padding: tuple[int, int, int, int, int, int],
@@ -754,8 +757,7 @@ def pad_3d_with_params(
         return _pad_3d_per_channel(volume, padding, value)
     # NumPy masks may use dtypes outside Albucore's uint8/float32/int16 contract.
     if isinstance(volume, np.ndarray) and volume.dtype not in (np.uint8, np.float32, np.int16):
-        pad_width = [*zip(padding[::2], padding[1::2], strict=True), (0, 0)]
-        return cast("VolumeType", np.pad(volume, pad_width, constant_values=value))
+        return cast("VolumeType", _constant_pad_3d(volume, padding, value))
     return pad3d(volume, padding, value)
 
 
@@ -859,6 +861,63 @@ def keypoints_rotate90_3d(
     return result
 
 
+_CUBE_TRANSFORMATIONS: dict[int, Callable[[np.ndarray], np.ndarray]] = {
+    # First 4: rotate around axis 0 (indices 0-3)
+    0: lambda x: x,
+    1: lambda x: np.rot90(x, k=1, axes=(1, 2)),
+    2: lambda x: np.rot90(x, k=2, axes=(1, 2)),
+    3: lambda x: np.rot90(x, k=3, axes=(1, 2)),
+    # Next 4: flip 180° about axis 1, then rotate around axis 0 (indices 4-7)
+    4: lambda x: x[::-1, :, ::-1],
+    5: lambda x: np.rot90(np.rot90(x, k=2, axes=(0, 2)), k=1, axes=(1, 2)),
+    6: lambda x: x[::-1, ::-1, :],
+    7: lambda x: np.rot90(np.rot90(x, k=2, axes=(0, 2)), k=3, axes=(1, 2)),
+    # Next 8: split between 90° and 270° about axis 1, then rotate around axis 2 (indices 8-15)
+    8: lambda x: np.rot90(x, k=1, axes=(0, 2)),
+    9: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 2)), k=1, axes=(0, 1)),
+    10: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 2)), k=2, axes=(0, 1)),
+    11: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim)),
+    12: lambda x: np.rot90(x, k=-1, axes=(0, 2)),
+    13: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 2)), k=1, axes=(0, 1)),
+    14: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 2)), k=2, axes=(0, 1)),
+    15: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 2)), k=3, axes=(0, 1)),
+    # Final 8: split between rotations about axis 2, then rotate around axis 1 (indices 16-23)
+    16: lambda x: np.rot90(x, k=1, axes=(0, 1)),
+    17: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 1)), k=1, axes=(0, 2)),
+    18: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 1)), k=2, axes=(0, 2)),
+    19: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim)),
+    20: lambda x: np.rot90(x, k=-1, axes=(0, 1)),
+    21: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=1, axes=(0, 2)),
+    22: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=2, axes=(0, 2)),
+    23: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=3, axes=(0, 2)),
+    # Reflected versions (24-47) - same as above but with initial reflection
+    24: lambda x: x[:, :, ::-1],
+    25: lambda x: x.transpose(0, 2, 1, *range(3, x.ndim)),
+    26: lambda x: x[:, ::-1, :],
+    27: lambda x: np.rot90(x[:, :, ::-1], k=3, axes=(1, 2)),
+    28: lambda x: x[::-1, :, :],
+    29: lambda x: np.rot90(x[::-1, :, :], k=1, axes=(1, 2)),
+    30: lambda x: x[::-1, ::-1, ::-1],
+    31: lambda x: np.rot90(x[::-1, :, :], k=-1, axes=(1, 2)),
+    32: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim)),
+    33: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[::-1, :, :],
+    34: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim))[::-1, ::-1, :],
+    35: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[:, ::-1, :],
+    36: lambda x: np.rot90(x[:, :, ::-1], k=-1, axes=(0, 2)),
+    37: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[::-1, ::-1, ::-1],
+    38: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim))[:, ::-1, ::-1],
+    39: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[:, :, ::-1],
+    40: lambda x: np.rot90(x[:, :, ::-1], k=1, axes=(0, 1)),
+    41: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[:, :, ::-1],
+    42: lambda x: x.transpose(1, 0, 2, *range(3, x.ndim)),
+    43: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[::-1, :, :],
+    44: lambda x: np.rot90(x[:, :, ::-1], k=-1, axes=(0, 1)),
+    45: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[:, ::-1, :],
+    46: lambda x: x.transpose(1, 0, 2, *range(3, x.ndim))[::-1, ::-1, :],
+    47: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[::-1, ::-1, ::-1],
+}
+
+
 def transform_cube(cube: np.ndarray, index: int) -> np.ndarray:
     """Reorient a cube with one of 48 exact cubic symmetries, using only axis permutations and
     reflections to move voxels without interpolation.
@@ -874,63 +933,7 @@ def transform_cube(cube: np.ndarray, index: int) -> np.ndarray:
     if not (0 <= index < 48):
         raise ValueError("Index must be between 0 and 47")
 
-    transformations = {
-        # First 4: rotate around axis 0 (indices 0-3)
-        0: lambda x: x,
-        1: lambda x: np.rot90(x, k=1, axes=(1, 2)),
-        2: lambda x: np.rot90(x, k=2, axes=(1, 2)),
-        3: lambda x: np.rot90(x, k=3, axes=(1, 2)),
-        # Next 4: flip 180° about axis 1, then rotate around axis 0 (indices 4-7)
-        4: lambda x: x[::-1, :, ::-1],
-        5: lambda x: np.rot90(np.rot90(x, k=2, axes=(0, 2)), k=1, axes=(1, 2)),
-        6: lambda x: x[::-1, ::-1, :],
-        7: lambda x: np.rot90(np.rot90(x, k=2, axes=(0, 2)), k=3, axes=(1, 2)),
-        # Next 8: split between 90° and 270° about axis 1, then rotate around axis 2 (indices 8-15)
-        8: lambda x: np.rot90(x, k=1, axes=(0, 2)),
-        9: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 2)), k=1, axes=(0, 1)),
-        10: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 2)), k=2, axes=(0, 1)),
-        11: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim)),
-        12: lambda x: np.rot90(x, k=-1, axes=(0, 2)),
-        13: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 2)), k=1, axes=(0, 1)),
-        14: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 2)), k=2, axes=(0, 1)),
-        15: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 2)), k=3, axes=(0, 1)),
-        # Final 8: split between rotations about axis 2, then rotate around axis 1 (indices 16-23)
-        16: lambda x: np.rot90(x, k=1, axes=(0, 1)),
-        17: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 1)), k=1, axes=(0, 2)),
-        18: lambda x: np.rot90(np.rot90(x, k=1, axes=(0, 1)), k=2, axes=(0, 2)),
-        19: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim)),
-        20: lambda x: np.rot90(x, k=-1, axes=(0, 1)),
-        21: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=1, axes=(0, 2)),
-        22: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=2, axes=(0, 2)),
-        23: lambda x: np.rot90(np.rot90(x, k=-1, axes=(0, 1)), k=3, axes=(0, 2)),
-        # Reflected versions (24-47) - same as above but with initial reflection
-        24: lambda x: x[:, :, ::-1],
-        25: lambda x: x.transpose(0, 2, 1, *range(3, x.ndim)),
-        26: lambda x: x[:, ::-1, :],
-        27: lambda x: np.rot90(x[:, :, ::-1], k=3, axes=(1, 2)),
-        28: lambda x: x[::-1, :, :],
-        29: lambda x: np.rot90(x[::-1, :, :], k=1, axes=(1, 2)),
-        30: lambda x: x[::-1, ::-1, ::-1],
-        31: lambda x: np.rot90(x[::-1, :, :], k=-1, axes=(1, 2)),
-        32: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim)),
-        33: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[::-1, :, :],
-        34: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim))[::-1, ::-1, :],
-        35: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[:, ::-1, :],
-        36: lambda x: np.rot90(x[:, :, ::-1], k=-1, axes=(0, 2)),
-        37: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[::-1, ::-1, ::-1],
-        38: lambda x: x.transpose(2, 1, 0, *range(3, x.ndim))[:, ::-1, ::-1],
-        39: lambda x: x.transpose(1, 2, 0, *range(3, x.ndim))[:, :, ::-1],
-        40: lambda x: np.rot90(x[:, :, ::-1], k=1, axes=(0, 1)),
-        41: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[:, :, ::-1],
-        42: lambda x: x.transpose(1, 0, 2, *range(3, x.ndim)),
-        43: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[::-1, :, :],
-        44: lambda x: np.rot90(x[:, :, ::-1], k=-1, axes=(0, 1)),
-        45: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[:, ::-1, :],
-        46: lambda x: x.transpose(1, 0, 2, *range(3, x.ndim))[::-1, ::-1, :],
-        47: lambda x: x.transpose(2, 0, 1, *range(3, x.ndim))[::-1, ::-1, ::-1],
-    }
-
-    return transformations[index](cube.copy())
+    return _CUBE_TRANSFORMATIONS[index](cube.copy())
 
 
 @handle_empty_array("keypoints")

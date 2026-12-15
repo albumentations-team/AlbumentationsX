@@ -13,6 +13,7 @@ from ._functional_color import (
 )
 from ._functional_shared import (
     MAX_VALUES_BY_DTYPE,
+    NUM_RGB_CHANNELS,
     ImageUInt8,
     add,
     add_weighted,
@@ -30,6 +31,7 @@ from ._functional_sharpness import (
 )
 
 _maybe_process_in_chunks = cast("Any", maybe_process_in_chunks)
+_SUN_FLARE_CHUNK_ELEMENTS = 2 * 1024 * 1024
 # Keep sustained-batch chunks on Albucore's large-array route while bounding temporary conversion memory.
 _FROM_FLOAT_BATCH_MIN_CHUNK_ELEMENTS = 512 * 1024
 
@@ -98,16 +100,18 @@ def add_snow_bleach(
     snow_point = (snow_point * max_value / 2) + (max_value / 3)
 
     image_hls = cv2.cvtColor(img, cv2.COLOR_RGB2HLS)
-    lightness_channel = image_hls[:, :, 1].astype(np.float32)
-
-    mask = lightness_channel < snow_point
-    lightness_channel[mask] *= brightness_coeff
-
-    image_hls[:, :, 1] = (
-        clip(lightness_channel, out=lightness_channel)
-        if img.dtype == np.float32
-        else clip(lightness_channel, img.dtype)
-    )
+    if img.dtype == np.uint8:
+        # Lightness takes 256 values, so the threshold, scaling and clipping run once per value, not per pixel.
+        levels = np.arange(256, dtype=np.float32)
+        levels[levels < snow_point] *= brightness_coeff
+        lightness_lut = clip(levels, np.uint8)
+        # H and S pass through unchanged; one interleaved lookup touches only the lightness plane's values.
+        identity = np.arange(256, dtype=np.uint8)
+        image_hls = cv2.LUT(image_hls, np.stack([identity, lightness_lut, identity], axis=-1)[:, None, :])
+    else:
+        lightness_channel = image_hls[:, :, 1]
+        np.multiply(lightness_channel, brightness_coeff, out=lightness_channel, where=lightness_channel < snow_point)
+        np.clip(lightness_channel, 0, max_value, out=lightness_channel)
 
     result = cast(
         "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", cv2.cvtColor(image_hls, cv2.COLOR_HLS2RGB)
@@ -226,22 +230,18 @@ def add_snow_texture(
     depth_effect = np.linspace(1, 0.2, rows, dtype=np.float32)[:, np.newaxis]
     snow_texture *= depth_effect
 
-    snow_layer = (snow_texture[:, :, np.newaxis] * (max_value * snow_point)).astype(
-        np.float32,
-    )
+    snow_layer = (snow_texture * (max_value * snow_point)).astype(np.float32, copy=False)
 
-    # Blend snow with original image using numpy to allow broadcasting across channels
     # Only apply the snow intensity to the V (brightness) channel to preserve hue
-    img_with_snow = img_hsv.copy()
-    img_with_snow[:, :, 2] += snow_layer[:, :, 0]
+    img_with_snow = img_hsv
+    img_with_snow[:, :, 2] += snow_layer
 
-    # Add a slight blue tint to simulate cool snow color
+    # Blend with a slight blue tint to simulate cool snow color: 0.85 * x + (0.15 * snow_point) * tint per channel
     hue_max = 180 if img.dtype == np.uint8 else 360
-    blue_tint_value = (0.6 * hue_max, 0.75 * max_value, 1.0 * max_value)
-
-    blue_tint = np.full_like(img_with_snow, blue_tint_value)
-
-    img_with_snow = 0.85 * img_with_snow + (0.15 * snow_point) * blue_tint
+    blue_tint = np.array((0.6 * hue_max, 0.75 * max_value, 1.0 * max_value), dtype=np.float32)
+    blue_tint *= np.float32(0.15 * snow_point)
+    img_with_snow *= np.float32(0.85)
+    img_with_snow += blue_tint
 
     # Clip H, S, and V channels before converting back to RGB using dynamic max bounds
     img_with_snow[:, :, 0] = np.clip(img_with_snow[:, :, 0], 0, hue_max)
@@ -295,38 +295,66 @@ def add_rain(
 
     """
     img, input_dtype = to_uint8_working_image(img)
-    if not rain_drops.size:
-        return restore_uint8_working_image(img.copy(), input_dtype)
-
+    rain_layer = render_rain_layer(img.shape, slant, drop_length, drop_width, drop_color, blur_value, rain_drops)
     img = img.copy()
+    if rain_layer is not None:
+        _blend_rain_layer(img, rain_layer, brightness_coefficient)
+    return restore_uint8_working_image(img, input_dtype)
 
-    # Pre-allocate rain layer
-    rain_layer = np.zeros_like(img, dtype=np.uint8)
 
-    end_points = rain_drops + np.array([[slant, drop_length]])  # This creates correct shape
+def add_rain_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    slant: float,
+    drop_length: int,
+    drop_width: int,
+    drop_color: tuple[int, int, int],
+    blur_value: int,
+    brightness_coefficient: float,
+    rain_drops: np.ndarray,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Add the same rain to every image of a same-shape (N, H, W, C) batch.
 
-    # Stack arrays properly - both must be same shape arrays
-    lines = np.stack((rain_drops, end_points), axis=1)  # Use tuple and proper axis
-
-    cv2.polylines(
-        rain_layer,
-        [line.astype(np.int32) for line in lines],
-        False,
-        drop_color,
-        drop_width,
-        lineType=cv2.LINE_4,
+    The rain layer depends only on the image shape and the drops, so it is rasterized and blurred once. Each frame is
+    then saturated-added and brightness-scaled on its own, exactly as `add_rain` does for a single image.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    working = working.copy() if working is images else working
+    rain_layer = render_rain_layer(
+        working.shape[1:], slant, drop_length, drop_width, drop_color, blur_value, rain_drops
     )
+    if rain_layer is not None:
+        for frame in working:
+            _blend_rain_layer(frame, rain_layer, brightness_coefficient)
+    return restore_uint8_working_image(working, input_dtype)
 
+
+def render_rain_layer(
+    image_shape: tuple[int, ...],
+    slant: float,
+    drop_length: int,
+    drop_width: int,
+    drop_color: tuple[int, int, int],
+    blur_value: int,
+    rain_drops: np.ndarray,
+) -> np.ndarray | None:
+    """Rasterize and blur the uint8 rain layer for an (H, W, C) shape, or return None when there are no drops."""
+    if not rain_drops.size:
+        return None
+    rain_layer = np.zeros(image_shape, dtype=np.uint8)
+    end_points = rain_drops + np.array([[slant, drop_length]])
+    lines = np.stack((rain_drops, end_points), axis=1).astype(np.int32)
+    cv2.polylines(rain_layer, list(lines), False, drop_color, drop_width, lineType=cv2.LINE_4)
     if blur_value > 1:
         cv2.blur(rain_layer, (blur_value, blur_value), dst=rain_layer)
+    return rain_layer
 
+
+def _blend_rain_layer(img: np.ndarray, rain_layer: np.ndarray, brightness_coefficient: float) -> None:
+    """Saturated-add the rain layer into `img` in place, then scale brightness, as a uint8 working image."""
     cv2.add(img, rain_layer, dst=img)
-
     if brightness_coefficient != 1.0:
         multiply = cast("Any", cv2.multiply)
         multiply(img, brightness_coefficient, dst=img, dtype=cv2.CV_8U)
-
-    return restore_uint8_working_image(img, input_dtype)
 
 
 def get_fog_particle_radiuses(
@@ -411,6 +439,84 @@ def add_fog(
     cv2.GaussianBlur(blur_view, (blur_size, blur_size), 0, dst=blur_view)
 
     return restore_uint8_working_image(clip(result, out=result), input_dtype)
+
+
+def fog_coverage_counts(
+    image_shape: tuple[int, int],
+    fog_particle_positions: list[tuple[int, int]],
+    fog_particle_radiuses: list[int],
+) -> np.ndarray:
+    """Count how many fog circles cover each pixel of an (H, W) image.
+
+    Circles are rasterized with `cv2.circle` into their image-clipped bounding boxes, the same pixels `add_fog` blends.
+    The count map is uint16 unless there are more than 65535 particles.
+    """
+    height, width = image_shape
+    count_type = cv2.CV_16U if len(fog_particle_positions) <= np.iinfo(np.uint16).max else cv2.CV_32S
+    counts = np.zeros((height, width), dtype=np.uint16 if count_type == cv2.CV_16U else np.int32)
+    for (x, y), radius in zip(fog_particle_positions, fog_particle_radiuses, strict=True):
+        y_min, y_max = max(0, y - radius), min(height, y + radius + 1)
+        x_min, x_max = max(0, x - radius), min(width, x + radius + 1)
+        if y_min >= y_max or x_min >= x_max:
+            continue
+        disk = np.zeros((y_max - y_min, x_max - x_min), dtype=np.uint8)
+        cv2.circle(disk, (x - x_min, y - y_min), radius, 1, -1)
+        region = counts[y_min:y_max, x_min:x_max]
+        cv2.add(region, disk, dst=region, dtype=count_type)
+    return counts
+
+
+def fog_blend_tables(alpha: float, max_count: int) -> np.ndarray:
+    """Return a (K + 1, 256) uint8 table whose row k is one fog blend repeated k times, with K <= max_count.
+
+    Row 0 is the identity. One blend is computed by `cv2.addWeighted` itself, so each row reproduces k sequential
+    blends of a white overlay exactly, including the rounding of every intermediate step. Repeated blending converges
+    to a fixed point, after which the rows stop changing and K is cut short; a larger count reuses the last row.
+    """
+    levels = np.arange(256, dtype=np.uint8).reshape(1, 256)
+    white = np.full_like(levels, 255)
+    rows = [levels[0]]
+    for _ in range(max_count):
+        blended = cv2.addWeighted(white, alpha, rows[-1].reshape(1, 256), 1 - alpha, 0)[0]
+        if np.array_equal(blended, rows[-1]):
+            break
+        rows.append(blended)
+    return np.stack(rows)
+
+
+def add_fog_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    fog_intensity: float,
+    alpha_coef: float,
+    fog_particle_positions: list[tuple[int, int]],
+    fog_particle_radiuses: list[int],
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Add the same fog to every image of a same-shape (N, H, W, C) batch with one or three channels.
+
+    Particle centers, radii and opacity are shared, so the circles are rasterized once into a coverage-count map.
+    Each pixel is then blended `count` times through a precomputed table, which gives the same bytes as `add_fog`.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    height, width = working.shape[1:3]
+    alpha = alpha_coef * fog_intensity
+    counts = fog_coverage_counts((height, width), fog_particle_positions, fog_particle_radiuses)
+    tables = fog_blend_tables(alpha, int(counts.max()))
+    index_type = np.uint16 if tables.size <= np.iinfo(np.uint16).max + 1 else np.int32
+    row_offsets = np.minimum(counts, len(tables) - 1).astype(index_type)
+    row_offsets *= 256
+    flat_tables = tables.reshape(-1)
+
+    blur_size = max(3, min(height, width) // 30)
+    if blur_size % 2 == 0:
+        blur_size += 1
+
+    result = np.empty_like(working)
+    for source, destination in zip(working, result, strict=True):
+        for channel in range(source.shape[-1]):
+            destination[..., channel] = flat_tables[row_offsets + source[..., channel]]
+        blur_view = destination[..., 0] if destination.shape[-1] == 1 else destination
+        cv2.GaussianBlur(blur_view, (blur_size, blur_size), 0, dst=blur_view)
+    return restore_uint8_working_image(result, input_dtype)
 
 
 def _grow_bounds(bounds: list[int], x: int, y: int, radius: int, width: int, height: int) -> None:
@@ -538,6 +644,64 @@ def add_sun_flare_overlay(
     return restore_uint8_working_image(output, input_dtype)
 
 
+def render_sun_flare_physics_layer(
+    height: int,
+    width: int,
+    flare_center: tuple[int, int],
+    src_radius: int,
+    src_color: tuple[int, ...],
+    circles: list[Any],
+) -> NDArray[np.float32]:
+    """Render the (H, W, 3) float32 flare layer of `add_sun_flare_physics_based`.
+
+    The layer depends only on the image shape and the flare parameters, not on pixel values, so one layer serves
+    every image of a same-shape batch.
+    """
+    flare_layer = np.zeros((height, width, NUM_RGB_CHANNELS), dtype=np.float32)
+
+    cv2.circle(flare_layer, flare_center, src_radius, src_color, -1)
+
+    # Add lens diffraction spikes
+    for angle in [0, 45, 90, 135]:
+        end_point = (
+            int(flare_center[0] + np.cos(np.radians(angle)) * max(width, height)),
+            int(flare_center[1] + np.sin(np.radians(angle)) * max(width, height)),
+        )
+        cv2.line(flare_layer, flare_center, end_point, src_color, 2)
+
+    # Add flare circles
+    for _, center, size, color in circles:
+        cv2.circle(flare_layer, center, int(size**0.33), color, -1)
+
+    flare_layer = cast("NDArray[np.float32]", cv2.GaussianBlur(flare_layer, (0, 0), sigmaX=15, sigmaY=15))
+
+    y = np.arange(height, dtype=np.float32)[:, np.newaxis] - flare_center[1]
+    x = np.arange(width, dtype=np.float32)[np.newaxis, :] - flare_center[0]
+    mask = cast("NDArray[np.float32]", x * x + y * y)
+    mask = albucore_sqrt(mask, out=mask)
+    mask *= np.float32(1 / (max(width, height) * 0.7))
+    np.clip(mask, 0, 1, out=mask)
+    np.subtract(1, mask, out=mask)
+
+    flare_layer *= mask[..., np.newaxis]
+
+    # Add chromatic aberration
+    channels = list(cv2.split(flare_layer))
+    channels[0] = cv2.GaussianBlur(
+        channels[0],
+        (0, 0),
+        sigmaX=3,
+        sigmaY=3,
+    )  # Blue channel
+    channels[2] = cv2.GaussianBlur(
+        channels[2],
+        (0, 0),
+        sigmaX=5,
+        sigmaY=5,
+    )  # Red channel
+    return cast("NDArray[np.float32]", cv2.merge(channels))
+
+
 def add_sun_flare_physics_based(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     flare_center: tuple[int, int],
@@ -610,55 +774,35 @@ def add_sun_flare_physics_based(
     img, input_dtype = to_uint8_working_image(img)
     output = img.copy()
     height, width = img.shape[:2]
-
-    flare_layer = np.zeros_like(img, dtype=np.float32)
-
-    # Add the main sun
-    cv2.circle(flare_layer, flare_center, src_radius, src_color, -1)
-
-    # Add lens diffraction spikes
-    for angle in [0, 45, 90, 135]:
-        end_point = (
-            int(flare_center[0] + np.cos(np.radians(angle)) * max(width, height)),
-            int(flare_center[1] + np.sin(np.radians(angle)) * max(width, height)),
-        )
-        cv2.line(flare_layer, flare_center, end_point, src_color, 2)
-
-    # Add flare circles
-    for _, center, size, color in circles:
-        cv2.circle(flare_layer, center, int(size**0.33), color, -1)
-
-    flare_layer = cast("NDArray[np.float32]", cv2.GaussianBlur(flare_layer, (0, 0), sigmaX=15, sigmaY=15))
-
-    y = np.arange(height, dtype=np.float32)[:, np.newaxis] - flare_center[1]
-    x = np.arange(width, dtype=np.float32)[np.newaxis, :] - flare_center[0]
-    mask = x * x + y * y
-    mask = albucore_sqrt(mask, out=mask)
-    mask *= np.float32(1 / (max(width, height) * 0.7))
-    np.clip(mask, 0, 1, out=mask)
-    np.subtract(1, mask, out=mask)
-
-    flare_layer *= mask[..., np.newaxis]
-
-    # Add chromatic aberration
-    channels = list(cv2.split(flare_layer))
-    channels[0] = cv2.GaussianBlur(
-        channels[0],
-        (0, 0),
-        sigmaX=3,
-        sigmaY=3,
-    )  # Blue channel
-    channels[2] = cv2.GaussianBlur(
-        channels[2],
-        (0, 0),
-        sigmaX=5,
-        sigmaY=5,
-    )  # Red channel
-    flare_layer = cast("NDArray[np.float32]", cv2.merge(channels))
+    flare_layer = render_sun_flare_physics_layer(height, width, flare_center, src_radius, src_color, circles)
 
     # Blend the flare with the original image using screen blending
     result = 255 - ((255 - output) * (255 - flare_layer) / 255)
     return restore_uint8_working_image(clip(result, np.dtype(np.uint8)), input_dtype)
+
+
+def add_sun_flare_physics_based_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    flare_center: tuple[int, int],
+    src_radius: int,
+    src_color: tuple[int, ...],
+    circles: list[Any],
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `add_sun_flare_physics_based` to every image of a same-shape (N, H, W, 3) batch.
+
+    The flare layer and its screen-blend complement are rendered once and broadcast over frame chunks.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    height, width = working.shape[1:3]
+    flare_layer = render_sun_flare_physics_layer(height, width, flare_center, src_radius, src_color, circles)
+    complement = 255 - flare_layer
+    frames_per_chunk = max(1, _SUN_FLARE_CHUNK_ELEMENTS // working[0].size)
+    result = np.empty_like(working)
+    for start in range(0, len(working), frames_per_chunk):
+        stop = start + frames_per_chunk
+        blended = 255 - ((255 - working[start:stop]) * complement / 255)
+        result[start:stop] = clip(blended, np.dtype(np.uint8))
+    return restore_uint8_working_image(result, input_dtype)
 
 
 def add_shadow(
@@ -686,15 +830,30 @@ def add_shadow(
     max_value = MAX_VALUES_BY_DTYPE[np.uint8]
 
     img_shadowed = img.copy()
-    poly_mask = np.zeros((img.shape[0], img.shape[1], 1), dtype=np.uint8)
+    image_height, image_width = img.shape[:2]
+    poly_mask = np.zeros((image_height, image_width, 1), dtype=np.uint8)
+    shadowed_indices = np.empty((image_height, image_width), dtype=bool)
 
     for vertices, shadow_intensity in zip(vertices_list, intensities, strict=True):
-        poly_mask[:] = 0
+        poly_mask.fill(0)
         cv2.fillPoly(poly_mask, [vertices], (max_value,))
 
-        shadowed_indices = poly_mask[:, :, 0] == max_value
-        darkness = 1 - shadow_intensity
-        img_shadowed[shadowed_indices] = clip(img_shadowed[shadowed_indices] * darkness, np.dtype(np.uint8))
+        # Only the polygon's bounding box can be shadowed; darken it in place under the mask.
+        x, y, width, height = cv2.boundingRect(vertices)
+        x_min, x_max = max(x, 0), min(x + width, image_width)
+        y_min, y_max = max(y, 0), min(y + height, image_height)
+        if x_min >= x_max or y_min >= y_max:
+            continue
+        region = img_shadowed[y_min:y_max, x_min:x_max]
+        mask_region = shadowed_indices[y_min:y_max, x_min:x_max]
+        np.equal(poly_mask[y_min:y_max, x_min:x_max, 0], max_value, out=mask_region)
+        np.multiply(
+            region,
+            1 - shadow_intensity,
+            out=region,
+            where=mask_region.reshape((*mask_region.shape, *(1,) * (img.ndim - 2))),
+            casting="unsafe",
+        )
 
     return restore_uint8_working_image(img_shadowed, input_dtype)
 
@@ -1086,43 +1245,80 @@ def apply_atmospheric_fog(
         img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input image (H, W, C).
         density (float): Fog density factor.
         fog_color (tuple[float, ...]): Color of the fog, values in [0, max_val].
-        depth_map (np.ndarray): (H, W) float32 array with values in [0, 1], where 1 is farthest.
+        depth_map (np.ndarray): float32 array with values in [0, 1], where 1 is farthest, shaped (H, W) or (H, 1).
 
     Returns:
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Image with fog applied.
 
     """
-    num_channels = img.shape[-1]
+    transmission, fog_term = atmospheric_fog_terms(density, fog_color, depth_map, img.shape[-1])
+    result = np.multiply(img, transmission, dtype=np.float32)
+    np.add(result, fog_term, out=result)
+    return clip(result, img.dtype)
+
+
+def atmospheric_fog_terms(
+    density: float,
+    fog_color: tuple[float, ...],
+    depth_map: np.ndarray,
+    num_channels: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Return the image-independent terms of atmospheric fog: transmission (H, W, 1) and fog_color * (1 - transmission).
+
+    Both depend only on the depth map, density and color, so one pair serves every image of a same-shape batch.
+    """
     transmission = np.multiply(depth_map, np.float32(-density), dtype=np.float32)
-    transmission = albucore_exp(transmission, out=transmission)[:, :, np.newaxis]
+    transmission = cast("NDArray[np.float32]", albucore_exp(transmission, out=transmission))[:, :, np.newaxis]
 
     fog_array = np.array(fog_color, dtype=np.float32)
     if len(fog_array) < num_channels:
         fog_array = np.pad(fog_array, (0, num_channels - len(fog_array)), mode="edge")
     fog_array = fog_array[:num_channels].reshape(1, 1, -1)
 
-    result = np.multiply(img, transmission, dtype=np.float32)
-    np.subtract(np.float32(1.0), transmission, out=transmission)
-    np.add(result, fog_array * transmission, out=result)
+    complement = np.subtract(np.float32(1.0), transmission, dtype=np.float32)
+    return transmission, np.multiply(fog_array, complement, dtype=np.float32)
 
-    return clip(result, img.dtype)
+
+def apply_atmospheric_fog_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    density: float,
+    fog_color: tuple[float, ...],
+    depth_map: np.ndarray,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `apply_atmospheric_fog` to a same-shape (N, H, W, C) batch, computing the exponential once."""
+    transmission, fog_term = atmospheric_fog_terms(density, fog_color, depth_map, images.shape[-1])
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        blended = np.multiply(source, transmission, dtype=np.float32)
+        np.add(blended, fog_term, out=blended)
+        destination[...] = clip(blended, images.dtype)
+    return result
 
 
 __all__ = [
     "add_fog",
+    "add_fog_images",
     "add_gravel",
     "add_rain",
+    "add_rain_images",
     "add_shadow",
     "add_shadow_batch",
     "add_snow_bleach",
     "add_snow_texture",
     "add_sun_flare_overlay",
     "add_sun_flare_physics_based",
+    "add_sun_flare_physics_based_images",
     "apply_atmospheric_fog",
+    "apply_atmospheric_fog_images",
+    "atmospheric_fog_terms",
+    "fog_blend_tables",
+    "fog_coverage_counts",
     "generate_snow_textures",
     "get_fog_particle_radiuses",
     "get_mud_params",
     "get_rain_params",
+    "render_rain_layer",
+    "render_sun_flare_physics_layer",
     "spatter_mud",
     "spatter_mud_batch",
     "spatter_rain",

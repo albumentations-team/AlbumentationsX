@@ -342,3 +342,68 @@ def test_automatic_water_refraction_resolution_rises_for_short_wavelengths(monke
     A.WaterRefraction(wavelength_range=(0.1, 0.1), p=1.0)(image=image)
 
     assert map_shapes == [(1024, 1024), (256, 256)]
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 300), (300, 1), (33, 47), (70, 91)])
+@pytest.mark.parametrize("cap", [0, 64 * 1024, 256 * 1024])
+@pytest.mark.parametrize("num_control_points", [2, 4])
+def test_thin_plate_spline_blocked_grid_matches_the_full_basis_bytes(
+    shape: tuple[int, int],
+    cap: int,
+    num_control_points: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rng = np.random.default_rng(137)
+    source = fgeometric.generate_control_points(num_control_points)
+    weights, affine = fgeometric.compute_tps_weights(source, source + rng.normal(0, 0.02, source.shape))
+    expected = distortion._apply_tps_basis(distortion._tps_grid_basis(shape, source), weights, affine)
+
+    monkeypatch.setattr(distortion, "_TPS_GRID_BASIS_MAX_BYTES", cap)
+    result = distortion._tps_transform_grid(shape, num_control_points, source, weights, affine)
+
+    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32), strict=True)
+
+
+def test_thin_plate_spline_grid_points_match_the_row_major_grid() -> None:
+    height, width = 5, 7
+    points = distortion._tps_grid_points((height, width))
+
+    np.testing.assert_array_equal(points[:, 0], np.tile(np.arange(width, dtype=np.float32) / width, height))
+    np.testing.assert_array_equal(points[:, 1], np.repeat(np.arange(height, dtype=np.float32) / height, width))
+    np.testing.assert_array_equal(distortion._tps_grid_points((height, width), 9, 21), points[9:21])
+
+
+def test_thin_plate_spline_uncached_grid_never_builds_the_full_basis(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(distortion, "_TPS_GRID_BASIS_MAX_BYTES", 64 * 1024)
+    source = fgeometric.generate_control_points(3)
+    weights, affine = fgeometric.compute_tps_weights(source, source)
+    block_sizes: list[int] = []
+    original = distortion._tps_basis
+
+    def recording(points: np.ndarray, control_points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        block_sizes.append(len(points))
+        return original(points, control_points)
+
+    monkeypatch.setattr(distortion, "_tps_basis", recording)
+
+    result = distortion._tps_transform_grid((200, 300), 3, source, weights, affine)
+
+    assert result.shape == (200 * 300, 2)
+    assert sum(block_sizes) == 200 * 300
+    assert len(block_sizes) > 1
+    assert max(block_sizes) < 200 * 300
+    assert all(size % distortion._TPS_BLOCK_PIXEL_MULTIPLE == 0 for size in block_sizes[:-1])
+
+
+@pytest.mark.parametrize("cap", [0, 4 * 1024])
+def test_thin_plate_spline_tiny_blocks_stay_within_float32_rounding(cap: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = (70, 91)
+    rng = np.random.default_rng(137)
+    source = fgeometric.generate_control_points(4)
+    weights, affine = fgeometric.compute_tps_weights(source, source + rng.normal(0, 0.02, source.shape))
+    expected = distortion._apply_tps_basis(distortion._tps_grid_basis(shape, source), weights, affine)
+
+    monkeypatch.setattr(distortion, "_TPS_GRID_BASIS_MAX_BYTES", cap)
+    result = distortion._tps_transform_grid(shape, 4, source, weights, affine)
+
+    np.testing.assert_allclose(result, expected, rtol=0, atol=1e-5)

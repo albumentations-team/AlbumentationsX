@@ -1137,3 +1137,61 @@ class TestColorize:
         )(image=img)["image"]
 
         np.testing.assert_array_equal(ours, pil_out)
+
+
+def _colorize_with_float64_interp(
+    img: np.ndarray,
+    black: tuple[int, int, int],
+    white: tuple[int, int, int],
+    mid: tuple[int, int, int] | None,
+    mid_value: int,
+) -> np.ndarray:
+    """Oracle: the previous floating-point colorize, one float64 np.interp per color channel."""
+    colors = np.array([black, white] if mid is None else [black, mid, white], dtype=np.float32) / 255.0
+    positions = np.array([0.0, 1.0] if mid is None else [0.0, mid_value / 255.0, 1.0], dtype=np.float32)
+    out = np.empty((*img.shape[:-1], 3), dtype=np.float32)
+    for channel in range(3):
+        out[..., channel : channel + 1] = np.interp(img, positions, colors[:, channel])
+    return out
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize("shape", [(37, 29, 1), (3, 16, 16, 1)])
+@pytest.mark.parametrize(
+    ("mid", "mid_value"),
+    [
+        (None, 0),
+        ((200, 10, 30), 100),
+        ((200, 10, 30), 1),
+        ((200, 10, 30), 254),
+        ((200, 10, 30), 0),
+        ((200, 10, 30), 255),
+    ],
+)
+def test_colorize_floating_ramp_matches_the_float64_interp_oracle(
+    dtype: type, shape: tuple[int, ...], mid: tuple[int, int, int] | None, mid_value: int
+) -> None:
+    rng = np.random.default_rng(0)
+    # Values below 0 and above 1 check that the end colors are held.
+    img = (rng.random(shape) * 1.4 - 0.2).astype(dtype)
+    img.flat[:3] = (0.0, 1.0, mid_value / 255.0)
+    original = img.copy()
+    black, white = (10, 20, 30), (250, 200, 100)
+
+    result = fpixel.colorize(img, black, white, mid, mid_value)
+
+    expected = _colorize_with_float64_interp(img, black, white, mid, mid_value)
+    assert result.dtype == dtype
+    assert result.shape == (*shape[:-1], 3)
+    np.testing.assert_allclose(result.astype(np.float32), expected, rtol=0, atol=1e-6 if dtype == np.float32 else 6e-4)
+    np.testing.assert_array_equal(img, original)
+
+
+def test_colorize_floating_ramp_stays_inside_the_unit_range_at_a_rounding_boundary() -> None:
+    img = np.full((4, 4, 1), np.float32(1 / 255), dtype=np.float32)
+
+    result = fpixel.colorize(img, (1, 1, 1), (0, 0, 0), (255, 255, 255), 1)
+
+    assert result.max() <= 1.0
+    assert result.min() >= 0.0
+    np.testing.assert_array_equal(result, 1.0)

@@ -399,3 +399,139 @@ def test_mask_dropout_inpaints_one_float32_channel_without_rounding() -> None:
     result = A.Compose([A.MaskDropout(fill="inpaint_ns", p=1)], seed=137)(image=image, mask=mask)["image"]
 
     np.testing.assert_array_equal(result[..., 0], cv2.inpaint(image, mask, 3, cv2.INPAINT_NS))
+
+
+def _mosaic_cells(dtype: type, counts: tuple[int, ...]) -> dict[tuple[int, int, int, int], dict[str, np.ndarray]]:
+    rng = np.random.default_rng(len(counts))
+    corners = [(0, 0, 20, 20), (20, 0, 40, 20), (0, 20, 20, 40), (20, 20, 40, 40)]
+    return {
+        corner: {"masks": (rng.random((count, 20, 20, 1)) * 9).astype(dtype)}
+        for corner, count in zip(corners, counts, strict=False)
+    }
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("fill", [0, 3])
+@pytest.mark.parametrize("counts", [(3, 0, 2, 4), (1, 1, 1, 1), (5,)])
+@pytest.mark.parametrize("pattern", ["all", "none", "alternating", "random"])
+def test_assemble_mosaic_masks_with_keep_equals_assembling_then_selecting(
+    dtype: type, fill: int, counts: tuple[int, ...], pattern: str
+) -> None:
+    cells = _mosaic_cells(dtype, counts)
+    total = sum(counts)
+    keep = {
+        "all": np.ones(total, dtype=bool),
+        "none": np.zeros(total, dtype=bool),
+        "alternating": np.arange(total) % 2 == 0,
+        "random": np.random.default_rng(total).random(total) > 0.5,
+    }[pattern]
+
+    full = fmixing.assemble_mosaic_instance_masks_stack(cells, (40, 40), np.dtype(dtype), fill, 1)
+    filtered = fmixing.assemble_mosaic_instance_masks_stack(cells, (40, 40), np.dtype(dtype), fill, 1, keep=keep)
+
+    np.testing.assert_array_equal(filtered, full[keep], strict=True)
+
+
+def test_assemble_mosaic_masks_ignores_a_keep_vector_of_the_wrong_length() -> None:
+    cells = _mosaic_cells(np.uint8, (3, 2))
+
+    full = fmixing.assemble_mosaic_instance_masks_stack(cells, (40, 40), np.dtype(np.uint8), 0, 1)
+    mismatched = fmixing.assemble_mosaic_instance_masks_stack(
+        cells, (40, 40), np.dtype(np.uint8), 0, 1, keep=np.ones(4, dtype=bool)
+    )
+
+    np.testing.assert_array_equal(mismatched, full, strict=True)
+
+
+def _sample_centers_with_full_coordinate_vectors(
+    eligible_mask: np.ndarray, num_holes: int, random_generator: np.random.Generator
+) -> np.ndarray:
+    ys, xs = np.nonzero(eligible_mask)
+    indices = random_generator.integers(0, len(ys), size=num_holes)
+    return np.column_stack((xs[indices], ys[indices])).astype(np.int32)
+
+
+@pytest.mark.parametrize(
+    ("shape", "density"),
+    [((1, 1), 1.0), ((7, 3), 0.5), ((64, 48), 0.9), ((100, 100), 0.05), ((33, 129), 1.0)],
+)
+@pytest.mark.parametrize("num_holes", [1, 5, 40])
+def test_guided_coarse_dropout_uniform_centers_match_the_full_coordinate_oracle(
+    shape: tuple[int, int], density: float, num_holes: int
+) -> None:
+    rng = np.random.default_rng(0)
+    eligible = rng.random(shape) < density
+    eligible.flat[rng.integers(0, eligible.size)] = True
+
+    actual_generator = np.random.default_rng(7)
+    expected_generator = np.random.default_rng(7)
+    actual = A.GuidedCoarseDropout._sample_centers_uniform(eligible, num_holes, actual_generator)
+    expected = _sample_centers_with_full_coordinate_vectors(eligible, num_holes, expected_generator)
+
+    assert actual.dtype == np.int32
+    np.testing.assert_array_equal(actual, expected)
+    assert actual_generator.integers(0, 2**32) == expected_generator.integers(0, 2**32)  # identical stream consumption
+
+
+def _fill_mask_with_grayscale_full_image(img: np.ndarray, dropout_mask: np.ndarray) -> np.ndarray:
+    """Oracle: the previous implementation, which converted the whole image before masking."""
+    img = img.copy()
+    dropout_mask = dropout_mask.astype(bool, copy=False)
+    num_channels = img.shape[-1]
+    if num_channels == 1:
+        return img
+    grayscale = fdropout.grayscale_to_multichannel(fdropout.to_gray_average(img), num_channels)
+    img[dropout_mask] = grayscale[dropout_mask]
+    return img
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float16])
+@pytest.mark.parametrize("shape", [(40, 50, 1), (40, 50, 2), (40, 50, 3), (30, 30, 5), (1, 1, 3)])
+@pytest.mark.parametrize("coverage", [0.0, 0.05, 0.5, 1.0])
+def test_fill_mask_with_grayscale_matches_the_full_image_oracle(
+    dtype: type, shape: tuple[int, int, int], coverage: float
+) -> None:
+    rng = np.random.default_rng(0)
+    img = (
+        (rng.random(shape) * 255).astype(np.uint8)
+        if dtype is np.uint8
+        else rng.random(shape, dtype=np.float32).astype(dtype)
+    )
+    mask = rng.random(shape[:2]) < coverage if coverage < 1 else np.ones(shape[:2], dtype=bool)
+    before = img.copy()
+
+    result = fdropout.fill_mask_with_grayscale(img, mask)
+
+    np.testing.assert_array_equal(result, _fill_mask_with_grayscale_full_image(img, mask))
+    np.testing.assert_array_equal(img, before)
+    assert result.dtype == img.dtype
+    assert not np.shares_memory(result, img)
+
+
+def _cutout_on_volume_inpaint_via_list(volume: np.ndarray, holes: np.ndarray, fill: str) -> np.ndarray:
+    """Oracle: the previous implementation, which copied the volume and stacked a Python list of slices."""
+    volume = volume.copy()
+    return np.array([fdropout.apply_inpainting(img, holes, fill) for img in volume]).reshape(volume.shape)
+
+
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns"])
+@pytest.mark.parametrize("shape", [(3, 40, 50, 3), (4, 32, 32, 1), (2, 64, 48, 3)])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float16])
+def test_cutout_on_volume_inpaint_matches_the_list_oracle_and_keeps_the_input(
+    fill: str, shape: tuple[int, ...], dtype: type
+) -> None:
+    rng = np.random.default_rng(0)
+    if dtype is np.uint8:
+        volume = rng.integers(0, 256, shape, dtype=np.uint8)
+    else:
+        volume = rng.random(shape, dtype=np.float32).astype(dtype)
+    holes = np.array([[4, 4, 20, 20], [25, 10, 40, 30]], dtype=np.int32)
+    before = volume.copy()
+
+    result = fdropout.cutout_on_volume(volume, holes, fill, np.random.default_rng(0))
+
+    np.testing.assert_array_equal(result, _cutout_on_volume_inpaint_via_list(volume, holes, fill))
+    np.testing.assert_array_equal(volume, before)
+    assert result.shape == volume.shape
+    assert result.dtype == volume.dtype
+    assert not np.shares_memory(result, volume)

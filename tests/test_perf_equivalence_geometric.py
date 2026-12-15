@@ -419,3 +419,44 @@ def test_crop_of_masks_without_pixels_returns_background(transform: A.BasicTrans
 
     assert result.shape == (2, transform.height, transform.width, 1)
     assert not result.any()
+
+
+def _bboxes_from_masks_reference(masks: np.ndarray) -> np.ndarray:
+    """Per-mask scan of the occupied rows and columns, as `bboxes_from_masks` did before the argmax form."""
+    if masks.ndim == 2:
+        masks = masks[np.newaxis, ...]
+    rows = np.any(masks, axis=-1)
+    cols = np.any(masks, axis=1)
+    bboxes = np.zeros((masks.shape[0], 4), dtype=np.int32)
+    for i, (row, col) in enumerate(zip(rows, cols, strict=True)):
+        if not np.any(row) or not np.any(col):
+            bboxes[i] = [-1, -1, -1, -1]
+        else:
+            y_min, y_max = np.where(row)[0][[0, -1]]
+            x_min, x_max = np.where(col)[0][[0, -1]]
+            bboxes[i] = [x_min, y_min, x_max + 1, y_max + 1]
+    return bboxes
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 5, 7), (10, 40, 50), (3, 1, 9), (4, 9, 1), (2, 1, 1), (1, 0, 8), (2, 6, 0), (3, 0, 0), (0, 4, 4)]
+)
+@pytest.mark.parametrize("density", [0.0, 0.001, 0.05, 0.5, 1.0])
+@pytest.mark.parametrize("dtype", [np.uint8, np.bool_, np.float32])
+def test_bboxes_from_masks_matches_the_per_mask_scan(shape: tuple[int, ...], density: float, dtype: type) -> None:
+    masks = (np.random.default_rng(sum(shape)).random(shape) < density).astype(dtype)
+
+    result = bboxes_from_masks(masks)
+
+    np.testing.assert_array_equal(result, _bboxes_from_masks_reference(masks), strict=True)
+    assert result.dtype == np.int32
+
+
+def test_bboxes_from_masks_accepts_a_single_mask() -> None:
+    mask = np.zeros((6, 8), dtype=np.uint8)
+    mask[2:4, 3:7] = 1
+
+    np.testing.assert_array_equal(bboxes_from_masks(mask), np.array([[3, 2, 7, 4]], dtype=np.int32), strict=True)
+    np.testing.assert_array_equal(
+        bboxes_from_masks(np.zeros((6, 8), dtype=np.uint8)), np.array([[-1, -1, -1, -1]], dtype=np.int32), strict=True
+    )

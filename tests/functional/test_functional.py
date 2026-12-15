@@ -8,13 +8,18 @@ import pytest
 from albucore import MAX_VALUES_BY_DTYPE, clip, convert_dtype, get_opencv_max_channels
 from sklearn.decomposition import NMF
 
+import albumentations as A
 import albumentations.augmentations.blur.functional as fblur
 import albumentations.augmentations.geometric.functional as fgeometric
+import albumentations.augmentations.pixel._functional_color as fcolor
 import albumentations.augmentations.pixel._functional_illumination as fillumination
 import albumentations.augmentations.pixel._functional_sharpness as fsharpness
 import albumentations.augmentations.pixel._functional_torchvision as ftorchvision
+import albumentations.augmentations.pixel._functional_weather as fweather
 import albumentations.augmentations.pixel.functional as fpixel
 from albumentations.augmentations.medical import functional as fmedical
+from albumentations.augmentations.pixel._functional_shared import apply_cv2_filter
+from albumentations.augmentations.pixel.color_basic import _volume_collection_exposure_gains
 from albumentations.core.type_definitions import d4_group_elements
 from tests.conftest import (
     IMAGES,
@@ -1189,8 +1194,19 @@ def test_chromatic_aberration_matches_strided_channel_reference(dtype: type[np.g
     camera = np.array([[width, 0, width / 2], [0, height, height / 2], [0, 0, 1]], dtype=np.float32)
     red_coeffs = np.array([0.1, 0.06, 0, 0], dtype=np.float32)
     blue_coeffs = np.array([-0.1, -0.06, 0, 0], dtype=np.float32)
-    red = fsharpness._distort_channel(working[..., 0], camera, red_coeffs, height, width, cv2.INTER_LINEAR)
-    blue = fsharpness._distort_channel(working[..., 2], camera, blue_coeffs, height, width, cv2.INTER_LINEAR)
+
+    def maps_for(coeffs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return cv2.initUndistortRectifyMap(
+            cameraMatrix=camera,
+            distCoeffs=coeffs,
+            R=None,
+            newCameraMatrix=camera,
+            size=(width, height),
+            m1type=cv2.CV_32FC1,
+        )
+
+    red = fsharpness._distort_channel(working[..., 0], maps_for(red_coeffs), cv2.INTER_LINEAR)
+    blue = fsharpness._distort_channel(working[..., 2], maps_for(blue_coeffs), cv2.INTER_LINEAR)
     expected = convert_dtype(np.dstack((red, working[..., 1], blue)), dtype)
 
     result = fpixel.chromatic_aberration(image, 0.1, 0.06, -0.1, -0.06, cv2.INTER_LINEAR)
@@ -1199,6 +1215,271 @@ def test_chromatic_aberration_matches_strided_channel_reference(dtype: type[np.g
         result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
     )
     np.testing.assert_array_equal(image, before, strict=True)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_chromatic_aberration_images_matches_per_image_and_builds_maps_once(dtype, layout, monkeypatch) -> None:
+    base = np.random.default_rng(137).integers(0, 256, (5, 40, 60, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-4] if layout == "strided" else base.copy()
+    before = images.copy()
+    expected = np.stack(
+        [fpixel.chromatic_aberration(image, 0.1, 0.06, -0.1, -0.06, cv2.INTER_LINEAR) for image in images]
+    )
+
+    builds = 0
+    original = cv2.initUndistortRectifyMap
+
+    def counting(*args, **kwargs):
+        nonlocal builds
+        builds += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "initUndistortRectifyMap", counting)
+    result = fpixel.chromatic_aberration_images(images, 0.1, 0.06, -0.1, -0.06, cv2.INTER_LINEAR)
+
+    assert builds == 2
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_apply_atmospheric_fog_images_matches_per_image_and_computes_exp_once(
+    dtype, channels, layout, monkeypatch
+) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.integers(0, 256, (5, 30, 50, channels), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255 * (255 if dtype == np.float16 else 1)).astype(dtype)
+    images = base[:, :, 5:-5] if layout == "strided" else base[:, :, :40].copy()
+    before = images.copy()
+    depth_map = rng.random((30, 40)).astype(np.float32)
+    fog_color = (200.0, 190.0, 180.0)
+    expected = np.stack([fpixel.apply_atmospheric_fog(image, 1.7, fog_color, depth_map) for image in images])
+
+    exp_calls = 0
+    original = fweather.albucore_exp
+
+    def counting(*args, **kwargs):
+        nonlocal exp_calls
+        exp_calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fweather, "albucore_exp", counting)
+    result = fpixel.apply_atmospheric_fog_images(images, 1.7, fog_color, depth_map)
+
+    assert exp_calls == 1
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_atmospheric_fog_batch_returns_unsupported_dtype_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+
+    result = A.AtmosphericFog().apply_to_images(
+        images, density=1.0, depth_map=np.zeros((16, 16), dtype=np.float32), fog_color_scaled=None
+    )
+
+    assert result is images
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize("center", [(30, 20), (59, 39)])
+def test_lens_flare_batch_matches_per_image_and_renders_the_layer_once(dtype, layout, center, monkeypatch) -> None:
+    base = np.random.default_rng(137).integers(0, 256, (5, 40, 70, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-6] if layout == "strided" else base[:, :, :60].copy()
+    before = images.copy()
+    ghosts = [(center[0] - 5, center[1], 9, 0.5), (center[0] + 6, center[1] - 3, 4, 0.3), (0, 0, 2, 0.2)]
+    angles = np.array([0.3, 1.2, 2.5], dtype=np.float32)
+    expected = np.stack([fpixel.apply_lens_flare(image, center, ghosts, angles, 0.6, 3) for image in images])
+
+    blurs = 0
+    original_blur = cv2.GaussianBlur
+
+    def counting_blur(*args, **kwargs):
+        nonlocal blurs
+        blurs += 1
+        return original_blur(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "GaussianBlur", counting_blur)
+    result = A.LensFlare().apply_to_images(
+        images,
+        flare_center=center,
+        ghosts=ghosts,
+        starburst_angles=angles,
+        starburst_intensity=0.6,
+        bloom_radius=3,
+    )
+
+    assert blurs == 1 + 2  # one bloom blur and two ghosts with radius above 2, for the whole batch
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_lens_flare_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    with pytest.warns(UserWarning):
+        result = A.LensFlare().apply_to_images(
+            images,
+            flare_center=(4, 4),
+            ghosts=[],
+            starburst_angles=np.array([0.5], dtype=np.float32),
+            starburst_intensity=0.5,
+            bloom_radius=0,
+        )
+
+    assert result is images
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize("num_drops", [0, 1, 40])
+@pytest.mark.parametrize("brightness", [1.0, 0.7])
+def test_add_rain_images_matches_per_image_and_rasterizes_once(
+    dtype, layout, num_drops, brightness, monkeypatch
+) -> None:
+    rng = np.random.default_rng(137)
+    base = rng.integers(0, 256, (5, 48, 70, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        base = (base.astype(np.float32) / 255).astype(dtype)
+    images = base[:, :, 4:-6] if layout == "strided" else base[:, :, :60].copy()
+    before = images.copy()
+    drops = np.column_stack((rng.integers(0, 60, num_drops), rng.integers(0, 48, num_drops))).astype(np.float64)
+    args = (3.0, 12, 1, (200, 200, 200), 3, brightness, drops)
+    expected = np.stack([fpixel.add_rain(image, *args) for image in images])
+
+    polylines_calls = 0
+    original = cv2.polylines
+
+    def counting(*call_args, **call_kwargs):
+        nonlocal polylines_calls
+        polylines_calls += 1
+        return original(*call_args, **call_kwargs)
+
+    monkeypatch.setattr(cv2, "polylines", counting)
+    result = fpixel.add_rain_images(images, *args)
+
+    assert polylines_calls == (1 if num_drops else 0)
+    assert result.dtype == images.dtype
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_random_rain_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    result = A.RandomRain().apply_to_images(images, slant=1.0, drop_length=5, rain_drops=np.zeros((1, 2)))
+
+    assert result is images
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+@pytest.mark.parametrize(
+    ("alpha", "num_particles"),
+    [(0.08, 12), (0.3, 60), (0.9, 200), (1.0, 20), (0.0, 20), (0.02, 3000)],
+)
+def test_add_fog_images_matches_per_image_for_every_pixel_value(alpha, num_particles, layout, channels) -> None:
+    rng = np.random.default_rng(137)
+    height, width = 36, 44
+    # every uint8 value appears in every channel; particles hang over all four borders and repeat their centers
+    shape = (4, height, width + 8, channels)
+    base = np.resize(np.arange(256, dtype=np.uint8), shape)
+    images = base[:, :, 4:-4] if layout == "strided" else base[:, :, :width].copy()
+    before = images.copy()
+    positions = [
+        (int(x), int(y))
+        for x, y in zip(
+            rng.integers(-6, width + 6, num_particles), rng.integers(-6, height + 6, num_particles), strict=True
+        )
+    ]
+    positions[: num_particles // 4] = [positions[0]] * (num_particles // 4)
+    radiuses = [int(r) for r in rng.integers(1, 9, num_particles)]
+    expected = np.stack([fpixel.add_fog(image, 0.5, alpha / 0.5, positions, radiuses) for image in images])
+
+    result = fpixel.add_fog_images(images, 0.5, alpha / 0.5, positions, radiuses)
+
+    np.testing.assert_array_equal(result, expected, strict=True)
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_add_fog_images_matches_per_image_for_float_inputs(dtype) -> None:
+    rng = np.random.default_rng(3)
+    images = rng.random((3, 30, 40, 3)).astype(dtype)
+    positions = [(5, 5), (20, 15), (39, 29), (20, 15)]
+    radiuses = [4, 6, 5, 3]
+    expected = np.stack([fpixel.add_fog(image, 0.7, 0.4, positions, radiuses) for image in images])
+
+    result = fpixel.add_fog_images(images, 0.7, 0.4, positions, radiuses)
+
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+def test_add_fog_images_rasterizes_each_particle_once_for_the_whole_batch(monkeypatch) -> None:
+    images = np.random.default_rng(0).integers(0, 256, (6, 32, 32, 3), dtype=np.uint8)
+    circle_calls = 0
+    original = cv2.circle
+
+    def counting(*args, **kwargs):
+        nonlocal circle_calls
+        circle_calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "circle", counting)
+    fpixel.add_fog_images(images, 0.5, 0.3, [(8, 8), (20, 20), (31, 0)], [3, 4, 2])
+
+    assert circle_calls == 3
+
+
+def test_fog_coverage_counts_widens_to_int32_beyond_uint16_particles() -> None:
+    num_particles = np.iinfo(np.uint16).max + 1
+
+    counts = fpixel.fog_coverage_counts((3, 3), [(1, 1)] * num_particles, [1] * num_particles)
+
+    assert counts.dtype == np.int32
+    assert counts[1, 1] == num_particles
+
+
+def test_fog_blend_tables_stop_at_the_fixed_point() -> None:
+    tables = fpixel.fog_blend_tables(0.5, max_count=1000)
+
+    np.testing.assert_array_equal(tables[0], np.arange(256, dtype=np.uint8))
+    assert len(tables) < 1000
+    assert tables[-1, 255] == 255
+    np.testing.assert_array_equal(fpixel.fog_blend_tables(0.0, max_count=5), tables[:1])
+
+
+def test_random_fog_batch_returns_unsupported_channel_counts_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 1), dtype=np.uint8)
+
+    result = A.RandomFog().apply_to_images(images, particle_positions=[(4, 4)], radiuses=[3], intensity=0.5)
+
+    assert result is images
 
 
 @pytest.mark.parametrize("shape", [(100, 100, 3), (100, 100, 1), (100, 100, 5)])
@@ -1244,6 +1525,178 @@ def test_slic_output_regression(channels, expected_hash):
     labels = fpixel.slic(image, n_segments=13)
 
     assert hashlib.sha256(labels.tobytes()).hexdigest() == expected_hash
+
+
+def _reference_replace_segments_with_mean(image, segments, replace_samples):
+    """The unique-based algorithm, kept as an independent oracle."""
+    unique_labels = np.unique(segments)
+    replace_start = 1 if unique_labels[0] == 0 else 0
+    num_replaceable = len(unique_labels) - replace_start
+    if num_replaceable == 0:
+        return image.copy()
+    num_labels = int(unique_labels[-1]) + 1
+    replace_by_label = np.zeros(num_labels, dtype=bool)
+    replace_by_label[unique_labels[replace_start:]] = np.resize(
+        np.asarray(replace_samples, dtype=bool), num_replaceable
+    )
+    labels_flat = segments.reshape(-1)
+    replace_mask = replace_by_label[labels_flat]
+    result = image.copy()
+    result_flat = result.reshape(-1, result.shape[-1])
+    counts = np.bincount(labels_flat, minlength=num_labels)
+    nonempty = counts > 0
+    means = np.empty(num_labels, dtype=np.uint8)
+    for channel in range(result.shape[-1]):
+        sums = np.bincount(labels_flat, weights=result_flat[:, channel], minlength=num_labels)
+        means[nonempty] = np.rint(sums[nonempty] / counts[nonempty]).astype(np.uint8)
+        result_flat[replace_mask, channel] = means[labels_flat[replace_mask]]
+    return result
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("kind", ["constant", "constant_zero", "sparse_ids", "dense_ids", "no_zero_with_gaps", "two"])
+@pytest.mark.parametrize("replace_samples", [[True], [False], [True, False], [False, False, True], [True, True, False]])
+def test_replace_segments_with_mean_matches_the_unique_based_algorithm(channels, kind, replace_samples):
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 256, (24, 31, channels), dtype=np.uint8)
+    segments = {
+        "constant": np.full((24, 31), 7),
+        "constant_zero": np.zeros((24, 31)),
+        "sparse_ids": rng.choice(np.array([0, 3, 9, 40, 41]), (24, 31)),
+        "dense_ids": rng.integers(0, 60, (24, 31)),
+        "no_zero_with_gaps": rng.integers(1, 20, (24, 31)) * 2,
+        "two": rng.random((24, 31)) > 0.5,
+    }[kind].astype(np.int32)
+
+    result = ftorchvision._replace_segments_with_mean(image, segments, replace_samples)
+
+    expected = _reference_replace_segments_with_mean(image, segments, replace_samples)
+    np.testing.assert_array_equal(result, expected, strict=True)
+    assert result is not image
+    assert not np.shares_memory(result, image)
+
+
+def test_replace_segments_with_mean_skips_channel_sums_when_nothing_is_selected(monkeypatch):
+    image = np.random.default_rng(137).integers(0, 256, (16, 16, 3), dtype=np.uint8)
+    segments = np.random.default_rng(1).integers(1, 9, (16, 16)).astype(np.int32)
+    calls = []
+    original = np.bincount
+
+    def counting(*args, **kwargs):
+        calls.append(kwargs.get("weights") is not None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np, "bincount", counting)
+
+    result = ftorchvision._replace_segments_with_mean(image, segments, [False])
+
+    np.testing.assert_array_equal(result, image)
+    assert calls == [False]
+
+
+def test_replace_segments_with_mean_counts_labels_once(monkeypatch):
+    image = np.random.default_rng(137).integers(0, 256, (16, 16, 3), dtype=np.uint8)
+    segments = np.random.default_rng(1).integers(0, 9, (16, 16)).astype(np.int32)
+    unique_calls = []
+    unweighted = []
+    original_unique, original_bincount = np.unique, np.bincount
+
+    def counting_unique(*args, **kwargs):
+        unique_calls.append(1)
+        return original_unique(*args, **kwargs)
+
+    def counting_bincount(*args, **kwargs):
+        if kwargs.get("weights") is None:
+            unweighted.append(1)
+        return original_bincount(*args, **kwargs)
+
+    monkeypatch.setattr(np, "unique", counting_unique)
+    monkeypatch.setattr(np, "bincount", counting_bincount)
+
+    ftorchvision._replace_segments_with_mean(image, segments, [True])
+
+    assert unique_calls == []
+    assert len(unweighted) == 1
+
+
+def _slic_convergence_cases() -> dict[str, tuple[np.ndarray, int, float, int]]:
+    rng = np.random.default_rng(137)
+    return {
+        "zero": (np.zeros((128, 128, 3), np.uint8), 100, 10.0, 10),
+        "flat": (np.full((96, 120, 3), 200, np.uint8), 50, 10.0, 10),
+        "noise": (rng.integers(0, 256, (128, 128, 3), dtype=np.uint8), 100, 10.0, 10),
+        "blocks": (
+            np.kron(rng.integers(0, 256, (8, 8, 3), dtype=np.uint8), np.ones((16, 16, 1), np.uint8)),
+            64,
+            20.0,
+            30,
+        ),
+        "gray": (rng.integers(0, 256, (80, 100, 1), dtype=np.uint8), 30, 5.0, 10),
+        "five": (rng.integers(0, 256, (60, 70, 5), dtype=np.uint8), 20, 10.0, 10),
+        "float": (rng.random((64, 64, 3), dtype=np.float32), 16, 10.0, 10),
+        "tiny": (rng.integers(0, 256, (7, 9, 3), dtype=np.uint8), 50, 10.0, 10),
+    }
+
+
+# Labels of the ten-iteration implementation that never stopped early.
+_SLIC_FULL_ITERATION_HASHES = {
+    "zero": "33d23ef9f044e7c35daed90f3857906aa906002e399cb3b910b3c2aec9b25f2d",
+    "flat": "64b7b850d7d02fa60899eb086d0062558de844e45956b567d72729b0fb10e0ac",
+    "noise": "251c6f211e867c480f07ca0257d249f6daf5e19e5c98fa27d46efd46b4a64b98",
+    "blocks": "38c9d33e3d55b4963f9156b4e6529b7ef07b36b08613ec9831faf745565cde9b",
+    "gray": "3a1989e399c55e7401b3636d09a9080b5763ede64043cd00e67ef71bdb8cd1fc",
+    "five": "c7b52355bf5e0aaef99935b223a600472305cc2de74b8f70ff582e4b0936c5bf",
+    "float": "0c5d848ce2f9e3fd96819dc4f5249ff14dd510b148184259f965cbc8ac6bc9b8",
+    "tiny": "413d7cfd3a071c33af1045719d2d0224258fd3f637479c63f87efdea3fa4ec06",
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SLIC_FULL_ITERATION_HASHES))
+def test_slic_early_stop_keeps_the_full_iteration_labels(case):
+    image, n_segments, compactness, max_iterations = _slic_convergence_cases()[case]
+
+    labels = fpixel.slic(image, n_segments, compactness, max_iterations)
+
+    assert hashlib.sha256(labels.tobytes()).hexdigest() == _SLIC_FULL_ITERATION_HASHES[case]
+
+
+def test_slic_stops_updating_once_the_integer_centers_stabilize(monkeypatch):
+    updates = []
+    original = ftorchvision._update_slic_centers
+
+    def counting(*args, **kwargs):
+        updates.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ftorchvision, "_update_slic_centers", counting)
+    cases = _slic_convergence_cases()
+
+    fpixel.slic(cases["zero"][0], 100, 10.0, 10)
+    stabilized_updates = len(updates)
+    updates.clear()
+    fpixel.slic(cases["noise"][0], 100, 10.0, 10)
+
+    assert stabilized_updates <= 4
+    assert len(updates) == 9
+
+
+def test_slic_single_iteration_builds_no_coordinate_vectors(monkeypatch):
+    sizes = []
+    original = ftorchvision._slic_pixel_coordinates
+
+    def recording(height, width, needed):
+        result = original(height, width, needed)
+        sizes.append(len(result[0]))
+        return result
+
+    monkeypatch.setattr(ftorchvision, "_slic_pixel_coordinates", recording)
+    image = np.random.default_rng(137).integers(0, 256, (32, 32, 3), dtype=np.uint8)
+
+    one = fpixel.slic(image, 10, 10.0, 1)
+    two = fpixel.slic(image, 10, 10.0, 2)
+
+    assert sizes == [0, 32 * 32]
+    assert one.shape == two.shape == (32, 32)
 
 
 @pytest.mark.parametrize("channels", [1, 3, 5])
@@ -4333,3 +4786,460 @@ def test_grayscale_producers_preserve_explicit_channel(operation, shape, dtype):
     assert result.dtype == source.dtype
     assert np.isfinite(result).all()
     np.testing.assert_array_equal(source, original)
+
+
+def _reference_apply_halftone(img, dot_size, blend):
+    """The per-dot conversion implementation with one stencil per cell, kept as an independent oracle."""
+    img, input_dtype = fillumination.to_uint8_working_image(img)
+    img = np.ascontiguousarray(img)
+    height, width = img.shape[:2]
+    num_channels = img.shape[-1]
+    luminance = (
+        np.asarray(fillumination.mean(img, axis=-1)).astype(np.float32) / 255
+        if num_channels > 1
+        else img[..., 0].astype(np.float32) / 255
+    )
+    y_starts = np.arange(0, height, dot_size)
+    x_starts = np.arange(0, width, dot_size)
+    y_ends = np.minimum(y_starts + dot_size, height)
+    x_ends = np.minimum(x_starts + dot_size, width)
+    cell_counts = (y_ends - y_starts)[:, None] * (x_ends - x_starts)[None, :]
+    cell_colors = np.add.reduceat(np.add.reduceat(img.astype(np.uint32), y_starts, axis=0), x_starts, axis=1)
+    cell_colors //= cell_counts[..., None].astype(np.uint32)
+    cell_lum = np.add.reduceat(np.add.reduceat(luminance.astype(np.float64), y_starts, axis=0), x_starts, axis=1)
+    cell_radii = np.maximum(1, (dot_size * 0.5 * (cell_lum / cell_counts)).astype(np.int64))
+    canvas = np.zeros_like(img)
+    for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
+        for col, (x_start, x_end) in enumerate(zip(x_starts.tolist(), x_ends.tolist(), strict=True)):
+            radius = int(cell_radii[row, col])
+            color = cell_colors[row, col]
+            if num_channels > 4:
+                dot_mask = np.zeros((y_end - y_start, x_end - x_start), dtype=np.uint8)
+                cv2.circle(
+                    dot_mask, ((x_end - x_start) // 2, (y_end - y_start) // 2), radius, 255, -1, lineType=cv2.LINE_AA
+                )
+                canvas[y_start:y_end, x_start:x_end][dot_mask > 0] = color.astype(img.dtype)
+            else:
+                cv2.circle(
+                    canvas,
+                    ((x_start + x_end) // 2, (y_start + y_end) // 2),
+                    radius,
+                    tuple(color.tolist()) if num_channels > 1 else int(color[0]),
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
+    if blend > 0:
+        return fillumination.restore_uint8_working_image(
+            fillumination.add_weighted(img, blend, canvas, 1.0 - blend), input_dtype
+        )
+    return fillumination.restore_uint8_working_image(canvas, input_dtype)
+
+
+@pytest.mark.parametrize("channels", [1, 2, 3, 4, 5, 7])
+@pytest.mark.parametrize("shape", [(64, 64), (97, 131), (33, 50), (8, 300)])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("dot_size", [2, 5, 8, 16, 40])
+@pytest.mark.parametrize("blend", [0.0, 0.4])
+def test_halftone_matches_the_per_dot_reference_bytes(channels, shape, dtype, dot_size, blend):
+    base = np.random.default_rng(137).random((*shape, channels), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+
+    result = fillumination.apply_halftone(image, dot_size, blend)
+
+    expected = _reference_apply_halftone(image, dot_size, blend)
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(image, before, strict=True)
+
+
+def test_halftone_shares_one_stencil_per_distinct_cell_size_and_radius(monkeypatch):
+    image = np.random.default_rng(1).integers(0, 256, (50, 70, 6), dtype=np.uint8)
+    circles = []
+    original = cv2.circle
+
+    def recording(img, center, radius, *args, **kwargs):
+        circles.append((img.shape, radius))
+        return original(img, center, radius, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "circle", recording)
+
+    fillumination.apply_halftone(image, 10, 0.0)
+
+    assert len(circles) == len(set(circles))
+    assert len(circles) < 5 * 7
+
+
+def _sun_flare_circles(height, width, count, seed):
+    rng = np.random.default_rng(seed)
+    return [
+        (
+            float(rng.uniform(0.05, 0.2)),
+            (int(rng.integers(0, width)), int(rng.integers(0, height))),
+            int(rng.integers(20, 3000)),
+            tuple(int(v) for v in rng.integers(180, 256, 3)),
+        )
+        for _ in range(count)
+    ]
+
+
+def _sun_flare_batch(dtype, shape, seed):
+    base = np.random.default_rng(seed).random(shape, dtype=np.float32)
+    return (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("shape", [(1, 64, 64, 3), (4, 97, 131, 3), (3, 40, 200, 3), (5, 128, 128, 3)])
+@pytest.mark.parametrize("src_radius", [10, 40, 150])
+def test_sun_flare_physics_images_match_per_image_bytes(dtype, shape, src_radius):
+    images = _sun_flare_batch(dtype, shape, seed=shape[1])
+    before = images.copy()
+    height, width = shape[1:3]
+    center = (width // 3, height // 2)
+    color = (255, 240, 200)
+    circles = _sun_flare_circles(height, width, 6, seed=src_radius)
+
+    result = fweather.add_sun_flare_physics_based_images(images, center, src_radius, color, circles)
+
+    expected = np.stack(
+        [fweather.add_sun_flare_physics_based(frame, center, src_radius, color, circles) for frame in images]
+    )
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_sun_flare_physics_images_chunking_does_not_change_bytes(monkeypatch):
+    images = _sun_flare_batch(np.uint8, (7, 50, 60, 3), seed=3)
+    circles = _sun_flare_circles(50, 60, 4, seed=1)
+    whole = fweather.add_sun_flare_physics_based_images(images, (20, 25), 30, (255, 255, 200), circles)
+
+    monkeypatch.setattr(fweather, "_SUN_FLARE_CHUNK_ELEMENTS", 1)
+    chunked = fweather.add_sun_flare_physics_based_images(images, (20, 25), 30, (255, 255, 200), circles)
+
+    np.testing.assert_array_equal(chunked, whole, strict=True)
+
+
+def test_sun_flare_physics_images_render_the_flare_layer_once(monkeypatch):
+    images = _sun_flare_batch(np.uint8, (6, 40, 40, 3), seed=4)
+    calls = []
+    original = fweather.render_sun_flare_physics_layer
+
+    def spy(*args, **kwargs):
+        calls.append(args[:2])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fweather, "render_sun_flare_physics_layer", spy)
+
+    fweather.add_sun_flare_physics_based_images(images, (10, 10), 20, (255, 255, 255), [])
+
+    assert calls == [(40, 40)]
+
+
+@pytest.mark.parametrize("method", ["overlay", "physics_based"])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_random_sun_flare_batch_matches_per_image_functional(method, dtype, seed, monkeypatch):
+    images = _sun_flare_batch(dtype, (5, 96, 120, 3), seed=seed)
+    transform = A.RandomSunFlare(method=method, p=1)
+    sampled = []
+    batch_name = "add_sun_flare_physics_based_images" if method == "physics_based" else "add_sun_flare_overlay"
+    original = getattr(fpixel, batch_name)
+
+    def record(images, center, src_radius, src_color, circles):
+        sampled.append((center, src_radius, src_color, circles))
+        return original(images, center, src_radius, src_color, circles)
+
+    monkeypatch.setattr(fpixel, batch_name, record)
+
+    result = A.Compose([transform], seed=seed)(images=images.copy())["images"]
+
+    center, src_radius, src_color, circles = sampled[0]
+    per_image = fpixel.add_sun_flare_physics_based if method == "physics_based" else fpixel.add_sun_flare_overlay
+    expected = np.stack([per_image(frame, center, src_radius, src_color, circles) for frame in images])
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+
+
+@pytest.mark.parametrize("method", ["overlay", "physics_based"])
+def test_random_sun_flare_batch_unsupported_channels_returns_input(method):
+    images = np.random.default_rng(0).integers(0, 256, (3, 32, 32, 1), dtype=np.uint8)
+
+    result = A.RandomSunFlare(method=method, p=1).apply_to_images(images, flare_center=(5, 5), circles=[])
+
+    assert result is images
+
+
+def test_uint8_desaturation_midpoint_is_exact_for_every_channel_pair() -> None:
+    values = np.arange(256, dtype=np.uint8)
+    first, second = np.meshgrid(values, values)
+    volume = np.stack([first, second], axis=-1)[None]
+
+    result = fcolor.to_gray_desaturation(volume)
+
+    expected = ((first.astype(np.uint16) + second) >> 1).astype(np.uint8)[None, ..., None]
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+@pytest.mark.parametrize("channels", [3, 4, 7])
+def test_batch_desaturation_matches_the_widened_midpoint(channels: int) -> None:
+    batch = np.random.default_rng(channels).integers(0, 256, (3, 17, 19, channels), dtype=np.uint8)
+    before = batch.copy()
+
+    result = fcolor.to_gray_desaturation(batch)
+
+    wide = batch.max(axis=-1, keepdims=True).astype(np.uint16) + batch.min(axis=-1, keepdims=True)
+    np.testing.assert_array_equal(result, (wide >> 1).astype(np.uint8), strict=True)
+    np.testing.assert_array_equal(batch, before, strict=True)
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+def test_volume_channel_shuffle_matches_copy_then_index_with_the_same_layout(layout: str, dtype) -> None:
+    rng = np.random.default_rng(7)
+    base = rng.random((5, 9, 11, 5), dtype=np.float32)
+    volume = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    if layout == "F":
+        volume = np.asfortranarray(volume)
+    elif layout == "strided":
+        volume = np.concatenate([volume, volume], axis=2)[:, :, ::2]
+    order = [3, 0, 4, 1, 2]
+    before = volume.copy()
+
+    result = fcolor.volume_channel_shuffle(volume, order)
+
+    expected = volume.copy()[..., order]
+    np.testing.assert_array_equal(result, expected, strict=True)
+    assert result.strides == expected.strides
+    assert not np.shares_memory(result, volume)
+    np.testing.assert_array_equal(volume, before, strict=True)
+
+
+def _snow_bleach_reference(img: np.ndarray, snow_point: float, brightness_coeff: float) -> np.ndarray:
+    """Per-pixel bleach through a float32 lightness plane, as `add_snow_bleach` did before the lookup table."""
+    input_dtype = img.dtype
+    if input_dtype == np.float16:
+        img = convert_dtype(img, np.float32)
+    max_value = MAX_VALUES_BY_DTYPE[np.dtype(img.dtype)]
+    threshold = (snow_point * max_value / 2) + (max_value / 3)
+    hls = cv2.cvtColor(img, cv2.COLOR_RGB2HLS)
+    lightness = hls[:, :, 1].astype(np.float32)
+    lightness[lightness < threshold] *= brightness_coeff
+    hls[:, :, 1] = clip(lightness, img.dtype)
+    result = cv2.cvtColor(hls, cv2.COLOR_HLS2RGB)
+    return convert_dtype(result, input_dtype) if input_dtype == np.float16 else result
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("snow_point", [0.0, 0.3, 0.5, 1.0])
+@pytest.mark.parametrize("brightness_coeff", [0.7, 1.0, 1.5, 2.5])
+def test_add_snow_bleach_matches_the_per_pixel_reference_and_keeps_the_input(
+    dtype: type, snow_point: float, brightness_coeff: float
+) -> None:
+    rng = np.random.default_rng(11)
+    base = rng.random((37, 41, 3), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+
+    result = fweather.add_snow_bleach(image, snow_point, brightness_coeff)
+
+    np.testing.assert_array_equal(result, _snow_bleach_reference(image, snow_point, brightness_coeff), strict=True)
+    np.testing.assert_array_equal(image, before, strict=True)
+    assert not np.shares_memory(result, image)
+
+
+def test_add_snow_bleach_uint8_covers_every_lightness_value() -> None:
+    ramp = np.arange(256, dtype=np.uint8)
+    image = np.stack([ramp, ramp, ramp], axis=-1)[None]
+
+    result = fweather.add_snow_bleach(image, 0.5, 1.8)
+
+    np.testing.assert_array_equal(result, _snow_bleach_reference(image, 0.5, 1.8), strict=True)
+
+
+def test_ordered_dither_matches_the_digest_recorded_before_the_matrix_level_offset() -> None:
+    from albumentations.augmentations.pixel.dithering_functional import ordered_dither, ordered_dither_uint8
+
+    rng = np.random.default_rng(0)
+    digest = hashlib.sha256()
+    for shape in ((5, 7, 3), (33, 17, 1), (64, 64, 3), (40, 50, 5), (700, 900, 3)):
+        for n_colors in (2, 3, 4, 16):
+            for matrix_size in (2, 4, 8, 16):
+                image = rng.integers(0, 256, shape, dtype=np.uint8)
+                before = image.copy()
+                digest.update(ordered_dither_uint8(image, n_colors, matrix_size).tobytes())
+                np.testing.assert_array_equal(image, before, strict=True)
+                digest.update(ordered_dither(rng.random(shape, dtype=np.float32), n_colors, matrix_size).tobytes())
+
+    assert digest.hexdigest()[:12] == "379ef9d2972e"
+
+
+def test_vignette_mask_matches_the_digest_recorded_before_the_in_place_form() -> None:
+    digest = hashlib.sha256()
+    for height, width in ((1, 1), (1, 7), (7, 1), (33, 41), (100, 100), (480, 640), (1000, 3)):
+        for intensity in (0.0, 0.3, 0.5, 1.0):
+            for center_x, center_y in ((0.5, 0.5), (0.0, 1.0), (0.3, 0.8), (1.0, 0.0)):
+                mask = fillumination._create_vignette_mask(height, width, intensity, center_x, center_y)
+                assert mask.dtype == np.float32
+                assert mask.shape == (height, width)
+                digest.update(mask.tobytes() + str(mask.dtype).encode() + str(mask.shape).encode())
+
+    assert digest.hexdigest()[:12] == "da7193695590"
+
+
+@pytest.mark.parametrize("center_type", [float, np.float32, np.float64])
+def test_vignette_mask_is_float32_for_numpy_scalar_centers(center_type: type) -> None:
+    mask = fillumination._create_vignette_mask(33, 41, 0.5, center_type(0.3), center_type(0.8))
+
+    assert mask.dtype == np.float32
+    assert mask.shape == (33, 41)
+
+
+def _separable_convolve_via_input_copy(img: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    """Oracle: the previous implementation, which filtered in place inside a copy of the input."""
+    input_dtype = img.dtype
+    is_half = input_dtype.type is np.float16
+    working = np.array(img, dtype=np.float32 if is_half else input_dtype.newbyteorder("="), copy=True, order="C")
+    apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    result = np.clip(working, 0, 255 if input_dtype.type is np.uint8 else 1, out=working if not is_half else None)
+    if is_half:
+        result = result.astype(np.float16)
+    if not input_dtype.isnative:
+        result = result.astype(input_dtype)
+    return result
+
+
+def test_separable_convolve_matches_the_input_copy_oracle_and_leaves_input_untouched() -> None:
+    rng = np.random.default_rng(0)
+    gaussian = cv2.getGaussianKernel(5, 1.0).astype(np.float32).ravel()
+    sharpen = np.array([-1, 0, 3, 0, -1], np.float32)
+    for dtype in (np.uint8, np.float32, np.float16, ">f4"):
+        for channels in (1, 3, 5, 9):
+            if dtype is np.uint8:
+                image = (rng.random((40, 50, channels)) * 255).astype(np.uint8)
+            else:
+                image = rng.random((40, 50, channels), dtype=np.float32).astype(dtype)
+            for kernel in (gaussian, sharpen):
+                for source in (image, image[:, ::2]):
+                    before = source.copy()
+                    result = fpixel.separable_convolve(source, kernel)
+                    np.testing.assert_array_equal(source, before)
+                    assert not np.shares_memory(result, source)
+                    assert result.dtype == source.dtype
+                    np.testing.assert_array_equal(result, _separable_convolve_via_input_copy(source, kernel))
+
+
+def _exposure_multiply_oracle(images: np.ndarray, gains: np.ndarray) -> np.ndarray:
+    flattened = images.reshape(gains.size, -1)
+    return cv2.multiply(flattened, np.broadcast_to(gains.reshape(-1, 1), flattened.shape), dtype=cv2.CV_8U).reshape(
+        images.shape
+    )
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (3, 40, 50, 3),
+        (3, 100, 100, 3),
+        (4, 128, 128, 1),
+        (2, 3, 64, 64, 3),
+        (1, 200, 200, 5),
+        (2, 100, 100, 128),
+        (2, 100, 100, 129),
+    ],
+)
+@pytest.mark.parametrize("gain_dtype", [np.float32, np.float64])
+def test_exposure_match_batch_uint8_lookup_matches_the_multiply_oracle(
+    shape: tuple[int, ...], gain_dtype: type
+) -> None:
+    rng = np.random.default_rng(0)
+    images = rng.integers(0, 256, shape, dtype=np.uint8)
+    gains = rng.uniform(0, 3, shape[:-3]).astype(gain_dtype)
+    before = images.copy()
+
+    result = fcolor.exposure_match_batch(images, gains)
+
+    np.testing.assert_array_equal(result, _exposure_multiply_oracle(images, gains))
+    np.testing.assert_array_equal(images, before)
+    assert not np.shares_memory(result, images)
+
+
+@pytest.mark.parametrize("gain_dtype", [np.float32, np.float64])
+def test_exposure_match_batch_uint8_lookup_rounds_halfway_and_near_halfway_gains_like_multiply(
+    gain_dtype: type,
+) -> None:
+    ramp = np.arange(256, dtype=np.uint8)
+    images = np.tile(ramp, 118)[: 100 * 100 * 3].reshape(1, 100, 100, 3)
+    images = np.repeat(images, 12, axis=0)
+    gains = np.array(
+        [0.5, 1.5, 2.5, 0.0, 1.0, 3.99, 0.25, 0.75, 0.50000002, 0.49999998, 1.0000001, 254 / 255],
+        dtype=gain_dtype,
+    )
+
+    result = fcolor.exposure_match_batch(images, gains)
+
+    np.testing.assert_array_equal(result, _exposure_multiply_oracle(images, gains))
+
+
+def test_exposure_match_batch_uint8_lookup_accepts_fortran_and_strided_input() -> None:
+    rng = np.random.default_rng(0)
+    gains = np.array([0.7, 1.3], dtype=np.float32)
+    base = rng.integers(0, 256, (2, 100, 100, 6), dtype=np.uint8)
+    for images in (np.asfortranarray(base[..., :3]), base[..., ::2]):
+        result = fcolor.exposure_match_batch(images, gains)
+        np.testing.assert_array_equal(result, _exposure_multiply_oracle(np.ascontiguousarray(images), gains))
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5, 128, 129])
+@pytest.mark.parametrize("ensure_safe_output", [False, True])
+def test_brightness_contrast_batch_uint8_applies_one_table_per_image(channels: int, ensure_safe_output: bool) -> None:
+    rng = np.random.default_rng(0)
+    ramp = np.arange(256, dtype=np.uint8)
+    images = rng.integers(0, 256, (3, 64, 64, channels), dtype=np.uint8)
+    flat = images.reshape(3, -1)
+    flat[:, :256] = ramp  # every input value occurs, so the table can be read back from the output
+    before = images.copy()
+
+    result = ftorchvision.apply_brightness_contrast_torchvision_batch(
+        images, 1.3, 0.7, ensure_safe_output=ensure_safe_output
+    )
+
+    assert result.dtype == np.uint8
+    assert result.shape == images.shape
+    np.testing.assert_array_equal(images, before)
+    assert not np.shares_memory(result, images)
+    tables = result.reshape(3, -1)[:, :256]
+    expected = np.take_along_axis(tables, images.reshape(3, -1), axis=1).reshape(images.shape)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float16])
+@pytest.mark.parametrize("shape", [(0, 4, 8, 8, 3), (1, 3, 9, 7, 1), (3, 5, 16, 16, 3), (2, 4, 10, 10, 5)])
+@pytest.mark.parametrize("gain_range", [None, (0.5, 2.0)])
+def test_volume_collection_exposure_gains_match_the_float64_sum_oracle(
+    dtype: type, shape: tuple[int, ...], gain_range: tuple[float, float] | None
+) -> None:
+    rng = np.random.default_rng(0)
+    if dtype is np.uint8:
+        volumes = rng.integers(0, 256, shape, dtype=np.uint8)
+    else:
+        volumes = rng.random(shape, dtype=np.float32).astype(dtype)
+
+    result = _volume_collection_exposure_gains(volumes, 0.45, gain_range)
+
+    item_count, depth, height, width, channels = shape
+    if item_count == 0:
+        expected = np.ones(depth, dtype=np.float32)
+    else:
+        sums = np.sum(volumes, axis=(0, 2, 3, 4), dtype=np.float64)
+        means = sums / (item_count * height * width * channels * MAX_VALUES_BY_DTYPE[volumes.dtype])
+        expected = 0.45 / np.maximum(means, 1e-6)
+        if gain_range is not None:
+            expected = np.clip(expected, *gain_range)
+        expected = expected.astype(np.float32)
+    assert result.dtype == np.float32
+    np.testing.assert_array_equal(result, expected)

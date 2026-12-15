@@ -644,3 +644,70 @@ def test_out_of_range_volume_spikes_keep_fft_index_errors(coordinate: tuple[int,
 
     with pytest.raises(IndexError, match="out of bounds"):
         fmedical.k_space_spike(volume, np.array([coordinate]), 0.25)
+
+
+def _reference_k_space_spike_volume(volume, injections, intensity):
+    """The per-block add-and-copy implementation, kept as an independent oracle."""
+    spatial_shape = volume.shape[:3]
+    max_channel_mean = float(np.max(fmedical.albucore_mean(volume, axis="per_channel")))
+    depth_factors = np.empty((spatial_shape[0], 2 * len(injections)), dtype=np.float32)
+    plane_factors = np.empty((2 * len(injections), spatial_shape[1] * spatial_shape[-1]), dtype=np.float32)
+    for index, (coords, _) in enumerate(injections):
+        factors = [
+            np.exp(2j * np.pi * coord * np.arange(size) / size).astype(np.complex64)
+            for coord, size in zip(coords, spatial_shape, strict=True)
+        ]
+        plane = factors[1][:, None] * factors[2][None, :]
+        self_conjugate = all((2 * coord) % size == 0 for coord, size in zip(coords, spatial_shape, strict=True))
+        amplitude = np.float32(intensity * max_channel_mean * (1 if self_conjugate else 2))
+        depth_factors[:, 2 * index] = factors[0].real
+        depth_factors[:, 2 * index + 1] = factors[0].imag
+        plane_factors[2 * index] = (plane.real * amplitude).reshape(-1)
+        plane_factors[2 * index + 1] = (plane.imag * -amplitude).reshape(-1)
+    result = np.empty_like(volume, order="C")
+    channels_per_block = min(volume.shape[-1], spatial_shape[1])
+    rows_per_block = max(1, spatial_shape[1] // channels_per_block)
+    for depth in range(spatial_shape[0]):
+        noise = fmedical.matmul(depth_factors[depth : depth + 1], plane_factors).reshape(*spatial_shape[1:], 1)
+        for channel in range(0, volume.shape[-1], channels_per_block):
+            for row in range(0, spatial_shape[1], rows_per_block):
+                block = (
+                    depth,
+                    slice(row, row + rows_per_block),
+                    slice(None),
+                    slice(channel, channel + channels_per_block),
+                )
+                result[block] = fmedical.add(volume[block], noise[row : row + rows_per_block])
+    return fmedical.clip(result, out=result)
+
+
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("layout", ["contiguous", "strided", "fortran"])
+@pytest.mark.parametrize("spike_count", [1, 2, 3, 5])
+@pytest.mark.parametrize("intensity", [0.1, 1.0])
+def test_analytic_k_space_spike_volume_matches_the_add_and_copy_oracle_bytes(
+    channels, layout, spike_count, intensity
+) -> None:
+    rng = np.random.default_rng(137)
+    shape = (16, 130, 128)
+    base = rng.random((*shape, channels), dtype=np.float32)
+    volume = {
+        "contiguous": base,
+        "strided": np.repeat(base, 2, axis=0)[::2],
+        "fortran": np.asfortranarray(base),
+    }[layout]
+    spikes = np.stack([rng.integers(0, size, spike_count) for size in shape], axis=1).astype(np.int64)
+    spikes[0] = [0, 0, 0]
+    if spike_count > 2:
+        spikes[2] = [size // 2 for size in shape]
+    if spike_count > 3:
+        spikes[3] = spikes[1]
+    injections = fmedical._spike_injections(spikes)
+    before = volume.copy()
+
+    result = fmedical.k_space_spike(volume, spikes, intensity)
+
+    expected = _reference_k_space_spike_volume(volume, injections, intensity)
+    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32), strict=True)
+    np.testing.assert_array_equal(volume, before, strict=True)
+    assert not np.shares_memory(result, volume)

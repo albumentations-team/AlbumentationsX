@@ -183,7 +183,9 @@ def _shuffle_displacement_tiles_3d(
         src_z0, src_y0, src_x0, _, _, _ = (int(value) for value in tiles[source_index])
         destination_slice = (slice(z0, z1), slice(y0, y1), slice(x0, x1))
         tile_depth, tile_height, tile_width = result[destination_slice].shape[:3]
-        local_z, local_y, local_x = np.mgrid[:tile_depth, :tile_height, :tile_width].astype(np.float32)
+        local_z = np.arange(tile_depth, dtype=np.float32).reshape(-1, 1, 1)
+        local_y = np.arange(tile_height, dtype=np.float32).reshape(1, -1, 1)
+        local_x = np.arange(tile_width, dtype=np.float32).reshape(1, 1, -1)
         query_x, query_y, query_z = local_x + x0, local_y + y0, local_z + z0
         tile_field = result[destination_slice]
         endpoint_x = local_x + src_x0 + tile_field[..., 0]

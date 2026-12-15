@@ -6,7 +6,7 @@ and pixel distribution matching with various normalization techniques.
 """
 
 import abc
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, Literal, Protocol, cast
 
 import cv2
@@ -24,8 +24,11 @@ from albumentations.augmentations.utils import PCA
 
 __all__ = [
     "adapt_pixel_distribution",
+    "adapt_pixel_distribution_images",
     "apply_histogram",
+    "apply_histogram_images",
     "fourier_domain_adaptation",
+    "fourier_domain_adaptation_images",
 ]
 
 
@@ -394,10 +397,12 @@ class DomainAdapter:
             and hasattr(source_transformer, "components_")
             and self._pca_sign(target_transformer) != self._pca_sign(source_transformer)
         ):
-            target_transformer.components_ *= -1
+            # Flip a copy: the fitted reference stays immutable, so the result never depends on call order.
+            target_transformer = copy(target_transformer)
+            target_transformer.components_ = -target_transformer.components_
 
         representation = self.source_transformer.transform(pixels)
-        result = self.target_transformer.inverse_transform(representation)
+        result = target_transformer.inverse_transform(representation)
         return self.reconstruct(result, height, width)
 
 
@@ -431,33 +436,84 @@ def adapt_pixel_distribution(
         img = img[..., None]
     if ref.ndim == 2:
         ref = ref[..., None]
-
-    if img.dtype != ref.dtype:
-        raise ValueError("Input image and reference image must have the same dtype.")
-    img_num_channels = get_num_channels(img)
-    ref_num_channels = get_num_channels(ref)
-
-    if img_num_channels != ref_num_channels:
-        raise ValueError("Input image and reference image must have the same number of channels.")
+    _check_pixel_reference(img, ref)
 
     original_dtype = img.dtype
-    half_reference_aligned = original_dtype == np.float16 and img.shape == ref.shape
-    if half_reference_aligned:
-        img = convert_dtype(img, np.dtype(np.uint8))
-        ref = convert_dtype(ref, np.dtype(np.uint8))
-    elif original_dtype == np.float16:
-        img = convert_dtype(img, np.float32)
-        ref = convert_dtype(ref, np.float32)
+    half_reference_aligned = _is_half_reference_aligned(img.shape, ref.shape, original_dtype)
+    adapter = _fit_pixel_reference(ref, img.shape, transform_type)
+    output = _adapt_pixel_image(img, adapter, half_reference_aligned, weight)
+    return output[..., 0] if is_channel_less else output
 
-    if img.shape != ref.shape:
-        ref = fgeometric.resize(ref, cast("tuple[int, int]", img.shape[:2]), cv2.INTER_AREA)
 
-    if original_dtype == np.float32 or (original_dtype == np.float16 and not half_reference_aligned):
-        img = convert_dtype(img, np.dtype(np.uint8))
+def adapt_pixel_distribution_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    ref: np.ndarray,
+    transform_type: Literal["pca", "standard", "minmax"],
+    weight: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `adapt_pixel_distribution` to a same-shape (N, H, W, C) batch that shares one reference.
+
+    The reference is converted, resized and fitted once. Each frame still fits its own source transformer, and the
+    fitted reference is never modified, so a frame's output does not depend on the frames before it.
+    """
+    if ref.ndim == 2:
+        ref = ref[..., None]
+    frame_shape = images.shape[1:]
+    _check_pixel_reference(images[0], ref)
+    half_reference_aligned = _is_half_reference_aligned(frame_shape, ref.shape, images.dtype)
+    adapter = _fit_pixel_reference(ref, frame_shape, transform_type)
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        destination[...] = _adapt_pixel_image(source, adapter, half_reference_aligned, weight)
+    return result
+
+
+def _check_pixel_reference(img: np.ndarray, ref: np.ndarray) -> None:
+    if img.dtype != ref.dtype:
+        raise ValueError("Input image and reference image must have the same dtype.")
+    if get_num_channels(img) != get_num_channels(ref):
+        raise ValueError("Input image and reference image must have the same number of channels.")
+
+
+def _is_half_reference_aligned(image_shape: tuple[int, ...], ref_shape: tuple[int, ...], dtype: np.dtype) -> bool:
+    return dtype == np.float16 and image_shape == ref_shape
+
+
+def _fit_pixel_reference(
+    ref: np.ndarray,
+    image_shape: tuple[int, ...],
+    transform_type: Literal["pca", "standard", "minmax"],
+) -> DomainAdapter:
+    """Convert the reference to the uint8 working range, resize it to the image, and fit the target transformer."""
+    original_dtype = ref.dtype
+    if original_dtype == np.float16:
+        if _is_half_reference_aligned(image_shape, ref.shape, original_dtype):
+            ref = convert_dtype(ref, np.dtype(np.uint8))
+        else:
+            ref = convert_dtype(ref, np.float32)
+
+    if ref.shape != image_shape:
+        ref = fgeometric.resize(ref, cast("tuple[int, int]", image_shape[:2]), cv2.INTER_AREA)
+
+    if ref.dtype != np.uint8:
         ref = convert_dtype(ref, np.dtype(np.uint8))
 
     transformer = {"pca": PCA, "standard": StandardScaler, "minmax": MinMaxScaler}[transform_type]()
-    adapter = DomainAdapter(transformer=transformer, ref_img=ref)
+    return DomainAdapter(transformer=transformer, ref_img=ref)
+
+
+def _adapt_pixel_image(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    adapter: DomainAdapter,
+    half_reference_aligned: bool,
+    weight: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    original_dtype = img.dtype
+    if original_dtype == np.float16 and not half_reference_aligned:
+        img = convert_dtype(img, np.float32)
+    if original_dtype != np.uint8:
+        img = convert_dtype(img, np.dtype(np.uint8))
+
     image_uint8 = cast("NDArray[np.uint8]", img)
     transformed = cast("NDArray[np.uint8]", adapter(image_uint8))
     if original_dtype == np.uint8:
@@ -467,10 +523,7 @@ def adapt_pixel_distribution(
         image_float32 = convert_dtype(image_uint8, np.float32)
         transformed_float32 = convert_dtype(transformed, np.float32)
     result = add_weighted(image_float32, 1 - weight, transformed_float32, weight)
-    output: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] = (
-        clip(result, out=result) if original_dtype == np.float32 else clip(result, original_dtype)
-    )
-    return output[..., 0] if is_channel_less else output
+    return clip(result, out=result) if original_dtype == np.float32 else clip(result, original_dtype)
 
 
 def low_freq_mutate(amp_src: np.ndarray, amp_trg: np.ndarray, beta: float) -> np.ndarray:
@@ -554,50 +607,96 @@ def fourier_domain_adaptation(
         img = img[..., None]
     if target_img.ndim == 2:
         target_img = target_img[..., None]
-    src_img = convert_dtype(img, np.float32) if img.dtype.type is np.float16 else img.astype(np.float32)
-    trg_img = (
-        convert_dtype(target_img, np.float32) if target_img.dtype.type is np.float16 else target_img.astype(np.float32)
-    )
+    height, width = img.shape[:2]
+    window = _fda_low_frequency_window(height, width, beta)
+    reference_amplitude = None if window is None else _fda_reference_amplitude(target_img, window, height, width)
+    result = _fda_adapt_image(img, window, reference_amplitude)
+    return result[..., 0] if is_channel_less else result
 
-    height, width = src_img.shape[:2]
-    fft_src = fft.fft2(src_img, axes=(0, 1))
-    fft_trg = fft.fft2(trg_img, axes=(0, 1))
 
-    # Only the centered low-frequency window changes. Map it back to unshifted FFT coordinates
-    # instead of shifting the whole spectrum.
+def fourier_domain_adaptation_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    target_img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    beta: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `fourier_domain_adaptation` to a same-shape (N, H, W, C) batch that shares one target image.
+
+    The low-frequency window and the target amplitude block depend only on the shape, beta and target, so the target FFT
+    runs once for the batch, and not at all when the window is empty. Each frame still takes its own FFT round trip.
+    """
+    if target_img.ndim == 2:
+        target_img = target_img[..., None]
+    height, width = images.shape[1:3]
+    window = _fda_low_frequency_window(height, width, beta)
+    reference_amplitude = None if window is None else _fda_reference_amplitude(target_img, window, height, width)
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        destination[...] = _fda_adapt_image(source, window, reference_amplitude)
+    return result
+
+
+def _fda_low_frequency_window(height: int, width: int, beta: float) -> tuple[int, int, int, int] | None:
+    """Return the centered low-frequency window (h1, h2, w1, w2) that FDA replaces, or None when it is empty."""
     border = int(np.floor(min(height, width) * beta))
     center_x, center_y = fgeometric.center((height, width))
     h1, h2 = max(0, int(center_y - border)), min(int(center_y + border), height)
     w1, w2 = max(0, int(center_x - border)), min(int(center_x + border), width)
-    if h2 > h1 and w2 > w1:
-        window = np.ix_((np.arange(h1, h2) - height // 2) % height, (np.arange(w1, w2) - width // 2) % width)
-        trg_height, trg_width = trg_img.shape[:2]
-        if h2 > trg_height or w2 > trg_width:
-            raise ValueError(
-                f"The adaptation window ({h2 - h1}, {w2 - w1}) does not fit the target image of shape "
-                f"{(trg_height, trg_width)}",
-            )
-        trg_window = np.ix_(
-            (np.arange(h1, h2) - trg_height // 2) % trg_height,
-            (np.arange(w1, w2) - trg_width // 2) % trg_width,
+    return (h1, h2, w1, w2) if h2 > h1 and w2 > w1 else None
+
+
+def _fda_reference_amplitude(
+    target_img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    window: tuple[int, int, int, int],
+    height: int,
+    width: int,
+) -> NDArray[np.float32]:
+    """Amplitude of the target spectrum over the source window, in unshifted FFT order of the window."""
+    h1, h2, w1, w2 = window
+    trg_height, trg_width = target_img.shape[:2]
+    if h2 > trg_height or w2 > trg_width:
+        raise ValueError(
+            f"The adaptation window ({h2 - h1}, {w2 - w1}) does not fit the target image of shape "
+            f"{(trg_height, trg_width)}",
         )
-        block = fft_src[window]
+    trg_img = (
+        convert_dtype(target_img, np.float32) if target_img.dtype.type is np.float16 else target_img.astype(np.float32)
+    )
+    trg_window = np.ix_(
+        (np.arange(h1, h2) - trg_height // 2) % trg_height,
+        (np.arange(w1, w2) - trg_width // 2) % trg_width,
+    )
+    return np.abs(fft.fft2(trg_img, axes=(0, 1))[trg_window])
+
+
+def _fda_adapt_image(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    window: tuple[int, int, int, int] | None,
+    reference_amplitude: NDArray[np.float32] | None,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Swap the low-frequency amplitude window of one (H, W, C) image for the reference amplitude, keeping its phase."""
+    src_img = convert_dtype(img, np.float32) if img.dtype.type is np.float16 else img.astype(np.float32)
+    height, width = src_img.shape[:2]
+    fft_src = fft.fft2(src_img, axes=(0, 1))
+
+    # Only the centered low-frequency window changes. Map it back to unshifted FFT coordinates
+    # instead of shifting the whole spectrum.
+    if window is not None and reference_amplitude is not None:
+        h1, h2, w1, w2 = window
+        index = np.ix_((np.arange(h1, h2) - height // 2) % height, (np.arange(w1, w2) - width // 2) % width)
+        block = fft_src[index]
         amp_src = np.abs(block)
-        amp_trg = np.abs(fft_trg[trg_window])
         # Keep the source phase; a zero source amplitude has phase 0, so it takes the target amplitude as is.
         # The ratio can exceed float32 range for tiny nonzero source amplitudes, so form it in float64.
         scale = np.divide(
-            amp_trg.astype(np.float64),
+            reference_amplitude.astype(np.float64),
             amp_src.astype(np.float64),
             out=np.zeros(amp_src.shape, dtype=np.float64),
             where=amp_src > 0,
         )
-        fft_src[window] = np.where(amp_src > 0, block.astype(np.complex128) * scale, amp_trg)
+        fft_src[index] = np.where(amp_src > 0, block.astype(np.complex128) * scale, reference_amplitude)
 
     src_in_trg = fft.ifft2(fft_src, axes=(0, 1)).real
-
-    result = clip(src_in_trg, img.dtype)
-    return result[..., 0] if is_channel_less else result
+    return clip(src_in_trg, img.dtype)
 
 
 def apply_histogram(
@@ -639,29 +738,83 @@ def apply_histogram(
         - The function clips its output to the valid range and retains the input shape.
 
     """
+    reference_uint8 = _prepare_histogram_reference(img.shape, img.dtype, reference_image)
+    return _match_and_blend_histogram(
+        img,
+        reference_uint8,
+        blend_ratio,
+        reference_is_half=reference_image.dtype == np.float16,
+        shapes_match=img.shape == reference_image.shape,
+    )
+
+
+def apply_histogram_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    blend_ratio: float,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `apply_histogram` to a same-shape (N, H, W, C) batch that shares one reference image.
+
+    The reference is converted, resized and quantized to uint8 once. Each frame still matches its own histogram.
+    """
+    frame_shape = images.shape[1:]
+    reference_uint8 = _prepare_histogram_reference(frame_shape, images.dtype, reference_image)
+    reference_is_half = reference_image.dtype == np.float16
+    shapes_match = frame_shape == reference_image.shape
+    result = np.empty_like(images)
+    for source, destination in zip(images, result, strict=True):
+        destination[...] = _match_and_blend_histogram(
+            source,
+            reference_uint8,
+            blend_ratio,
+            reference_is_half=reference_is_half,
+            shapes_match=shapes_match,
+        )
+    return result
+
+
+def _prepare_histogram_reference(
+    image_shape: tuple[int, ...],
+    image_dtype: np.dtype,
+    reference_image: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+) -> NDArray[np.uint8]:
+    """Resize the reference to the image and quantize it to the uint8 range `match_histograms` works in."""
+    if image_dtype == np.float16 and reference_image.dtype == np.float16:
+        if image_shape == reference_image.shape:
+            return convert_dtype(reference_image, np.dtype(np.uint8))
+        reference_image = convert_dtype(reference_image, np.float32)
+
+    if image_shape[:2] != reference_image.shape[:2]:
+        reference_image = fgeometric.resize(reference_image, cast("tuple[int, int]", image_shape[:2]), cv2.INTER_LINEAR)
+
+    reference_image = reference_image.reshape(image_shape)
+    if reference_image.dtype == np.uint8:
+        return cast("NDArray[np.uint8]", reference_image)
+    return convert_dtype(reference_image, np.dtype(np.uint8))
+
+
+def _match_and_blend_histogram(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    reference_uint8: NDArray[np.uint8],
+    blend_ratio: float,
+    *,
+    reference_is_half: bool,
+    shapes_match: bool,
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Match one image to the prepared uint8 reference and blend; float16 pairs keep their float32 blend."""
     original_dtype = img.dtype
-    if original_dtype == np.float16 and reference_image.dtype == np.float16:
+    if original_dtype == np.float16 and reference_is_half:
         image_float32 = convert_dtype(img, np.float32)
-        if img.shape == reference_image.shape:
+        if shapes_match:
             image_uint8 = convert_dtype(img, np.dtype(np.uint8))
-            reference_uint8 = convert_dtype(reference_image, np.dtype(np.uint8))
             matched_uint8 = match_histograms(image_uint8, reference_uint8)
-            del image_uint8, reference_uint8
+            del image_uint8
             matched_float32 = convert_dtype(matched_uint8, np.float32)
             half_result = add_weighted(matched_float32, blend_ratio, image_float32, 1 - blend_ratio)
             return clip(half_result, original_dtype)
         img = image_float32
-        reference_image = convert_dtype(reference_image, np.float32)
 
-    if img.shape[:2] != reference_image.shape[:2]:
-        reference_image = fgeometric.resize(reference_image, cast("tuple[int, int]", img.shape[:2]), cv2.INTER_LINEAR)
-
-    reference_image = reference_image.reshape(img.shape)
-
-    # Match histograms between the images
-    matched = match_histograms(img, reference_image)
-
-    # Blend the original image and the matched image
+    matched = match_histograms(img, reference_uint8)
     result = add_weighted(matched, blend_ratio, img, 1 - blend_ratio)
     return result if result.dtype == np.uint8 else clip(result, original_dtype)
 

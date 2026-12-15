@@ -351,3 +351,57 @@ def test_standalone_one_of_validates_tensor_vector_field_before_selection() -> N
 
     with pytest.raises(TypeError, match="shape"):
         selector(image=image, gradient=invalid_field)
+
+
+def _full_frame_grid_elastic_pull_map(generated_mesh: Any, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    import cv2
+
+    from albumentations.augmentations.geometric import transforms as geometric_transforms
+    from albumentations.augmentations.geometric._functional_grid import prepare_grid_elastic_geometry
+    from albumentations.augmentations.geometric._functional_vector_fields import _project_points_2d
+
+    output_y, output_x = np.mgrid[:height, :width].astype(np.float32)
+    map_x = np.full((height, width), np.nan, dtype=np.float32)
+    map_y = np.full_like(map_x, np.nan)
+    owner = np.full((height, width), -1, dtype=np.int32)
+    geometry = prepare_grid_elastic_geometry(generated_mesh)
+    for cell_index, (matrix, contour) in enumerate(zip(geometry.matrices, geometry.destination_contours, strict=True)):
+        inverse = np.linalg.inv(np.asarray(matrix, dtype=np.float32)).astype(np.float32)
+        source_x, source_y, finite = _project_points_2d(inverse, output_x, output_y)
+        cell_mask = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillConvexPoly(cell_mask, contour.astype(np.int32, copy=False), 1)
+        active = (cell_mask != 0) & finite
+        map_x[active] = source_x[active]
+        map_y[active] = source_y[active]
+        owner[active] = cell_index
+    return geometric_transforms._mark_pull_map_seams(map_x, map_y, owner)
+
+
+@pytest.mark.parametrize("grid", [(2, 2), (4, 3), (6, 6)])
+@pytest.mark.parametrize("magnitude", [1, 8, 40])
+@pytest.mark.parametrize("shape", [(40, 43), (64, 61)])
+def test_grid_elastic_pull_map_matches_the_full_frame_construction(
+    grid: tuple[int, int],
+    magnitude: int,
+    shape: tuple[int, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from albumentations.augmentations.geometric import transforms as geometric_transforms
+
+    captured: list[Any] = []
+    original = geometric_transforms._grid_elastic_pull_map
+
+    def capture(generated_mesh: Any, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+        captured.append(generated_mesh)
+        return original(generated_mesh, height, width)
+
+    monkeypatch.setattr(geometric_transforms, "_grid_elastic_pull_map", capture)
+    field = np.random.default_rng(3).standard_normal((*shape, 2)).astype(np.float32)
+    pipeline = A.Compose([A.GridElasticDeform(num_grid_xy=grid, magnitude=magnitude, p=1)], seed=5)
+    pipeline(image=np.zeros((*shape, 3), dtype=np.uint8), displacement=field)
+
+    actual_x, actual_y = original(captured[0], *shape)
+    expected_x, expected_y = _full_frame_grid_elastic_pull_map(captured[0], *shape)
+
+    np.testing.assert_array_equal(actual_x, expected_x)
+    np.testing.assert_array_equal(actual_y, expected_y)

@@ -159,3 +159,87 @@ def test_rician_torch_route_is_independent_of_thread_count(threads: int) -> None
 
     np.testing.assert_array_equal(result, single_thread)
     np.testing.assert_allclose(result, numpy_reference, rtol=0, atol=2e-7)
+
+
+def _reference_rician_noise(img, real_noise, imaginary_noise):
+    """The unchunked implementation with a full imaginary square and an unconditional torch clamp."""
+    input_dtype = img.dtype
+    img = fmedical.convert_dtype(img, np.float32)
+    result = np.add(img, real_noise)
+    np.multiply(result, result, out=result)
+    np.add(result, np.square(imaginary_noise), out=result)
+    np.sqrt(result, out=result)
+    fmedical.clip(result, out=result)
+    return fmedical.convert_dtype(result, input_dtype)
+
+
+@pytest.mark.parametrize("use_torch", [False, True])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize(
+    "shape", [(8, 64, 64, 1), (5, 129, 131, 3), (33, 100, 101, 1), (1, 300, 301, 1), (400, 400, 3)]
+)
+@pytest.mark.parametrize("imaginary_kind", ["full", "float64", "strided", "shared_leading"])
+def test_chunked_rician_noise_matches_the_unchunked_bytes(use_torch, dtype, shape, imaginary_kind, monkeypatch) -> None:
+    rng = np.random.default_rng(137)
+    monkeypatch.setattr(fmedical, "_RICIAN_CHUNK_ELEMENTS", 4096)
+    monkeypatch.setattr(fmedical, "_RICIAN_MIN_TORCH_ELEMENTS", 1 if use_torch else 10**12)
+    base = rng.random(shape, dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    real = rng.normal(0, 0.3, shape).astype(np.float32)
+    imaginary = {
+        "full": rng.normal(0, 0.3, shape).astype(np.float32),
+        "float64": rng.normal(0, 0.3, shape),
+        "strided": np.repeat(rng.normal(0, 0.3, shape).astype(np.float32), 2, axis=-2)[..., ::2, :],
+        "shared_leading": rng.normal(0, 0.3, (1, *shape[1:])).astype(np.float32),
+    }[imaginary_kind]
+    real_before, imaginary_before, image_before = real.copy(), imaginary.copy(), image.copy()
+
+    result = fmedical.rician_noise(image, real, imaginary)
+
+    if use_torch:
+        # Torch may fuse the multiply-add on some CPUs, so compare with the same route without chunking.
+        monkeypatch.setattr(fmedical, "_RICIAN_CHUNK_ELEMENTS", 10**12)
+        expected = fmedical.rician_noise(image, real, imaginary)
+    else:
+        expected = _reference_rician_noise(image, real, imaginary)
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(real, real_before, strict=True)
+    np.testing.assert_array_equal(imaginary, imaginary_before, strict=True)
+    np.testing.assert_array_equal(image, image_before, strict=True)
+
+
+def test_rician_noise_saturates_uint8_without_the_explicit_clamp(monkeypatch) -> None:
+    monkeypatch.setattr(fmedical, "_RICIAN_MIN_TORCH_ELEMENTS", 1)
+    image = np.full((4, 8, 8, 1), 250, dtype=np.uint8)
+    real = np.full(image.shape, 0.5, dtype=np.float32)
+    imaginary = np.full(image.shape, 0.5, dtype=np.float32)
+
+    result = fmedical.rician_noise(image, real, imaginary)
+
+    np.testing.assert_array_equal(result, np.full(image.shape, 255, dtype=np.uint8), strict=True)
+
+
+def test_rician_noise_chunks_bound_the_imaginary_workspace(monkeypatch) -> None:
+    monkeypatch.setattr(fmedical, "_RICIAN_CHUNK_ELEMENTS", 4096)
+    squares = []
+    original = np.square
+
+    def recording(values, *args, **kwargs):
+        squares.append(values.size)
+        return original(values, *args, **kwargs)
+
+    monkeypatch.setattr(np, "square", recording)
+    shape = (16, 32, 32, 1)
+    rng = np.random.default_rng(1)
+
+    fmedical.rician_noise(
+        rng.random(shape, dtype=np.float32),
+        rng.normal(0, 0.1, shape).astype(np.float32),
+        rng.normal(0, 0.1, shape).astype(np.float32),
+    )
+
+    assert sum(squares) == 16 * 32 * 32
+    assert max(squares) <= 4096
+    assert len(squares) == 4

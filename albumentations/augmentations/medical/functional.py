@@ -21,13 +21,16 @@ from ._functional_histology import (
     STAIN_MATRICES,
     MacenkoNormalizer,
     SimpleNMF,
+    StainAugmentationPlan,
     StainNormalizer,
     VahadaneNormalizer,
     apply_he_stain_augmentation,
+    apply_he_stain_plan,
     get_normalizer,
     get_tissue_mask,
     normalize_vectors,
     order_stains_combined,
+    prepare_he_stain_augmentation,
     rgb_to_optical_density,
 )
 
@@ -38,16 +41,19 @@ _K_SPACE_MIN_ANALYTIC_DEPTH = 16
 _K_SPACE_MIN_ANALYTIC_PLANE_SIZE = 128
 _MOTION_MIN_TORCH_ELEMENTS = 1_048_576
 _RICIAN_MIN_TORCH_ELEMENTS = 1_048_576
+_RICIAN_CHUNK_ELEMENTS = 262_144
 
 
 __all__ = [
     "STAIN_MATRICES",
     "MacenkoNormalizer",
     "SimpleNMF",
+    "StainAugmentationPlan",
     "StainNormalizer",
     "VahadaneNormalizer",
     "anisotropy_3d",
     "apply_he_stain_augmentation",
+    "apply_he_stain_plan",
     "bias_field",
     "generate_bias_field",
     "get_anisotropy_downsample_shape",
@@ -59,9 +65,17 @@ __all__ = [
     "motion_artifact",
     "normalize_vectors",
     "order_stains_combined",
+    "prepare_he_stain_augmentation",
     "rgb_to_optical_density",
     "rician_noise",
 ]
+
+
+def _unchanged_intensities(img: NDArray[Any]) -> NDArray[Any]:
+    """Return an owned copy of `img` with float values clipped to [0, 1], without a float32 round trip."""
+    if img.dtype == np.uint8:
+        return img.copy()
+    return clip(img, img.dtype)
 
 
 def gibbs_ringing(
@@ -74,12 +88,12 @@ def gibbs_ringing(
     Strong truncation transforms only retained last-axis frequencies over the remaining axes.
     The full owned spectrum is reused before the final real inverse, limiting temporary storage.
     """
-    input_dtype = img.dtype
-    img = convert_dtype(img, np.float32)
     spatial_shape = img.shape[:-1]
     cutoffs = tuple(int(retained_fraction * size / 2) for size in spatial_shape)
     if all(cutoff >= size // 2 for cutoff, size in zip(cutoffs, spatial_shape, strict=True)):
-        return convert_dtype(clip(img, img.dtype), input_dtype)
+        return _unchanged_intensities(img)
+    input_dtype = img.dtype
+    img = convert_dtype(img, np.float32)
 
     axes = tuple(range(len(spatial_shape)))
     if retained_fraction <= 0.5:
@@ -133,7 +147,7 @@ def bias_field(
     if is_batch and img.dtype == np.uint8:
         result = np.empty_like(img)
         for index, item in enumerate(img):
-            result[index] = _apply_bias_gain(item, field)
+            _apply_bias_gain(item, field, out=result[index])
         return result
     return _apply_bias_gain(img, field)
 
@@ -147,21 +161,27 @@ def _bias_field_volume(
     result = np.empty_like(img)
     for depth, coefficients in enumerate(depth_field):
         field = fgeometric.resize(coefficients, img.shape[1:3], interpolation=cv2.INTER_LINEAR)
-        result[depth] = _apply_bias_gain(img[depth], albucore_exp(field, out=field))
+        _apply_bias_gain(img[depth], albucore_exp(field, out=field), out=result[depth])
     return result
 
 
 def _apply_bias_gain(
-    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], field: np.ndarray
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    field: np.ndarray,
+    *,
+    out: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32] | None = None,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    """Multiply normalized float32 intensities, clip, and restore the source dtype."""
+    """Multiply normalized float32 intensities, clip, and restore the source dtype, into `out` when given."""
     input_dtype = img.dtype
     working = convert_dtype(img, np.float32)
+    if input_dtype == np.float32:
+        result = multiply(working, field, out=cast("NDArray[np.float32] | None", out))
+        clip(result, out=result)
+        return result
     result = multiply(working, field)
     clip(result, out=result)
-    if input_dtype == np.float32:
-        return result
-    return convert_dtype(result, dtype=input_dtype)
+    restored = convert_dtype(result, dtype=cast("Any", input_dtype), out=cast("Any", out))
+    return cast("NDArray[np.uint8] | NDArray[np.float16]", restored)
 
 
 def generate_bias_field(coarse_field: np.ndarray, spatial_shape: tuple[int, ...]) -> np.ndarray:
@@ -180,6 +200,21 @@ def generate_bias_field(coarse_field: np.ndarray, spatial_shape: tuple[int, ...]
     return albucore_exp(field, out=field)
 
 
+def _rician_leading_chunks(result: np.ndarray, imaginary_noise: np.ndarray) -> list[slice]:
+    """Split the leading axis into slices whose imaginary square stays within one bounded workspace."""
+    depth = result.shape[0] if result.ndim else 1
+    if (
+        result.ndim < 2
+        or depth < 2
+        or imaginary_noise.ndim != result.ndim
+        or imaginary_noise.shape[0] != depth
+        or result.size <= _RICIAN_CHUNK_ELEMENTS
+    ):
+        return [slice(None)]
+    rows = max(1, _RICIAN_CHUNK_ELEMENTS // (result.size // depth))
+    return [slice(start, start + rows) for start in range(0, depth, rows)]
+
+
 def rician_noise(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     real_noise: np.ndarray,
@@ -189,6 +224,9 @@ def rician_noise(
     input_dtype = img.dtype
     img = convert_dtype(img, np.float32)
     result = np.add(img, real_noise)
+    # uint8 conversion saturates, so only float outputs need the explicit [0, 1] clip.
+    needs_clip = input_dtype.type is not np.uint8
+    chunks = _rician_leading_chunks(result, imaginary_noise)
     if (
         result.size >= _RICIAN_MIN_TORCH_ELEMENTS
         and result.dtype == np.float32
@@ -201,12 +239,19 @@ def rician_noise(
         with torch.no_grad():
             # addcmul_ is fused on some CPUs and rounds vector bodies and scalar tails differently, so the result
             # would depend on how Torch splits the array across threads. Separate IEEE ops round identically.
-            working.square_().add_(imaginary.square()).sqrt_().clamp_(0, 1)
+            for chunk in chunks:
+                block = working[chunk].square_().add_(imaginary[chunk].square()).sqrt_()
+                if needs_clip:
+                    block.clamp_(0, 1)
         return convert_dtype(result, input_dtype)
-    np.multiply(result, result, out=result)
-    np.add(result, np.square(imaginary_noise), out=result)
-    np.sqrt(result, out=result)
-    if input_dtype.type is not np.uint8:  # uint8 conversion saturates
+    imaginary_square = np.empty_like(imaginary_noise[chunks[0]])
+    for chunk in chunks:
+        block = result[chunk]
+        square = imaginary_square[: len(block)] if chunk != slice(None) else imaginary_square
+        np.multiply(block, block, out=block)
+        np.add(block, np.square(imaginary_noise[chunk], out=square), out=block)
+        np.sqrt(block, out=block)
+    if needs_clip:
         clip(result, out=result)
     return convert_dtype(result, input_dtype)
 
@@ -271,15 +316,15 @@ def _k_space_spike_volume(
         amplitude = np.float32(intensity * max_channel_mean * (1 if self_conjugate else 2))
         depth_factors[:, 2 * index] = factors[0].real
         depth_factors[:, 2 * index + 1] = factors[0].imag
-        plane_factors[2 * index] = (plane.real * amplitude).reshape(-1)
-        plane_factors[2 * index + 1] = (plane.imag * -amplitude).reshape(-1)
+        np.multiply(plane.real, amplitude, out=plane_factors[2 * index].reshape(plane.shape))
+        np.multiply(plane.imag, -amplitude, out=plane_factors[2 * index + 1].reshape(plane.shape))
 
     result = np.empty_like(volume, order="C")
     channels_per_block = min(volume.shape[-1], spatial_shape[1])
     rows_per_block = max(1, spatial_shape[1] // channels_per_block)
     for depth in range(spatial_shape[0]):
         noise = matmul(depth_factors[depth : depth + 1], plane_factors).reshape(*spatial_shape[1:], 1)
-        # add() allocates; keep its output no larger than one XY plane.
+        # Add noise block by block directly into the output, one XY plane at a time.
         for channel in range(0, volume.shape[-1], channels_per_block):
             for row in range(0, spatial_shape[1], rows_per_block):
                 block = (
@@ -288,7 +333,7 @@ def _k_space_spike_volume(
                     slice(None),
                     slice(channel, channel + channels_per_block),
                 )
-                result[block] = add(volume[block], noise[row : row + rows_per_block])
+                add(volume[block], noise[row : row + rows_per_block], out=result[block])
     return clip(result, out=result)
 
 
@@ -299,10 +344,10 @@ def _k_space_spike_fft(
     ndim: int,
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
     """Reconstruct general spike layouts with the original dtype-normalized real FFT operation."""
+    if intensity == 0 or not injections:
+        return img if img.dtype == np.float32 else img.copy()
     input_dtype = img.dtype
     img = convert_dtype(img, np.float32)
-    if intensity == 0 or not injections:
-        return convert_dtype(img, input_dtype)
     is_batch = img.ndim == ndim + 2
     axes = tuple(range(1, ndim + 1)) if is_batch else tuple(range(ndim))
     axis_sizes = tuple(img.shape[axis] for axis in axes)
@@ -384,13 +429,13 @@ def ghosting_artifact(
     The plane mask depends only on the selected spatial frequency. Transforms of the other axes cancel,
     so one axis-wise real FFT implements the full 3D spectral-plane filter without full-volume complex FFTs.
     """
-    input_dtype = volume.dtype
-    volume = convert_dtype(volume, np.float32)
     length = volume.shape[axis]
     cutoff = int(restore * length / 2)
     start = (cutoff // num_ghosts + 1) * num_ghosts
     if intensity == 0 or start > length // 2:
-        return convert_dtype(clip(volume, volume.dtype), input_dtype)
+        return _unchanged_intensities(volume)
+    input_dtype = volume.dtype
+    volume = convert_dtype(volume, np.float32)
 
     spectrum = fft.rfft(volume, axis=axis, workers=1)
     index = [slice(None)] * volume.ndim
@@ -415,11 +460,11 @@ def motion_artifact(
     Large writable single-channel volumes use CPU Tensor FFTs. Only one moved volume and its spectrum
     are retained at a time, and the combined spectrum is reused for the inverse.
     """
-    input_dtype = volume.dtype
-    volume = convert_dtype(volume, np.float32)
     identity = np.eye(4, dtype=np.float32)
     if matrices.size == 0 or np.all(matrices == identity):
-        return convert_dtype(clip(volume, volume.dtype), input_dtype)
+        return _unchanged_intensities(volume)
+    input_dtype = volume.dtype
+    volume = convert_dtype(volume, np.float32)
 
     spatial_shape = volume.shape[:3]
     use_torch = (

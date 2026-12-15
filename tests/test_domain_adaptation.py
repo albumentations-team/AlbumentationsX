@@ -4,13 +4,17 @@ from skimage.exposure import match_histograms as skimage_match_histograms
 from skimage.metrics import structural_similarity as ssim
 
 import albumentations as A
+import albumentations.augmentations.mixing.domain_adaptation_functional as fda_functional
 from albumentations.augmentations.mixing.domain_adaptation_functional import (
     PCA,
     MinMaxScaler,
     StandardScaler,
     adapt_pixel_distribution,
+    adapt_pixel_distribution_images,
     apply_histogram,
+    apply_histogram_images,
     fourier_domain_adaptation,
+    fourier_domain_adaptation_images,
 )
 from albumentations.augmentations.mixing.domain_adaptation_functional import match_histograms as our_match_histograms
 from albumentations.core.tensor import numpy_to_tensor_spatial, tensor_to_numpy_spatial
@@ -840,3 +844,270 @@ def test_fourier_domain_adaptation_keeps_the_source_window_on_a_different_sized_
 
     expected = np.clip(_fda_full_spectrum_reference(source, target, beta), 0, 255).astype(np.uint8)
     assert np.abs(actual.astype(np.int16) - expected).max() <= 1
+
+
+def _alternating_sign_images(dtype) -> np.ndarray:
+    rng = np.random.default_rng(5)
+    base = rng.integers(0, 256, (6, 24, 32, 3), dtype=np.uint8)
+    base[1::2] = 255 - base[1::2, :, :, ::-1]
+    return base if dtype == np.uint8 else (base.astype(np.float32) / 255).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("transform_type", ["pca", "standard", "minmax"])
+@pytest.mark.parametrize("reference_shape", [(24, 32), (10, 13)])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_pda_images_match_per_image_bytes(dtype, transform_type, reference_shape, layout) -> None:
+    rng = np.random.default_rng(7)
+    images = _alternating_sign_images(dtype)
+    if layout == "strided":
+        wide = np.zeros((*images.shape[:2], images.shape[2] + 8, 3), dtype=images.dtype)
+        wide[:, :, 4:-4] = images
+        images = wide[:, :, 4:-4]
+    reference = rng.integers(0, 256, (*reference_shape, 3), dtype=np.uint8)
+    if dtype != np.uint8:
+        reference = (reference.astype(np.float32) / 255).astype(dtype)
+    before = images.copy()
+    expected = np.stack([adapt_pixel_distribution(image, reference, transform_type, 0.7) for image in images])
+
+    result = adapt_pixel_distribution_images(images, reference, transform_type, 0.7)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_pda_pca_results_do_not_depend_on_frame_order_or_mutate_the_reference() -> None:
+    images = _alternating_sign_images(np.uint8)
+    reference = np.random.default_rng(8).integers(0, 256, (24, 32, 3), dtype=np.uint8)
+    forward = adapt_pixel_distribution_images(images, reference, "pca", 1.0)
+    backward = adapt_pixel_distribution_images(images[::-1].copy(), reference, "pca", 1.0)
+
+    np.testing.assert_array_equal(forward, backward[::-1], strict=True)
+    signs = set()
+    for image in images:
+        pca = PCA()
+        pca.fit(image.reshape(-1, 3).astype(np.float32) / 255)
+        signs.add(int(np.sign(np.trace(pca.components_))))
+    assert len(signs) > 1, "the frames must exercise both PCA signs"
+
+
+def test_pda_images_fit_the_reference_once_per_batch(monkeypatch) -> None:
+    images = _alternating_sign_images(np.uint8)
+    reference = np.random.default_rng(9).integers(0, 256, (24, 32, 3), dtype=np.uint8)
+    fits = 0
+    original = PCA.fit
+
+    def counting(self, x):
+        nonlocal fits
+        fits += 1
+        return original(self, x)
+
+    monkeypatch.setattr(PCA, "fit", counting)
+    adapt_pixel_distribution_images(images, reference, "pca", 0.5)
+
+    assert fits == len(images) + 1
+
+
+def test_pda_images_reject_mismatched_reference() -> None:
+    images = _alternating_sign_images(np.uint8)
+    with pytest.raises(ValueError, match="same dtype"):
+        adapt_pixel_distribution_images(images, np.zeros((8, 8, 3), dtype=np.float32), "pca", 0.5)
+    with pytest.raises(ValueError, match="same number of channels"):
+        adapt_pixel_distribution_images(images, np.zeros((8, 8, 1), dtype=np.uint8), "pca", 0.5)
+
+
+def test_pda_transform_images_without_a_usable_reference_are_returned_unchanged() -> None:
+    images = _alternating_sign_images(np.uint8)
+
+    result = A.PixelDistributionAdaptation().apply_to_images(images, reference_image=None, blend_ratio=0.5)
+
+    assert result is images
+
+
+def test_fourier_domain_adaptation_rejects_a_target_smaller_than_the_window():
+    source = np.zeros((64, 64, 3), dtype=np.uint8)
+    target = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="does not fit the target"):
+        fourier_domain_adaptation(source, target, 0.1)
+
+
+def test_fourier_domain_adaptation_is_finite_for_tiny_source_amplitudes():
+    source = np.full((8, 8, 1), 1e-40, dtype=np.float32)
+    target = np.ones((8, 8, 1), dtype=np.float32)
+
+    result = fourier_domain_adaptation(source, target, 0.3)
+
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize(
+    ("source_shape", "target_shape"),
+    [((11, 13, 3), (9, 17, 3)), ((64, 64, 3), (80, 70, 3)), ((40, 40, 1), (31, 52, 1))],
+)
+@pytest.mark.parametrize("beta", [0.05, 0.1, 0.2])
+def test_fourier_domain_adaptation_keeps_the_source_window_on_a_different_sized_target(
+    source_shape, target_shape, beta
+):
+    """The window is sized and placed from the source and read from the target's own shifted spectrum."""
+    rng = np.random.default_rng(137)
+    source = rng.integers(0, 256, source_shape, dtype=np.uint8)
+    target = rng.integers(0, 256, target_shape, dtype=np.uint8)
+
+    actual = fourier_domain_adaptation(source, target, beta)
+
+    expected = np.clip(_fda_full_spectrum_reference(source, target, beta), 0, 255).astype(np.uint8)
+    assert np.abs(actual.astype(np.int16) - expected).max() <= 1
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("shape", [(5, 32, 48, 3), (4, 31, 47, 3), (3, 20, 20, 1)])
+@pytest.mark.parametrize("beta", [0.0, 0.01, 0.05, 0.3, 0.5])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_fda_images_match_per_image_bytes(dtype, shape, beta, layout) -> None:
+    rng = np.random.default_rng(137)
+    padded = rng.integers(0, 256, (*shape[:2], shape[2] + 6, shape[3]), dtype=np.uint8)
+    target = rng.integers(0, 256, (shape[1], shape[2], shape[3]), dtype=np.uint8)
+    if dtype != np.uint8:
+        padded = (padded.astype(np.float32) / 255).astype(dtype)
+        target = (target.astype(np.float32) / 255).astype(dtype)
+    images = padded[:, :, 3:-3] if layout == "strided" else padded[:, :, :-6].copy()
+    before = images.copy()
+    expected = np.stack([fourier_domain_adaptation(image, target, beta) for image in images])
+
+    result = fourier_domain_adaptation_images(images, target, beta)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_fda_images_accept_a_smaller_target_that_covers_the_window() -> None:
+    rng = np.random.default_rng(1)
+    images = rng.integers(0, 256, (3, 40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (30, 34, 3), dtype=np.uint8)
+    expected = np.stack([fourier_domain_adaptation(image, target, 0.2) for image in images])
+
+    np.testing.assert_array_equal(fourier_domain_adaptation_images(images, target, 0.2), expected)
+    with pytest.raises(ValueError, match="does not fit the target image"):
+        fourier_domain_adaptation_images(images, target, 0.5)
+
+
+@pytest.mark.parametrize(("beta", "target_ffts"), [(0.0, 0), (0.01, 0), (0.1, 1)])
+def test_fda_images_transform_the_target_at_most_once_per_batch(beta, target_ffts, monkeypatch) -> None:
+    rng = np.random.default_rng(2)
+    images = rng.integers(0, 256, (6, 40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (40, 40, 3), dtype=np.uint8)
+    forward_ffts = 0
+    original = fda_functional.fft.fft2
+
+    def counting(*args, **kwargs):
+        nonlocal forward_ffts
+        forward_ffts += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fft, "fft2", counting)
+    fourier_domain_adaptation_images(images, target, beta)
+
+    assert forward_ffts == len(images) + target_ffts
+
+
+def test_fda_single_image_skips_the_target_fft_for_an_empty_window(monkeypatch) -> None:
+    rng = np.random.default_rng(3)
+    image = rng.integers(0, 256, (40, 40, 3), dtype=np.uint8)
+    target = rng.integers(0, 256, (8, 8, 3), dtype=np.uint8)
+    forward_ffts = 0
+    original = fda_functional.fft.fft2
+
+    def counting(*args, **kwargs):
+        nonlocal forward_ffts
+        forward_ffts += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fft, "fft2", counting)
+
+    fourier_domain_adaptation(image, target, 0.0)
+
+    assert forward_ffts == 1
+
+
+def test_fda_transform_images_without_a_usable_reference_are_returned_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+    pipeline = A.Compose([A.FDA(p=1.0, beta_range=(0.1, 0.1))], seed=1)
+
+    with pytest.warns(UserWarning, match="holds no reference images"):
+        result = pipeline(images=images, fda_metadata=[])["images"]
+
+    np.testing.assert_array_equal(result, images)
+
+
+def _cast_to(values: np.ndarray, dtype) -> np.ndarray:
+    return values if dtype == np.uint8 else (values.astype(np.float32) / 255).astype(dtype)
+
+
+@pytest.mark.parametrize("image_dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("reference_dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("reference_size", [(24, 32), (11, 17)])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_histogram_images_match_per_image_bytes(image_dtype, reference_dtype, channels, reference_size, layout) -> None:
+    rng = np.random.default_rng(11)
+    wide = _cast_to(rng.integers(0, 256, (5, 24, 40, channels), dtype=np.uint8), image_dtype)
+    images = wide[:, :, 4:36] if layout == "strided" else wide[:, :, :32].copy()
+    reference = _cast_to(rng.integers(0, 256, (*reference_size, channels), dtype=np.uint8), reference_dtype)
+    before = images.copy()
+    expected = np.stack([apply_histogram(image, reference, 0.6) for image in images])
+
+    result = apply_histogram_images(images, reference, 0.6)
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+    np.testing.assert_array_equal(images, before, strict=True)
+    assert not np.shares_memory(result, images)
+
+
+def test_histogram_images_accept_a_channel_less_reference_and_follow_reference_changes() -> None:
+    rng = np.random.default_rng(12)
+    images = rng.integers(0, 256, (4, 20, 20, 1), dtype=np.uint8)
+    first = rng.integers(0, 256, (20, 20), dtype=np.uint8)
+    second = rng.integers(0, 128, (20, 20), dtype=np.uint8)
+
+    first_result = apply_histogram_images(images, first, 1.0)
+    second_result = apply_histogram_images(images, second, 1.0)
+
+    np.testing.assert_array_equal(first_result, np.stack([apply_histogram(image, first, 1.0) for image in images]))
+    np.testing.assert_array_equal(second_result, np.stack([apply_histogram(image, second, 1.0) for image in images]))
+    assert not np.array_equal(first_result, second_result)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+def test_histogram_images_prepare_the_reference_once_per_batch(dtype, monkeypatch) -> None:
+    rng = np.random.default_rng(13)
+    images = _cast_to(rng.integers(0, 256, (6, 20, 20, 3), dtype=np.uint8), dtype)
+    reference = _cast_to(rng.integers(0, 256, (9, 12, 3), dtype=np.uint8), dtype)
+    resizes = 0
+    original = fda_functional.fgeometric.resize
+
+    def counting(*args, **kwargs):
+        nonlocal resizes
+        resizes += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(fda_functional.fgeometric, "resize", counting)
+    apply_histogram_images(images, reference, 0.5)
+
+    assert resizes == 1
+
+
+def test_histogram_transform_images_without_a_reference_are_returned_unchanged() -> None:
+    images = np.random.default_rng(0).integers(0, 256, (3, 16, 16, 3), dtype=np.uint8)
+
+    result = A.HistogramMatching().apply_to_images(images, reference_image=None, blend_ratio=0.5)
+
+    assert result is images

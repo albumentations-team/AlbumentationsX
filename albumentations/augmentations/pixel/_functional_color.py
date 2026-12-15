@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -655,7 +656,9 @@ def volume_channel_shuffle(volume: np.ndarray, channels_shuffled: Sequence[int])
         if order == (2, 1, 0) and volume.size and volume.dtype in (np.uint8, np.float16, np.float32):
             source, shape = _reshape_xhwc_for_opencv(volume)
             return _restore_xhwc_from_opencv(_swap_rgb_channels(source), shape)
-    return volume.copy()[..., channels_shuffled]
+    # Fancy indexing already allocates the result; the copy only keeps the layout of a non-C-contiguous input.
+    source = volume if volume.flags.c_contiguous else volume.copy()
+    return source[..., channels_shuffled]
 
 
 def get_exposure_gains(
@@ -696,6 +699,11 @@ def get_exposure_gains(
     return float(gains) if gains.ndim == 0 else gains
 
 
+# Per-item element count from which a lookup table per image is faster than multiplying every element.
+EXPOSURE_LUT_MIN_ITEM_ELEMENTS = 8192
+_EXPOSURE_RAMP = np.arange(256, dtype=np.float32)
+
+
 def exposure_match_batch(
     images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], gains: np.ndarray
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
@@ -720,6 +728,21 @@ def exposure_match_batch(
 
     if gains.size == 0:
         return images.copy()
+
+    if (
+        images.dtype == np.uint8
+        and images.shape[-1] <= OPENCV_MAX_CHANNELS
+        and math.prod(images.shape[-3:]) >= EXPOSURE_LUT_MIN_ITEM_ELEMENTS
+    ):
+        # One 256-entry table per item beats a per-element multiply once an item is large enough to amortize the loop.
+        items = images.reshape(-1, *images.shape[-3:])
+        work_dtype = np.promote_types(gains.dtype, np.float32)
+        ramp = _EXPOSURE_RAMP.astype(work_dtype)
+        luts = np.clip(np.rint(ramp[np.newaxis] * gains.reshape(-1, 1).astype(work_dtype)), 0, 255).astype(np.uint8)
+        scaled = np.empty(items.shape, dtype=np.uint8)
+        for item, lut, dst in zip(items, luts, scaled, strict=True):
+            cv2.LUT(item, lut, dst=dst)
+        return scaled.reshape(images.shape)
 
     if images.dtype == np.uint8:
         flattened_images = images.reshape(gains.size, -1)
@@ -1077,18 +1100,26 @@ def to_gray_desaturation(
         if img.shape[-1] == 1:
             return img
         if img.ndim > NUM_MULTI_CHANNEL_DIMENSIONS:
-            wide_max = np.max(img, axis=-1, keepdims=True).astype(np.uint16)
-            wide_min = np.min(img, axis=-1, keepdims=True).astype(np.uint16)
-            return ((wide_max + wide_min) >> 1).astype(np.uint8)
+            uint8_batch = cast("ImageUInt8", img)
+            channel_max = np.max(uint8_batch, axis=-1, keepdims=True)
+            channel_min = np.min(uint8_batch, axis=-1, keepdims=True)
+            # floor((a + b) / 2) without widening: a & b holds the shared bits, (a ^ b) >> 1 half the differing ones.
+            midpoint = channel_max & channel_min
+            np.right_shift(channel_max ^ channel_min, 1, out=channel_max)
+            midpoint += channel_max
+            return midpoint
         channels = split_channels(img)
         ch_max = channels[0]
         ch_min = channels[0]
         for channel in channels[1:]:
             ch_max = cv2.max(ch_max, channel)
             ch_min = cv2.min(ch_min, channel)
-        channel_sum = np.empty((*img.shape[:-1], 1), dtype=np.uint16)
-        cv2.add(ch_max, ch_min, dst=channel_sum, dtype=cv2.CV_16U)
-        return (channel_sum >> 1).astype(np.uint8)
+        # floor((a + b) / 2) without widening: a & b holds the shared bits, (a ^ b) >> 1 half the differing ones.
+        midpoint = cast("ImageUInt8", cv2.bitwise_and(ch_max, ch_min))
+        differing_half = cv2.bitwise_xor(ch_max, ch_min)
+        np.right_shift(differing_half, 1, out=differing_half)
+        cv2.add(midpoint, differing_half, dst=midpoint)
+        return midpoint.reshape(*img.shape[:-1], 1)
     float_image = convert_dtype(img, np.float32)
     result = (np.max(float_image, axis=-1, keepdims=True) + np.min(float_image, axis=-1, keepdims=True)) * 0.5
     return clip(result, img.dtype)
@@ -1407,22 +1438,39 @@ def colorize(
     if img.dtype.type not in (np.float16, np.float32):
         raise ValueError(f"colorize: unsupported dtype {img.dtype}; expected uint8, float16 or float32")
 
-    anchor_intensity_float = (
-        np.array([0.0, 1.0], dtype=np.float32)
+    anchor_colors = (
+        np.array([black, white], dtype=np.float64) / 255.0
         if mid is None
-        else np.array([0.0, mid_value / 255.0, 1.0], dtype=np.float32)
+        else np.array([black, mid, white], dtype=np.float64) / 255.0
     )
-    anchor_color_float = (
-        np.array([black, white], dtype=np.float32) / 255.0
-        if mid is None
-        else np.array([black, mid, white], dtype=np.float32) / 255.0
-    )
+    mid_intensity = None if mid is None else mid_value / 255.0
+    intensity = np.clip(img[..., 0], 0, 1).astype(np.float32, copy=False)
     out = np.empty((*img.shape[:-1], 3), dtype=np.float32)
-    # np.interp holds the end values outside the [0, 1] anchors, so no clip is needed.
+    if mid_intensity is not None and not 0.0 < mid_intensity < 1.0:
+        # The two segments degenerate; keep np.interp, which holds the end values.
+        anchor_intensity = np.array([0.0, mid_intensity, 1.0], dtype=np.float32)
+        for color_channel in range(3):
+            out[..., color_channel : color_channel + 1] = np.interp(
+                img, anchor_intensity, anchor_colors[:, color_channel].astype(np.float32)
+            )
+        return convert_dtype(out, dtype=img.dtype)
+
+    # Piecewise-linear ramp in float32 (np.interp would work in float64): the end values are held by the clip.
     for color_channel in range(3):
-        out[..., color_channel : color_channel + 1] = np.interp(
-            img, anchor_intensity_float, anchor_color_float[:, color_channel]
-        )
+        colors = anchor_colors[:, color_channel]
+        channel_out = out[..., color_channel]
+        if mid_intensity is None:
+            np.multiply(intensity, np.float32(colors[1] - colors[0]), out=channel_out)
+        else:
+            below_mid = np.minimum(intensity, np.float32(mid_intensity))
+            above_mid = np.maximum(intensity, np.float32(mid_intensity))
+            above_mid -= np.float32(mid_intensity)
+            below_mid *= np.float32((colors[1] - colors[0]) / mid_intensity)
+            above_mid *= np.float32((colors[2] - colors[1]) / (1.0 - mid_intensity))
+            np.add(below_mid, above_mid, out=channel_out)
+        channel_out += np.float32(colors[0])
+    # float32 rounding can land one step outside [0, 1] where the end colors meet; np.interp never leaves the range.
+    out = clip(out, np.float32)
     return convert_dtype(out, dtype=img.dtype)
 
 

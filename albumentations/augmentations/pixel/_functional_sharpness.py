@@ -12,7 +12,6 @@ from albumentations.core.utils import call_with_channel_axis
 from ._functional_shared import (
     NUM_MULTI_CHANNEL_DIMENSIONS,
     OPENCV_MAX_CHANNELS,
-    ImageFloat32,
     ImageUInt8,
     apply_cv2_filter,
     apply_uint8_lut,
@@ -116,7 +115,8 @@ def pixel_dropout(
             fill_values = drop_values
         fill_values = np.ascontiguousarray(fill_values)
         cv_mask = drop_mask[..., 0] if drop_mask.ndim == image.ndim and drop_mask.shape[-1] == 1 else drop_mask
-        cv_mask = np.ascontiguousarray(cv_mask.astype(np.uint8) * 255)
+        # copyTo selects by non-zero, so the boolean bytes serve as the mask without a scaled uint8 copy.
+        cv_mask = np.ascontiguousarray(cv_mask, dtype=bool).view(np.uint8)
         result = image.copy()
         cv2.copyTo(fill_values, cv_mask, result)
         return result
@@ -150,40 +150,11 @@ def chromatic_aberration(
     """
     img, input_dtype = to_uint8_working_image(img)
     height, width = img.shape[:2]
-
-    # Build camera matrix
-    camera_mat = np.eye(3, dtype=np.float32)
-    camera_mat[0, 0] = width
-    camera_mat[1, 1] = height
-    camera_mat[0, 2] = width / 2.0
-    camera_mat[1, 2] = height / 2.0
-
-    # Build distortion coefficients
-    distortion_coeffs_red = np.array(
-        [primary_distortion_red, secondary_distortion_red, 0, 0],
-        dtype=np.float32,
-    )
-    distortion_coeffs_blue = np.array(
-        [primary_distortion_blue, secondary_distortion_blue, 0, 0],
-        dtype=np.float32,
-    )
-
-    # Distort the red and blue channels
     red_distorted = _distort_channel(
-        img[..., 0],
-        camera_mat,
-        distortion_coeffs_red,
-        height,
-        width,
-        interpolation,
+        img[..., 0], _channel_maps(height, width, primary_distortion_red, secondary_distortion_red), interpolation
     )
     blue_distorted = _distort_channel(
-        img[..., 2],
-        camera_mat,
-        distortion_coeffs_blue,
-        height,
-        width,
-        interpolation,
+        img[..., 2], _channel_maps(height, width, primary_distortion_blue, secondary_distortion_blue), interpolation
     )
 
     green = cv2.extractChannel(img, 1)
@@ -191,22 +162,57 @@ def chromatic_aberration(
     return restore_uint8_working_image(result, input_dtype)
 
 
-def _distort_channel(
-    channel: np.ndarray,
-    camera_mat: np.ndarray,
-    distortion_coeffs: np.ndarray,
-    height: int,
-    width: int,
+def chromatic_aberration_images(
+    images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    primary_distortion_red: float,
+    secondary_distortion_red: float,
+    primary_distortion_blue: float,
+    secondary_distortion_blue: float,
     interpolation: int,
-) -> np.ndarray:
-    map_x, map_y = cv2.initUndistortRectifyMap(
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Apply `chromatic_aberration` to a same-shape (N, H, W, 3) batch with shared coefficients.
+
+    The red and blue remap pairs depend only on the image shape and coefficients, so each is built once and
+    applied to every image before the next pair is built; only one pair is alive at a time.
+    """
+    working, input_dtype = to_uint8_working_image(images)
+    height, width = working.shape[1:3]
+    result = np.empty_like(working)
+    result[..., 1] = working[..., 1]
+    for channel, primary, secondary in (
+        (0, primary_distortion_red, secondary_distortion_red),
+        (2, primary_distortion_blue, secondary_distortion_blue),
+    ):
+        maps = _channel_maps(height, width, primary, secondary)
+        for index in range(working.shape[0]):
+            result[index, ..., channel] = _distort_channel(working[index, ..., channel], maps, interpolation)
+        del maps
+    return restore_uint8_working_image(result, input_dtype)
+
+
+def _channel_maps(height: int, width: int, primary: float, secondary: float) -> tuple[np.ndarray, np.ndarray]:
+    """Build one channel's remap pair, which depends only on the image shape and distortion coefficients."""
+    camera_mat = np.eye(3, dtype=np.float32)
+    camera_mat[0, 0] = width
+    camera_mat[1, 1] = height
+    camera_mat[0, 2] = width / 2.0
+    camera_mat[1, 2] = height / 2.0
+    return cv2.initUndistortRectifyMap(
         cameraMatrix=camera_mat,
-        distCoeffs=distortion_coeffs,
+        distCoeffs=np.array([primary, secondary, 0, 0], dtype=np.float32),
         R=None,
         newCameraMatrix=camera_mat,
         size=(width, height),
         m1type=cv2.CV_32FC1,
     )
+
+
+def _distort_channel(
+    channel: np.ndarray,
+    maps: tuple[np.ndarray, np.ndarray],
+    interpolation: int,
+) -> np.ndarray:
+    map_x, map_y = maps
     return remap(
         channel[..., None],
         map_x,
@@ -426,15 +432,20 @@ def separable_convolve(
     """
     input_dtype = img.dtype
     is_half = input_dtype.type is np.float16
-    working = (
-        convert_dtype(img, np.float32)
-        if is_half and img.flags.c_contiguous
-        else cast(
+    working: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]
+    if is_half and img.flags.c_contiguous:
+        working = convert_dtype(img, np.float32)
+        apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    elif not is_half and input_dtype.isnative and img.flags.c_contiguous:
+        # Filter straight into a fresh buffer instead of copying the input first.
+        working = np.empty_like(img)
+        apply_cv2_filter(cv2.sepFilter2D, img, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+    else:
+        working = cast(
             "NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]",
             np.array(img, dtype=np.float32 if is_half else input_dtype.newbyteorder("="), copy=True, order="C"),
         )
-    )
-    apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
+        apply_cv2_filter(cv2.sepFilter2D, working, ddepth=-1, kernelX=kernel, kernelY=kernel, dst=working)
     result: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]
     if input_dtype.type is np.uint8:
         uint8_working = cast("ImageUInt8", working)
@@ -442,8 +453,7 @@ def separable_convolve(
     elif is_half:
         result = clip(working, dtype=np.dtype(np.float16))
     else:
-        float32_working = cast("ImageFloat32", working)
-        result = clip(float32_working, out=float32_working)
+        result = clip(working, out=working)
     if not input_dtype.isnative:
         result.byteswap(inplace=True)
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result.view(input_dtype))
@@ -455,6 +465,7 @@ __all__ = [
     "_distort_channel",
     "_get_planckian_coeffs",
     "chromatic_aberration",
+    "chromatic_aberration_images",
     "convolve",
     "create_stochastic_convolution_kernel",
     "pixel_dropout",

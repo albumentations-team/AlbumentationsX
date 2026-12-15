@@ -497,6 +497,28 @@ class RandomRain(ImageOnlyTransform):
             rain_drops,
         )
 
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        slant: float,
+        drop_length: int,
+        rain_drops: np.ndarray,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomRain", images, (NUM_RGB_CHANNELS,)):
+            return images
+
+        return fpixel.add_rain_images(
+            images,
+            slant,
+            drop_length,
+            self.drop_width,
+            self.drop_color,
+            self.blur_value,
+            self.brightness_coefficient,
+            rain_drops,
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -646,6 +668,24 @@ class RandomFog(ImageOnlyTransform):
             return img
         return fpixel.add_fog(
             img,
+            intensity,
+            self.alpha_coef,
+            particle_positions,
+            radiuses,
+        )
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        particle_positions: list[tuple[int, int]],
+        radiuses: list[int],
+        intensity: float,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomFog", images, (NUM_RGB_CHANNELS,)):
+            return images
+        return fpixel.add_fog_images(
+            images,
             intensity,
             self.alpha_coef,
             particle_positions,
@@ -891,6 +931,30 @@ class RandomSunFlare(ImageOnlyTransform):
             )
         return fpixel.add_sun_flare_physics_based(
             img,
+            flare_center,
+            self.src_radius,
+            self.src_color,
+            circles,
+        )
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        flare_center: tuple[int, int],
+        circles: list[Any],
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("RandomSunFlare", images, (NUM_RGB_CHANNELS,)):
+            return images
+        if self.method == "overlay":
+            # Sequential ROI blends and cv2.circle span fills are already memory-bound per frame; the batched
+            # masked paint was 7-10x slower, so the overlay method keeps the per-frame path.
+            return self._apply_to_batch_same_shape(
+                images,
+                lambda image: self.apply(image, flare_center, circles, **params),
+            )
+        return fpixel.add_sun_flare_physics_based_images(
+            images,
             flare_center,
             self.src_radius,
             self.src_color,
@@ -1473,9 +1537,16 @@ class AtmosphericFog(ImageOnlyTransform):
         return fpixel.apply_atmospheric_fog(img, density, fog_color_scaled, depth_map)
 
     def apply_to_images(
-        self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        density: float,
+        depth_map: np.ndarray,
+        fog_color_scaled: tuple[float, ...] | None,
+        **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return self._apply_to_batch_same_shape(images, lambda image: self.apply(image, **params))
+        if fog_color_scaled is None:
+            return images
+        return fpixel.apply_atmospheric_fog_images(images, density, fog_color_scaled, depth_map)
 
     def sample_parameters(
         self,
@@ -1493,8 +1564,8 @@ class AtmosphericFog(ImageOnlyTransform):
             height, width = view.raster_shape[-2:]
             actual_max = view.descriptor.value_scale
             if self.depth_mode == "linear":
+                # One depth per row: the exponential runs on H values and broadcasts across the width.
                 depth_map = np.linspace(1.0, 0.0, height, dtype=np.float32)[:, np.newaxis]
-                depth_map = np.broadcast_to(depth_map, (height, width)).copy()
             elif self.depth_mode == "diagonal":
                 y = np.linspace(1.0, 0.0, height, dtype=np.float32)
                 x = np.linspace(1.0, 0.0, width, dtype=np.float32)

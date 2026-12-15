@@ -4011,3 +4011,46 @@ def test_fancy_pca_float32_noise_matches_the_float64_oracle(channels: int, shape
     assert result.min() >= 0.0
     assert result.max() <= 1.0
     np.testing.assert_array_equal(image, original)
+
+
+def _add_snow_texture_with_full_tint_array(
+    img: np.ndarray, snow_point: float, brightness_coeff: float, snow_texture: np.ndarray, sparkle_mask: np.ndarray
+) -> np.ndarray:
+    """Oracle: the previous add_snow_texture, which copied the HSV image and built a full-size blue tint array."""
+    max_value = 255 if img.dtype == np.uint8 else 1.0
+    img_hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV).astype(np.float32)
+    np.multiply(img_hsv[:, :, 2], 1 + brightness_coeff * snow_point, out=img_hsv[:, :, 2])
+    np.clip(img_hsv[:, :, 2], 0, max_value, out=img_hsv[:, :, 2])
+    texture = cv2.GaussianBlur(snow_texture, (0, 0), sigmaX=1, sigmaY=1)
+    texture *= np.linspace(1, 0.2, img.shape[0], dtype=np.float32)[:, np.newaxis]
+    snow_layer = (texture[:, :, np.newaxis] * (max_value * snow_point)).astype(np.float32)
+    img_with_snow = img_hsv.copy()
+    img_with_snow[:, :, 2] += snow_layer[:, :, 0]
+    hue_max = 180 if img.dtype == np.uint8 else 360
+    blue_tint = np.full_like(img_with_snow, (0.6 * hue_max, 0.75 * max_value, 1.0 * max_value))
+    img_with_snow = 0.85 * img_with_snow + (0.15 * snow_point) * blue_tint
+    img_with_snow[:, :, 0] = np.clip(img_with_snow[:, :, 0], 0, hue_max)
+    img_with_snow[:, :, 1] = np.clip(img_with_snow[:, :, 1], 0, max_value)
+    img_with_snow[:, :, 2] = np.clip(img_with_snow[:, :, 2], 0, max_value)
+    result = cv2.cvtColor(img_with_snow.astype(img.dtype), cv2.COLOR_HSV2RGB)
+    result[sparkle_mask] = [max_value] * 3
+    return result
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("snow_point", [0.0, 0.4, 1.0])
+def test_add_snow_texture_matches_the_full_tint_array_oracle_bit_for_bit(dtype: type, snow_point: float) -> None:
+    rng = np.random.default_rng(3)
+    shape = (47, 61, 3)
+    image = rng.integers(0, 256, shape, dtype=np.uint8) if dtype == np.uint8 else rng.random(shape).astype(dtype)
+    texture = rng.random(shape[:2]).astype(np.float32)
+    sparkle = rng.random(shape[:2]) > 0.97
+    original_image, original_texture = image.copy(), texture.copy()
+
+    result = fpixel.add_snow_texture(image, snow_point, 0.3, texture, sparkle)
+
+    expected = _add_snow_texture_with_full_tint_array(image, snow_point, 0.3, texture.copy(), sparkle)
+    assert result.dtype == dtype
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(image, original_image)
+    np.testing.assert_array_equal(texture, original_texture)

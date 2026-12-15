@@ -4098,3 +4098,37 @@ def test_lens_flare_ghosts_match_the_full_frame_blur_oracle(shape: tuple[int, in
         np.testing.assert_allclose(
             result, _add_flare_ghosts_with_full_frame_blur(height, width, ghosts), rtol=0, atol=1e-6
         )
+
+
+def _add_shadow_with_full_frame_gather(
+    img: np.ndarray, vertices_list: list[np.ndarray], intensities: np.ndarray
+) -> np.ndarray:
+    """Oracle: the previous add_shadow, a full-frame mask, comparison and boolean gather per polygon."""
+    result = img.copy()
+    poly_mask = np.zeros((img.shape[0], img.shape[1], 1), dtype=np.uint8)
+    for vertices, intensity in zip(vertices_list, intensities, strict=True):
+        poly_mask[:] = 0
+        cv2.fillPoly(poly_mask, [vertices], (255,))
+        shadowed = poly_mask[:, :, 0] == 255
+        result[shadowed] = np.clip(result[shadowed] * (1 - intensity), 0, 255).astype(np.uint8)
+    return result
+
+
+@pytest.mark.parametrize("shape", [(40, 50, 3), (120, 90, 1), (64, 64, 5)])
+def test_add_shadow_matches_the_full_frame_gather_oracle(shape: tuple[int, int, int]) -> None:
+    rng = np.random.default_rng(5)
+    image = rng.integers(0, 256, shape, dtype=np.uint8)
+    original = image.copy()
+    for polygon_count in (1, 3, 6):
+        # Vertices reach well outside the frame so clipped, hidden and overlapping polygons occur.
+        vertices = [
+            rng.integers(-shape[1] // 4, shape[1] + shape[1] // 4, (int(rng.integers(3, 6)), 2)).astype(np.int32)
+            for _ in range(polygon_count)
+        ]
+        intensities = rng.random(polygon_count)
+
+        result = fpixel.add_shadow(image, vertices, intensities)
+
+        assert result.dtype == np.uint8
+        np.testing.assert_array_equal(result, _add_shadow_with_full_frame_gather(image, vertices, intensities))
+        np.testing.assert_array_equal(image, original)

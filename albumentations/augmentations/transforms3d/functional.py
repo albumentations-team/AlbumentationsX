@@ -290,21 +290,15 @@ def _normalized_axis(length: int) -> np.ndarray:
     return axis
 
 
-def _add_elastic_plane(
-    sampling_grid: np.ndarray,
+def _scaled_elastic_plane(
     control_coefficients: np.ndarray,
     dense_shape: tuple[int, int],
-    broadcast_axis: int,
-    coordinate_axes: tuple[int, int],
     component_scales: tuple[np.float32, np.float32],
-) -> None:
+) -> tuple[np.ndarray, np.ndarray]:
     dense_plane = fgeometric.expand_control_grid(control_coefficients, dense_shape)
-    for component_index in range(2):
-        dense_plane[component_index] *= component_scales[component_index]
-        sampling_grid[..., coordinate_axes[component_index]] += np.expand_dims(
-            dense_plane[component_index],
-            axis=broadcast_axis,
-        )
+    dense_plane[0] *= component_scales[0]
+    dense_plane[1] *= component_scales[1]
+    return dense_plane[0], dense_plane[1]
 
 
 def _as_elastic_control_coefficients(control_coefficients: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -329,41 +323,29 @@ def create_elastic_grid_3d(
     control_coefficients = _as_elastic_control_coefficients(control_coefficients)
     depth, height, width = volume_shape
     sampling_grid = np.empty((depth, height, width, 3), dtype=np.float32)
-    sampling_grid[..., 0] = _normalized_axis(width)
-    sampling_grid[..., 1] = _normalized_axis(height)[np.newaxis, :, np.newaxis]
-    sampling_grid[..., 2] = _normalized_axis(depth)[:, np.newaxis, np.newaxis]
+    x_axis = _normalized_axis(width)
+    y_axis = _normalized_axis(height)
+    z_axis = _normalized_axis(depth)
 
     if not control_coefficients:
+        sampling_grid[..., 0] = x_axis
+        sampling_grid[..., 1] = y_axis[np.newaxis, :, np.newaxis]
+        sampling_grid[..., 2] = z_axis[:, np.newaxis, np.newaxis]
         return sampling_grid
 
     plane_count = np.float32(3)
     depth_scale = np.float32(2.0 / (depth * plane_count))
     height_scale = np.float32(2.0 / (height * plane_count))
     width_scale = np.float32(2.0 / (width * plane_count))
-    _add_elastic_plane(
-        sampling_grid,
-        control_coefficients["xy"],
-        sampling_grid.shape[1:3],
-        0,
-        (0, 1),
-        (width_scale, height_scale),
-    )
-    _add_elastic_plane(
-        sampling_grid,
-        control_coefficients["xz"],
-        (sampling_grid.shape[0], sampling_grid.shape[-2]),
-        1,
-        (0, 2),
-        (width_scale, depth_scale),
-    )
-    _add_elastic_plane(
-        sampling_grid,
-        control_coefficients["yz"],
-        sampling_grid.shape[:2],
-        2,
-        (1, 2),
-        (height_scale, depth_scale),
-    )
+    xy_x, xy_y = _scaled_elastic_plane(control_coefficients["xy"], (height, width), (width_scale, height_scale))
+    xz_x, xz_z = _scaled_elastic_plane(control_coefficients["xz"], (depth, width), (width_scale, depth_scale))
+    yz_y, yz_z = _scaled_elastic_plane(control_coefficients["yz"], (depth, height), (height_scale, depth_scale))
+
+    # Each coordinate channel is its axis ramp plus two broadcast planes; the additions keep the original order
+    # (ramp, then the first plane, then the second) so the float32 result is unchanged, but every voxel is written once.
+    np.add(x_axis + xy_x, xz_x[:, np.newaxis, :], out=sampling_grid[..., 0])
+    np.add((y_axis[:, np.newaxis] + xy_y)[np.newaxis], yz_y[:, :, np.newaxis], out=sampling_grid[..., 1])
+    np.add((z_axis[:, np.newaxis] + xz_z)[:, np.newaxis, :], yz_z[:, :, np.newaxis], out=sampling_grid[..., 2])
     return sampling_grid
 
 

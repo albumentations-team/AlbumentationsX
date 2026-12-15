@@ -569,14 +569,16 @@ def cutout_on_volume(
         random_generator (np.random.Generator): Random number generator for random fills
 
     """
+    # Inpainting returns new slices, so it needs no copy of the input volume.
+    if isinstance(fill, str) and fill in {"inpaint_telea", "inpaint_ns"}:
+        inpainted = np.empty(volume.shape, dtype=volume.dtype)
+        for index, img in enumerate(volume):
+            inpainted[index] = apply_inpainting(img, holes, fill).reshape(img.shape)
+        return inpainted
+
     volume = volume.copy()
 
-    # Handle inpainting methods
     if isinstance(fill, str):
-        if fill in {"inpaint_telea", "inpaint_ns"}:
-            processed_images = [apply_inpainting(img, holes, fill) for img in volume]
-            result = np.array(processed_images)
-            return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result.reshape(volume.shape))
         if fill == "random":
             return fill_volume_holes_with_random(volume, holes, random_generator, uniform=False)
         if fill == "random_uniform":

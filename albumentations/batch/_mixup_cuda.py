@@ -34,6 +34,7 @@ def _mixup_kernel(
     recipient_weights: tl.tensor,
     donor_weights: tl.tensor,
     output: tl.tensor,
+    donors_valid: tl.tensor,
     sample_size: tl.tensor,
     batch_size: tl.tensor,
     width: tl.tensor,
@@ -46,6 +47,10 @@ def _mixup_kernel(
     valid = index < sample_size
     donor = tl.load(donors + row).to(tl.int64)
     donor = tl.where(donor < 0, donor + batch_size, donor)
+    if (donor < 0) | (donor >= batch_size):
+        # Report the invalid plan and read the first row so no load leaves the tensor.
+        tl.store(donors_valid, 0)
+        donor = donor * 0
     recipient = tl.load(values + row * sample_size + index, valid, other=0).to(tl.float32)
     if flip_donor:
         column = index % width
@@ -68,8 +73,13 @@ def mixup(
     *,
     flip_donor: bool,
 ) -> Tensor:
-    """Write the blend of every contiguous sample with its donor straight into the result."""
+    """Write the blend of every contiguous sample with its donor straight into the result.
+
+    A donor outside [-batch_size, batch_size) trips a device-side assertion after the launch, like an out-of-range
+    gather, without synchronizing the host.
+    """
     output = torch.empty_like(values)
+    donors_valid = torch.ones(1, dtype=torch.int32, device=values.device)
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
     with torch.cuda.device(values.device):
@@ -79,6 +89,7 @@ def mixup(
             recipient_weights,
             donor_weights,
             output,
+            donors_valid,
             sample_size,
             batch_size,
             values.size(-1),
@@ -87,4 +98,6 @@ def mixup(
             BLOCK_SIZE,
             enable_fp_fusion=False,
         )
+    # PyTorch has no public asynchronous assertion; reading the flag on the host would synchronize the stream.
+    torch._assert_async(donors_valid)  # noqa: SLF001
     return output

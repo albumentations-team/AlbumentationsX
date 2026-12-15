@@ -566,3 +566,16 @@ def test_mixup_cuda_reads_strided_weights_like_the_gather(flip_donor: bool, weig
         apply_mixup(values, plan, flip_donor=flip_donor),
         _reference_mixup(values, plan, flip_donor=flip_donor),
     )
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(("donors", "valid"), [([2, 0, -3], True), ([3, 0, 1], False), ([0, 1, -4], False)])
+def test_mixup_cuda_reports_donors_outside_the_batch_through_a_device_assertion(donors: list[int], valid: bool) -> None:
+    values = _cuda_values(torch.uint8, (3, 1, 4, 4))
+    plan = MixUpPlan(torch.tensor(donors, device="cuda"), torch.tensor([0.5, 0.5, 0.5], device="cuda"))
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    with patch.object(cuda.torch, "_assert_async") as assertion:
+        apply_mixup(values, plan)
+    torch.cuda.synchronize()
+    assertion.assert_called_once()
+    assert bool(assertion.call_args.args[0].item()) is valid

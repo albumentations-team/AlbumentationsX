@@ -516,11 +516,15 @@ def _cutout_on_volume_inpaint_via_list(volume: np.ndarray, holes: np.ndarray, fi
 
 @pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns"])
 @pytest.mark.parametrize("shape", [(3, 40, 50, 3), (4, 32, 32, 1), (2, 64, 48, 3)])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float16])
 def test_cutout_on_volume_inpaint_matches_the_list_oracle_and_keeps_the_input(
-    fill: str, shape: tuple[int, ...]
+    fill: str, shape: tuple[int, ...], dtype: type
 ) -> None:
     rng = np.random.default_rng(0)
-    volume = rng.integers(0, 256, shape, dtype=np.uint8)
+    if dtype is np.uint8:
+        volume = rng.integers(0, 256, shape, dtype=np.uint8)
+    else:
+        volume = rng.random(shape, dtype=np.float32).astype(dtype)
     holes = np.array([[4, 4, 20, 20], [25, 10, 40, 30]], dtype=np.int32)
     before = volume.copy()
 

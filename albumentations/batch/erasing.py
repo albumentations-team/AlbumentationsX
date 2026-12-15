@@ -63,7 +63,7 @@ def sample_erasing(
         device (torch.device): Device of the input batch and generator.
         generator (torch.Generator): Random generator used for every draw.
         scale (tuple[float, float]): Range of the erased area as a fraction of the image, drawn uniformly. Bounds must
-            be at least the smallest normal float32, so the float32 sampling arithmetic cannot underflow.
+            be at least the smallest normal float32, so the area and aspect draws never become zero.
             Defaults to (0.02, 0.33).
         ratio (tuple[float, float]): Range of the box aspect ratio (width over height), drawn log-uniformly.
             Bounds must lie between the smallest normal float32 and its reciprocal.

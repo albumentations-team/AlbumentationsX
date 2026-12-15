@@ -115,7 +115,8 @@ def pixel_dropout(
             fill_values = drop_values
         fill_values = np.ascontiguousarray(fill_values)
         cv_mask = drop_mask[..., 0] if drop_mask.ndim == image.ndim and drop_mask.shape[-1] == 1 else drop_mask
-        cv_mask = np.ascontiguousarray(cv_mask.astype(np.uint8) * 255)
+        # copyTo selects by non-zero, so the boolean bytes serve as the mask without a scaled uint8 copy.
+        cv_mask = np.ascontiguousarray(cv_mask, dtype=bool).view(np.uint8)
         result = image.copy()
         cv2.copyTo(fill_values, cv_mask, result)
         return result

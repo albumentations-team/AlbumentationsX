@@ -4132,3 +4132,20 @@ def test_add_shadow_matches_the_full_frame_gather_oracle(shape: tuple[int, int, 
         assert result.dtype == np.uint8
         np.testing.assert_array_equal(result, _add_shadow_with_full_frame_gather(image, vertices, intensities))
         np.testing.assert_array_equal(image, original)
+
+
+@pytest.mark.parametrize("mask_dtype", [bool, np.uint8, np.float32])
+@pytest.mark.parametrize("mask_channels", [1, 3])
+def test_pixel_dropout_function_selects_by_non_zero_mask_values(mask_dtype: type, mask_channels: int) -> None:
+    from albumentations.augmentations.pixel._functional_sharpness import pixel_dropout
+
+    rng = np.random.default_rng(6)
+    image = rng.integers(0, 256, (17, 23, 3), dtype=np.uint8)
+    keep_flags = rng.random((17, 23, mask_channels)) < 0.4
+    mask = (keep_flags * 3).astype(mask_dtype)
+    drop_values = np.array([[[7, 8, 9]]], dtype=np.uint8)
+
+    result = pixel_dropout(image, mask, drop_values)
+
+    expected = np.where(keep_flags, drop_values, image)
+    np.testing.assert_array_equal(result, expected)

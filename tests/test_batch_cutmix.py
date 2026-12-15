@@ -192,3 +192,23 @@ def test_cutmix_cuda_falls_back_on_compilation_failure_and_for_strided_inputs() 
         actual = apply_cutmix(values, plan)
     fused.assert_called_once()
     assert torch.equal(actual, _unfused(values, plan))
+
+
+def test_cutmix_clips_boxes_to_the_image() -> None:
+    values = torch.arange(2 * 8 * 8, dtype=torch.float32).reshape(2, 1, 8, 8)
+    boxes = torch.tensor([[-3, 2, -5, 3], [6, 12, 6, 12]], dtype=torch.int32)
+    plan = CutMixPlan(torch.tensor([1, 0]), torch.full((2,), 0.5), boxes)
+    expected = values.clone()
+    expected[0, :, 0:2, 0:3] = values[1, :, 0:2, 0:3]
+    expected[1, :, 6:8, 6:8] = values[0, :, 6:8, 6:8]
+    assert torch.equal(apply_cutmix(values, plan), expected)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_cutmix_cuda_clips_boxes_to_the_image_like_the_unfused_path() -> None:
+    values = torch.rand((4, 2, 8, 8), device="cuda")
+    boxes = torch.tensor(
+        [[-3, -1, 0, 2], [-2, 2, -5, 3], [6, 12, 6, 12], [9, 12, 0, 8]], dtype=torch.int32, device="cuda"
+    )
+    plan = CutMixPlan(torch.tensor([1, 2, 3, 0], device="cuda"), torch.full((4,), 0.5, device="cuda"), boxes)
+    assert torch.equal(apply_cutmix(values, plan), _unfused(values, plan))

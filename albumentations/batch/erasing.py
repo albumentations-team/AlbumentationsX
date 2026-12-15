@@ -35,7 +35,8 @@ class ErasingPlan:
     """One erased box per sample.
 
     `boxes` holds int32 rows of (top, bottom, left, right) with exclusive bottom and right; a sample that is not
-    erased has an empty box.
+    erased has an empty box. Applying a plan erases the intersection of each box with the image, so coordinates
+    outside the image are clipped and a box entirely outside erases nothing.
     """
 
     boxes: torch.Tensor
@@ -85,11 +86,11 @@ def sample_erasing(
     """
     if batch_size < 1 or height < 1 or width < 1:
         raise ValueError("Erasing requires a positive batch size, image height and width.")
-    if not (0 < scale[0] <= scale[1] <= 1 and 0 < ratio[0] <= ratio[1] and 0 <= p <= 1):
+    if not (0 < scale[0] <= scale[1] <= 1 and 0 < ratio[0] <= ratio[1] < math.inf and 0 <= p <= 1):
         raise ValueError(
-            "Erasing requires 0 < scale_min <= scale_max <= 1, 0 < ratio_min <= ratio_max and 0 <= p <= 1."
+            "Erasing requires 0 < scale_min <= scale_max <= 1, 0 < ratio_min <= ratio_max < inf and 0 <= p <= 1."
         )
-    draws = torch.rand((5, batch_size), generator=generator, device=device)
+    draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])
     aspect = torch.exp(math.log(ratio[0]) + (math.log(ratio[1]) - math.log(ratio[0])) * draws[1])
     box_height = (area / aspect).sqrt().round().clamp(1, height)
@@ -110,14 +111,14 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
         values (torch.Tensor): Tensor shaped [B, ..., H, W] with at least three dimensions, such as BHW, BCHW or BCDHW.
         plan (ErasingPlan): One box per sample on the input device.
         fill (float): Replacement value, converted to the input dtype. Integer inputs require an integer inside the
-            dtype range. Defaults to 0.
+            dtype range and floating inputs a finite value within the dtype's maximum. Defaults to 0.
 
     Returns:
         torch.Tensor: A tensor with the input shape and dtype.
 
     Raises:
         ValueError: If the input has fewer than three dimensions, the plan length differs from the batch size,
-            or the fill value does not fit an integer dtype.
+            or the fill value does not fit the dtype.
 
     Examples:
         >>> import torch
@@ -130,23 +131,32 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
     """
     if values.ndim < _MIN_SPATIAL_DIMENSIONS or len(values) != len(plan.boxes):
         raise ValueError("Erasing needs a [B, ..., H, W] batch and a plan with one box per sample.")
-    if not values.dtype.is_floating_point and not _fits_integer_dtype(fill, values.dtype):
-        raise ValueError(f"Erasing fill {fill!r} does not fit dtype {values.dtype}.")
+    fill_value = _convert_fill(fill, values)
     values = values.detach()
-    if (fused := _erase_with_cuda(values, plan, fill)) is not None:
+    if (fused := _erase_with_cuda(values, plan, fill_value)) is not None:
         return fused
     result = values.clone()
+    height, width = values.shape[-2:]
     for row, (top, bottom, left, right) in enumerate(plan.boxes.tolist()):
-        if bottom > top and right > left:
-            result[row, ..., top:bottom, left:right] = fill
+        rows, columns = slice(max(top, 0), min(bottom, height)), slice(max(left, 0), min(right, width))
+        if rows.stop > rows.start and columns.stop > columns.start:
+            result[row, ..., rows, columns] = fill_value
     return result
 
 
-def _fits_integer_dtype(fill: float, dtype: torch.dtype) -> bool:
-    if dtype is torch.bool or dtype.is_complex:
-        return False
-    bounds = torch.iinfo(dtype)
-    return float(fill).is_integer() and bounds.min <= fill <= bounds.max
+def _convert_fill(fill: float, values: torch.Tensor) -> torch.Tensor:
+    """Convert the fill once, rejecting finite values the dtype cannot represent."""
+    dtype = values.dtype
+    if dtype.is_floating_point:
+        fits = not math.isfinite(fill) or abs(fill) <= torch.finfo(dtype).max
+    elif dtype is torch.bool or dtype.is_complex:
+        fits = False
+    else:
+        bounds = torch.iinfo(dtype)
+        fits = float(fill).is_integer() and bounds.min <= fill <= bounds.max
+    if not fits:
+        raise ValueError(f"Erasing fill {fill!r} does not fit dtype {dtype}.")
+    return torch.tensor([fill], dtype=dtype, device=values.device)
 
 
 @cache
@@ -161,7 +171,7 @@ def _cuda_erasing_module(device: torch.device) -> ModuleType | None:
         return _erasing_cuda
 
 
-def _erase_with_cuda(values: torch.Tensor, plan: ErasingPlan, fill: float) -> torch.Tensor | None:
+def _erase_with_cuda(values: torch.Tensor, plan: ErasingPlan, fill: torch.Tensor) -> torch.Tensor | None:
     """Erase every box in one fused kernel when the layout allows, else return None."""
     boxes = plan.boxes
     if not (
@@ -180,7 +190,7 @@ def _erase_with_cuda(values: torch.Tensor, plan: ErasingPlan, fill: float) -> to
     if module is None:
         return None
     try:
-        return module.erase(values, boxes, torch.tensor([fill], dtype=values.dtype, device=values.device))
+        return module.erase(values, boxes, fill)
     except module.COMPILATION_ERRORS:
         return None
 

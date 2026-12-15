@@ -88,6 +88,50 @@ def test_erasing_converts_the_fill_to_the_input_dtype(dtype: torch.dtype, fill: 
     assert torch.equal(apply_erasing(values, plan, fill=fill), _erased(values, plan, fill))
 
 
+def test_erasing_draws_do_not_depend_on_the_global_default_dtype() -> None:
+    expected = _draw(4, 1024, 1024, scale=(0.25, 0.25), ratio=(1.0, 1.0), p=1.0)
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        actual = _draw(4, 1024, 1024, scale=(0.25, 0.25), ratio=(1.0, 1.0), p=1.0)
+    finally:
+        torch.set_default_dtype(previous)
+    assert torch.equal(actual.boxes, expected.boxes)
+    assert bool(
+        ((actual.boxes[:, 1] - actual.boxes[:, 0] == 512) & (actual.boxes[:, 3] - actual.boxes[:, 2] == 512)).all()
+    )
+
+
+@pytest.mark.parametrize(
+    ("box", "rows", "columns"),
+    [
+        ([-3, -1, 0, 2], slice(0, 0), slice(0, 2)),
+        ([-2, 2, -5, 3], slice(0, 2), slice(0, 3)),
+        ([6, 12, 6, 12], slice(6, 8), slice(6, 8)),
+        ([9, 12, 0, 8], slice(8, 8), slice(0, 8)),
+    ],
+)
+def test_erasing_clips_boxes_to_the_image(box: list[int], rows: slice, columns: slice) -> None:
+    values = torch.ones(1, 1, 8, 8)
+    plan = ErasingPlan(torch.tensor([box], dtype=torch.int32))
+    expected = values.clone()
+    expected[0, :, rows, columns] = 0
+    assert torch.equal(apply_erasing(values, plan), expected)
+
+
+@pytest.mark.parametrize(("dtype", "fill"), [(torch.float16, 100000.0), (torch.bfloat16, 1e39), (torch.float32, -1e39)])
+def test_erasing_rejects_a_finite_fill_outside_a_floating_dtype(dtype: torch.dtype, fill: float) -> None:
+    with pytest.raises(ValueError, match="Erasing"):
+        apply_erasing(torch.ones(2, 1, 4, 4, dtype=dtype), _draw(2, 4, 4), fill=fill)
+
+
+@pytest.mark.parametrize("fill", [65504.0, -65504.0, float("inf"), float("-inf")])
+def test_erasing_accepts_representable_and_infinite_floating_fills(fill: float) -> None:
+    values = torch.ones(2, 1, 4, 4, dtype=torch.float16)
+    plan = _draw(2, 4, 4)
+    assert torch.equal(apply_erasing(values, plan, fill=fill), _erased(values, plan, fill))
+
+
 @pytest.mark.parametrize("fill", [256, -1, 1.5])
 def test_erasing_rejects_a_fill_that_does_not_fit_an_integer_dtype(fill: float) -> None:
     with pytest.raises(ValueError, match="Erasing"):
@@ -111,6 +155,9 @@ def test_erasing_rejects_batches_that_do_not_match_the_plan(shape: tuple[int, ..
         {"scale": (0.1, 1.5)},
         {"ratio": (0.0, 2.0)},
         {"ratio": (3.0, 1.0)},
+        {"ratio": (1.0, float("inf"))},
+        {"ratio": (float("inf"), float("inf"))},
+        {"scale": (float("nan"), 0.5)},
         {"p": 1.5},
     ],
 )
@@ -211,3 +258,23 @@ def test_erasing_cuda_falls_back_on_compilation_failure_and_for_strided_inputs()
         actual = apply_erasing(values, plan)
     fused.assert_called_once()
     assert torch.equal(actual, _unfused(values, plan, 0.0))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_erasing_cuda_clips_boxes_to_the_image_like_the_unfused_path() -> None:
+    values = torch.rand((4, 2, 8, 8), device="cuda")
+    boxes = torch.tensor(
+        [[-3, -1, 0, 2], [-2, 2, -5, 3], [6, 12, 6, 12], [9, 12, 0, 8]], dtype=torch.int32, device="cuda"
+    )
+    plan = ErasingPlan(boxes)
+    assert torch.equal(apply_erasing(values, plan, fill=-1.0), _unfused(values, plan, -1.0))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "fill"), [(torch.float16, 65504.0), (torch.float16, float("inf")), (torch.bfloat16, -1e30)]
+)
+def test_erasing_cuda_and_the_unfused_path_share_one_fill_conversion(dtype: torch.dtype, fill: float) -> None:
+    values = torch.rand((3, 1, 16, 16), device="cuda").to(dtype)
+    plan = _cuda_plan(3, 16, 16)
+    assert torch.equal(apply_erasing(values, plan, fill=fill), _unfused(values, plan, fill))

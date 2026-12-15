@@ -3,6 +3,7 @@ import pytest
 import torch
 
 import albumentations as A
+import albumentations.augmentations.transforms3d.functional as fpad_3d
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.int32, np.float32])
@@ -26,3 +27,26 @@ def test_pad_if_needed3d_per_channel_fill_matches_between_numpy_and_tensor() -> 
     result = pipeline(volume=torch.from_numpy(volume.copy()).permute(3, 0, 1, 2))["volume"]
 
     np.testing.assert_array_equal(result.permute(1, 2, 3, 0).numpy(), expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.int32, np.int64, np.float64, np.int8])
+@pytest.mark.parametrize("shape", [(5, 6, 7, 1), (4, 8, 8, 3), (1, 1, 1, 2)])
+@pytest.mark.parametrize(
+    "padding",
+    [(1, 2, 3, 4, 5, 6), (0, 3, 0, 0, 0, 0), (0, 0, 2, 0, 0, 5), (2, 0, 0, 3, 1, 0), (0, 0, 0, 0, 1, 1)],
+)
+@pytest.mark.parametrize("value", [0, 7, -3, 5.5])
+def test_pad_3d_with_params_matches_np_pad_for_dtypes_outside_albucore(
+    dtype: type[np.generic], shape: tuple[int, ...], padding: tuple[int, ...], value: float
+) -> None:
+    rng = np.random.default_rng(0)
+    volume = (rng.random(shape) * 100).astype(dtype)
+    before = volume.copy()
+
+    result = fpad_3d.pad_3d_with_params(volume, padding, value)
+
+    pad_width = [*zip(padding[::2], padding[1::2], strict=True), (0, 0)]
+    np.testing.assert_array_equal(result, np.pad(volume, pad_width, constant_values=value))
+    assert result.dtype == volume.dtype
+    np.testing.assert_array_equal(volume, before)
+    assert not np.shares_memory(result, volume)

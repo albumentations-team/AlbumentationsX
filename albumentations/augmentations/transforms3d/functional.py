@@ -732,6 +732,23 @@ def _pad_3d_per_channel(
     return cast("VolumeType", result)
 
 
+def _constant_pad_3d(volume: np.ndarray, padding: tuple[int, int, int, int, int, int], value: float) -> np.ndarray:
+    """Pad a DHWC array with a constant by writing only the border slabs and one interior copy."""
+    front, back, top, bottom, left, right = padding
+    depth, height, width = volume.shape[:3]
+    padded = np.empty(
+        (depth + front + back, height + top + bottom, width + left + right, *volume.shape[3:]), dtype=volume.dtype
+    )
+    padded[:front] = value
+    padded[depth + front :] = value
+    padded[front : depth + front, :top] = value
+    padded[front : depth + front, height + top :] = value
+    padded[front : depth + front, top : height + top, :left] = value
+    padded[front : depth + front, top : height + top, width + left :] = value
+    padded[front : depth + front, top : height + top, left : width + left] = volume
+    return padded
+
+
 def pad_3d_with_params(
     volume: VolumeType | torch.Tensor,
     padding: tuple[int, int, int, int, int, int],
@@ -754,8 +771,7 @@ def pad_3d_with_params(
         return _pad_3d_per_channel(volume, padding, value)
     # NumPy masks may use dtypes outside Albucore's uint8/float32/int16 contract.
     if isinstance(volume, np.ndarray) and volume.dtype not in (np.uint8, np.float32, np.int16):
-        pad_width = [*zip(padding[::2], padding[1::2], strict=True), (0, 0)]
-        return cast("VolumeType", np.pad(volume, pad_width, constant_values=value))
+        return cast("VolumeType", _constant_pad_3d(volume, padding, value))
     return pad3d(volume, padding, value)
 
 

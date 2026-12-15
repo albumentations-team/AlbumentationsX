@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from albumentations.batch import ErasingPlan, apply_erasing, erasing, sample_erasing
+from albumentations.batch import ErasingPlan, apply_erasing, erasing, sample_coarse_dropout, sample_erasing
 
 CPU = torch.device("cpu")
 
@@ -189,6 +189,74 @@ def test_cpu_batches_never_reach_the_cuda_kernel() -> None:
     module.assert_not_called()
 
 
+def _dropout(batch_size: int, height: int, width: int, **arguments: Any) -> ErasingPlan:
+    keyword: dict[str, Any] = {"p": 1.0} | arguments
+    return sample_coarse_dropout(
+        batch_size=batch_size,
+        height=height,
+        width=width,
+        device=CPU,
+        generator=torch.Generator().manual_seed(137),
+        **keyword,
+    )
+
+
+def _erased_holes(values: torch.Tensor, plan: ErasingPlan, fill: float) -> torch.Tensor:
+    result = values.clone()
+    for row, sample_boxes in enumerate(plan.boxes.tolist()):
+        for top, bottom, left, right in sample_boxes:
+            result[row, ..., top:bottom, left:right] = fill
+    return result
+
+
+@pytest.mark.parametrize("shape", [(6, 3, 17, 23), (5, 9, 7), (3, 2, 4, 6, 5)])
+def test_coarse_dropout_fills_every_hole(shape: tuple[int, ...]) -> None:
+    values = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape) + 1
+    plan = _dropout(shape[0], shape[-2], shape[-1], num_holes=(2, 5))
+    assert plan.boxes.shape == (shape[0], 5, 4)
+    assert torch.equal(apply_erasing(values, plan, fill=-1.0), _erased_holes(values, plan, -1.0))
+
+
+def test_coarse_dropout_hole_counts_and_sizes_follow_the_ranges() -> None:
+    plan = _dropout(500, 40, 60, num_holes=(2, 4), hole_height=(0.1, 0.2), hole_width=(0.25, 0.5))
+    top, bottom, left, right = plan.boxes.unbind(dim=-1)
+    used = bottom > top
+    assert set(used.sum(dim=1).tolist()) == {2, 3, 4}
+    assert bool(((top >= 0) & (bottom <= 40) & (left >= 0) & (right <= 60)).all())
+    assert (bottom - top)[used].min().item() >= 4
+    assert (bottom - top)[used].max().item() <= 8
+    assert (right - left)[used].min().item() >= 15
+    assert (right - left)[used].max().item() <= 30
+
+
+@pytest.mark.parametrize(("p", "dropped"), [(0.0, False), (1.0, True)])
+def test_coarse_dropout_probability_extremes_select_all_or_none(p: float, dropped: bool) -> None:
+    result = apply_erasing(torch.ones(8, 1, 16, 16), _dropout(8, 16, 16, p=p))
+    assert bool((result == 0).any()) is dropped
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"num_holes": (0, 3)},
+        {"num_holes": (4, 2)},
+        {"hole_height": (0.0, 0.5)},
+        {"hole_width": (0.5, 0.2)},
+        {"hole_height": (0.1, 1.5)},
+        {"p": -0.1},
+    ],
+)
+def test_coarse_dropout_rejects_invalid_arguments(arguments: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Coarse dropout"):
+        _dropout(2, 8, 8, **arguments)
+
+
+def test_erasing_rejects_plans_with_the_wrong_box_shape() -> None:
+    for boxes in (torch.zeros(2, 3, dtype=torch.int32), torch.zeros(2, 2, 2, 4, dtype=torch.int32)):
+        with pytest.raises(ValueError, match="Erasing"):
+            apply_erasing(torch.zeros(2, 1, 4, 4), ErasingPlan(boxes))
+
+
 @pytest.fixture(scope="module")
 def triton_cuda() -> None:
     if (
@@ -288,3 +356,50 @@ def test_erasing_cuda_and_the_unfused_path_share_one_fill_conversion(dtype: torc
     values = torch.rand((3, 1, 16, 16), device="cuda").to(dtype)
     plan = _cuda_plan(3, 16, 16)
     assert torch.equal(apply_erasing(values, plan, fill=fill), _unfused(values, plan, fill))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.float32])
+@pytest.mark.parametrize("shape", [(1, 3, 5, 7), (7, 3, 33, 31), (16, 3, 64, 64), (3, 40, 50)])
+@pytest.mark.parametrize("holes", [(1, 1), (1, 8), (16, 32)])
+def test_coarse_dropout_cuda_matches_the_unfused_fill(
+    dtype: torch.dtype,
+    shape: tuple[int, ...],
+    holes: tuple[int, int],
+) -> None:
+    values = (torch.rand(shape, device="cuda") * 100).to(dtype)
+    plan = sample_coarse_dropout(
+        batch_size=shape[0],
+        height=shape[-2],
+        width=shape[-1],
+        device=torch.device("cuda"),
+        generator=torch.Generator(device="cuda").manual_seed(137),
+        num_holes=holes,
+        p=0.8,
+    )
+    cuda = pytest.importorskip("albumentations.batch._erasing_cuda")
+    with patch.object(cuda, "erase", wraps=cuda.erase) as fused:
+        actual = apply_erasing(values, plan, fill=3)
+    fused.assert_called_once()
+    assert torch.equal(actual, _unfused(values, plan, 3))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_coarse_dropout_cuda_allocates_only_the_result() -> None:
+    values = torch.randint(0, 255, (16, 3, 128, 128), device="cuda", dtype=torch.uint8)
+    plan = sample_coarse_dropout(
+        batch_size=16,
+        height=128,
+        width=128,
+        device=torch.device("cuda"),
+        generator=torch.Generator(device="cuda").manual_seed(137),
+        num_holes=(8, 8),
+        p=1.0,
+    )
+    apply_erasing(values, plan)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    result = apply_erasing(values, plan)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - before <= result.numel() * result.element_size() + 4096

@@ -28,16 +28,18 @@ _CUDA_DTYPES = frozenset(
 )
 _MIN_SPATIAL_DIMENSIONS = 3
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
+_BOX_FIELDS = 4
 _TINY = torch.finfo(torch.float32).tiny
 
 
 @dataclass(frozen=True)
 class ErasingPlan:
-    """One erased box per sample.
+    """The erased boxes of every sample.
 
-    `boxes` holds int32 rows of (top, bottom, left, right) with exclusive bottom and right; a sample that is not
-    erased has an empty box. Applying a plan erases the intersection of each box with the image, so coordinates
-    outside the image are clipped and a box entirely outside erases nothing.
+    `boxes` is int32 shaped (B, 4) for one box per sample or (B, K, 4) for K boxes per sample, each row being
+    (top, bottom, left, right) with exclusive bottom and right; unused boxes are empty. Applying a plan erases
+    the intersection of each box with the image, so coordinates outside the image are clipped and a box entirely
+    outside erases nothing.
     """
 
     boxes: torch.Tensor
@@ -105,6 +107,76 @@ def sample_erasing(
     return ErasingPlan((boxes * (draws[4] < p).unsqueeze(1)).to(torch.int32))
 
 
+def sample_coarse_dropout(
+    *,
+    batch_size: int,
+    height: int,
+    width: int,
+    device: torch.device,
+    generator: torch.Generator,
+    num_holes: tuple[int, int] = (1, 8),
+    hole_height: tuple[float, float] = (0.05, 0.25),
+    hole_width: tuple[float, float] = (0.05, 0.25),
+    p: float = 0.5,
+) -> ErasingPlan:
+    """Draw several rectangular holes per sample, applied with probability `p`.
+
+    Args:
+        batch_size (int): Number of samples in the batch.
+        height (int): Height of the images the plan will be applied to.
+        width (int): Width of the images the plan will be applied to.
+        device (torch.device): Device of the input batch and generator.
+        generator (torch.Generator): Random generator used for every draw.
+        num_holes (tuple[int, int]): Inclusive range of holes per sample. Defaults to (1, 8).
+        hole_height (tuple[float, float]): Range of hole heights as a fraction of the image height, drawn uniformly.
+            Defaults to (0.05, 0.25).
+        hole_width (tuple[float, float]): Range of hole widths as a fraction of the image width, drawn uniformly.
+            Defaults to (0.05, 0.25).
+        p (float): Probability that a sample receives holes. Defaults to 0.5.
+
+    Returns:
+        ErasingPlan: Boxes shaped (B, num_holes[1], 4) clipped to the image; holes beyond a sample's count are empty
+        and holes may overlap.
+
+    Raises:
+        ValueError: If the sizes, ranges or probability are invalid.
+
+    Examples:
+        >>> import torch
+        >>> from albumentations.batch import apply_erasing, sample_coarse_dropout
+        >>> images = torch.ones(2, 1, 8, 8)
+        >>> plan = sample_coarse_dropout(
+        ...     batch_size=2, height=8, width=8, device=torch.device("cpu"), generator=torch.Generator(), p=1.0
+        ... )
+        >>> apply_erasing(images, plan).shape
+        torch.Size([2, 1, 8, 8])
+
+    """
+    if batch_size < 1 or height < 1 or width < 1:
+        raise ValueError("Coarse dropout requires a positive batch size, image height and width.")
+    if not (
+        1 <= num_holes[0] <= num_holes[1]
+        and 0 < hole_height[0] <= hole_height[1] <= 1
+        and 0 < hole_width[0] <= hole_width[1] <= 1
+        and 0 <= p <= 1
+    ):
+        raise ValueError(
+            "Coarse dropout requires 1 <= min_holes <= max_holes, 0 < min_size <= max_size <= 1 for both hole "
+            "sizes, and 0 <= p <= 1."
+        )
+    max_holes = num_holes[1]
+    draws = torch.rand((6, batch_size, max_holes), generator=generator, device=device, dtype=torch.float32)
+    counts = (draws[0, :, 0] * (num_holes[1] - num_holes[0] + 1)).floor().clamp_max(num_holes[1] - num_holes[0])
+    counts = counts + num_holes[0]
+    box_height = (height * (hole_height[0] + (hole_height[1] - hole_height[0]) * draws[1])).round().clamp(1, height)
+    box_width = (width * (hole_width[0] + (hole_width[1] - hole_width[0]) * draws[2])).round().clamp(1, width)
+    top = (draws[3] * (height - box_height + 1)).floor().clamp_max(height - box_height)
+    left = (draws[4] * (width - box_width + 1)).floor().clamp_max(width - box_width)
+    boxes = torch.stack((top, top + box_height, left, left + box_width), dim=-1)
+    active = (torch.arange(max_holes, device=device) < counts.unsqueeze(1)) & (draws[5, :, :1] < p)
+    return ErasingPlan((boxes * active.unsqueeze(-1)).to(torch.int32))
+
+
 @torch.no_grad()
 def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0) -> torch.Tensor:
     """Replace each sample's box with a constant.
@@ -121,7 +193,7 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
         torch.Tensor: A tensor with the input shape and dtype.
 
     Raises:
-        ValueError: If the input has fewer than three dimensions, the plan length differs from the batch size,
+        ValueError: If the input has fewer than three dimensions, the plan has the wrong shape or length,
             or the fill value does not fit the dtype.
 
     Examples:
@@ -133,18 +205,26 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
         [[[7, 7, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]]
 
     """
-    if values.ndim < _MIN_SPATIAL_DIMENSIONS or len(values) != len(plan.boxes):
-        raise ValueError("Erasing needs a [B, ..., H, W] batch and a plan with one box per sample.")
+    boxes = plan.boxes
+    if (
+        values.ndim < _MIN_SPATIAL_DIMENSIONS
+        or len(values) != len(boxes)
+        or boxes.ndim not in (2, 3)
+        or boxes.shape[-1] != _BOX_FIELDS
+    ):
+        raise ValueError("Erasing needs a [B, ..., H, W] batch and a plan with boxes shaped (B, 4) or (B, K, 4).")
+    boxes = boxes.reshape(len(values), -1, _BOX_FIELDS)
     fill_value = _convert_fill(fill, values)
     values = values.detach()
-    if (fused := _erase_with_cuda(values, plan, fill_value)) is not None:
+    if (fused := _erase_with_cuda(values, boxes, fill_value)) is not None:
         return fused
     result = values.clone()
     height, width = values.shape[-2:]
-    for row, (top, bottom, left, right) in enumerate(plan.boxes.tolist()):
-        rows, columns = slice(max(top, 0), min(bottom, height)), slice(max(left, 0), min(right, width))
-        if rows.stop > rows.start and columns.stop > columns.start:
-            result[row, ..., rows, columns] = fill_value
+    for row, sample_boxes in enumerate(boxes.tolist()):
+        for top, bottom, left, right in sample_boxes:
+            rows, columns = slice(max(top, 0), min(bottom, height)), slice(max(left, 0), min(right, width))
+            if rows.stop > rows.start and columns.stop > columns.start:
+                result[row, ..., rows, columns] = fill_value
     return result
 
 
@@ -175,9 +255,8 @@ def _cuda_erasing_module(device: torch.device) -> ModuleType | None:
         return _erasing_cuda
 
 
-def _erase_with_cuda(values: torch.Tensor, plan: ErasingPlan, fill: torch.Tensor) -> torch.Tensor | None:
+def _erase_with_cuda(values: torch.Tensor, boxes: torch.Tensor, fill: torch.Tensor) -> torch.Tensor | None:
     """Erase every box in one fused kernel when the layout allows, else return None."""
-    boxes = plan.boxes
     if not (
         values.is_cuda
         and values.dtype in _CUDA_DTYPES
@@ -185,7 +264,7 @@ def _erase_with_cuda(values: torch.Tensor, plan: ErasingPlan, fill: torch.Tensor
         and values.numel() > 0
         and values.is_contiguous()
         and boxes.device == values.device
-        and boxes.shape == (len(values), 4)
+        and boxes.size(1) > 0
         and boxes.dtype is torch.int32
         and boxes.is_contiguous()
     ):
@@ -199,4 +278,4 @@ def _erase_with_cuda(values: torch.Tensor, plan: ErasingPlan, fill: torch.Tensor
         return None
 
 
-__all__ = ["ErasingPlan", "apply_erasing", "sample_erasing"]
+__all__ = ["ErasingPlan", "apply_erasing", "sample_coarse_dropout", "sample_erasing"]

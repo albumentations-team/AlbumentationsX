@@ -36,7 +36,8 @@ class CutMixPlan(MixUpPlan):
     """MixUp donors and weights plus one pasted box per sample.
 
     `lambdas` already holds the share of each recipient that remains after its box is replaced, so the plan mixes
-    labels with `apply_mixup`. `boxes` holds int32 rows of (top, bottom, left, right) with exclusive bottom and right.
+    labels with `apply_mixup`. `boxes` holds int32 rows of (top, bottom, left, right) with exclusive bottom and right;
+    applying a plan pastes the intersection of each box with the image, so coordinates outside the image are clipped.
     """
 
     boxes: torch.Tensor
@@ -133,9 +134,11 @@ def apply_cutmix(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
         return fused
     result = values.clone()
     boxes = plan.boxes.tolist()
+    height, width = values.shape[-2:]
     for row, (donor, (top, bottom, left, right)) in enumerate(zip(plan.permutation.tolist(), boxes, strict=True)):
-        if bottom > top and right > left:
-            result[row, ..., top:bottom, left:right] = values[donor, ..., top:bottom, left:right]
+        rows, columns = slice(max(top, 0), min(bottom, height)), slice(max(left, 0), min(right, width))
+        if rows.stop > rows.start and columns.stop > columns.start:
+            result[row, ..., rows, columns] = values[donor, ..., rows, columns]
     return result
 
 

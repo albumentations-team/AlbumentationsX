@@ -228,19 +228,19 @@ def fancy_pca(
         eig_vals = eig_vals[sort_perm]
         eig_vecs = eig_vecs[:, sort_perm]
 
-        noise = np.dot(
-            np.dot(eig_vecs, np.diag(alpha_vector * eig_vals)),
-            img_centered.T,
-        ).T
+        # The small (C, C) mixing matrix is built in float64; the per-pixel product stays float32.
+        mixing = np.dot(eig_vecs, np.diag(alpha_vector * eig_vals)).astype(np.float32)
+        noise = img_centered @ mixing.T
 
     # Add noise to the image
-    img_pca = img_reshaped + noise
+    img_pca = noise
+    img_pca += img_reshaped
 
-    img_pca = img_pca.reshape(orig_shape)
+    img_pca = img_pca.reshape(orig_shape).astype(np.float32, copy=False)
 
     if input_dtype.type is not np.uint8:  # uint8 conversion saturates
-        np.clip(img_pca, 0, 1, out=img_pca)  # float64 working buffer, which albucore clip does not accept
-    return convert_dtype(img_pca.astype(np.float32, copy=False), dtype=input_dtype)
+        img_pca = clip(img_pca, np.float32)
+    return convert_dtype(img_pca, dtype=input_dtype)
 
 
 def adjust_saturation_torchvision(

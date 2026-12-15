@@ -471,3 +471,38 @@ def test_guided_coarse_dropout_uniform_centers_match_the_full_coordinate_oracle(
     assert actual.dtype == np.int32
     np.testing.assert_array_equal(actual, expected)
     assert actual_generator.integers(0, 2**32) == expected_generator.integers(0, 2**32)  # identical stream consumption
+
+
+def _fill_mask_with_grayscale_full_image(img: np.ndarray, dropout_mask: np.ndarray) -> np.ndarray:
+    """Oracle: the previous implementation, which converted the whole image before masking."""
+    img = img.copy()
+    dropout_mask = dropout_mask.astype(bool, copy=False)
+    num_channels = img.shape[-1]
+    if num_channels == 1:
+        return img
+    grayscale = fdropout.grayscale_to_multichannel(fdropout.to_gray_average(img), num_channels)
+    img[dropout_mask] = grayscale[dropout_mask]
+    return img
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.float16])
+@pytest.mark.parametrize("shape", [(40, 50, 1), (40, 50, 2), (40, 50, 3), (30, 30, 5), (1, 1, 3)])
+@pytest.mark.parametrize("coverage", [0.0, 0.05, 0.5, 1.0])
+def test_fill_mask_with_grayscale_matches_the_full_image_oracle(
+    dtype: type, shape: tuple[int, int, int], coverage: float
+) -> None:
+    rng = np.random.default_rng(0)
+    img = (
+        (rng.random(shape) * 255).astype(np.uint8)
+        if dtype is np.uint8
+        else rng.random(shape, dtype=np.float32).astype(dtype)
+    )
+    mask = rng.random(shape[:2]) < coverage if coverage < 1 else np.ones(shape[:2], dtype=bool)
+    before = img.copy()
+
+    result = fdropout.fill_mask_with_grayscale(img, mask)
+
+    np.testing.assert_array_equal(result, _fill_mask_with_grayscale_full_image(img, mask))
+    np.testing.assert_array_equal(img, before)
+    assert result.dtype == img.dtype
+    assert not np.shares_memory(result, img)

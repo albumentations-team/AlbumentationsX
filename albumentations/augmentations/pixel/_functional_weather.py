@@ -230,22 +230,18 @@ def add_snow_texture(
     depth_effect = np.linspace(1, 0.2, rows, dtype=np.float32)[:, np.newaxis]
     snow_texture *= depth_effect
 
-    snow_layer = (snow_texture[:, :, np.newaxis] * (max_value * snow_point)).astype(
-        np.float32,
-    )
+    snow_layer = (snow_texture * (max_value * snow_point)).astype(np.float32, copy=False)
 
-    # Blend snow with original image using numpy to allow broadcasting across channels
     # Only apply the snow intensity to the V (brightness) channel to preserve hue
-    img_with_snow = img_hsv.copy()
-    img_with_snow[:, :, 2] += snow_layer[:, :, 0]
+    img_with_snow = img_hsv
+    img_with_snow[:, :, 2] += snow_layer
 
-    # Add a slight blue tint to simulate cool snow color
+    # Blend with a slight blue tint to simulate cool snow color: 0.85 * x + (0.15 * snow_point) * tint per channel
     hue_max = 180 if img.dtype == np.uint8 else 360
-    blue_tint_value = (0.6 * hue_max, 0.75 * max_value, 1.0 * max_value)
-
-    blue_tint = np.full_like(img_with_snow, blue_tint_value)
-
-    img_with_snow = 0.85 * img_with_snow + (0.15 * snow_point) * blue_tint
+    blue_tint = np.array((0.6 * hue_max, 0.75 * max_value, 1.0 * max_value), dtype=np.float32)
+    blue_tint *= np.float32(0.15 * snow_point)
+    img_with_snow *= np.float32(0.85)
+    img_with_snow += blue_tint
 
     # Clip H, S, and V channels before converting back to RGB using dynamic max bounds
     img_with_snow[:, :, 0] = np.clip(img_with_snow[:, :, 0], 0, hue_max)

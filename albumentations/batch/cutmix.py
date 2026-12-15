@@ -124,9 +124,8 @@ def apply_cutmix(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
         [[[1, 0, 0], [1, 0, 0]], [[1, 0, 0], [1, 1, 1]]]
 
     """
-    batch = len(values)
     if values.ndim < _MIN_SPATIAL_DIMENSIONS or not (
-        batch == len(plan.permutation) == len(plan.lambdas) == len(plan.boxes)
+        len(values) == len(plan.permutation) == len(plan.lambdas) == len(plan.boxes)
     ):
         raise ValueError("CutMix needs a [B, ..., H, W] batch and a plan with one donor and box per sample.")
     values = values.detach()

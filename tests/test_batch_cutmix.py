@@ -86,7 +86,7 @@ def test_cutmix_rejects_a_nonpositive_image_size() -> None:
         _draw(2, 0, 4)
 
 
-@pytest.mark.parametrize("shape", [(2, 4), (3, 4, 4)])
+@pytest.mark.parametrize("shape", [(), (4,), (2, 4), (3, 4, 4)])
 def test_cutmix_rejects_batches_that_do_not_match_the_plan(shape: tuple[int, ...]) -> None:
     with pytest.raises(ValueError, match="CutMix"):
         apply_cutmix(torch.zeros(shape), _draw(2, 4, 4))

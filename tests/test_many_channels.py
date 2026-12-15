@@ -198,3 +198,20 @@ def test_direct_call_keeps_a_wide_grayscale_image_two_dimensional(transform: A.B
 
     assert result.ndim == 2
     np.testing.assert_array_equal(result, expected.reshape(result.shape))
+
+
+@pytest.mark.parametrize("channels", [2, 3, 4, 7, 130])
+def test_to_gray_desaturation_uint8_equals_widened_midpoint_for_every_value_pair(channels: int) -> None:
+    from albumentations.augmentations.pixel import functional as fpixel
+
+    first, second = np.meshgrid(np.arange(256), np.arange(256))
+    planes = [first, second] + [(first + second * k) % 256 for k in range(1, channels - 1)]
+    image = np.stack(planes, axis=-1).astype(np.uint8)
+    original = image.copy()
+
+    result = fpixel.to_gray_desaturation(image)
+
+    widened_sum = image.max(axis=-1, keepdims=True).astype(np.uint16) + image.min(axis=-1, keepdims=True)
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(result, widened_sum >> 1)
+    np.testing.assert_array_equal(image, original)

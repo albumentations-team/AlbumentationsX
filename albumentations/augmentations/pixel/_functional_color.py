@@ -1114,9 +1114,12 @@ def to_gray_desaturation(
         for channel in channels[1:]:
             ch_max = cv2.max(ch_max, channel)
             ch_min = cv2.min(ch_min, channel)
-        channel_sum = np.empty((*img.shape[:-1], 1), dtype=np.uint16)
-        cv2.add(ch_max, ch_min, dst=channel_sum, dtype=cv2.CV_16U)
-        return (channel_sum >> 1).astype(np.uint8)
+        # floor((a + b) / 2) without widening: a & b holds the shared bits, (a ^ b) >> 1 half the differing ones.
+        midpoint = cast("ImageUInt8", cv2.bitwise_and(ch_max, ch_min))
+        differing_half = cv2.bitwise_xor(ch_max, ch_min)
+        np.right_shift(differing_half, 1, out=differing_half)
+        cv2.add(midpoint, differing_half, dst=midpoint)
+        return midpoint.reshape(*img.shape[:-1], 1)
     float_image = convert_dtype(img, np.float32)
     result = (np.max(float_image, axis=-1, keepdims=True) + np.min(float_image, axis=-1, keepdims=True)) * 0.5
     return clip(result, img.dtype)

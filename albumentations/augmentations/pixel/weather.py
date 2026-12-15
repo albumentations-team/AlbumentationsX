@@ -1564,8 +1564,8 @@ class AtmosphericFog(ImageOnlyTransform):
             height, width = view.raster_shape[-2:]
             actual_max = view.descriptor.value_scale
             if self.depth_mode == "linear":
+                # One depth per row: the exponential runs on H values and broadcasts across the width.
                 depth_map = np.linspace(1.0, 0.0, height, dtype=np.float32)[:, np.newaxis]
-                depth_map = np.broadcast_to(depth_map, (height, width)).copy()
             elif self.depth_mode == "diagonal":
                 y = np.linspace(1.0, 0.0, height, dtype=np.float32)
                 x = np.linspace(1.0, 0.0, width, dtype=np.float32)

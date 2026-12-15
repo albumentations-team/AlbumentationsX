@@ -4149,3 +4149,20 @@ def test_pixel_dropout_function_selects_by_non_zero_mask_values(mask_dtype: type
 
     expected = np.where(keep_flags, drop_values, image)
     np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("shape", [(37, 53, 3), (40, 40, 1), (64, 48, 4)])
+def test_atmospheric_fog_row_depth_matches_full_frame_depth(dtype: type, shape: tuple[int, int, int]) -> None:
+    rng = np.random.default_rng(8)
+    image = rng.integers(0, 256, shape, dtype=np.uint8) if dtype == np.uint8 else rng.random(shape, dtype=np.float32)
+    fog_color = (200.0,) * shape[-1] if dtype == np.uint8 else (0.8,) * shape[-1]
+    row_depth = np.linspace(1.0, 0.0, shape[0], dtype=np.float32)[:, np.newaxis]
+    full_depth = np.broadcast_to(row_depth, shape[:2]).copy()
+
+    from_rows = fweather.apply_atmospheric_fog(image, 1.7, fog_color, row_depth)
+    from_frame = fweather.apply_atmospheric_fog(image, 1.7, fog_color, full_depth)
+
+    # The vector and scalar tails of the float32 exp can differ by one ulp between the two array lengths.
+    atol = 1 if dtype == np.uint8 else 1e-6
+    np.testing.assert_allclose(from_rows.astype(np.float64), from_frame.astype(np.float64), atol=atol, rtol=0)

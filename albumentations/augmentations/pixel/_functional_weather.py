@@ -1245,7 +1245,7 @@ def apply_atmospheric_fog(
         img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input image (H, W, C).
         density (float): Fog density factor.
         fog_color (tuple[float, ...]): Color of the fog, values in [0, max_val].
-        depth_map (np.ndarray): (H, W) float32 array with values in [0, 1], where 1 is farthest.
+        depth_map (np.ndarray): float32 array with values in [0, 1], where 1 is farthest, shaped (H, W) or (H, 1).
 
     Returns:
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Image with fog applied.

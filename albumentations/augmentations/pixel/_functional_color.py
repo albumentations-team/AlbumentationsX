@@ -1438,22 +1438,37 @@ def colorize(
     if img.dtype.type not in (np.float16, np.float32):
         raise ValueError(f"colorize: unsupported dtype {img.dtype}; expected uint8, float16 or float32")
 
-    anchor_intensity_float = (
-        np.array([0.0, 1.0], dtype=np.float32)
+    anchor_colors = (
+        np.array([black, white], dtype=np.float64) / 255.0
         if mid is None
-        else np.array([0.0, mid_value / 255.0, 1.0], dtype=np.float32)
+        else np.array([black, mid, white], dtype=np.float64) / 255.0
     )
-    anchor_color_float = (
-        np.array([black, white], dtype=np.float32) / 255.0
-        if mid is None
-        else np.array([black, mid, white], dtype=np.float32) / 255.0
-    )
+    mid_intensity = None if mid is None else mid_value / 255.0
+    intensity = np.clip(img[..., 0], 0, 1).astype(np.float32, copy=False)
     out = np.empty((*img.shape[:-1], 3), dtype=np.float32)
-    # np.interp holds the end values outside the [0, 1] anchors, so no clip is needed.
+    if mid_intensity is not None and not 0.0 < mid_intensity < 1.0:
+        # The two segments degenerate; keep np.interp, which holds the end values.
+        anchor_intensity = np.array([0.0, mid_intensity, 1.0], dtype=np.float32)
+        for color_channel in range(3):
+            out[..., color_channel : color_channel + 1] = np.interp(
+                img, anchor_intensity, anchor_colors[:, color_channel].astype(np.float32)
+            )
+        return convert_dtype(out, dtype=img.dtype)
+
+    # Piecewise-linear ramp in float32 (np.interp would work in float64): the end values are held by the clip.
     for color_channel in range(3):
-        out[..., color_channel : color_channel + 1] = np.interp(
-            img, anchor_intensity_float, anchor_color_float[:, color_channel]
-        )
+        colors = anchor_colors[:, color_channel]
+        channel_out = out[..., color_channel]
+        if mid_intensity is None:
+            np.multiply(intensity, np.float32(colors[1] - colors[0]), out=channel_out)
+        else:
+            below_mid = np.minimum(intensity, np.float32(mid_intensity))
+            above_mid = np.maximum(intensity, np.float32(mid_intensity))
+            above_mid -= np.float32(mid_intensity)
+            below_mid *= np.float32((colors[1] - colors[0]) / mid_intensity)
+            above_mid *= np.float32((colors[2] - colors[1]) / (1.0 - mid_intensity))
+            np.add(below_mid, above_mid, out=channel_out)
+        channel_out += np.float32(colors[0])
     return convert_dtype(out, dtype=img.dtype)
 
 

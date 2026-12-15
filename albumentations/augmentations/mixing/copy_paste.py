@@ -1431,7 +1431,12 @@ class CopyAndPaste(DualTransform):
 
     @staticmethod
     def _zero_out_paste_region(surviving: np.ndarray, paste_region: np.ndarray) -> None:
-        keep = ~paste_region[..., np.newaxis]
+        # Pixels outside the region's bounding box keep their values, so only that box is multiplied.
+        x, y, width, height = cv2.boundingRect(np.ascontiguousarray(paste_region).view(np.uint8))
+        if width == 0 or height == 0:
+            return
+        surviving = surviving[:, y : y + height, x : x + width]
+        keep = ~paste_region[y : y + height, x : x + width, np.newaxis]
         if (channels := surviving.shape[-1]) > 1:
             # A full (H, W, C) factor multiplies several times faster than broadcasting over a short channel axis.
             keep = np.repeat(keep, channels, axis=-1)

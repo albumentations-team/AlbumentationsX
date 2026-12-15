@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import sys
 from dataclasses import dataclass
 from functools import cache
@@ -19,6 +18,7 @@ _MASK_RANK = 3
 _RGB_CHANNELS = 3
 _GRAY_WEIGHTS = (0.299, 0.587, 0.114)
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
+_FLOAT32_MAX = torch.finfo(torch.float32).max
 
 
 @dataclass(frozen=True)
@@ -48,9 +48,9 @@ def sample_brightness_contrast(
         device (torch.device): Device of the input batch and generator.
         generator (torch.Generator): Random generator used for every draw.
         brightness_range (tuple[float, float]): Range of the brightness adjustment; the factor is `1 + adjustment`.
-            Both endpoints must be finite and at least -1. Defaults to (-0.2, 0.2).
+            Both endpoints must be at least -1 and, with their span, representable in float32. Defaults to (-0.2, 0.2).
         contrast_range (tuple[float, float]): Range of the contrast adjustment; the factor is `1 + adjustment`.
-            Both endpoints must be finite and at least -1. Defaults to (-0.2, 0.2).
+            Both endpoints must be at least -1 and, with their span, representable in float32. Defaults to (-0.2, 0.2).
         p (float): Probability that a sample is adjusted. Defaults to 0.5.
 
     Returns:
@@ -73,8 +73,8 @@ def sample_brightness_contrast(
     if batch_size < 1:
         raise ValueError("Brightness and contrast require a positive batch size.")
     for name, (low, high) in (("brightness_range", brightness_range), ("contrast_range", contrast_range)):
-        if not (-1 <= low <= high < math.inf):
-            raise ValueError(f"Brightness and contrast require -1 <= {name} minimum <= maximum < inf.")
+        if not (-1 <= low <= high <= _FLOAT32_MAX and high - low <= _FLOAT32_MAX):
+            raise ValueError(f"Brightness and contrast require -1 <= {name} minimum <= maximum, as float32 values.")
     if not 0 <= p <= 1:
         raise ValueError("Brightness and contrast require 0 <= p <= 1.")
     draws = torch.rand((3, batch_size), generator=generator, device=device, dtype=torch.float32)

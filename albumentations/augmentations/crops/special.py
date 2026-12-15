@@ -30,7 +30,7 @@ from .base import (
 _MaskDType = TypeVar("_MaskDType", np.uint8, np.float32)
 
 
-def _kth_non_zero_yx(non_empty_mask: np.ndarray, index: int) -> tuple[int, int]:
+def _kth_non_zero_yx(non_empty_mask: NDArray[np.bool_], index: int) -> tuple[int, int]:
     """Return the (y, x) of the `index`-th True pixel in row-major order."""
     row_ends = np.cumsum(np.count_nonzero(non_empty_mask, axis=1))
     y = int(np.searchsorted(row_ends, index, side="right"))

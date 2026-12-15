@@ -90,9 +90,9 @@ def sample_random_resized_crop(
     top = (draws[2] * (height - box_height + 1)).floor().clamp_max(height - box_height)
     left = (draws[3] * (width - box_width + 1)).floor().clamp_max(width - box_width)
     cropped = draws[4] < p
-    full = torch.tensor([0, 0, height, width], dtype=torch.float32, device=device)
-    boxes = torch.where(cropped.unsqueeze(1), torch.stack((top, left, box_height, box_width), dim=1), full)
-    return RandomResizedCropPlan(boxes.to(torch.int32))
+    sampled = torch.stack((top, left, box_height, box_width), dim=1).to(torch.int32)
+    full = torch.tensor([0, 0, height, width], dtype=torch.int32, device=device)
+    return RandomResizedCropPlan(torch.where(cropped.unsqueeze(1), sampled, full))
 
 
 @torch.no_grad()
@@ -139,43 +139,45 @@ def apply_random_resized_crop(
             "Random resized crop needs a uint8, float16 or float32 [B, C, H, W] batch, an int32 (B, 4) box plan "
             "and a positive output size."
         )
+    if values.size(2) < 1 or values.size(3) < 1:
+        raise ValueError("Random resized crop needs images with a positive height and width.")
     values = values.detach()
     if values.numel() == 0:
         return torch.empty((len(values), values.size(1), *size), dtype=values.dtype, device=values.device)
     boxes = boxes.to(values.device).contiguous()
     if (fused := _resize_with_cuda(values, boxes, size)) is not None:
         return fused
-    return _resize(values, _source_coordinates(boxes, size, (values.size(-2), values.size(-1))), size)
+    return _resize(values, boxes, size)
 
 
-def _source_coordinates(boxes: torch.Tensor, size: tuple[int, int], image_size: tuple[int, int]) -> torch.Tensor:
-    """Return float32 (top, left, vertical step, horizontal step, last row, last column) rows inside the image."""
+def _crop_bounds(boxes: torch.Tensor, image_size: tuple[int, int]) -> tuple[torch.Tensor, ...]:
+    """Return int64 (top, left, bottom, right) rows clipped to the image, each crop at least one pixel."""
     height, width = image_size
     top, left, box_height, box_width = boxes.long().unbind(dim=1)
     bottom, right = top + box_height, left + box_width
     top, left = top.clamp(0, height - 1), left.clamp(0, width - 1)
-    bottom, right = bottom.clamp(max=height).maximum(top + 1), right.clamp(max=width).maximum(left + 1)
-    steps_y, steps_x = (bottom - top).float() * (1.0 / size[0]), (right - left).float() * (1.0 / size[1])
-    return torch.stack((top.float(), left.float(), steps_y, steps_x, (bottom - 1).float(), (right - 1).float()), dim=1)
+    return top, left, bottom.clamp(max=height).maximum(top + 1), right.clamp(max=width).maximum(left + 1)
 
 
-def _resize(values: torch.Tensor, sources: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+def _resize(values: torch.Tensor, boxes: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
     """Bilinear gather in float32, with the operation order of the fused kernel."""
     batch_size = len(values)
-    top, left, step_y, step_x, last_y, last_x = sources.unbind(dim=1)
+    top, left, bottom, right = _crop_bounds(boxes, (values.size(-2), values.size(-1)))
+    step_y, step_x = (bottom - top).float() * (1.0 / size[0]), (right - left).float() * (1.0 / size[1])
     rows = torch.arange(size[0], device=values.device, dtype=torch.float32)
     columns = torch.arange(size[1], device=values.device, dtype=torch.float32)
     source_y = torch.minimum(
-        torch.maximum(top[:, None] + (rows[None] + 0.5) * step_y[:, None] - 0.5, top[:, None]), last_y[:, None]
+        torch.clamp_min((rows[None] + 0.5) * step_y[:, None] - 0.5, 0.0), (bottom - 1 - top).float()[:, None]
     )
     source_x = torch.minimum(
-        torch.maximum(left[:, None] + (columns[None] + 0.5) * step_x[:, None] - 0.5, left[:, None]), last_x[:, None]
+        torch.clamp_min((columns[None] + 0.5) * step_x[:, None] - 0.5, 0.0), (right - 1 - left).float()[:, None]
     )
-    y0, x0 = source_y.to(torch.int64), source_x.to(torch.int64)
-    y1 = torch.minimum(y0 + 1, last_y.long()[:, None])
-    x1 = torch.minimum(x0 + 1, last_x.long()[:, None])
-    fraction_y = (source_y - y0.float())[:, None, :, None]
-    fraction_x = (source_x - x0.float())[:, None, None, :]
+    offset_y, offset_x = source_y.long(), source_x.long()
+    y0, x0 = top[:, None] + offset_y, left[:, None] + offset_x
+    y1 = torch.minimum(y0 + 1, (bottom - 1)[:, None])
+    x1 = torch.minimum(x0 + 1, (right - 1)[:, None])
+    fraction_y = (source_y - offset_y.float())[:, None, :, None]
+    fraction_x = (source_x - offset_x.float())[:, None, None, :]
     batch = torch.arange(batch_size, device=values.device)[:, None, None]
 
     def pixel(y: torch.Tensor, x: torch.Tensor) -> torch.Tensor:

@@ -167,6 +167,12 @@ def _unfused(values: torch.Tensor, plan: RandomResizedCropPlan, size: tuple[int,
         return apply_random_resized_crop(values, plan, size)
 
 
+def _fused(values: torch.Tensor, plan: RandomResizedCropPlan, size: tuple[int, int]) -> torch.Tensor:
+    """Apply the plan and fail if the unfused gather ran instead of the kernel."""
+    with patch.object(random_resized_crop, "_resize", side_effect=AssertionError("fell back to the unfused path")):
+        return apply_random_resized_crop(values, plan, size)
+
+
 @pytest.mark.usefixtures("triton_cuda")
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.float32])
 @pytest.mark.parametrize(
@@ -187,11 +193,7 @@ def test_cuda_matches_the_unfused_path(dtype: torch.dtype, shape: tuple[int, ...
         generator=torch.Generator(device="cuda").manual_seed(137),
         p=0.8,
     )
-    cuda = pytest.importorskip("albumentations.batch._random_resized_crop_cuda")
-    with patch.object(cuda, "random_resized_crop", wraps=cuda.random_resized_crop) as fused:
-        actual = apply_random_resized_crop(values, plan, size)
-    fused.assert_called_once()
-    assert torch.equal(actual, _unfused(values, plan, size))
+    assert torch.equal(_fused(values, plan, size), _unfused(values, plan, size))
 
 
 @pytest.mark.usefixtures("triton_cuda")
@@ -200,7 +202,15 @@ def test_cuda_clips_boxes_outside_the_image_like_the_unfused_path() -> None:
     plan = RandomResizedCropPlan(
         torch.tensor([[-3, -5, 6, 7], [5, 6, 20, 20], [20, 20, 4, 4]], dtype=torch.int32, device="cuda")
     )
-    assert torch.equal(apply_random_resized_crop(values, plan, (5, 5)), _unfused(values, plan, (5, 5)))
+    assert torch.equal(_fused(values, plan, (5, 5)), _unfused(values, plan, (5, 5)))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_cuda_widens_box_ends_before_clipping() -> None:
+    values = torch.rand((1, 1, 8, 8), device="cuda")
+    plan = RandomResizedCropPlan(torch.tensor([[1, 1, 2**31 - 1, 2**31 - 1]], dtype=torch.int32, device="cuda"))
+    expected = _unfused(values, plan, (7, 7))
+    assert torch.equal(_fused(values, plan, (7, 7)), expected)
 
 
 @pytest.mark.usefixtures("triton_cuda")
@@ -238,3 +248,28 @@ def test_cuda_falls_back_on_compilation_failure_and_for_strided_inputs() -> None
         actual = apply_random_resized_crop(contiguous, plan, (4, 4))
     fused.assert_called_once()
     assert torch.equal(actual, _unfused(contiguous, plan, (4, 4)))
+
+
+def test_boxes_whose_ends_overflow_int32_are_clipped_to_the_image() -> None:
+    values = torch.rand(1, 1, 8, 8)
+    huge = apply_random_resized_crop(values, _plan((1, 1, 2**31 - 1, 2**31 - 1)), (7, 7))
+    assert torch.equal(huge, apply_random_resized_crop(values, _plan((1, 1, 7, 7)), (7, 7)))
+
+
+def test_zero_sized_images_are_rejected_but_empty_batches_are_not() -> None:
+    with pytest.raises(ValueError, match="Random resized crop"):
+        apply_random_resized_crop(torch.zeros(1, 1, 0, 8), _plan((0, 0, 1, 1)), (4, 4))
+    assert apply_random_resized_crop(torch.zeros(1, 0, 8, 8), _plan((0, 0, 8, 8)), (4, 4)).shape == (1, 0, 4, 4)
+
+
+def test_p_zero_keeps_image_sizes_that_float32_cannot_represent() -> None:
+    boxes = _draw(2, 1, 2**24 + 1, p=0.0).boxes
+    assert boxes.tolist() == [[0, 0, 1, 2**24 + 1]] * 2
+
+
+def test_a_crop_at_the_last_column_of_a_huge_image_reads_that_column() -> None:
+    width = 2**24 + 4
+    values = torch.zeros(1, 1, 1, width)
+    values[..., -1] = 1.0
+    result = apply_random_resized_crop(values, _plan((0, width - 1, 1, 1)), (1, 1))
+    assert result.item() == 1.0

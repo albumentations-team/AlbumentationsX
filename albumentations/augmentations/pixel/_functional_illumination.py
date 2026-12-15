@@ -1387,9 +1387,9 @@ def apply_halftone(
     y_ends = np.minimum(y_starts + dot_size, height)
     x_ends = np.minimum(x_starts + dot_size, width)
     cell_counts = (y_ends - y_starts)[:, None] * (x_ends - x_starts)[None, :]
-    cell_colors = np.add.reduceat(np.add.reduceat(img.astype(np.uint32), y_starts, axis=0), x_starts, axis=1)
+    cell_colors = np.add.reduceat(np.add.reduceat(img, y_starts, axis=0, dtype=np.uint32), x_starts, axis=1)
     cell_colors //= cell_counts[..., None].astype(np.uint32)
-    cell_lum = np.add.reduceat(np.add.reduceat(luminance.astype(np.float64), y_starts, axis=0), x_starts, axis=1)
+    cell_lum = np.add.reduceat(np.add.reduceat(luminance, y_starts, axis=0, dtype=np.float64), x_starts, axis=1)
     cell_radii = np.maximum(1, (dot_size * 0.5 * (cell_lum / cell_counts)).astype(np.int64))
 
     canvas = np.zeros_like(img)

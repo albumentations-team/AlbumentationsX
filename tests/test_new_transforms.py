@@ -1185,3 +1185,13 @@ def test_colorize_floating_ramp_matches_the_float64_interp_oracle(
     assert result.shape == (*shape[:-1], 3)
     np.testing.assert_allclose(result.astype(np.float32), expected, rtol=0, atol=1e-6 if dtype == np.float32 else 6e-4)
     np.testing.assert_array_equal(img, original)
+
+
+def test_colorize_floating_ramp_stays_inside_the_unit_range_at_a_rounding_boundary() -> None:
+    img = np.full((4, 4, 1), np.float32(1 / 255), dtype=np.float32)
+
+    result = fpixel.colorize(img, (1, 1, 1), (0, 0, 0), (255, 255, 255), 1)
+
+    assert result.max() <= 1.0
+    assert result.min() >= 0.0
+    np.testing.assert_array_equal(result, 1.0)

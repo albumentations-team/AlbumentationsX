@@ -1469,6 +1469,8 @@ def colorize(
             above_mid *= np.float32((colors[2] - colors[1]) / (1.0 - mid_intensity))
             np.add(below_mid, above_mid, out=channel_out)
         channel_out += np.float32(colors[0])
+    # float32 rounding can land one step outside [0, 1] where the end colors meet; np.interp never leaves the range.
+    out = clip(out, np.float32)
     return convert_dtype(out, dtype=img.dtype)
 
 

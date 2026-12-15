@@ -251,6 +251,13 @@ def test_coarse_dropout_rejects_invalid_arguments(arguments: dict[str, Any]) -> 
         _dropout(2, 8, 8, **arguments)
 
 
+@pytest.mark.parametrize("box_shape", [(0, 4), (0, 3, 4)])
+def test_erasing_keeps_empty_batches(box_shape: tuple[int, ...]) -> None:
+    values = torch.ones(0, 1, 4, 4)
+    result = apply_erasing(values, ErasingPlan(torch.zeros(box_shape, dtype=torch.int32)))
+    assert result.shape == values.shape
+
+
 def test_erasing_rejects_plans_with_the_wrong_box_shape() -> None:
     for boxes in (torch.zeros(2, 3, dtype=torch.int32), torch.zeros(2, 2, 2, 4, dtype=torch.int32)):
         with pytest.raises(ValueError, match="Erasing"):

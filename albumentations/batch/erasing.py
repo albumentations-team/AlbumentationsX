@@ -29,6 +29,7 @@ _CUDA_DTYPES = frozenset(
 _MIN_SPATIAL_DIMENSIONS = 3
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
 _BOX_FIELDS = 4
+_FLAT_BOX_RANK = 2
 _TINY = torch.finfo(torch.float32).tiny
 
 
@@ -213,7 +214,8 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
         or boxes.shape[-1] != _BOX_FIELDS
     ):
         raise ValueError("Erasing needs a [B, ..., H, W] batch and a plan with boxes shaped (B, 4) or (B, K, 4).")
-    boxes = boxes.reshape(len(values), -1, _BOX_FIELDS)
+    if boxes.ndim == _FLAT_BOX_RANK:
+        boxes = boxes.unsqueeze(1)
     fill_value = _convert_fill(fill, values)
     values = values.detach()
     if (fused := _erase_with_cuda(values, boxes, fill_value)) is not None:

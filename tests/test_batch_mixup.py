@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import sys
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -402,3 +404,136 @@ def test_mixup_donor_flip_cpu_view_boundary(width: int) -> None:
     expected = torch.stack((reversed_last, 0.5 * (original[1] + reversed_last), original[2]))
     assert torch.equal(result, expected)
     assert torch.equal(values, original)
+
+
+@pytest.fixture(scope="module")
+def triton_cuda() -> None:
+    if (
+        sys.platform != "linux"
+        or not torch.cuda.is_available()
+        or torch.version.cuda is None
+        or torch.cuda.get_device_capability() < (8, 0)
+    ):
+        pytest.skip("Requires Linux and a CUDA GPU with compute capability 8.0 or higher.")
+    pytest.importorskip("triton")
+
+
+def _reference_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor:
+    with patch.object(mixing, "_cuda_mixup_module", return_value=None):
+        return apply_mixup(values, plan, flip_donor=flip_donor)
+
+
+def _cuda_values(dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+    generator = torch.Generator(device="cuda").manual_seed(137)
+    if dtype is torch.uint8:
+        return torch.randint(0, 256, shape, device="cuda", dtype=torch.uint8, generator=generator)
+    return (torch.randn(shape, device="cuda", generator=generator) * 100).to(dtype)
+
+
+def test_cpu_batches_never_reach_the_cuda_kernel() -> None:
+    values = torch.arange(24, dtype=torch.float32).reshape(2, 3, 2, 2)
+    plan = MixUpPlan(torch.tensor([1, 0]), torch.tensor([0.25, 0.75]))
+    with patch.object(mixing, "_cuda_mixup_module") as module:
+        apply_mixup(values, plan)
+    module.assert_not_called()
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "flip_donor"),
+    [
+        (torch.uint8, False),
+        (torch.uint8, True),
+        (torch.float16, False),
+        (torch.float16, True),
+        (torch.float32, False),
+    ],
+)
+@pytest.mark.parametrize("shape", [(1, 3, 5, 7), (7, 3, 33, 31), (16, 3, 64, 64), (4, 3, 2, 3, 17), (3, 2049)])
+@pytest.mark.parametrize("mode", ["pair", "element", "batch"])
+@pytest.mark.parametrize("permutation_dtype", [torch.int32, torch.int64])
+def test_mixup_cuda_matches_the_unfused_blend_bit_for_bit(
+    dtype: torch.dtype,
+    flip_donor: bool,
+    shape: tuple[int, ...],
+    mode: mixing.MixingMode,
+    permutation_dtype: torch.dtype,
+) -> None:
+    if flip_donor and len(shape) < 3:
+        pytest.skip("Donor flipping needs spatial dimensions.")
+    values = _cuda_values(dtype, shape)
+    drawn = sample_mixup(
+        batch_size=shape[0],
+        alpha=0.4,
+        device=values.device,
+        generator=torch.Generator(device="cuda").manual_seed(137),
+        mode=mode,
+    )
+    plan = MixUpPlan(drawn.permutation.to(permutation_dtype), drawn.lambdas)
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    with patch.object(cuda, "mixup", wraps=cuda.mixup) as fused:
+        actual = apply_mixup(values, plan, flip_donor=flip_donor)
+    fused.assert_called_once()
+    assert torch.equal(actual, _reference_mixup(values, plan, flip_donor=flip_donor))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("flip_donor", [False, True])
+def test_mixup_cuda_rounds_uint8_ties_to_even_and_keeps_endpoint_weights(flip_donor: bool) -> None:
+    values = torch.tensor([[0, 255, 1, 2]], device="cuda", dtype=torch.uint8).repeat(2, 1).reshape(2, 1, 2, 2)
+    for weights in ([0.5, 0.5], [0.0, 1.0], [1e-8, 1 - 1e-8], [0.25, 0.75]):
+        plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor(weights, device="cuda"))
+        assert torch.equal(
+            apply_mixup(values, plan, flip_donor=flip_donor),
+            _reference_mixup(values, plan, flip_donor=flip_donor),
+        )
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_mixup_cuda_allocates_only_the_result() -> None:
+    values = _cuda_values(torch.uint8, (16, 3, 128, 128))
+    plan = sample_mixup(
+        batch_size=16, alpha=0.4, device=values.device, generator=torch.Generator(device="cuda").manual_seed(137)
+    )
+    apply_mixup(values, plan, flip_donor=True)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    result = apply_mixup(values, plan, flip_donor=True)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - before <= result.numel() * result.element_size() + 4096
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("flip_donor", [False, True])
+def test_mixup_cuda_falls_back_on_compilation_failure(flip_donor: bool) -> None:
+    values = _cuda_values(torch.uint8, (4, 3, 8, 8))
+    plan = sample_mixup(
+        batch_size=4, alpha=0.4, device=values.device, generator=torch.Generator(device="cuda").manual_seed(137)
+    )
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    error = cuda.COMPILATION_ERRORS[0](None, None, "Unable to compile")
+    with patch.object(cuda, "mixup", side_effect=error) as fused:
+        actual = apply_mixup(values, plan, flip_donor=flip_donor)
+    fused.assert_called_once()
+    assert torch.equal(actual, _reference_mixup(values, plan, flip_donor=flip_donor))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "flip_donor", "strided"),
+    [(torch.float32, True, False), (torch.bfloat16, False, False), (torch.uint8, False, True)],
+)
+def test_mixup_cuda_leaves_unsupported_inputs_to_the_unfused_path(
+    dtype: torch.dtype, flip_donor: bool, strided: bool
+) -> None:
+    values = _cuda_values(dtype, (4, 3, 8, 16))
+    if strided:
+        values = values[..., ::2]
+    plan = sample_mixup(
+        batch_size=4, alpha=0.4, device=values.device, generator=torch.Generator(device="cuda").manual_seed(137)
+    )
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    with patch.object(cuda, "mixup") as fused:
+        apply_mixup(values, plan, flip_donor=flip_donor)
+    fused.assert_not_called()

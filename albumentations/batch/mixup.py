@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Final, Literal
+from functools import cache
+from typing import TYPE_CHECKING, Final, Literal
 
 import torch
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 MixingMode = Literal["pair", "element", "batch"]
 _MIXUP_WORKSPACE_BYTES: Final = 64 * 1024**2
 _CPU_DONOR_VIEW_MIN_ELEMENTS: Final = 20 * 1024
 _CPU_DONOR_BLOCK_ELEMENTS: Final = 128 * 1024
 _BETA_LOG_DOMAIN_THRESHOLD: Final = 0.1
+_MAX_CUDA_BATCH_SIZE: Final = 2**16 - 1
 _FP32: Final = torch.finfo(torch.float32)
 
 
@@ -97,9 +103,9 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
     if flip_donor and values.ndim < 3:
         raise ValueError("Donor flipping requires spatial tensors with at least three dimensions (BHW).")
     values = values.detach()
+    if (fused := _mixup_with_cuda(values, plan, flip_donor=flip_donor)) is not None:
+        return fused
     result = torch.empty_like(values)
-    if not len(values):
-        return result
     for rows, donors, recipient_weight, donor_weight in _mixup_blocks(values, plan, flip_donor=flip_donor):
         paired = donors.flip((-1,)) if flip_donor else donors
         del donors
@@ -128,6 +134,49 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
             del mixed
         del paired, recipient_weight, donor_weight
     return result
+
+
+@cache
+def _cuda_mixup_module(device: torch.device) -> ModuleType | None:
+    if sys.platform != "linux" or torch.version.cuda is None or torch.cuda.get_device_capability(device) < (8, 0):
+        return None
+    try:
+        from . import _mixup_cuda
+    except ImportError:
+        return None
+    else:
+        return _mixup_cuda
+
+
+def _mixup_with_cuda(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor | None:
+    """Blend in one fused kernel when the layout and dtype keep the FP32 result bit-identical, else return None."""
+    supported = values.dtype in (torch.uint8, torch.float16) or (values.dtype is torch.float32 and not flip_donor)
+    permutation, lambdas = plan.permutation, plan.lambdas
+    if not (
+        values.is_cuda
+        and supported
+        and values.ndim >= 2
+        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and values.numel() > 0
+        and values.is_contiguous()
+        and permutation.device == values.device
+        and lambdas.device == values.device
+        and permutation.ndim == 1
+        and permutation.dtype in (torch.int32, torch.int64)
+        and permutation.is_contiguous()
+        and lambdas.ndim == 1
+        and lambdas.is_floating_point()
+        and not lambdas.requires_grad
+    ):
+        return None
+    module = _cuda_mixup_module(values.device)
+    if module is None:
+        return None
+    recipient_weights = lambdas.float()
+    try:
+        return module.mixup(values, permutation, recipient_weights, 1 - recipient_weights, flip_donor=flip_donor)
+    except module.COMPILATION_ERRORS:
+        return None
 
 
 def _mixup_blocks(

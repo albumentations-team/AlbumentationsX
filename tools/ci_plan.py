@@ -13,6 +13,7 @@ from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 3
 
 CHECK_NAMES = (
@@ -75,14 +76,12 @@ BENCHMARK_TOOL_PATHS = {
     "tools/performance_budget.py",
     "tools/select_benchmark_filters.py",
 }
-PYTORCH_TEST_PATHS = {
-    "tests/test_dataloader_determinism.py",
-    "tests/test_additional_targets.py",
-    "tests/test_flip_masks_comprehensive.py",
-    "tests/test_per_worker_seed.py",
-    "tests/test_pytorch.py",
-    "tests/transforms3d/test_pytorch.py",
-}
+_PYTORCH_MARKER = "pytest.mark.pytorch"
+PYTORCH_TEST_PATHS = frozenset(
+    path.relative_to(REPO_ROOT).as_posix()
+    for path in (REPO_ROOT / "tests").rglob("test_*.py")
+    if _PYTORCH_MARKER in path.read_text(encoding="utf-8")
+)
 PYTORCH_ONLY_TEST_PATHS = {
     "tests/test_dataloader_determinism.py",
     "tests/test_pytorch.py",
@@ -355,6 +354,11 @@ def build_plan(
     elif version_only_release:
         checks = _new_checks()
     checks["release_preflight"] = version_change == "increase"
+    # Release preflight builds the same revision with `uv build` and runs the same packaged-legal and twine checks,
+    # so selecting `package` beside it would build and verify the distributions twice.
+    package_covered_by_preflight = checks["release_preflight"] and checks["package"]
+    if package_covered_by_preflight:
+        checks["package"] = False
     if draft and not force_full:
         _disable_selected_checks(checks)
 
@@ -369,6 +373,10 @@ def build_plan(
     ]
     if version_only_release:
         reasons.append("Version-only release bump selects only release preflight outside always-run pre-commit jobs.")
+    if package_covered_by_preflight:
+        reasons.append(
+            "Release preflight already builds and verifies the distributions, so the package job is skipped."
+        )
 
     return CIPlan(
         schema_version=SCHEMA_VERSION,

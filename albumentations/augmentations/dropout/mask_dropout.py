@@ -178,9 +178,7 @@ class MaskDropout(DualTransform):
                 dropout_mask = mask > 0
             else:
                 labels_index = sampling.py_random.sample(range(1, num_labels + 1), objects_to_drop)
-                dropout_mask = np.zeros(mask.shape[:2], dtype=bool)
-                for label_index in labels_index:
-                    dropout_mask |= label_image == label_index
+                dropout_mask = fdropout.select_labels(label_image, labels_index, num_labels)
 
         sampling.applied_overrides["max_objects_range"] = objects_to_drop
 

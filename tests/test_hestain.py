@@ -1,4 +1,5 @@
 import json
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -610,3 +611,280 @@ def test_hestain_custom_matrix_supports_all_image_targets(
     assert result.shape == shape
     assert result.dtype == dtype
     assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize("residual_mode", ["preserve", "augment"])
+def test_he_stain_residual_skips_optical_density_on_empty_and_sparse_tissue(
+    monkeypatch: pytest.MonkeyPatch,
+    residual_mode: Literal["preserve", "augment"],
+) -> None:
+    from albumentations.augmentations.medical import _functional_histology as fh
+
+    recorded_sizes: list[int] = []
+    original = fh.rgb_to_optical_density
+
+    def counted(arr, *args, **kwargs):
+        recorded_sizes.append(arr.reshape(-1, 3).shape[0])
+        return original(arr, *args, **kwargs)
+
+    monkeypatch.setattr(fh, "rgb_to_optical_density", counted)
+    scales = np.array([1.1, 0.9, 1.05], dtype=np.float32)
+    shifts = np.array([0.02, -0.02, 0.01], dtype=np.float32)
+
+    empty_tissue = np.full((16, 16, 3), 245, dtype=np.uint8)
+    empty_out = fh.apply_he_stain_augmentation(
+        empty_tissue,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode=residual_mode,
+    )
+    assert recorded_sizes == []
+    np.testing.assert_array_equal(empty_out, empty_tissue)
+
+    sparse_tissue = np.full((16, 16, 3), 245, dtype=np.uint8)
+    sparse_tissue[:2, :, :] = 100  # 32 / 256 = 12.5% <= 0.4
+    sparse_out = fh.apply_he_stain_augmentation(
+        sparse_tissue,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode=residual_mode,
+    )
+    assert recorded_sizes == [32]
+    assert sparse_out.shape == sparse_tissue.shape
+    np.testing.assert_array_equal(sparse_out[2:], sparse_tissue[2:])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("residual_mode", ["preserve", "augment"])
+def test_he_stain_sparse_residual_matches_dense_across_dtypes(
+    dtype: type[np.generic],
+    residual_mode: Literal["preserve", "augment"],
+) -> None:
+    from albumentations.augmentations.medical import _functional_histology as fh
+
+    image = np.full((16, 16, 3), 245 if dtype == np.uint8 else 0.96, dtype=dtype)
+    image[:3, :, :] = 100 if dtype == np.uint8 else 0.4
+    scales = np.array([1.1, 0.9, 1.0], dtype=np.float32)
+    shifts = np.array([0.02, -0.02, 0.0], dtype=np.float32)
+
+    sparse_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode=residual_mode,
+    )
+    dense_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=True,
+        residual_mode=residual_mode,
+    )
+    if dtype == np.uint8:
+        np.testing.assert_array_equal(sparse_res[:3], dense_res[:3])
+    else:
+        np.testing.assert_allclose(sparse_res[:3], dense_res[:3], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(sparse_res[3:], image[3:])
+
+    composed_sparse = A.Compose(
+        [
+            A.HEStain(
+                method="custom",
+                stain_matrix=CUSTOM_STAIN_MATRIX,
+                residual_mode=residual_mode,
+                augment_background=False,
+                p=1.0,
+            )
+        ],
+        seed=137,
+    )(image=image)["image"]
+    composed_dense = A.Compose(
+        [
+            A.HEStain(
+                method="custom",
+                stain_matrix=CUSTOM_STAIN_MATRIX,
+                residual_mode=residual_mode,
+                augment_background=True,
+                p=1.0,
+            )
+        ],
+        seed=137,
+    )(image=image)["image"]
+    assert composed_sparse.dtype == dtype
+    if dtype == np.uint8:
+        np.testing.assert_array_equal(composed_sparse[:3], composed_dense[:3])
+    else:
+        np.testing.assert_allclose(composed_sparse[:3], composed_dense[:3], rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(composed_sparse[3:], image[3:])
+
+
+@pytest.mark.parametrize("tissue_rows", [6, 7])
+def test_he_stain_sparse_threshold_boundary_matches_dense(tissue_rows: int) -> None:
+    from albumentations.augmentations.medical import _functional_histology as fh
+
+    # 16 rows total: 6/16 = 0.375 <= 0.4 (_SPARSE_TISSUE_MAX_FRACTION), 7/16 = 0.4375 > 0.4
+    image = np.full((16, 16, 3), 245, dtype=np.uint8)
+    image[:tissue_rows, :, :] = 100
+    scales = np.array([1.1, 0.9, 1.0], dtype=np.float32)
+    shifts = np.array([0.02, -0.02, 0.0], dtype=np.float32)
+
+    sparse_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=False,
+        residual_mode="preserve",
+    )
+    dense_res = fh.apply_he_stain_augmentation(
+        image,
+        CUSTOM_STAIN_MATRIX,
+        scales,
+        shifts,
+        augment_background=True,
+        residual_mode="preserve",
+    )
+    np.testing.assert_array_equal(sparse_res[:tissue_rows], dense_res[:tissue_rows])
+    np.testing.assert_array_equal(sparse_res[tissue_rows:], image[tissue_rows:])
+
+
+def _reference_optical_density(img: np.ndarray, eps: float) -> np.ndarray:
+    max_value = {np.uint8: 255.0, np.float16: 1.0, np.float32: 1.0}[img.dtype.type]
+    pixels = np.ascontiguousarray(img).reshape(-1, 3).astype(np.float32)
+    return -np.log(np.maximum(pixels / np.float32(max_value), np.float32(eps)))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("layout", ["contiguous", "cropped", "reversed"])
+@pytest.mark.parametrize("eps", [1e-6, 1e-3])
+def test_rgb_to_optical_density_values_layout_and_storage(dtype, layout, eps) -> None:
+    from albumentations.augmentations.medical._functional_histology import rgb_to_optical_density
+
+    rng = np.random.default_rng(0)
+    base = rng.integers(0, 256, (12, 14, 3)).astype(np.float32)
+    base = base.astype(np.uint8) if dtype is np.uint8 else (base / 255.0).astype(dtype)
+    img = {"contiguous": base, "cropped": base[2:-1, 3:-2], "reversed": base[::-1, ::-1]}[layout]
+    before = img.copy()
+
+    out = rgb_to_optical_density(img, eps=eps)
+
+    np.testing.assert_allclose(out, _reference_optical_density(img, eps), rtol=1e-5, atol=1e-6)
+    assert out.dtype == np.float32
+    assert out.flags.c_contiguous
+    assert not np.shares_memory(out, img)
+    np.testing.assert_array_equal(img, before)
+
+
+def _tissue_batch(dtype, densities=(0.0, 0.15, 0.6, 1.0)) -> np.ndarray:
+    rng = np.random.default_rng(137)
+    frames = []
+    for density in densities:
+        frame = np.full((20, 24, 3), 245, dtype=np.uint8)
+        mask = rng.random((20, 24)) < density
+        frame[mask] = rng.integers(40, 200, (int(mask.sum()), 3))
+        frames.append(frame)
+    batch = np.stack(frames)
+    return batch if dtype == np.uint8 else (batch.astype(np.float32) / 255).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("residual_mode", ["project", "preserve", "augment"])
+@pytest.mark.parametrize("augment_background", [False, True])
+@pytest.mark.parametrize("nearly_collinear", [False, True])
+def test_hestain_images_match_per_image_bytes(dtype, residual_mode, augment_background, nearly_collinear) -> None:
+    images = _tissue_batch(dtype)
+    stain_matrix = (
+        np.array([[1.0, 0.0, 0.0], [1.0, 5e-7, 0.0]], dtype=np.float32) if nearly_collinear else CUSTOM_STAIN_MATRIX
+    )
+    count = 2 if residual_mode == "project" else 3
+    scale_factors = np.array([1.2, 0.8, 1.5], dtype=np.float32)[:count]
+    shift_values = np.array([0.1, -0.05, 0.2], dtype=np.float32)[:count]
+    transform = A.HEStain(
+        method="custom",
+        stain_matrix=CUSTOM_STAIN_MATRIX,
+        augment_background=augment_background,
+        residual_mode=residual_mode,
+        p=1,
+    )
+    expected = np.stack(
+        [
+            fmedical.apply_he_stain_augmentation(
+                image,
+                stain_matrix,
+                scale_factors,
+                shift_values,
+                augment_background,
+                residual_mode,
+            )
+            for image in images
+        ],
+    )
+
+    result = transform.apply_to_images(
+        images,
+        stain_matrix=stain_matrix,
+        scale_factors=scale_factors,
+        shift_values=shift_values,
+    )
+
+    np.testing.assert_array_equal(
+        result.view(f"u{result.itemsize}"), expected.view(f"u{expected.itemsize}"), strict=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("residual_mode", "solver"),
+    [("project", "solve"), ("preserve", "inv"), ("augment", "inv")],
+)
+def test_hestain_images_build_the_stain_algebra_once_per_batch(residual_mode, solver, monkeypatch) -> None:
+    images = _tissue_batch(np.uint8)
+    count = 2 if residual_mode == "project" else 3
+    calls = 0
+    original = getattr(np.linalg, solver)
+
+    def counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np.linalg, solver, counting)
+    A.HEStain(method="custom", stain_matrix=CUSTOM_STAIN_MATRIX, residual_mode=residual_mode, p=1).apply_to_images(
+        images,
+        stain_matrix=CUSTOM_STAIN_MATRIX,
+        scale_factors=np.ones(count, dtype=np.float32),
+        shift_values=np.zeros(count, dtype=np.float32),
+    )
+
+    assert calls == 1
+
+
+def test_hestain_images_without_a_stain_matrix_are_returned_unchanged() -> None:
+    images = _tissue_batch(np.uint8)
+
+    result = A.HEStain(p=1).apply_to_images(
+        images,
+        stain_matrix=None,
+        scale_factors=np.ones(2),
+        shift_values=np.zeros(2),
+    )
+
+    assert result is images
+
+
+def test_hestain_images_validate_parameters_once_before_any_frame() -> None:
+    images = _tissue_batch(np.uint8)
+
+    with pytest.raises(ValueError, match="scale_factors must have shape"):
+        A.HEStain(method="custom", stain_matrix=CUSTOM_STAIN_MATRIX, p=1).apply_to_images(
+            images,
+            stain_matrix=CUSTOM_STAIN_MATRIX,
+            scale_factors=np.ones(3),
+            shift_values=np.zeros(2),
+        )

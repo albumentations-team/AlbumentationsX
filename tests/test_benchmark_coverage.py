@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import albumentations
 from tools import benchmark_coverage
 from tools.benchmark_coverage import coverage_details, coverage_diff
 
@@ -548,3 +549,43 @@ def test_benchmark_coverage_diff_reports_catalog_and_case_drift() -> None:
         "parameter_sensitivity",
     }
     assert blur_diff["changes"]["asv_cases"]["added"]
+
+
+def test_catalog_discovery_is_shared_across_setup_calls_and_follows_export_changes(monkeypatch) -> None:
+    catalog = importlib.import_module("benchmarks.catalog")
+    catalog._class_index.cache_clear()
+    catalog._spec_index.cache_clear()
+    scans = 0
+    original = catalog._class_index.__wrapped__
+
+    def counting(signature):
+        nonlocal scans
+        scans += 1
+        return original(signature)
+
+    monkeypatch.setattr(catalog, "_class_index", catalog.lru_cache(maxsize=1)(counting))
+    monkeypatch.setattr(catalog, "_spec_index", catalog.lru_cache(maxsize=1)(catalog._spec_index.__wrapped__))
+
+    specs = catalog.benchmark_specs()
+    for spec in list(specs.values())[:5]:
+        catalog.instantiate_transform(spec)
+        catalog.benchmark_specs()
+
+    assert scans == 1
+
+    class _Extra(albumentations.NoOp):
+        pass
+
+    _Extra.__module__ = "albumentations.extra"
+    monkeypatch.setattr(albumentations, "ExtraCatalogTransform", _Extra, raising=False)
+
+    assert "ExtraCatalogTransform" in catalog.benchmark_specs()
+    assert scans == 2
+
+
+def test_catalog_specs_do_not_share_the_returned_mapping() -> None:
+    catalog = importlib.import_module("benchmarks.catalog")
+    first = catalog.benchmark_specs()
+    first.pop(next(iter(first)))
+
+    assert len(catalog.benchmark_specs()) == len(first) + 1

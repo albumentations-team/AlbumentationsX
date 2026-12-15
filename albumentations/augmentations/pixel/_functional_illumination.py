@@ -1227,13 +1227,19 @@ def _create_vignette_mask(
     norm_x = (pixel_cols - center_col) / (width * 0.5)
     norm_y = (pixel_rows - center_row) / (height * 0.5)
 
-    dist_sq = norm_y[:, np.newaxis] ** 2 + norm_x[np.newaxis, :] ** 2
+    squared_y = norm_y**2
+    squared_x = norm_x**2
+    dist_sq = squared_y[:, np.newaxis] + squared_x[np.newaxis, :]
 
-    max_dist_sq = float(np.max(dist_sq))
+    # Rounding to nearest is monotone, so the maximum of the sums is the sum of the per-axis maxima.
+    max_dist_sq = float(np.max(squared_y) + np.max(squared_x))
     if max_dist_sq > 0:
         dist_sq /= max_dist_sq
 
-    return (1.0 - intensity * dist_sq).astype(np.float32)
+    dist_sq *= -intensity
+    dist_sq += 1.0
+    # NumPy float64 centers promote the plane; the documented result is float32 (no copy when it already is).
+    return dist_sq.astype(np.float32, copy=False)
 
 
 def apply_vignette(
@@ -1321,6 +1327,32 @@ def apply_film_grain(
     return clip(result, out=result) if img.dtype in (np.float16, np.float32) else result
 
 
+def _draw_halftone_cell_masks(
+    canvas: np.ndarray,
+    cell_colors: np.ndarray,
+    radii_rows: list[list[int]],
+    y_starts: np.ndarray,
+    y_ends: np.ndarray,
+    column_bounds: list[tuple[int, int]],
+) -> None:
+    """Paint dots of canvases with more than four channels through cell-local stencils shared per distinct
+    cell height, width and radius within the call.
+    """
+    stencils: dict[tuple[int, int, int], np.ndarray] = {}
+    for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
+        cell_height = y_end - y_start
+        for col, (x_start, x_end) in enumerate(column_bounds):
+            cell_width = x_end - x_start
+            radius = radii_rows[row][col]
+            key = (cell_height, cell_width, radius)
+            stencil = stencils.get(key)
+            if stencil is None:
+                dot_mask = np.zeros((cell_height, cell_width), dtype=np.uint8)
+                cv2.circle(dot_mask, (cell_width // 2, cell_height // 2), radius, 255, -1, lineType=cv2.LINE_AA)
+                stencil = stencils[key] = dot_mask > 0
+            canvas[y_start:y_end, x_start:x_end][stencil] = cell_colors[row, col].astype(canvas.dtype)
+
+
 def apply_halftone(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     dot_size: int,
@@ -1355,30 +1387,27 @@ def apply_halftone(
     y_ends = np.minimum(y_starts + dot_size, height)
     x_ends = np.minimum(x_starts + dot_size, width)
     cell_counts = (y_ends - y_starts)[:, None] * (x_ends - x_starts)[None, :]
-    cell_colors = np.add.reduceat(np.add.reduceat(img.astype(np.uint32), y_starts, axis=0), x_starts, axis=1)
+    cell_colors = np.add.reduceat(np.add.reduceat(img, y_starts, axis=0, dtype=np.uint32), x_starts, axis=1)
     cell_colors //= cell_counts[..., None].astype(np.uint32)
-    cell_lum = np.add.reduceat(np.add.reduceat(luminance.astype(np.float64), y_starts, axis=0), x_starts, axis=1)
+    cell_lum = np.add.reduceat(np.add.reduceat(luminance, y_starts, axis=0, dtype=np.float64), x_starts, axis=1)
     cell_radii = np.maximum(1, (dot_size * 0.5 * (cell_lum / cell_counts)).astype(np.int64))
 
     canvas = np.zeros_like(img)
-    use_cell_mask = num_channels > 4
-    for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
-        for col, (x_start, x_end) in enumerate(zip(x_starts.tolist(), x_ends.tolist(), strict=True)):
-            radius = int(cell_radii[row, col])
-            color = cell_colors[row, col]
-            if use_cell_mask:
-                # Cell-local mask: avoids O(N_cells * H * W) allocation
-                dot_mask = np.zeros((y_end - y_start, x_end - x_start), dtype=np.uint8)
-                cv2.circle(
-                    dot_mask, ((x_end - x_start) // 2, (y_end - y_start) // 2), radius, 255, -1, lineType=cv2.LINE_AA
-                )
-                canvas[y_start:y_end, x_start:x_end][dot_mask > 0] = color.astype(img.dtype)
-            else:
+    column_bounds = list(zip(x_starts.tolist(), x_ends.tolist(), strict=True))
+    radii_rows = cell_radii.tolist()
+    if num_channels > 4:
+        _draw_halftone_cell_masks(canvas, cell_colors, radii_rows, y_starts, y_ends, column_bounds)
+    else:
+        # One conversion per row instead of one per dot; a single channel uses a scalar color.
+        color_rows = cell_colors[..., 0].tolist() if num_channels == 1 else cell_colors.tolist()
+        for row, (y_start, y_end) in enumerate(zip(y_starts.tolist(), y_ends.tolist(), strict=True)):
+            center_y = (y_start + y_end) // 2
+            for (x_start, x_end), radius, color in zip(column_bounds, radii_rows[row], color_rows[row], strict=True):
                 cv2.circle(
                     canvas,
-                    ((x_start + x_end) // 2, (y_start + y_end) // 2),
+                    ((x_start + x_end) // 2, center_y),
                     radius,
-                    tuple(color.tolist()) if num_channels > 1 else int(color[0]),
+                    tuple(color) if num_channels > 1 else color,
                     -1,
                     lineType=cv2.LINE_AA,
                 )
@@ -1413,8 +1442,51 @@ def apply_lens_flare(
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Image with lens flare applied.
 
     """
-    height, width = img.shape[:2]
-    max_val = MAX_VALUES_BY_DTYPE[img.dtype]
+    flare_layer = render_lens_flare_layer(
+        img.shape[0], img.shape[1], flare_center, ghosts, starburst_angles, starburst_intensity, bloom_radius
+    )
+    return blend_lens_flare_layer(img, flare_layer)
+
+
+def _add_flare_ghost(flare_layer: NDArray[np.float32], gx: int, gy: int, gradius: int, galpha: float) -> None:
+    """Add one blurred ghost circle to the layer, drawing and blurring only the window it can reach.
+
+    Pixels farther than the blur radius from the circle stay exactly zero, so the window is the circle's
+    bounding box plus the blur radius; the working crop adds the blur radius again so every window pixel sees the
+    same neighbours as in a full-frame blur (image borders are shared with the full frame).
+    """
+    height, width = flare_layer.shape
+    blur_size = max(3, gradius | 1) if gradius > 2 else 0
+    reach = gradius + 2 + blur_size // 2
+    x0, x1 = max(gx - reach, 0), min(gx + reach + 1, width)
+    y0, y1 = max(gy - reach, 0), min(gy + reach + 1, height)
+    if x0 >= x1 or y0 >= y1:
+        return
+    margin = blur_size // 2
+    crop_x0, crop_x1 = max(x0 - margin, 0), min(x1 + margin, width)
+    crop_y0, crop_y1 = max(y0 - margin, 0), min(y1 + margin, height)
+    ghost = np.zeros((crop_y1 - crop_y0, crop_x1 - crop_x0), dtype=np.float32)
+    cv2.circle(ghost, (gx - crop_x0, gy - crop_y0), gradius, 1.0, -1, lineType=cv2.LINE_AA)
+    if blur_size:
+        ghost = cast("NDArray[np.float32]", cv2.GaussianBlur(ghost, (blur_size, blur_size), 0))
+    window = ghost[y0 - crop_y0 : y1 - crop_y0, x0 - crop_x0 : x1 - crop_x0]
+    flare_layer[y0:y1, x0:x1] += window * galpha
+
+
+def render_lens_flare_layer(
+    height: int,
+    width: int,
+    flare_center: tuple[int, int],
+    ghosts: list[tuple[int, int, int, float]],
+    starburst_angles: np.ndarray,
+    starburst_intensity: float,
+    bloom_radius: int,
+) -> NDArray[np.float32]:
+    """Render the clipped (H, W) float32 flare layer in [0, 1].
+
+    The layer depends only on the image shape and flare parameters, not on pixel values, so one layer serves
+    every image of a same-shape batch.
+    """
     flare_layer = np.zeros((height, width), dtype=np.float32)
 
     fx, fy = flare_center
@@ -1431,17 +1503,18 @@ def apply_lens_flare(
         flare_layer = cast("NDArray[np.float32]", cv2.GaussianBlur(flare_layer, (ksize, ksize), 0))
 
     for gx, gy, gradius, galpha in ghosts:
-        ghost = np.zeros((height, width), dtype=np.float32)
-        cv2.circle(ghost, (gx, gy), gradius, 1.0, -1, lineType=cv2.LINE_AA)
-        if gradius > 2:
-            gk = max(3, gradius | 1)
-            ghost = cast("NDArray[np.float32]", cv2.GaussianBlur(ghost, (gk, gk), 0))
-        flare_layer += ghost * galpha
+        _add_flare_ghost(flare_layer, gx, gy, gradius, galpha)
 
     np.clip(flare_layer, 0, 1, out=flare_layer)
+    return flare_layer
 
-    flare_3d = flare_layer[..., None] * max_val
 
+def blend_lens_flare_layer(
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+    flare_layer: NDArray[np.float32],
+) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    """Add a rendered flare layer to an image in float32 and clip to the input dtype range."""
+    flare_3d = flare_layer[..., None] * MAX_VALUES_BY_DTYPE[img.dtype]
     return clip(np.add(img, flare_3d, dtype=np.float32), img.dtype)
 
 
@@ -1518,6 +1591,7 @@ __all__ = [
     "apply_vignette",
     "apply_vignette_batch",
     "auto_contrast",
+    "blend_lens_flare_layer",
     "create_contrast_lut",
     "create_corner_illumination_gradient",
     "create_directional_gradient",
@@ -1530,4 +1604,5 @@ __all__ = [
     "get_drop_mask",
     "get_histogram_bounds",
     "prepare_drop_values",
+    "render_lens_flare_layer",
 ]

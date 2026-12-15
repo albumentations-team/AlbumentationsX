@@ -62,7 +62,10 @@ def _volume_collection_exposure_gains(
     if item_count == 0:
         return np.ones(depth, dtype=np.float32)
 
-    sums = np.sum(volumes, axis=(0, 2, 3, 4), dtype=np.float64)
+    # Integer accumulation of uint8 is exact and faster than summing through float64.
+    sums = np.sum(volumes, axis=(0, 2, 3, 4), dtype=np.int64 if volumes.dtype == np.uint8 else np.float64).astype(
+        np.float64, copy=False
+    )
     normalized_means = sums / (item_count * height * width * channels * albucore.MAX_VALUES_BY_DTYPE[volumes.dtype])
     gains = target_mean / np.maximum(normalized_means, 1e-6)
     if gain_range is not None:

@@ -651,7 +651,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
             one_of, invocation, force_apply=force_apply
         ):
             return data
-        index = invocation.random_generator.choice(len(one_of.transforms), p=one_of.transforms_ps)
+        index = one_of.select_index(invocation.random_generator)
         return cls._apply_unactivated_node(one_of.transforms[index], data, invocation, force_apply=True)
 
     @classmethod
@@ -2347,7 +2347,6 @@ class Compose(BaseCompose, HubMixin):
             return data
         if not preprocess_before_draw:
             self.preprocess(prepared_data, tensor_boundary_state)
-        self._ensure_contiguous(prepared_data)
         result = self.postprocess(self._apply_children(prepared_data, invocation))
         if not self.main_compose and not self.transforms:
             # postprocess skips channel restoration on a Compose previously registered as a child.
@@ -2397,7 +2396,6 @@ class Compose(BaseCompose, HubMixin):
         and containers receive `invocation` directly, so activating it would only
         add two `ContextVar` operations and make repeated training slower.
         """
-        self._ensure_contiguous(data)
         if self._unactivated_basic_children is not None:
             for transform in self._unactivated_basic_children:
                 data = transform.apply_in_invocation(invocation, force_apply=False, **data)
@@ -3061,13 +3059,6 @@ class Compose(BaseCompose, HubMixin):
             if bbox_processor.params.check_each_transform:
                 self._align_bound_masks(data, binding, bboxes, len(bboxes))
             self._resync_instance_ids(data)
-
-    def _ensure_contiguous(self, data: dict[str, Any]) -> None:
-        if not self.transforms:
-            return
-        for key, value in data.items():
-            if isinstance(value, np.ndarray) and not value.flags["C_CONTIGUOUS"]:
-                data[key] = np.ascontiguousarray(value)
 
     def _add_grayscale_channels(
         self,
@@ -3989,6 +3980,15 @@ class OneOf(BaseCompose):
         if transforms_ps and s == 0:
             raise ValueError("OneOf requires at least one transform with p > 0, got all zero weights")
         self.transforms_ps = [t / s for t in transforms_ps]
+        # The cumulative distribution NumPy's `Generator.choice(p=...)` rebuilds on every call.
+        selection_cdf = np.cumsum(self.transforms_ps, dtype=np.float64)
+        if len(selection_cdf):
+            selection_cdf /= selection_cdf[-1]
+        self._selection_cdf = selection_cdf
+
+    def select_index(self, random_generator: np.random.Generator) -> int:
+        """Draw one child index by weight, with the same selection and generator stream as `choice(p=...)`."""
+        return int(self._selection_cdf.searchsorted(random_generator.random(), side="right"))
 
     def __call__(self, *args: Any, force_apply: bool = False, **data: Any) -> dict[str, Any]:
         """Apply the OneOf composition to the input data. Selects one transform by weight,
@@ -4047,7 +4047,7 @@ class OneOf(BaseCompose):
             self._emit_trace_skip(trace, _TRACE_STATUS_SKIPPED_PROBABILITY)
             return data
 
-        idx = invocation.random_generator.choice(len(self.transforms), p=self.transforms_ps)
+        idx = self.select_index(invocation.random_generator)
         if trace is not None:
             self._emit_unselected_trace_children(trace, self, {idx})
         data = self._execute_child(

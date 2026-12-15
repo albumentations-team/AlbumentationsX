@@ -8,6 +8,7 @@ keypoints, with support for different filling methods and hole generation strate
 
 import math
 import warnings
+from collections.abc import Sequence
 from typing import Literal, cast
 
 import cv2
@@ -51,6 +52,7 @@ __all__ = [
     "generate_grid_mask_holes",
     "generate_random_fill",
     "mask_to_rects",
+    "select_labels",
 ]
 
 
@@ -276,6 +278,22 @@ def fill_masked_pixels(
     return result
 
 
+# Below this many selected labels, one equality pass per label beats gathering through a lookup table.
+_LABEL_LOOKUP_MIN_SELECTED = 12
+
+
+def select_labels(label_image: NDArray[np.int32], selected: Sequence[int], num_labels: int) -> NDArray[np.bool_]:
+    """Return a boolean mask of the pixels whose label is one of `selected` (labels are 1..num_labels)."""
+    if len(selected) < _LABEL_LOOKUP_MIN_SELECTED:
+        mask = np.zeros(label_image.shape, dtype=bool)
+        for label_index in selected:
+            mask |= label_image == label_index
+        return mask
+    lookup = np.zeros(num_labels + 1, dtype=bool)
+    lookup[list(selected)] = True
+    return lookup[label_image]
+
+
 def fill_masked_holes(
     img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
     holes: np.ndarray,
@@ -287,13 +305,14 @@ def fill_masked_holes(
     if not isinstance(fill, str):
         return fill_masked_pixels(img, dropout_mask, fill)
     if fill in {"inpaint_telea", "inpaint_ns"}:
-        return apply_inpainting_to_mask(img.copy(), dropout_mask, fill)
+        return apply_inpainting_to_mask(img, dropout_mask, fill)
     if fill == "grayscale":
         return fill_mask_with_grayscale(img, dropout_mask)
 
     result = img.copy()
     if fill == "random":
-        result[dropout_mask] = generate_random_fill(result.dtype, result[dropout_mask].shape, random_generator)
+        masked_shape = (int(np.count_nonzero(dropout_mask)), *result.shape[dropout_mask.ndim :])
+        result[dropout_mask] = generate_random_fill(result.dtype, masked_shape, random_generator)
         return result
     if fill != "random_uniform":
         raise ValueError(f"Unsupported string fill: {fill}")
@@ -372,8 +391,9 @@ def fill_mask_with_grayscale(
     if num_channels == 1:
         return img
 
-    grayscale = grayscale_to_multichannel(to_gray_average(img), num_channels)
-    img[dropout_mask] = grayscale[dropout_mask]
+    selected = img[dropout_mask]
+    gray = to_gray_average(selected[:, np.newaxis, :])
+    img[dropout_mask] = np.broadcast_to(gray.reshape(-1, 1), selected.shape)
     return img
 
 
@@ -499,12 +519,13 @@ def cutout(
         random_generator (np.random.Generator): Random number generator for random fills
 
     """
+    # Inpainting works on its own uint8 working image and never writes into `img`.
+    if isinstance(fill, str) and fill in {"inpaint_telea", "inpaint_ns"}:
+        return apply_inpainting(img, holes, fill)
+
     img = img.copy()
 
-    # Handle inpainting methods
     if isinstance(fill, str):
-        if fill in {"inpaint_telea", "inpaint_ns"}:
-            return apply_inpainting(img, holes, fill)
         if fill == "random":
             return fill_holes_with_random(img, holes, random_generator, uniform=False)
         if fill == "random_uniform":
@@ -548,14 +569,16 @@ def cutout_on_volume(
         random_generator (np.random.Generator): Random number generator for random fills
 
     """
+    # Inpainting returns new slices, so it needs no copy of the input volume.
+    if isinstance(fill, str) and fill in {"inpaint_telea", "inpaint_ns"}:
+        inpainted = np.empty(volume.shape, dtype=volume.dtype)
+        for index, img in enumerate(volume):
+            inpainted[index] = apply_inpainting(img, holes, fill).reshape(img.shape)
+        return inpainted
+
     volume = volume.copy()
 
-    # Handle inpainting methods
     if isinstance(fill, str):
-        if fill in {"inpaint_telea", "inpaint_ns"}:
-            processed_images = [apply_inpainting(img, holes, fill) for img in volume]
-            result = np.array(processed_images)
-            return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result.reshape(volume.shape))
         if fill == "random":
             return fill_volume_holes_with_random(volume, holes, random_generator, uniform=False)
         if fill == "random_uniform":
@@ -964,12 +987,18 @@ def label(mask: np.ndarray, return_num: bool = False, connectivity: int = 2) -> 
         assigned the same integer value. If return_num is True, it also returns the number of labels.
 
     """
+    cv2_connectivity = 4 if connectivity == 1 else 8
+    if mask.dtype == np.bool_:
+        # True is the only possible foreground class, so skip the class discovery and the comparison copy.
+        num_labels, labels = cv2.connectedComponents(mask, connectivity=cv2_connectivity)
+        labeled = labels.reshape(mask.shape)
+        return (labeled, num_labels - 1) if return_num else labeled
+
     values = np.unique(mask[mask != 0])
     if not values.size:
         labeled = np.zeros_like(mask, dtype=np.int32)
         return (labeled, 0) if return_num else labeled
 
-    cv2_connectivity = 4 if connectivity == 1 else 8
     num_labels, labels = cv2.connectedComponents(mask == values[0], connectivity=cv2_connectivity)
     labeled = labels.reshape(mask.shape)
     num_labels -= 1

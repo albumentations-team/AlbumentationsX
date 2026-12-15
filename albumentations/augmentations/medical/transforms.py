@@ -554,7 +554,7 @@ class GibbsRinging(_FullVolumeNoiseTransform):
         if img.dtype not in (np.uint8, np.float16, np.float32):
             warn_unchanged("GibbsRinging", f"does not support dtype {img.dtype}")
             return img
-        if img.dtype in (np.float16, np.float32) and not np.isfinite(img).all():
+        if img.dtype in (np.float16, np.float32) and not np.isfinite(np.add.reduce(img, axis=None, dtype=np.float64)):
             warn_unchanged("GibbsRinging", "requires finite values")
             return img
         if retained_fraction == 1:
@@ -879,6 +879,25 @@ class HEStain(ImageOnlyTransform):
             augment_background=self.augment_background,
             residual_mode=self.residual_mode,
         )
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        stain_matrix: np.ndarray | None,
+        scale_factors: np.ndarray,
+        shift_values: np.ndarray,
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        if not has_supported_channels("HEStain", images, (NUM_RGB_CHANNELS,)) or stain_matrix is None:
+            return images
+        plan = fmedical.prepare_he_stain_augmentation(
+            stain_matrix,
+            scale_factors,
+            shift_values,
+            self.augment_background,
+            self.residual_mode,
+        )
+        return self._apply_to_batch_same_shape(images, lambda image: fmedical.apply_he_stain_plan(image, plan))
 
     def sample_parameters(
         self,

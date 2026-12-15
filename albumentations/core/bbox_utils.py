@@ -1403,16 +1403,17 @@ def bboxes_from_masks(masks: np.ndarray) -> np.ndarray:
 
     rows = np.any(masks, axis=-1)
     cols = np.any(masks, axis=1)
+    height, width = rows.shape[1], cols.shape[1]
+    if height == 0 or width == 0:
+        return np.full((masks.shape[0], 4), -1, dtype=np.int32)
 
-    bboxes = np.zeros((masks.shape[0], 4), dtype=np.int32)
-
-    for i, (row, col) in enumerate(zip(rows, cols, strict=True)):
-        if not np.any(row) or not np.any(col):
-            bboxes[i] = [-1, -1, -1, -1]
-        else:
-            y_min, y_max = np.where(row)[0][[0, -1]]
-            x_min, x_max = np.where(col)[0][[0, -1]]
-            bboxes[i] = [x_min, y_min, x_max + 1, y_max + 1]
+    # The first and last occupied row/column come from argmax on the flags and on their reverse.
+    y_min = rows.argmax(axis=1)
+    y_max = height - rows[:, ::-1].argmax(axis=1)
+    x_min = cols.argmax(axis=1)
+    x_max = width - cols[:, ::-1].argmax(axis=1)
+    bboxes = np.stack([x_min, y_min, x_max, y_max], axis=1).astype(np.int32)
+    bboxes[~rows.any(axis=1)] = -1
 
     return bboxes
 

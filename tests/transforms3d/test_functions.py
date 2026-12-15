@@ -1,7 +1,10 @@
+import hashlib
+
 import numpy as np
 import pytest
 
 from albumentations.augmentations.transforms3d import functional as f3d
+from albumentations.augmentations.transforms3d import transforms as transforms3d_module
 
 
 @pytest.mark.parametrize(
@@ -305,3 +308,39 @@ def test_keypoints_rotate90_3d_matches_rotated_volume(axis_pair, rotation_count)
     for value, (x_coordinate, y_coordinate, z_coordinate) in enumerate(transformed_keypoints[:, :3], start=1):
         assert transformed_volume[int(z_coordinate), int(y_coordinate), int(x_coordinate)] == value
     np.testing.assert_array_equal(transformed_keypoints[:, 3:], keypoints[:, 3:])
+
+
+@pytest.mark.parametrize("shape", [(4, 4, 4), (4, 4, 4, 3)])
+def test_transform_cube_yields_48_distinct_independent_orientations(shape: tuple[int, ...]) -> None:
+    cube = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
+    before = cube.copy()
+
+    results = [f3d.transform_cube(cube, index) for index in range(48)]
+
+    np.testing.assert_array_equal(cube, before, strict=True)
+    assert len({result.tobytes() for result in results}) == 48
+    assert all(result.shape == cube.shape and not np.shares_memory(result, cube) for result in results)
+    np.testing.assert_array_equal(results[0], cube, strict=True)
+
+
+@pytest.mark.parametrize("index", [-1, 48])
+def test_transform_cube_rejects_out_of_range_index(index: int) -> None:
+    with pytest.raises(ValueError, match="between 0 and 47"):
+        f3d.transform_cube(np.zeros((2, 2, 2), dtype=np.uint8), index)
+
+
+def test_shuffled_displacement_tiles_match_the_recorded_reference() -> None:
+    digest = hashlib.sha256()
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        field = (rng.random((12, 12, 12, 3), dtype=np.float32) - 0.5) * 4
+        field[2, 2, 2, 0] = np.nan
+        tiles = np.array(
+            [[z, y, x, z + 6, y + 6, x + 6] for z in (0, 6) for y in (0, 6) for x in (0, 6)],
+            dtype=np.int64,
+        )
+        mapping = [int(i) for i in rng.permutation(len(tiles))]
+        result = transforms3d_module._shuffle_vector_field_3d(field.copy(), tiles, mapping, displacement=True)
+        digest.update(np.ascontiguousarray(result).tobytes())
+
+    assert digest.hexdigest()[:12] == "cb082e4000f5"

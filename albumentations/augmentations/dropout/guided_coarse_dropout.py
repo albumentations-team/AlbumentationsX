@@ -195,9 +195,10 @@ class GuidedCoarseDropout(BaseDropout):
         num_holes: int,
         random_generator: np.random.Generator,
     ) -> np.ndarray:
-        ys, xs = np.nonzero(eligible_mask)
-        indices = random_generator.integers(0, len(ys), size=num_holes)
-        return np.column_stack((xs[indices], ys[indices])).astype(np.int32)
+        eligible_indices = np.flatnonzero(eligible_mask)
+        chosen = eligible_indices[random_generator.integers(0, len(eligible_indices), size=num_holes)]
+        ys, xs = np.divmod(chosen, eligible_mask.shape[1])
+        return np.column_stack((xs, ys)).astype(np.int32)
 
     @staticmethod
     def _centers_to_holes(

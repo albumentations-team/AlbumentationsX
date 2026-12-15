@@ -1003,3 +1003,137 @@ def test_mask_dropout_inpaints_thin_image(dtype, channels, fill):
     if working.dtype != dtype:
         expected = np.where(mask[..., None] != 0, expected.astype(np.float32) / 255, image)
     np.testing.assert_allclose(result, expected, atol=1e-6, rtol=0)
+
+
+def _reference_label(mask, return_num=False, connectivity=2):
+    """Class discovery through unique and an equality copy, kept as an independent oracle."""
+    values = np.unique(mask[mask != 0])
+    if not values.size:
+        labeled = np.zeros_like(mask, dtype=np.int32)
+        return (labeled, 0) if return_num else labeled
+    cv2_connectivity = 4 if connectivity == 1 else 8
+    num_labels, labels = cv2.connectedComponents(mask == values[0], connectivity=cv2_connectivity)
+    labeled = labels.reshape(mask.shape)
+    return (labeled, num_labels - 1) if return_num else labeled
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 50), (50, 1), (64, 64), (129, 257)])
+@pytest.mark.parametrize("density", [0.0, 0.01, 0.3, 0.9, 1.0])
+@pytest.mark.parametrize("view", ["plain", "flipped_rows", "flipped_columns", "fortran"])
+@pytest.mark.parametrize("connectivity", [1, 2])
+def test_boolean_label_matches_class_discovery_bytes(shape, density, view, connectivity) -> None:
+    mask = np.random.default_rng(137).random(shape) < density
+    mask = {
+        "plain": mask,
+        "flipped_rows": mask[::-1],
+        "flipped_columns": mask[:, ::-1],
+        "fortran": np.asfortranarray(mask),
+    }[view]
+    before = mask.copy()
+
+    labeled, count = cv_label(mask, return_num=True, connectivity=connectivity)
+
+    expected, expected_count = _reference_label(mask, return_num=True, connectivity=connectivity)
+    np.testing.assert_array_equal(labeled, expected, strict=True)
+    assert count == expected_count
+    assert labeled.dtype == np.int32
+    np.testing.assert_array_equal(mask, before, strict=True)
+    np.testing.assert_array_equal(cv_label(mask, connectivity=connectivity), expected, strict=True)
+
+
+def test_boolean_label_skips_class_discovery_but_integer_masks_keep_it(monkeypatch) -> None:
+    unique_calls = []
+    original = np.unique
+
+    def recording(*args, **kwargs):
+        unique_calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(np, "unique", recording)
+    boolean = np.random.default_rng(1).random((32, 32)) < 0.3
+
+    cv_label(boolean)
+    assert unique_calls == []
+
+    classes = np.zeros((32, 32), dtype=np.uint8)
+    classes[:8, :8] = 1
+    classes[16:, 16:] = 2
+    labeled, count = cv_label(classes, return_num=True)
+    assert unique_calls == [1]
+    assert count == 2
+    assert set(np.unique(labeled)) == {0, 1, 2}
+
+
+def test_mask_dropout_with_boolean_mask_is_seed_stable_end_to_end() -> None:
+    rng = np.random.default_rng(137)
+    image = rng.integers(0, 255, (96, 96, 3), dtype=np.uint8)
+    mask = rng.random((96, 96)) < 0.1
+
+    first = A.Compose([A.MaskDropout(p=1)], seed=137)(image=image, mask=mask)
+    second = A.Compose([A.MaskDropout(p=1)], seed=137)(image=image, mask=mask)
+
+    np.testing.assert_array_equal(first["image"], second["image"], strict=True)
+    np.testing.assert_array_equal(first["mask"], second["mask"], strict=True)
+
+
+@pytest.mark.parametrize("num_selected", [0, 1, 5, 11, 12, 13, 40])
+@pytest.mark.parametrize("num_labels", [40, 60])
+def test_select_labels_matches_one_equality_pass_per_label(num_selected: int, num_labels: int) -> None:
+    rng = np.random.default_rng(num_selected + num_labels)
+    label_image = rng.integers(0, num_labels + 1, (37, 41), dtype=np.int32)
+    selected = [int(v) for v in rng.choice(np.arange(1, num_labels + 1), size=num_selected, replace=False)]
+
+    result = fdropout.select_labels(label_image, selected, num_labels)
+
+    expected = np.zeros(label_image.shape, dtype=bool)
+    for label_index in selected:
+        expected |= label_image == label_index
+    np.testing.assert_array_equal(result, expected, strict=True)
+
+
+def test_select_labels_all_selected_equals_foreground() -> None:
+    label_image = np.random.default_rng(0).integers(0, 31, (20, 20), dtype=np.int32)
+
+    result = fdropout.select_labels(label_image, list(range(1, 31)), 30)
+
+    np.testing.assert_array_equal(result, label_image > 0, strict=True)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns", "random"])
+def test_fill_masked_holes_does_not_modify_the_input_and_keeps_unmasked_pixels(dtype, fill: str) -> None:
+    rng = np.random.default_rng(5)
+    base = rng.random((40, 50, 3), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+    dropout_mask = rng.random((40, 50)) < 0.15
+
+    result = fdropout.fill_masked_holes(image, np.array([[0, 0, 50, 40]]), dropout_mask, fill, np.random.default_rng(1))
+
+    np.testing.assert_array_equal(image, before, strict=True)
+    assert not np.shares_memory(result, image)
+    np.testing.assert_array_equal(result[~dropout_mask], image[~dropout_mask], strict=True)
+    assert result.shape == image.shape
+    assert result.dtype == image.dtype
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("fill", ["inpaint_telea", "inpaint_ns"])
+def test_cutout_inpainting_leaves_the_input_untouched_and_returns_new_storage(dtype, channels: int, fill: str) -> None:
+    rng = np.random.default_rng(channels)
+    base = rng.random((48, 52, channels), dtype=np.float32)
+    image = (base * 255).astype(np.uint8) if dtype == np.uint8 else base.astype(dtype)
+    before = image.copy()
+    holes = np.array([[3, 4, 20, 18], [30, 10, 50, 40]])
+
+    result = fdropout.cutout(image, holes, fill, np.random.default_rng(0))
+
+    np.testing.assert_array_equal(image, before, strict=True)
+    assert not np.shares_memory(result, image)
+    assert result.shape == image.shape
+    assert result.dtype == image.dtype
+    outside = np.ones(image.shape[:2], dtype=bool)
+    for x_min, y_min, x_max, y_max in holes:
+        outside[y_min:y_max, x_min:x_max] = False
+    np.testing.assert_array_equal(result[outside], image[outside], strict=True)

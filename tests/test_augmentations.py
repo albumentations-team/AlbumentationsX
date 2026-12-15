@@ -3981,3 +3981,188 @@ def test_fancy_pca_uint8_rgb_matches_float32_route():
     expected = convert_dtype(fpixel.fancy_pca(convert_dtype(image, np.float32), alpha), np.uint8)
     assert result.dtype == np.uint8
     assert np.abs(result.astype(np.int16) - expected).max() <= 1
+
+
+def _fancy_pca_with_float64_noise(image: np.ndarray, alpha_vector: np.ndarray) -> np.ndarray:
+    """Oracle: the previous generic fancy PCA, whose noise product and sum ran in float64."""
+    num_channels = image.shape[-1]
+    pixels = image.reshape(-1, num_channels)
+    centered = pixels - pixels.mean(axis=0, dtype=np.float32)
+    eig_vals, eig_vecs = np.linalg.eigh(np.cov(centered, rowvar=False))
+    order = eig_vals[::-1].argsort()
+    eig_vals, eig_vecs = eig_vals[order], eig_vecs[:, order]
+    noise = np.dot(np.dot(eig_vecs, np.diag(alpha_vector * eig_vals)), centered.T).T
+    return np.clip(pixels + noise, 0, 1).reshape(image.shape).astype(np.float32)
+
+
+@pytest.mark.parametrize("channels", [2, 4, 5, 8])
+@pytest.mark.parametrize("shape_prefix", [(41, 37), (3, 16, 16)])
+def test_fancy_pca_float32_noise_matches_the_float64_oracle(channels: int, shape_prefix: tuple[int, ...]) -> None:
+    rng = np.random.default_rng(7)
+    image = rng.random((*shape_prefix, channels)).astype(np.float32)
+    alpha = rng.normal(0, 0.2, channels)
+    original = image.copy()
+
+    result = fpixel.fancy_pca(image, alpha)
+
+    assert result.dtype == np.float32
+    assert result.shape == image.shape
+    np.testing.assert_allclose(result, _fancy_pca_with_float64_noise(image, alpha), rtol=0, atol=1e-6)
+    assert result.min() >= 0.0
+    assert result.max() <= 1.0
+    np.testing.assert_array_equal(image, original)
+
+
+def _add_snow_texture_with_full_tint_array(
+    img: np.ndarray, snow_point: float, brightness_coeff: float, snow_texture: np.ndarray, sparkle_mask: np.ndarray
+) -> np.ndarray:
+    """Oracle: the previous add_snow_texture, which copied the HSV image and built a full-size blue tint array."""
+    max_value = 255 if img.dtype == np.uint8 else 1.0
+    img_hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV).astype(np.float32)
+    np.multiply(img_hsv[:, :, 2], 1 + brightness_coeff * snow_point, out=img_hsv[:, :, 2])
+    np.clip(img_hsv[:, :, 2], 0, max_value, out=img_hsv[:, :, 2])
+    texture = cv2.GaussianBlur(snow_texture, (0, 0), sigmaX=1, sigmaY=1)
+    texture *= np.linspace(1, 0.2, img.shape[0], dtype=np.float32)[:, np.newaxis]
+    snow_layer = (texture[:, :, np.newaxis] * (max_value * snow_point)).astype(np.float32)
+    img_with_snow = img_hsv.copy()
+    img_with_snow[:, :, 2] += snow_layer[:, :, 0]
+    hue_max = 180 if img.dtype == np.uint8 else 360
+    blue_tint = np.full_like(img_with_snow, (0.6 * hue_max, 0.75 * max_value, 1.0 * max_value))
+    img_with_snow = 0.85 * img_with_snow + (0.15 * snow_point) * blue_tint
+    img_with_snow[:, :, 0] = np.clip(img_with_snow[:, :, 0], 0, hue_max)
+    img_with_snow[:, :, 1] = np.clip(img_with_snow[:, :, 1], 0, max_value)
+    img_with_snow[:, :, 2] = np.clip(img_with_snow[:, :, 2], 0, max_value)
+    result = cv2.cvtColor(img_with_snow.astype(img.dtype), cv2.COLOR_HSV2RGB)
+    result[sparkle_mask] = [max_value] * 3
+    return result
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("snow_point", [0.0, 0.4, 1.0])
+def test_add_snow_texture_matches_the_full_tint_array_oracle_bit_for_bit(dtype: type, snow_point: float) -> None:
+    rng = np.random.default_rng(3)
+    shape = (47, 61, 3)
+    image = rng.integers(0, 256, shape, dtype=np.uint8) if dtype == np.uint8 else rng.random(shape).astype(dtype)
+    texture = rng.random(shape[:2]).astype(np.float32)
+    sparkle = rng.random(shape[:2]) > 0.97
+    original_image, original_texture = image.copy(), texture.copy()
+
+    result = fpixel.add_snow_texture(image, snow_point, 0.3, texture, sparkle)
+
+    expected = _add_snow_texture_with_full_tint_array(image, snow_point, 0.3, texture.copy(), sparkle)
+    assert result.dtype == dtype
+    np.testing.assert_array_equal(result, expected)
+    np.testing.assert_array_equal(image, original_image)
+    np.testing.assert_array_equal(texture, original_texture)
+
+
+def _add_flare_ghosts_with_full_frame_blur(
+    height: int, width: int, ghosts: list[tuple[int, int, int, float]]
+) -> np.ndarray:
+    """Oracle: the previous ghost loop, one full-frame circle and one full-frame blur per ghost."""
+    layer = np.zeros((height, width), dtype=np.float32)
+    for gx, gy, gradius, galpha in ghosts:
+        ghost = np.zeros((height, width), dtype=np.float32)
+        cv2.circle(ghost, (gx, gy), gradius, 1.0, -1, lineType=cv2.LINE_AA)
+        if gradius > 2:
+            blur_size = max(3, gradius | 1)
+            ghost = cv2.GaussianBlur(ghost, (blur_size, blur_size), 0)
+        layer += ghost * galpha
+    np.clip(layer, 0, 1, out=layer)
+    return layer
+
+
+@pytest.mark.parametrize("shape", [(64, 80), (200, 150), (131, 97)])
+def test_lens_flare_ghosts_match_the_full_frame_blur_oracle(shape: tuple[int, int]) -> None:
+    from albumentations.augmentations.pixel import _functional_illumination as fillumination
+
+    height, width = shape
+    rng = np.random.default_rng(11)
+    for _ in range(25):
+        # Centers range well outside the frame so partly visible, fully hidden and border-touching ghosts occur.
+        ghosts = [
+            (
+                int(rng.integers(-width // 2, width * 3 // 2)),
+                int(rng.integers(-height // 2, height * 3 // 2)),
+                int(rng.integers(1, max(height, width) // 3)),
+                float(rng.random()),
+            )
+            for _ in range(int(rng.integers(1, 6)))
+        ]
+
+        result = fillumination.render_lens_flare_layer(
+            height, width, (width // 2, height // 2), ghosts, np.array([]), 0.5, 0
+        )
+
+        # OpenCV's blur may accumulate in a different SIMD order for a narrower crop, so allow one float32 step.
+        np.testing.assert_allclose(
+            result, _add_flare_ghosts_with_full_frame_blur(height, width, ghosts), rtol=0, atol=1e-6
+        )
+
+
+def _add_shadow_with_full_frame_gather(
+    img: np.ndarray, vertices_list: list[np.ndarray], intensities: np.ndarray
+) -> np.ndarray:
+    """Oracle: the previous add_shadow, a full-frame mask, comparison and boolean gather per polygon."""
+    result = img.copy()
+    poly_mask = np.zeros((img.shape[0], img.shape[1], 1), dtype=np.uint8)
+    for vertices, intensity in zip(vertices_list, intensities, strict=True):
+        poly_mask[:] = 0
+        cv2.fillPoly(poly_mask, [vertices], (255,))
+        shadowed = poly_mask[:, :, 0] == 255
+        result[shadowed] = np.clip(result[shadowed] * (1 - intensity), 0, 255).astype(np.uint8)
+    return result
+
+
+@pytest.mark.parametrize("shape", [(40, 50, 3), (120, 90, 1), (64, 64, 5)])
+def test_add_shadow_matches_the_full_frame_gather_oracle(shape: tuple[int, int, int]) -> None:
+    rng = np.random.default_rng(5)
+    image = rng.integers(0, 256, shape, dtype=np.uint8)
+    original = image.copy()
+    for polygon_count in (1, 3, 6):
+        # Vertices reach well outside the frame so clipped, hidden and overlapping polygons occur.
+        vertices = [
+            rng.integers(-shape[1] // 4, shape[1] + shape[1] // 4, (int(rng.integers(3, 6)), 2)).astype(np.int32)
+            for _ in range(polygon_count)
+        ]
+        intensities = rng.random(polygon_count)
+
+        result = fpixel.add_shadow(image, vertices, intensities)
+
+        assert result.dtype == np.uint8
+        np.testing.assert_array_equal(result, _add_shadow_with_full_frame_gather(image, vertices, intensities))
+        np.testing.assert_array_equal(image, original)
+
+
+@pytest.mark.parametrize("mask_dtype", [bool, np.uint8, np.float32])
+@pytest.mark.parametrize("mask_channels", [1, 3])
+def test_pixel_dropout_function_selects_by_non_zero_mask_values(mask_dtype: type, mask_channels: int) -> None:
+    from albumentations.augmentations.pixel._functional_sharpness import pixel_dropout
+
+    rng = np.random.default_rng(6)
+    image = rng.integers(0, 256, (17, 23, 3), dtype=np.uint8)
+    keep_flags = rng.random((17, 23, mask_channels)) < 0.4
+    mask = (keep_flags * 3).astype(mask_dtype)
+    drop_values = np.array([[[7, 8, 9]]], dtype=np.uint8)
+
+    result = pixel_dropout(image, mask, drop_values)
+
+    expected = np.where(keep_flags, drop_values, image)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize("shape", [(37, 53, 3), (40, 40, 1), (64, 48, 4)])
+def test_atmospheric_fog_row_depth_matches_full_frame_depth(dtype: type, shape: tuple[int, int, int]) -> None:
+    rng = np.random.default_rng(8)
+    image = rng.integers(0, 256, shape, dtype=np.uint8) if dtype == np.uint8 else rng.random(shape, dtype=np.float32)
+    fog_color = (200.0,) * shape[-1] if dtype == np.uint8 else (0.8,) * shape[-1]
+    row_depth = np.linspace(1.0, 0.0, shape[0], dtype=np.float32)[:, np.newaxis]
+    full_depth = np.broadcast_to(row_depth, shape[:2]).copy()
+
+    from_rows = fweather.apply_atmospheric_fog(image, 1.7, fog_color, row_depth)
+    from_frame = fweather.apply_atmospheric_fog(image, 1.7, fog_color, full_depth)
+
+    # The vector and scalar tails of the float32 exp can differ by one ulp between the two array lengths.
+    atol = 1 if dtype == np.uint8 else 1e-6
+    np.testing.assert_allclose(from_rows.astype(np.float64), from_frame.astype(np.float64), atol=atol, rtol=0)

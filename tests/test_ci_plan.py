@@ -197,3 +197,96 @@ def test_version_only_release_selects_only_preflight(tmp_path: Path) -> None:
 def test_invalid_project_version_fails_closed(version: str) -> None:
     with pytest.raises(ValueError, match="Invalid PEP 440 version"):
         build_plan(["pyproject.toml"], base_version="2.3.2", head_version=version)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["tests/test_instance_binding.py", "tests/test_semantic_mask_label_mapping.py", "tests/test_serialization.py"],
+)
+def test_module_with_pytorch_marked_tests_runs_pytorch_job(path: str) -> None:
+    assert build_plan([path]).checks["pytorch"]
+
+
+def test_pytorch_marker_reach_ignores_commented_out_command(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: |\n"
+        "          # python -m pytest -m pytorch tests/\n"
+        "          python -m pytest -m pytorch tests/test_pytorch.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: python -m pytest -m pytorch tests/\n",
+        encoding="utf-8",
+    )
+    assert not ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_pytorch_marker_reach_ignores_inline_comment(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: |\n"
+        "          echo checking # Run -m pytorch tests/\n"
+        "          python -m pytest -m pytorch tests/test_pytorch.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_pytorch_marker_reach_rejects_exclusion_options(tmp_path) -> None:
+    from tools import ci_matrix
+
+    workflow = tmp_path / "wf.yml"
+    workflow.write_text(
+        "jobs:\n  pytorch:\n    steps:\n      - run: "
+        "python -m pytest -m pytorch tests/ --ignore=tests/test_serialization.py\n",
+        encoding="utf-8",
+    )
+    assert ci_matrix._check_pytorch_marker_reach(workflow, "pytorch")
+
+
+def test_combined_version_increase_builds_distributions_once_in_release_preflight() -> None:
+    plan = build_plan(["pyproject.toml", "albumentations/core/utils.py"], base_version="2.7.3", head_version="2.7.4")
+
+    assert plan.checks["release_preflight"]
+    assert not plan.checks["package"]
+    assert plan.checks["legal"]
+    assert plan.checks["dependency_audit"]
+    assert plan.checks["compatibility"]
+    assert plan.checks["pytorch"]
+    assert any("package job is skipped" in reason for reason in plan.reasons)
+
+
+def test_packaging_change_without_version_increase_keeps_the_package_job() -> None:
+    plan = build_plan(["pyproject.toml"], base_version="2.7.3", head_version="2.7.3")
+
+    assert plan.checks["package"]
+    assert not plan.checks["release_preflight"]
+
+
+def test_forced_full_with_version_increase_runs_preflight_instead_of_package() -> None:
+    plan = build_plan(["docs/index.md"], base_version="2.7.3", head_version="2.7.4", force_full=True)
+
+    assert plan.checks["release_preflight"]
+    assert not plan.checks["package"]
+    assert plan.checks["legal"]
+
+
+def test_forced_full_without_version_increase_keeps_the_package_job() -> None:
+    plan = build_plan(["docs/index.md"], force_full=True)
+
+    assert plan.checks["package"]
+    assert not plan.checks["release_preflight"]
+
+
+def test_draft_version_increase_defers_preflight_and_package() -> None:
+    plan = build_plan(["pyproject.toml"], base_version="2.7.3", head_version="2.7.4", draft=True)
+
+    assert not plan.checks["release_preflight"]
+    assert not plan.checks["package"]

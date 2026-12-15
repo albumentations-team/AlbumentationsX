@@ -318,6 +318,20 @@ def is_pytest_running() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ
 
 
+_COMPOSE_CLASS_NAMES = frozenset(
+    {
+        "Compose",
+        "ReplayCompose",
+        "OneOf",
+        "SomeOf",
+        "Sequential",
+        "SelectiveChannelTransform",
+        "OneOrOther",
+        "RandomOrder",
+    },
+)
+
+
 def _extract_transforms_from_compose(transform: Any, transforms: list[str]) -> None:
     """Append transform class names from compose-like (Compose, OneOf, SomeOf) to the list.
     Recursive; flattens nested pipelines. Mutates list.
@@ -349,17 +363,7 @@ def _extract_transform_names(transform: Any, transforms: list[str]) -> None:
     transforms.append(class_name)
 
     # Handle nested structures
-    compose_types = [
-        "Compose",
-        "ReplayCompose",
-        "OneOf",
-        "SomeOf",
-        "Sequential",
-        "SelectiveChannelTransform",
-        "OneOrOther",
-        "RandomOrder",
-    ]
-    if class_name in compose_types:
+    if class_name in _COMPOSE_CLASS_NAMES:
         _extract_transforms_from_compose(transform, transforms)
 
 

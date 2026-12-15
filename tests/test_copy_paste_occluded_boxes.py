@@ -149,3 +149,26 @@ def test_bbox_alias_is_not_refitted_to_the_primary_masks(with_primary_boxes: boo
     np.testing.assert_array_equal(out["other_bboxes"][0], other[0])
     if with_primary_boxes:
         np.testing.assert_allclose(out["bboxes"][0], _mask_box(out["masks"][0]), atol=1e-4)
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("dtype", [np.uint8, np.float32, bool])
+@pytest.mark.parametrize("region_kind", ["empty", "full", "corner", "scattered", "single_pixel"])
+def test_zero_out_paste_region_matches_a_full_frame_multiply(region_kind: str, dtype: type, channels: int) -> None:
+    height, width = 37, 53
+    rng = np.random.default_rng(2)
+    region = np.zeros((height, width), dtype=bool)
+    if region_kind == "full":
+        region[:] = True
+    elif region_kind == "corner":
+        region[30:, 40:] = True
+    elif region_kind == "scattered":
+        region[3, 4] = region[33, 50] = region[10:12, 20:22] = True
+    elif region_kind == "single_pixel":
+        region[36, 52] = True
+    surviving = rng.integers(0, 2, (4, height, width, channels)).astype(dtype)
+    expected = surviving * ~region[..., np.newaxis]
+
+    A.CopyAndPaste._zero_out_paste_region(surviving, region)
+
+    np.testing.assert_array_equal(surviving, expected.astype(dtype))

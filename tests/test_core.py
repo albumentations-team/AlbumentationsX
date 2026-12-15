@@ -4215,3 +4215,58 @@ def test_dropout_box_filtering_ignores_nan_coded_label_columns() -> None:
     kept = A.augmentations.dropout.functional.filter_bboxes_by_holes(bboxes, holes, (20, 20), 1, 0.1)
 
     assert len(kept) == 1
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        [1.0, 1.0],
+        [0.1, 0.9, 0.3],
+        [1.0] * 7,
+        [0.2],
+        [0.5, 0.0, 0.5],
+        [1e-9, 1.0],
+        np.array([0.5, 2**-12, 0.5 - 2**-12], dtype=np.float16),
+    ],
+)
+@pytest.mark.parametrize("seed", [0, 1, 137])
+def test_one_of_select_index_matches_generator_choice_and_stream(weights: list[float], seed: int) -> None:
+    one_of = A.OneOf([A.NoOp(p=w) for w in weights], p=1.0)
+    chosen = np.random.default_rng(seed)
+    reference = np.random.default_rng(seed)
+
+    indexes = [one_of.select_index(chosen) for _ in range(2000)]
+    expected = [int(reference.choice(len(weights), p=one_of.transforms_ps)) for _ in range(2000)]
+
+    assert indexes == expected
+    assert chosen.random() == reference.random()
+    assert all(isinstance(index, int) for index in indexes)
+    assert 1 not in indexes or weights[1] > 0
+
+
+def test_one_of_in_compose_keeps_seeded_selection() -> None:
+    image = np.zeros((4, 4, 3), dtype=np.uint8)
+    pipeline = A.Compose(
+        [A.OneOf([A.InvertImg(p=0.7), A.HorizontalFlip(p=0.3), A.NoOp(p=1.0)], p=0.9)],
+        seed=11,
+        save_applied_params=True,
+    )
+
+    applied = [[name for name, _ in pipeline(image=image)["applied_transforms"]] for _ in range(60)]
+
+    assert len({name for names in applied for name in names}) > 1
+
+
+def test_one_of_selection_cdf_is_float64_for_low_precision_weights() -> None:
+    weights = np.array([0.5, 2**-12, 0.5 - 2**-12], dtype=np.float16)
+    children = [A.NoOp(p=1.0) for _ in weights]
+    for child, weight in zip(children, weights, strict=True):
+        child.p = weight
+    one_of = A.OneOf(children, p=1.0)
+
+    expected = np.cumsum(np.asarray(one_of.transforms_ps, dtype=np.float64))
+    expected /= expected[-1]
+
+    assert one_of._selection_cdf.dtype == np.float64
+    np.testing.assert_array_equal(one_of._selection_cdf, expected, strict=True)
+    assert np.all(np.diff(one_of._selection_cdf) > 0)

@@ -29,13 +29,13 @@ def test_pad_if_needed3d_per_channel_fill_matches_between_numpy_and_tensor() -> 
     np.testing.assert_array_equal(result.permute(1, 2, 3, 0).numpy(), expected)
 
 
-@pytest.mark.parametrize("dtype", [np.float16, np.int32, np.int64, np.float64, np.int8])
+@pytest.mark.parametrize("dtype", [np.float16, np.int32, np.int64, np.float64, np.int8, np.uint16])
 @pytest.mark.parametrize("shape", [(5, 6, 7, 1), (4, 8, 8, 3), (1, 1, 1, 2)])
 @pytest.mark.parametrize(
     "padding",
     [(1, 2, 3, 4, 5, 6), (0, 3, 0, 0, 0, 0), (0, 0, 2, 0, 0, 5), (2, 0, 0, 3, 1, 0), (0, 0, 0, 0, 1, 1)],
 )
-@pytest.mark.parametrize("value", [0, 7, -3, 5.5])
+@pytest.mark.parametrize("value", [0, 7, -3, 5.5, -1.0])
 def test_pad_3d_with_params_matches_np_pad_for_dtypes_outside_albucore(
     dtype: type[np.generic], shape: tuple[int, ...], padding: tuple[int, ...], value: float
 ) -> None:
@@ -50,3 +50,16 @@ def test_pad_3d_with_params_matches_np_pad_for_dtypes_outside_albucore(
     assert result.dtype == volume.dtype
     np.testing.assert_array_equal(volume, before)
     assert not np.shares_memory(result, volume)
+
+
+@pytest.mark.parametrize(("value", "expected"), [(-1.0, 65535), (300000.0, 37856), (65536.0, 0)])
+def test_pad_3d_with_params_wraps_out_of_range_fills_for_uint16_like_np_pad(value: float, expected: int) -> None:
+    volume = np.ones((2, 3, 3, 1), dtype=np.uint16)
+
+    result = fpad_3d.pad_3d_with_params(volume, (1, 1, 1, 1, 1, 1), value)
+
+    assert result[0, 0, 0, 0] == expected
+    assert result[-1, -1, -1, 0] == expected
+    np.testing.assert_array_equal(result[1:-1, 1:-1, 1:-1], volume)
+    pad_width = [(1, 1)] * 3 + [(0, 0)]
+    np.testing.assert_array_equal(result, np.pad(volume, pad_width, constant_values=value))

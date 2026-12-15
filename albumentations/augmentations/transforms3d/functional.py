@@ -738,15 +738,17 @@ def _constant_pad_3d(
     """Pad a DHWC array with a constant by writing only the border slabs and one interior copy."""
     front, back, top, bottom, left, right = padding
     depth, height, width = volume.shape[:3]
+    # Cast like np.pad does, so out-of-range fills wrap instead of raising on assignment.
+    fill_value = np.asarray(value).astype(volume.dtype)
     padded = np.empty(
         (depth + front + back, height + top + bottom, width + left + right, *volume.shape[3:]), dtype=volume.dtype
     )
-    padded[:front] = value
-    padded[depth + front :] = value
-    padded[front : depth + front, :top] = value
-    padded[front : depth + front, height + top :] = value
-    padded[front : depth + front, top : height + top, :left] = value
-    padded[front : depth + front, top : height + top, width + left :] = value
+    padded[:front] = fill_value
+    padded[depth + front :] = fill_value
+    padded[front : depth + front, :top] = fill_value
+    padded[front : depth + front, height + top :] = fill_value
+    padded[front : depth + front, top : height + top, :left] = fill_value
+    padded[front : depth + front, top : height + top, width + left :] = fill_value
     padded[front : depth + front, top : height + top, left : width + left] = volume
     return padded
 

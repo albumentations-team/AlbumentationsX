@@ -732,7 +732,9 @@ def _pad_3d_per_channel(
     return cast("VolumeType", result)
 
 
-def _constant_pad_3d(volume: np.ndarray, padding: tuple[int, int, int, int, int, int], value: float) -> np.ndarray:
+def _constant_pad_3d(
+    volume: NDArray[np.generic], padding: tuple[int, int, int, int, int, int], value: float
+) -> NDArray[np.generic]:
     """Pad a DHWC array with a constant by writing only the border slabs and one interior copy."""
     front, back, top, bottom, left, right = padding
     depth, height, width = volume.shape[:3]

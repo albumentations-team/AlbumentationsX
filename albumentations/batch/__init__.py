@@ -7,6 +7,7 @@ from .erasing import ErasingPlan, apply_erasing, sample_coarse_dropout, sample_e
 from .flip import FlipPlan, apply_flip_, sample_flip
 from .mixup import MixUpPlan, apply_mixup, sample_mixup
 from .normalization import InputNormalizer
+from .random_resized_crop import RandomResizedCropPlan, apply_random_resized_crop, sample_random_resized_crop
 
 __all__ = [
     "D4_ELEMENTS",
@@ -18,12 +19,14 @@ __all__ = [
     "FlipPlan",
     "InputNormalizer",
     "MixUpPlan",
+    "RandomResizedCropPlan",
     "apply_brightness_contrast",
     "apply_cutmix",
     "apply_d4",
     "apply_erasing",
     "apply_flip_",
     "apply_mixup",
+    "apply_random_resized_crop",
     "sample_brightness_contrast",
     "sample_coarse_dropout",
     "sample_cutmix",
@@ -31,4 +34,5 @@ __all__ = [
     "sample_erasing",
     "sample_flip",
     "sample_mixup",
+    "sample_random_resized_crop",
 ]

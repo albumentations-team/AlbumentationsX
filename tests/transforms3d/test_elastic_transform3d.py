@@ -510,3 +510,49 @@ def test_elastic_transform3d_singleton_skips_coefficients_grid_and_resampling(mo
     pipeline = A.Compose([A.ElasticTransform3D(p=1)], strict=True, seed=137)
 
     assert pipeline(volume=volume)["volume"] is volume
+
+
+def _create_elastic_grid_with_three_passes_per_channel(
+    control_coefficients: dict[str, np.ndarray], volume_shape: tuple[int, int, int]
+) -> np.ndarray:
+    """Oracle: the previous implementation, which initialized each channel and added each plane in place."""
+    depth, height, width = volume_shape
+    grid = np.empty((depth, height, width, 3), dtype=np.float32)
+    grid[..., 0] = f3d._normalized_axis(width)
+    grid[..., 1] = f3d._normalized_axis(height)[np.newaxis, :, np.newaxis]
+    grid[..., 2] = f3d._normalized_axis(depth)[:, np.newaxis, np.newaxis]
+    plane_count = np.float32(3)
+    depth_scale = np.float32(2.0 / (depth * plane_count))
+    height_scale = np.float32(2.0 / (height * plane_count))
+    width_scale = np.float32(2.0 / (width * plane_count))
+    for plane, dense_shape, broadcast_axis, axes, scales in (
+        ("xy", (height, width), 0, (0, 1), (width_scale, height_scale)),
+        ("xz", (depth, width), 1, (0, 2), (width_scale, depth_scale)),
+        ("yz", (depth, height), 2, (1, 2), (height_scale, depth_scale)),
+    ):
+        dense = fgeometric.expand_control_grid(np.asarray(control_coefficients[plane], dtype=np.float32), dense_shape)
+        for component in range(2):
+            dense[component] *= scales[component]
+            grid[..., axes[component]] += np.expand_dims(dense[component], axis=broadcast_axis)
+    return grid
+
+
+@pytest.mark.parametrize("volume_shape", [(4, 5, 6), (8, 16, 16), (5, 31, 17), (1, 8, 8), (16, 64, 48), (3, 1, 9)])
+@pytest.mark.parametrize("control_size", [4, 5])
+def test_create_elastic_grid_3d_matches_the_per_pass_oracle_bit_for_bit(
+    volume_shape: tuple[int, int, int], control_size: int
+) -> None:
+    rng = np.random.default_rng(0)
+    coefficients = {
+        plane: rng.standard_normal((control_size, control_size, 2)).astype(np.float32) * 0.1
+        for plane in ("xy", "xz", "yz")
+    }
+
+    actual = f3d.create_elastic_grid_3d(coefficients, volume_shape)
+
+    assert actual.dtype == np.float32
+    assert actual.shape == (*volume_shape, 3)
+    np.testing.assert_array_equal(
+        actual, _create_elastic_grid_with_three_passes_per_channel(coefficients, volume_shape)
+    )
+    assert actual.flags.c_contiguous

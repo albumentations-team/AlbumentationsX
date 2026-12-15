@@ -26,24 +26,29 @@ def _erasing_kernel(
     sample_size: tl.tensor,
     height: tl.tensor,
     width: tl.tensor,
+    holes: tl.tensor,
     block_size: tl.constexpr,
 ) -> None:
     row = tl.program_id(1).to(tl.int64)
     index = tl.program_id(0).to(tl.int64) * block_size + tl.arange(0, block_size).to(tl.int64)
     valid = index < sample_size
-    top = tl.load(boxes + row * 4)
-    bottom = tl.load(boxes + row * 4 + 1)
-    left = tl.load(boxes + row * 4 + 2)
-    right = tl.load(boxes + row * 4 + 3)
     y = index // width % height
     x = index % width
-    inside = (y >= top) & (y < bottom) & (x >= left) & (x < right)
+    inside = index < 0
+    for hole in range(holes):
+        box = (row * holes + hole) * 4
+        inside |= (
+            (y >= tl.load(boxes + box))
+            & (y < tl.load(boxes + box + 1))
+            & (x >= tl.load(boxes + box + 2))
+            & (x < tl.load(boxes + box + 3))
+        )
     value = tl.load(values + row * sample_size + index, valid)
     tl.store(output + row * sample_size + index, tl.where(inside, tl.load(fill), value), valid)
 
 
 def erase(values: Tensor, boxes: Tensor, fill: Tensor) -> Tensor:
-    """Copy every sample with its box replaced by `fill`, a one-element tensor of the input dtype."""
+    """Copy every sample with its (B, K, 4) boxes replaced by `fill`, a one-element tensor of the input dtype."""
     output = torch.empty_like(values)
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
@@ -56,6 +61,7 @@ def erase(values: Tensor, boxes: Tensor, fill: Tensor) -> Tensor:
             sample_size,
             values.size(-2),
             values.size(-1),
+            boxes.size(1),
             BLOCK_SIZE,
         )
     return output

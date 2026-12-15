@@ -1,5 +1,6 @@
 """CUDA kernel that applies one D4 symmetry per sample as a gather in a single pass."""
 
+from functools import cache
 from importlib import import_module
 from typing import Any
 
@@ -60,12 +61,18 @@ def _d4_kernel(
     tl.store(output + row * sample_size + index, value, valid)
 
 
+@cache
+def _coefficients(device: torch.device) -> Tensor:
+    """Upload the source coefficient table once per device, so applications never copy it from the host."""
+    return torch.tensor(SOURCE_COEFFICIENTS, dtype=torch.int64, device=device)
+
+
 def d4(values: Tensor, elements: Tensor) -> Tensor:
     """Apply the D4 element `elements[i]` to sample `i` of a batch whose last two axes are square."""
     output = torch.empty_like(values)
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
-    coefficients = torch.tensor(SOURCE_COEFFICIENTS, dtype=torch.int64, device=values.device)
+    coefficients = _coefficients(values.device)
     elements_valid = torch.ones(1, dtype=torch.int32, device=values.device)
     with torch.cuda.device(values.device):
         _d4_kernel[(triton.cdiv(sample_size, BLOCK_SIZE), batch_size)](

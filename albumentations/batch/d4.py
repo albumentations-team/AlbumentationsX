@@ -112,8 +112,13 @@ def apply_d4(values: torch.Tensor, plan: D4Plan) -> torch.Tensor:
         torch.Tensor: The transformed batch.
 
     Raises:
-        ValueError: If the images are not square, the input has fewer than three dimensions, the plan length differs
-            from the batch size, or an element index is outside 0..7.
+        ValueError: If the images are not square, the input has fewer than three dimensions or the plan length differs
+            from the batch size, and, on the CPU and other fallback paths, if an element index is outside 0..7.
+
+    Note:
+        On the fused CUDA path an element index outside 0..7 does not raise `ValueError`: checking it on the host would
+        synchronize the stream, so the kernel reports it through a device-side assertion that surfaces as a CUDA
+        `RuntimeError` at the next synchronization.
 
     Examples:
         >>> import torch

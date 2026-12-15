@@ -4054,3 +4054,44 @@ def test_add_snow_texture_matches_the_full_tint_array_oracle_bit_for_bit(dtype: 
     np.testing.assert_array_equal(result, expected)
     np.testing.assert_array_equal(image, original_image)
     np.testing.assert_array_equal(texture, original_texture)
+
+
+def _add_flare_ghosts_with_full_frame_blur(
+    height: int, width: int, ghosts: list[tuple[int, int, int, float]]
+) -> np.ndarray:
+    """Oracle: the previous ghost loop, one full-frame circle and one full-frame blur per ghost."""
+    layer = np.zeros((height, width), dtype=np.float32)
+    for gx, gy, gradius, galpha in ghosts:
+        ghost = np.zeros((height, width), dtype=np.float32)
+        cv2.circle(ghost, (gx, gy), gradius, 1.0, -1, lineType=cv2.LINE_AA)
+        if gradius > 2:
+            blur_size = max(3, gradius | 1)
+            ghost = cv2.GaussianBlur(ghost, (blur_size, blur_size), 0)
+        layer += ghost * galpha
+    np.clip(layer, 0, 1, out=layer)
+    return layer
+
+
+@pytest.mark.parametrize("shape", [(64, 80), (200, 150), (131, 97)])
+def test_lens_flare_ghosts_match_the_full_frame_blur_oracle_bit_for_bit(shape: tuple[int, int]) -> None:
+    from albumentations.augmentations.pixel import _functional_illumination as fillumination
+
+    height, width = shape
+    rng = np.random.default_rng(11)
+    for _ in range(25):
+        # Centers range well outside the frame so partly visible, fully hidden and border-touching ghosts occur.
+        ghosts = [
+            (
+                int(rng.integers(-width // 2, width * 3 // 2)),
+                int(rng.integers(-height // 2, height * 3 // 2)),
+                int(rng.integers(1, max(height, width) // 3)),
+                float(rng.random()),
+            )
+            for _ in range(int(rng.integers(1, 6)))
+        ]
+
+        result = fillumination.render_lens_flare_layer(
+            height, width, (width // 2, height // 2), ghosts, np.array([]), 0.5, 0
+        )
+
+        np.testing.assert_array_equal(result, _add_flare_ghosts_with_full_frame_blur(height, width, ghosts))

@@ -1448,6 +1448,31 @@ def apply_lens_flare(
     return blend_lens_flare_layer(img, flare_layer)
 
 
+def _add_flare_ghost(flare_layer: NDArray[np.float32], gx: int, gy: int, gradius: int, galpha: float) -> None:
+    """Add one blurred ghost circle to the layer, drawing and blurring only the window it can reach.
+
+    Pixels farther than the blur radius from the circle stay exactly zero, so the window is the circle's
+    bounding box plus the blur radius; the working crop adds the blur radius again so every window pixel sees the
+    same neighbours as in a full-frame blur (image borders are shared with the full frame).
+    """
+    height, width = flare_layer.shape
+    blur_size = max(3, gradius | 1) if gradius > 2 else 0
+    reach = gradius + 2 + blur_size // 2
+    x0, x1 = max(gx - reach, 0), min(gx + reach + 1, width)
+    y0, y1 = max(gy - reach, 0), min(gy + reach + 1, height)
+    if x0 >= x1 or y0 >= y1:
+        return
+    margin = blur_size // 2
+    crop_x0, crop_x1 = max(x0 - margin, 0), min(x1 + margin, width)
+    crop_y0, crop_y1 = max(y0 - margin, 0), min(y1 + margin, height)
+    ghost = np.zeros((crop_y1 - crop_y0, crop_x1 - crop_x0), dtype=np.float32)
+    cv2.circle(ghost, (gx - crop_x0, gy - crop_y0), gradius, 1.0, -1, lineType=cv2.LINE_AA)
+    if blur_size:
+        ghost = cast("NDArray[np.float32]", cv2.GaussianBlur(ghost, (blur_size, blur_size), 0))
+    window = ghost[y0 - crop_y0 : y1 - crop_y0, x0 - crop_x0 : x1 - crop_x0]
+    flare_layer[y0:y1, x0:x1] += window * galpha
+
+
 def render_lens_flare_layer(
     height: int,
     width: int,
@@ -1478,12 +1503,7 @@ def render_lens_flare_layer(
         flare_layer = cast("NDArray[np.float32]", cv2.GaussianBlur(flare_layer, (ksize, ksize), 0))
 
     for gx, gy, gradius, galpha in ghosts:
-        ghost = np.zeros((height, width), dtype=np.float32)
-        cv2.circle(ghost, (gx, gy), gradius, 1.0, -1, lineType=cv2.LINE_AA)
-        if gradius > 2:
-            gk = max(3, gradius | 1)
-            ghost = cast("NDArray[np.float32]", cv2.GaussianBlur(ghost, (gk, gk), 0))
-        flare_layer += ghost * galpha
+        _add_flare_ghost(flare_layer, gx, gy, gradius, galpha)
 
     np.clip(flare_layer, 0, 1, out=flare_layer)
     return flare_layer

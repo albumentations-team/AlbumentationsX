@@ -88,6 +88,13 @@ def test_erasing_converts_the_fill_to_the_input_dtype(dtype: torch.dtype, fill: 
     assert torch.equal(apply_erasing(values, plan, fill=fill), _erased(values, plan, fill))
 
 
+@pytest.mark.parametrize("bound", [torch.finfo(torch.float32).tiny, 1.0])
+def test_erasing_extreme_accepted_ranges_give_nonempty_boxes(bound: float) -> None:
+    plan = _draw(64, 32, 32, scale=(bound, bound), ratio=(bound, 1 / bound))
+    top, bottom, left, right = plan.boxes.unbind(dim=1)
+    assert bool(((top >= 0) & (bottom <= 32) & (left >= 0) & (right <= 32) & (bottom > top) & (right > left)).all())
+
+
 def test_erasing_draws_do_not_depend_on_the_global_default_dtype() -> None:
     expected = _draw(4, 1024, 1024, scale=(0.25, 0.25), ratio=(1.0, 1.0), p=1.0)
     previous = torch.get_default_dtype()
@@ -155,6 +162,9 @@ def test_erasing_rejects_batches_that_do_not_match_the_plan(shape: tuple[int, ..
         {"scale": (0.1, 1.5)},
         {"ratio": (0.0, 2.0)},
         {"ratio": (3.0, 1.0)},
+        {"scale": (1e-100, 1e-100)},
+        {"ratio": (1e-100, 1e-100)},
+        {"ratio": (1e100, 1e100)},
         {"ratio": (1.0, float("inf"))},
         {"ratio": (float("inf"), float("inf"))},
         {"scale": (float("nan"), 0.5)},

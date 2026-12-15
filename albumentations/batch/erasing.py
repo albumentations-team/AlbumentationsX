@@ -28,6 +28,7 @@ _CUDA_DTYPES = frozenset(
 )
 _MIN_SPATIAL_DIMENSIONS = 3
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
+_TINY = torch.finfo(torch.float32).tiny
 
 
 @dataclass(frozen=True)
@@ -61,9 +62,11 @@ def sample_erasing(
         width (int): Width of the images the plan will be applied to.
         device (torch.device): Device of the input batch and generator.
         generator (torch.Generator): Random generator used for every draw.
-        scale (tuple[float, float]): Range of the erased area as a fraction of the image, drawn uniformly.
+        scale (tuple[float, float]): Range of the erased area as a fraction of the image, drawn uniformly. Bounds must
+            be at least the smallest normal float32, so the float32 sampling arithmetic cannot underflow.
             Defaults to (0.02, 0.33).
         ratio (tuple[float, float]): Range of the box aspect ratio (width over height), drawn log-uniformly.
+            Bounds must lie between the smallest normal float32 and its reciprocal.
             Defaults to (0.3, 3.3).
         p (float): Probability that a sample is erased. Defaults to 0.5.
 
@@ -86,9 +89,10 @@ def sample_erasing(
     """
     if batch_size < 1 or height < 1 or width < 1:
         raise ValueError("Erasing requires a positive batch size, image height and width.")
-    if not (0 < scale[0] <= scale[1] <= 1 and 0 < ratio[0] <= ratio[1] < math.inf and 0 <= p <= 1):
+    if not (_TINY <= scale[0] <= scale[1] <= 1 and _TINY <= ratio[0] <= ratio[1] <= 1 / _TINY and 0 <= p <= 1):
         raise ValueError(
-            "Erasing requires 0 < scale_min <= scale_max <= 1, 0 < ratio_min <= ratio_max < inf and 0 <= p <= 1."
+            "Erasing requires scale_min <= scale_max <= 1, ratio_min <= ratio_max, 0 <= p <= 1, and scale and ratio "
+            f"bounds between {_TINY:.3g} and {1 / _TINY:.3g}."
         )
     draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])

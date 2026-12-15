@@ -3981,3 +3981,33 @@ def test_fancy_pca_uint8_rgb_matches_float32_route():
     expected = convert_dtype(fpixel.fancy_pca(convert_dtype(image, np.float32), alpha), np.uint8)
     assert result.dtype == np.uint8
     assert np.abs(result.astype(np.int16) - expected).max() <= 1
+
+
+def _fancy_pca_with_float64_noise(image: np.ndarray, alpha_vector: np.ndarray) -> np.ndarray:
+    """Oracle: the previous generic fancy PCA, whose noise product and sum ran in float64."""
+    num_channels = image.shape[-1]
+    pixels = image.reshape(-1, num_channels)
+    centered = pixels - pixels.mean(axis=0, dtype=np.float32)
+    eig_vals, eig_vecs = np.linalg.eigh(np.cov(centered, rowvar=False))
+    order = eig_vals[::-1].argsort()
+    eig_vals, eig_vecs = eig_vals[order], eig_vecs[:, order]
+    noise = np.dot(np.dot(eig_vecs, np.diag(alpha_vector * eig_vals)), centered.T).T
+    return np.clip(pixels + noise, 0, 1).reshape(image.shape).astype(np.float32)
+
+
+@pytest.mark.parametrize("channels", [2, 4, 5, 8])
+@pytest.mark.parametrize("shape_prefix", [(41, 37), (3, 16, 16)])
+def test_fancy_pca_float32_noise_matches_the_float64_oracle(channels: int, shape_prefix: tuple[int, ...]) -> None:
+    rng = np.random.default_rng(7)
+    image = rng.random((*shape_prefix, channels)).astype(np.float32)
+    alpha = rng.normal(0, 0.2, channels)
+    original = image.copy()
+
+    result = fpixel.fancy_pca(image, alpha)
+
+    assert result.dtype == np.float32
+    assert result.shape == image.shape
+    np.testing.assert_allclose(result, _fancy_pca_with_float64_noise(image, alpha), rtol=0, atol=1e-6)
+    assert result.min() >= 0.0
+    assert result.max() <= 1.0
+    np.testing.assert_array_equal(image, original)

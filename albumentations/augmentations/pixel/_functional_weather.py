@@ -830,15 +830,30 @@ def add_shadow(
     max_value = MAX_VALUES_BY_DTYPE[np.uint8]
 
     img_shadowed = img.copy()
-    poly_mask = np.zeros((img.shape[0], img.shape[1], 1), dtype=np.uint8)
+    image_height, image_width = img.shape[:2]
+    poly_mask = np.zeros((image_height, image_width, 1), dtype=np.uint8)
+    shadowed_indices = np.empty((image_height, image_width), dtype=bool)
 
     for vertices, shadow_intensity in zip(vertices_list, intensities, strict=True):
-        poly_mask[:] = 0
+        poly_mask.fill(0)
         cv2.fillPoly(poly_mask, [vertices], (max_value,))
 
-        shadowed_indices = poly_mask[:, :, 0] == max_value
-        darkness = 1 - shadow_intensity
-        img_shadowed[shadowed_indices] = clip(img_shadowed[shadowed_indices] * darkness, np.dtype(np.uint8))
+        # Only the polygon's bounding box can be shadowed; darken it in place under the mask.
+        x, y, width, height = cv2.boundingRect(vertices)
+        x_min, x_max = max(x, 0), min(x + width, image_width)
+        y_min, y_max = max(y, 0), min(y + height, image_height)
+        if x_min >= x_max or y_min >= y_max:
+            continue
+        region = img_shadowed[y_min:y_max, x_min:x_max]
+        mask_region = shadowed_indices[y_min:y_max, x_min:x_max]
+        np.equal(poly_mask[y_min:y_max, x_min:x_max, 0], max_value, out=mask_region)
+        np.multiply(
+            region,
+            1 - shadow_intensity,
+            out=region,
+            where=mask_region.reshape((*mask_region.shape, *(1,) * (img.ndim - 2))),
+            casting="unsafe",
+        )
 
     return restore_uint8_working_image(img_shadowed, input_dtype)
 

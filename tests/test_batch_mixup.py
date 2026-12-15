@@ -537,3 +537,32 @@ def test_mixup_cuda_leaves_unsupported_inputs_to_the_unfused_path(
     with patch.object(cuda, "mixup") as fused:
         apply_mixup(values, plan, flip_donor=flip_donor)
     fused.assert_not_called()
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("flip_donor", [False, True])
+def test_mixup_cuda_wraps_negative_donor_indices_like_the_gather(flip_donor: bool) -> None:
+    backing = torch.tensor([200, 0, 100], device="cuda", dtype=torch.uint8).reshape(3, 1, 1, 1).repeat(1, 1, 1, 2)
+    values = backing[1:]
+    plan = MixUpPlan(torch.tensor([-1, 0], device="cuda"), torch.tensor([0.5, 0.5], device="cuda"))
+    assert torch.equal(
+        apply_mixup(values, plan, flip_donor=flip_donor),
+        _reference_mixup(values, plan, flip_donor=flip_donor),
+    )
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("flip_donor", [False, True])
+@pytest.mark.parametrize("weights", ["sliced", "expanded"])
+def test_mixup_cuda_reads_strided_weights_like_the_gather(flip_donor: bool, weights: str) -> None:
+    values = torch.tensor([[[[0, 0]]], [[[100, 100]]]], device="cuda", dtype=torch.uint8)
+    lambdas = (
+        torch.tensor([0.25, 0.75, 0.5, 0.5], device="cuda")[::2]
+        if weights == "sliced"
+        else torch.tensor(0.4, device="cuda").expand(2)
+    )
+    plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), lambdas)
+    assert torch.equal(
+        apply_mixup(values, plan, flip_donor=flip_donor),
+        _reference_mixup(values, plan, flip_donor=flip_donor),
+    )

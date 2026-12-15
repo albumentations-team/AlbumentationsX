@@ -35,15 +35,17 @@ def _mixup_kernel(
     donor_weights: tl.tensor,
     output: tl.tensor,
     sample_size: tl.tensor,
+    batch_size: tl.tensor,
     width: tl.tensor,
     flip_donor: tl.constexpr,
     round_to_uint8: tl.constexpr,
     block_size: tl.constexpr,
 ) -> None:
     row = tl.program_id(1).to(tl.int64)
-    index = tl.program_id(0) * block_size + tl.arange(0, block_size)
+    index = tl.program_id(0).to(tl.int64) * block_size + tl.arange(0, block_size).to(tl.int64)
     valid = index < sample_size
     donor = tl.load(donors + row).to(tl.int64)
+    donor = tl.where(donor < 0, donor + batch_size, donor)
     recipient = tl.load(values + row * sample_size + index, valid, other=0).to(tl.float32)
     if flip_donor:
         column = index % width
@@ -78,6 +80,7 @@ def mixup(
             donor_weights,
             output,
             sample_size,
+            batch_size,
             values.size(-1),
             flip_donor,
             values.dtype is torch.uint8,

@@ -172,9 +172,11 @@ def _mixup_with_cuda(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool)
     module = _cuda_mixup_module(values.device)
     if module is None:
         return None
-    recipient_weights = lambdas.float()
+    recipient_weights = lambdas.float().contiguous()
     try:
-        return module.mixup(values, permutation, recipient_weights, 1 - recipient_weights, flip_donor=flip_donor)
+        return module.mixup(
+            values, permutation, recipient_weights, (1 - recipient_weights).contiguous(), flip_donor=flip_donor
+        )
     except module.COMPILATION_ERRORS:
         return None
 

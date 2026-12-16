@@ -12,7 +12,12 @@ from typing import Any, ClassVar
 
 import numpy as np
 import torch
-from albucore.tensor_bridge import numpy_to_tensor_layout, numpy_to_tensor_storage
+from albucore.tensor_bridge import (
+    TensorLayout,
+    _can_split_channels,
+    numpy_to_tensor_layout,
+    numpy_to_tensor_storage,
+)
 from numpy.typing import NDArray
 
 from albumentations.core.transforms_interface import BaseTransformInitSchema, BasicTransform
@@ -26,6 +31,8 @@ from albumentations.core.type_definitions import (
 )
 
 __all__ = ["ToTensor3D", "ToTensorV2"]
+
+_IMAGE_LAYOUTS: Mapping[str, TensorLayout] = MappingProxyType({"image": "CHW", "images": "NCHW"})
 
 
 class BaseTensorTransform(BasicTransform):
@@ -86,6 +93,20 @@ class ToTensorV2(BaseTensorTransform):
     def __init__(self, transpose_mask: bool = False, p: float = 1.0):
         super().__init__(p=p)
         self.transpose_mask = transpose_mask
+
+    def _reads_strided(self, key: str, value: np.ndarray) -> bool:
+        """Read an image crop or mirror directly where albucore splits its channels into the tensor in one pass.
+        Masks, other targets, and subclasses, whose handlers may expect C order, get the C-ordered copy.
+        """
+        layout = _IMAGE_LAYOUTS.get(self._additional_targets.get(key, key))
+        if type(self) is not ToTensorV2 or layout is None or value.ndim != len(layout):
+            return False
+        # Copying whole rows first is cheaper for reversed rows, and for a mirrored batch.
+        row_step, pixel_step = value.strides[-3], value.strides[-2]
+        if row_step < 0 or (pixel_step < 0 and layout != "CHW"):
+            return False
+        # The split depends on size, dtype, layout, and platform; transposed and column-skipping views never split.
+        return 2 <= value.shape[-1] <= 5 and _can_split_channels(value, layout)
 
     def apply(
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], *args: Any, **params: Any

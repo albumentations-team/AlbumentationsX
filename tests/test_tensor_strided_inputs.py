@@ -82,6 +82,7 @@ def test_planar_view_does_not_share_storage_with_the_tensor() -> None:
 def kernel_inputs(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Record whether each array reaching the tensor kernel is C-contiguous, with albucore on macOS arm64 routes."""
     monkeypatch.setattr(tensor_bridge, "_MACOS_ARM64", True)
+    monkeypatch.setattr(tensor_bridge, "_LINUX_X86_64", False)
     contiguous: list[bool] = []
     original = tensor_transforms.numpy_to_tensor_layout
 

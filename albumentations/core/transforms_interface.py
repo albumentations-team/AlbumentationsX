@@ -37,6 +37,7 @@ from albumentations.core.invocation import (
     publish_completed_transform_state,
 )
 from albumentations.core.keypoints_utils import KeypointsProcessor
+from albumentations.core.memory_layout import c_order_copy
 from albumentations.core.tensor import (
     TENSOR_ANNOTATION_TARGETS,
     TENSOR_CANONICAL_RANKS,
@@ -1232,7 +1233,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if type(self) is NoOp:
             return data
         converted = {
-            key: np.ascontiguousarray(value)
+            key: c_order_copy(value)
             for key, value in data.items()
             if isinstance(value, np.ndarray)
             and not value.flags.c_contiguous

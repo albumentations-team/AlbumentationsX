@@ -109,9 +109,19 @@ def test_crop_reaches_tensor_conversion_without_an_intermediate_copy(
     assert kernel_inputs == [False] * len(data)
 
 
+def test_transposed_image_reaches_tensor_conversion_without_an_intermediate_copy(kernel_inputs: list[bool]) -> None:
+    """Albucore writes the planes of a transposed view itself, so ToTensorV2 no longer copies it first."""
+    image = _VIEWS["transpose"](_random_array((200, 220, 3), np.uint8))
+
+    result = A.Compose([A.ToTensorV2()])(image=image)["image"]
+
+    assert kernel_inputs == [False]
+    assert torch.equal(result, _channels_first(image))
+
+
 @pytest.mark.parametrize(
     ("view", "key"),
-    [("vflip", "image"), ("hflip", "images"), ("hflip", "mask"), ("crop", "mask"), ("transpose", "image")],
+    [("vflip", "image"), ("hflip", "images"), ("hflip", "mask"), ("crop", "mask")],
 )
 def test_other_views_are_still_copied_first(kernel_inputs: list[bool], view: str, key: str) -> None:
     array = _VIEWS[view](_random_array((2, 200, 220, 3) if key == "images" else (200, 220, 3), np.uint8))

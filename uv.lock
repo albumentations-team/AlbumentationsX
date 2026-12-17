@@ -28,7 +28,7 @@ wheels = [
 
 [[package]]
 name = "albucore"
-version = "0.3.16"
+version = "0.3.17"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numkong" },
@@ -36,14 +36,14 @@ dependencies = [
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "stringzilla" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c6/b3/1bb195621ef57677551fee6776ce086e43a0ac934c02b80befac67f85479/albucore-0.3.16.tar.gz", hash = "sha256:6b4d7f003f12ac548daf21cd1bb2a3427c40c6b08a97fef290fbc716cf98a434", size = 329978, upload-time = "2026-12-15T18:23:32.696Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/3f/25/03d0156167d05d8d25352a1b933428e0dc7fdc8e903fa317ec0683c7d3ca/albucore-0.3.17.tar.gz", hash = "sha256:2ac52ad2da07a8813b0ce05f2a863d85cced20e6095eef696dd089d6124b8e61", size = 336459, upload-time = "2026-12-17T00:08:25.949Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/b4/7f2300222aa4c180740a71516bf41ef50f5a63ff3d879aef5105b6bbe179/albucore-0.3.16-py3-none-any.whl", hash = "sha256:e1298cf7652c9e8a7bf879ff04ec0219d4f9108cd976c635d83f0f59f9460f92", size = 115234, upload-time = "2026-12-15T18:23:31.518Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/1d/c0d6b674dc1265d002af35f6f5574a9ff0ed01936957bfb085cffc9681fb/albucore-0.3.17-py3-none-any.whl", hash = "sha256:39a9e684354f97346db7405d599f180bd4ce791d6fe35c3d84e7a4b36c15a719", size = 121860, upload-time = "2026-12-17T00:08:24.499Z" },
 ]
 
 [[package]]
 name = "albumentationsx"
-version = "2.7.5"
+version = "2.7.6"
 source = { editable = "." }
 dependencies = [
     { name = "albucore" },
@@ -195,7 +195,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "albucore", specifier = "==0.3.16" },
+    { name = "albucore", specifier = "==0.3.17" },
     { name = "huggingface-hub", marker = "extra == 'hub'" },
     { name = "numkong", specifier = ">=7.8.7" },
     { name = "numpy", specifier = ">=2.2.6" },

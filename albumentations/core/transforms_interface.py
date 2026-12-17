@@ -1239,8 +1239,13 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             and not value.flags.c_contiguous
             and key in self._key2func
             and not self._passes_through(key, value)
+            and not self._reads_strided(key, value)
         }
         return {**data, **converted} if converted else data
+
+    def _reads_strided(self, key: str, value: np.ndarray) -> bool:
+        """Return whether this transform's handler for the target reads this non-C-contiguous view as it is."""
+        return False
 
     def _passes_through(self, key: str, value: Any) -> bool:
         """Return whether a target keeps its input: it is absent, or it is a mask with a zero height or width."""

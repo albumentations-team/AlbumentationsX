@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from albucore.tensor_bridge import (
     TensorLayout,
-    _can_split_channels,
+    _plane_route,
     numpy_to_tensor_layout,
     numpy_to_tensor_storage,
 )
@@ -105,8 +105,8 @@ class ToTensorV2(BaseTensorTransform):
         row_step, pixel_step = value.strides[-3], value.strides[-2]
         if row_step < 0 or (pixel_step < 0 and layout != "CHW"):
             return False
-        # The split depends on size, dtype, layout, and platform; transposed and column-skipping views never split.
-        return 2 <= value.shape[-1] <= 5 and _can_split_channels(value, layout)
+        # Albucore splits only where a plane route beats NumPy; that depends on size, dtype, layout, and platform.
+        return 2 <= value.shape[-1] <= 5 and _plane_route(value, value.shape[-1]) is not None
 
     def apply(
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], *args: Any, **params: Any

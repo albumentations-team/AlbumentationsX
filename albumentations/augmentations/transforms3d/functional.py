@@ -1235,21 +1235,30 @@ def shuffle_tiles_within_shape_groups_3d(
     return mapping
 
 
+def _add_half_intensity_offset(volume: torch.Tensor, offset: np.ndarray) -> torch.Tensor:
+    # Apply the offset before rounding to half, especially when subtracting nearly equal values.
+    return volume.float().add_(numpy_to_tensor_storage(np.asarray(offset, dtype=np.float32))).clamp_(0, 1).half()
+
+
+def _std_shift_tensor_channels(volume: torch.Tensor, factor: float) -> torch.Tensor:
+    if not volume.numel():
+        return volume
+    maximum = 255 if volume.dtype == torch.uint8 else 1
+    deviations = tensor_to_numpy_storage(std(volume, axis="per_channel", eps=0, layout="CDHW"))
+    offsets = np.clip(deviations * factor, -maximum, maximum)
+    if volume.dtype == torch.float16:
+        return _add_half_intensity_offset(volume, offsets.reshape(-1, 1, 1, 1))
+    result = add(volume, offsets, layout="CDHW")
+    return result.clamp_(0, 1) if volume.dtype != torch.uint8 and result is not volume else result
+
+
 def std_shift_intensity(volume: ImageInputT, factor: float, scope: Literal["volume", "channel"]) -> ImageInputT:
     """Add a population-standard-deviation-scaled offset and clip in the original dtype."""
     if factor == 0:
         return volume
 
     if isinstance(volume, torch.Tensor) and scope == "channel" and volume.shape[0] > 1:
-        if not volume.numel():
-            return volume
-        maximum = 255 if volume.dtype == torch.uint8 else 1
-        deviations = tensor_to_numpy_storage(std(volume, axis="per_channel", eps=0, layout="CDHW"))
-        offsets = np.clip(deviations * factor, -maximum, maximum)
-        result = add(volume, offsets, layout="CDHW")
-        return cast(
-            "ImageInputT", result.clamp_(0, 1) if volume.dtype != torch.uint8 and result is not volume else result
-        )
+        return cast("ImageInputT", _std_shift_tensor_channels(volume, factor))
 
     tensor_input = isinstance(volume, torch.Tensor)
     data: VolumeType = tensor_to_numpy_storage(volume) if isinstance(volume, torch.Tensor) else volume
@@ -1261,6 +1270,9 @@ def std_shift_intensity(volume: ImageInputT, factor: float, scope: Literal["volu
     maximum = 255 if data.dtype == np.uint8 else 1
     deviation = std(data, axis=axis, eps=0)
     offset = np.clip(np.asarray(deviation) * factor, -maximum, maximum)
+    if data.dtype == np.float16:
+        half_result = _add_half_intensity_offset(numpy_to_tensor_storage(data), np.asarray(offset))
+        return cast("ImageInputT", half_result if tensor_input else tensor_to_numpy_storage(half_result))
     array = add(data, offset)
     if array is data:
         return volume

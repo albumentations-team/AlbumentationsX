@@ -1204,6 +1204,7 @@ _PARAMETER_MODE_SPECS: list[tuple[str, type[A.BasicTransform], dict[str, Any]]] 
     ("fixed-axes", A.Flip3D, {"flip_axes": (0, 2)}),
     ("fixed-identity", A.Flip3D, {"flip_axes": ()}),
     ("channel-mean", A.Invert, {"method": "mean"}),
+    ("whole-volume", A.StdShiftIntensity, {"scope": "volume"}),
     ("constant-fill", A.Affine3D, {"border_mode": cv2.BORDER_CONSTANT}),
     ("linear-multiple-events", A.MotionArtifact, {"num_events_range": (2, 3)}),
     ("anisotropic-range", A.RandomScale, {"scale_range": {"x": (-0.2, 0.3), "y": (-0.1, 0.15)}}),

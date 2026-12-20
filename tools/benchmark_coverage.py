@@ -162,7 +162,8 @@ PIXEL_ALIAS_TO_TRANSFORM = {
     "hue_saturation_value": "HueSaturationValue",
     "image_compression": "ImageCompression",
     "illumination": "Illumination",
-    "invert_img": "InvertImg",
+    "invert_img": "Invert",
+    "invert_mean": "Invert",
     "iso_noise": "ISONoise",
     "lambda": "Lambda",
     "lens_flare": "LensFlare",
@@ -211,6 +212,7 @@ PIXEL_ALIAS_TO_TRANSFORM = {
 
 ALIAS_COVERAGE_TRANSFORMS = {
     "FrequencyMasking": "XYMasking",
+    "InvertImg": "Invert",
     "ShiftScaleRotate": "Affine",
     "TimeMasking": "XYMasking",
     "TimeReverse": "HorizontalFlip",
@@ -249,6 +251,7 @@ VOLUME_ALIAS_TO_TRANSFORM = {
     "coarse_dropout3d": "CoarseDropout3D",
     "cubic_symmetry": "CubicSymmetry",
     "transpose_axes_3d": "TransposeAxes3D",
+    "invert_mean": "Invert",
     "flip3d": "Flip3D",
     "grid_shuffle3d": "GridShuffle3D",
     "pad3d": "Pad3D",
@@ -642,7 +645,7 @@ def _coverage_expectation(name: str, route: str) -> CoverageExpectation:
         reason = "the retained NumPy route and accepted CPU Tensor route both have dedicated Compose evidence"
     elif name in ALIAS_COVERAGE_TRANSFORMS:
         required_layers = frozenset({"catalog_smoke", "alias_coverage"})
-        reason = "warning alias is covered by its canonical transform and still smoke-tested directly"
+        reason = "alias is covered by its canonical transform and still smoke-tested directly"
     elif route == "temporal":
         required_layers = frozenset({"batch_matrix", "catalog_smoke"})
         reason = "temporal transforms require sequence-length, size, channel, and dtype matrix coverage"

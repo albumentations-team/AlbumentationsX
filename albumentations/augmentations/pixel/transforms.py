@@ -10,7 +10,9 @@ from collections.abc import Sequence
 from typing import Annotated, Any, Literal, Self, cast
 
 import numpy as np
+import torch
 from albucore import (
+    ImageInputT,
     normalize,
     normalize_per_image,
     reduce_sum,
@@ -29,6 +31,7 @@ from albumentations.core.pydantic import (
     check_range_bounds,
     nondecreasing,
 )
+from albumentations.core.serialization import SERIALIZABLE_REGISTRY
 from albumentations.core.transform_params import (
     SampledParams,
     TargetParams,
@@ -46,6 +49,7 @@ __all__ = [
     "Emboss",
     "Enhance",
     "Halftone",
+    "Invert",
     "InvertImg",
     "LensFlare",
     "Normalize",
@@ -246,12 +250,16 @@ class Normalize(ImageOnlyTransform):
         return self.apply(volume, **params)
 
 
-class InvertImg(ImageOnlyTransform):
-    """Invert the input image by subtracting pixel values from max values of the image types,
-    i.e., 255 for uint8 and 1.0 for float32.
+class Invert(ImageOnlyTransform):
+    """Reverse intensity contrast around the midpoint of the value range or each channel's mean to
+    simulate a change in foreground and background polarity.
 
     Args:
         p (float): Probability of applying the transform. Default: 0.5.
+        method (Literal["midpoint", "mean"]): Choose the center of reflection. Default: "midpoint".
+            - "midpoint": Subtract each value from 255 for uint8 or 1 for floating-point data.
+            - "mean": Compute `2 * channel_mean - value` separately for each image or volume.
+              All slices of one volume contribute to its channel means.
 
     Targets:
         image, images, volume, volumes
@@ -262,38 +270,55 @@ class InvertImg(ImageOnlyTransform):
     Number of channels:
         Any
 
+    Note:
+        - The output keeps the input dtype. The mean method clips floating-point values to [0, 1]
+          and rounds uint8 values to the nearest integer (ties to even) within [0, 255].
+          Clipping and rounding can prevent a second inversion from restoring the original.
+        - `InvertImg` is an alias for `Invert`. Existing `InvertImg` recipes still load. New recipes and
+          replay records use `Invert` with either spelling. Update older readers before sharing new records.
+
     Examples:
-        >>> import numpy as np
         >>> import albumentations as A
-        >>> import cv2
-        >>>
-        >>> # Create a sample image with different elements
-        >>> image = np.zeros((100, 100, 3), dtype=np.uint8)
-        >>> cv2.circle(image, (30, 30), 20, (255, 255, 255), -1)  # White circle
-        >>> cv2.rectangle(image, (60, 60), (90, 90), (128, 128, 128), -1)  # Gray rectangle
-        >>>
-        >>> # Apply InvertImg transform
-        >>> transform = A.InvertImg(p=1.0)
-        >>> result = transform(image=image)
-        >>> inverted_image = result['image']
-        >>>
-        >>> # Result:
-        >>> # - Black background becomes white (0 → 255)
-        >>> # - White circle becomes black (255 → 0)
-        >>> # - Gray rectangle is inverted (128 → 127)
-        >>> # The same approach works for float32 images (0-1 range) and grayscale images
+        >>> import numpy as np
+        >>> volume = np.array([[[0.0, 0.0, 0.0, 1.0]]], dtype=np.float32)
+        >>> pipeline = A.Compose([A.Invert(method="mean", p=1.0)])
+        >>> pipeline(volume=volume)["volume"].tolist()
+        [[[0.5, 0.5, 0.5, 0.0]]]
 
     """
 
-    def apply(
-        self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
-    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+    class InitSchema(BaseTransformInitSchema):
+        method: Literal["midpoint", "mean"]
+
+    def __init__(self, p: float = 0.5, *, method: Literal["midpoint", "mean"] = "midpoint"):
+        super().__init__(p=p)
+        self.method = method
+
+    def apply(self, img: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
+        if self.method == "mean":
+            return fpixel.invert_around_mean(img, layout="CHW")
         return fpixel.invert(img)
 
-    def apply_to_images(
-        self, images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], *args: Any, **params: Any
-    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        return self.apply(images, *args, **params)
+    def apply_to_images(self, images: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
+        if self.method == "mean":
+            return fpixel.invert_around_mean(images, layout="NCHW")
+        return self.apply(images, **params)
+
+    def apply_to_volume(self, volume: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
+        if self.method == "mean":
+            return fpixel.invert_around_mean(volume, layout="CDHW")
+        return self.apply_to_images(volume, **params)
+
+    def apply_to_volumes(self, volumes: Annotated[VolumeType, torch.Tensor], **params: Any) -> VolumeType:
+        if type(self) is not Invert:
+            return cast("VolumeType", super().apply_to_volumes(volumes, **params))
+        if self.method == "mean":
+            return fpixel.invert_around_mean(volumes, layout="NCDHW")
+        return fpixel.invert(volumes)
+
+
+InvertImg = Invert
+SERIALIZABLE_REGISTRY["InvertImg"] = Invert
 
 
 class Sharpen(ImageOnlyTransform):

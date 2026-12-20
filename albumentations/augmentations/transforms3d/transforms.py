@@ -2347,7 +2347,7 @@ class Flip3D(Transform3D):
         instead of random sampling.
         """
         args = super().get_transform_init_args()
-        if not self.single_axis:
+        if type(self) is Flip3D and not self.single_axis:
             args.pop("single_axis")
         if self.flip_axes == ():
             args["flip_axes"] = self.flip_axes

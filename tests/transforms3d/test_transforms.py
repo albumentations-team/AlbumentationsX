@@ -1712,6 +1712,19 @@ def test_flip3d_serializes_single_axis_only_when_enabled():
     assert A.from_dict(recipe).single_axis is True
 
 
+def test_flip3d_serializes_subclass_constructor_options():
+    class SingleAxisFlip(A.Flip3D):
+        def __init__(self, single_axis=True, p=1.0):
+            super().__init__(single_axis=single_axis, p=p)
+
+    class DepthFlip(A.Flip3D):
+        def __init__(self, p=1.0):
+            super().__init__(axes=(0,), p=p)
+
+    assert A.from_dict(A.to_dict(SingleAxisFlip(single_axis=False))).single_axis is False
+    assert "single_axis" not in A.to_dict(DepthFlip())["transform"]
+
+
 def test_flip3d_fixed_identity_preserves_targets_and_is_self_inverse() -> None:
     volume = np.arange(2 * 3 * 5, dtype=np.uint8).reshape(2, 3, 5, 1)
     mask3d = (volume[..., 0] % 2).astype(np.uint8)

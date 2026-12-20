@@ -34,7 +34,8 @@ from tools.verify_dependency_licenses import (
     requirement_components,
 )
 
-LICENSE_NAME = re.compile(r"(?:^|[._-])(?:licen[cs]e|notice|copying|copyright|authors)(?:[._-]|$)", re.IGNORECASE)
+LICENSE_NAME = re.compile(r"^(licen[cs]e|notice|copying|copyright|authors)(?:[._-]|$)", re.IGNORECASE)
+PREFIXED_LICENSE_NAME = re.compile(r"[._-]licen[cs]e(?:\.(?:txt|md|rst))?$", re.IGNORECASE)
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 
@@ -83,7 +84,7 @@ def _archive_files(content: bytes, *, wheel: bool) -> dict[str, bytes]:
     else:
         with tarfile.open(fileobj=io.BytesIO(content)) as archive:
             for member in archive.getmembers():
-                if _evidence_path(member.name):
+                if not member.isdir() and _evidence_path(member.name):
                     if not member.isfile() or member.size > MAX_EVIDENCE_BYTES or member.name in files:
                         raise ValueError(f"Non-regular, duplicate or oversized evidence: {member.name}")
                     stream = archive.extractfile(member)
@@ -94,13 +95,15 @@ def _archive_files(content: bytes, *, wheel: bool) -> dict[str, bytes]:
 
 
 def _evidence_path(path: str) -> bool:
-    parts = PurePosixPath(path).parts
+    archive_path = PurePosixPath(path)
+    parts = archive_path.parts
     if path.startswith("/") or ".." in parts or "\\" in path:
         raise ValueError(f"Unsafe archive path: {path}")
     return (
         path.endswith(("/METADATA", "/PKG-INFO"))
         or ".dist-info/licenses/" in path
-        or any(LICENSE_NAME.search(part) for part in parts)
+        or any(LICENSE_NAME.match(part) for part in parts)
+        or PREFIXED_LICENSE_NAME.search(archive_path.name) is not None
     )
 
 

@@ -93,3 +93,20 @@ def test_patch_swap_uses_the_common_extent_of_unaligned_volumes(starts, other_de
     else:
         np.testing.assert_array_equal(result["volume"], volume[::-1])
         np.testing.assert_array_equal(result["other"], other[[1, 0, 2]])
+
+
+@pytest.mark.parametrize("smaller_target", ["volume", "other"])
+def test_patch_swap_replay_skips_all_targets_if_one_no_longer_fits(smaller_target):
+    source = np.arange(8, dtype=np.uint8).reshape(2, 2, 2)
+    pipeline = A.ReplayCompose(
+        [A.PatchSwap3D(patch_size=(1, 2, 2), p=1)],
+        additional_targets={"other": "volume"},
+        is_check_shapes=False,
+    )
+    recorded = pipeline(volume=source, other=source.copy())
+    np.testing.assert_array_equal(recorded["volume"], source[::-1])
+    data = {"volume": source, "other": source.copy()}
+    data[smaller_target] = source[:1]
+    replayed = A.ReplayCompose.replay(recorded["replay"], **data)
+    for name, original in data.items():
+        np.testing.assert_array_equal(replayed[name], original)

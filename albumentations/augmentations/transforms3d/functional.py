@@ -1230,9 +1230,6 @@ def swap_patches_3d(
 ) -> ImageInputT:
     """Exchange disjoint cuboids across all channels and batch items without modifying the source."""
     first, second = starts
-    shape = volume.shape[-3:] if isinstance(volume, torch.Tensor) else volume.shape[-4:-1]
-    if any(max(a, b) + size > length for a, b, size, length in zip(first, second, patch_size, shape, strict=True)):
-        return volume
     dz, dy, dx = patch_size
     z1, y1, x1 = first
     z2, y2, x2 = second

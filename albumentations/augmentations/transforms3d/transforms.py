@@ -29,7 +29,12 @@ from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
 from albumentations.core.transform_params import SampledParams, SampledParamsError, TargetSet
-from albumentations.core.transforms_interface import BaseTransformInitSchema, Transform3D, VolumeOnlyTransform
+from albumentations.core.transforms_interface import (
+    BaseTransformInitSchema,
+    BasicTransform,
+    Transform3D,
+    VolumeOnlyTransform,
+)
 from albumentations.core.type_definitions import (
     C4_INVERSE,
     CV2_BORDER_CONSTANT,
@@ -2870,6 +2875,36 @@ def _patches_overlap(starts: PatchPair3D, patch_size: tuple[int, int, int]) -> b
     )
 
 
+def _patch_start_limits(targets: TargetSet, patch_size: tuple[int, int, int]) -> tuple[int, int, int]:
+    depth, height, width = targets.ordered[0].raster_shape
+    for view in targets.ordered[1:]:
+        other_depth, other_height, other_width = view.raster_shape
+        depth = min(depth, other_depth)
+        height = min(height, other_height)
+        width = min(width, other_width)
+    patch_depth, patch_height, patch_width = patch_size
+    return (depth - patch_depth, height - patch_height, width - patch_width)
+
+
+def _patch_pair_fits(starts: PatchPair3D, limits: tuple[int, int, int]) -> bool:
+    return all(max(a, b) <= end for a, b, end in zip(*starts, limits, strict=True))
+
+
+def _materialize_patch_swap(
+    params: Mapping[str, Any],
+    targets: TargetSet,
+    transform: BasicTransform,
+) -> Mapping[str, Any] | None:
+    starts = params["starts"]
+    if starts is None or not targets.ordered:
+        return None
+    if transform.replay_mode:
+        limits = _patch_start_limits(targets, cast("PatchSwap3D", transform).patch_size)
+        if not _patch_pair_fits(starts, limits):
+            return None
+    return params
+
+
 class PatchSwap3D(VolumeOnlyTransform):
     """Exchange two disjoint cuboids within a volume to disrupt local context while preserving voxel values
     for self-supervised restoration tasks.
@@ -2907,6 +2942,7 @@ class PatchSwap3D(VolumeOnlyTransform):
     """
 
     _target_apply_methods: ClassVar[Mapping[str, str]] = {"volumes": "apply_to_volume"}
+    _runtime_param_materializer = staticmethod(_materialize_patch_swap)
 
     class InitSchema(BaseTransformInitSchema):
         patch_size: Annotated[tuple[int, int, int], AfterValidator(check_range_bounds(1, None))]
@@ -2939,19 +2975,12 @@ class PatchSwap3D(VolumeOnlyTransform):
         if starts == "identity" or not targets.ordered:
             sampling.applied_overrides["starts"] = "identity"
             return SampledParams(params={"starts": None})
-        depth, height, width = targets.ordered[0].raster_shape
-        for view in targets.ordered[1:]:
-            other_depth, other_height, other_width = view.raster_shape
-            depth = min(depth, other_depth)
-            height = min(height, other_height)
-            width = min(width, other_width)
-        patch_depth, patch_height, patch_width = self.patch_size
-        limits = (depth - patch_depth, height - patch_height, width - patch_width)
+        limits = _patch_start_limits(targets, self.patch_size)
         corners = ((0, 0, 0), limits)
         cannot_fit = (
             min(limits) < 0 or _patches_overlap(corners, self.patch_size)
             if starts is None
-            else any(max(a, b) > end for a, b, end in zip(*starts, limits, strict=True))
+            else not _patch_pair_fits(starts, limits)
         )
         if cannot_fit:
             sampling.applied_overrides["starts"] = "identity"
@@ -2982,11 +3011,9 @@ class PatchSwap3D(VolumeOnlyTransform):
     def apply_to_volume(
         self,
         volume: Annotated[ImageInputT, torch.Tensor],
-        starts: PatchPair3D | None,
+        starts: PatchPair3D,
         **params: Any,
     ) -> ImageInputT:
-        if starts is None:
-            return volume
         return f3d.swap_patches_3d(volume, self.patch_size, starts)
 
 

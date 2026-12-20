@@ -1713,6 +1713,9 @@ def test_flip3d_serializes_single_axis_only_when_enabled():
 
 
 def test_flip3d_serializes_subclass_constructor_options():
+    class InheritedFlip(A.Flip3D):
+        """Use the standard constructor."""
+
     class SingleAxisFlip(A.Flip3D):
         def __init__(self, single_axis=True, p=1.0):
             super().__init__(single_axis=single_axis, p=p)
@@ -1723,6 +1726,26 @@ def test_flip3d_serializes_subclass_constructor_options():
 
     assert A.from_dict(A.to_dict(SingleAxisFlip(single_axis=False))).single_axis is False
     assert "single_axis" not in A.to_dict(DepthFlip())["transform"]
+    assert "single_axis" not in A.to_dict(InheritedFlip())["transform"]
+
+
+def test_flip3d_subclass_keeps_separate_volume_and_mask_handlers():
+    class CustomFlip(A.Flip3D):
+        def apply_to_volume(self, volume, **params):
+            return super().apply_to_volume(volume, **params) + 1
+
+        def apply_to_mask3d(self, mask3d, **params):
+            return super().apply_to_mask3d(mask3d, **params) + 2
+
+    volume = np.arange(30, dtype=np.uint8).reshape(2, 3, 5, 1)
+    mask = volume[..., 0]
+    pipeline = A.Compose([CustomFlip(flip_axes=(0,))])
+    single = pipeline(volume=volume, mask3d=mask)
+    batch = pipeline(volumes=volume[None], masks3d=mask[None])
+    np.testing.assert_array_equal(single["volume"], volume[::-1] + 1)
+    np.testing.assert_array_equal(single["mask3d"], mask[::-1] + 2)
+    np.testing.assert_array_equal(batch["volumes"][0], single["volume"])
+    np.testing.assert_array_equal(batch["masks3d"][0], single["mask3d"])
 
 
 def test_flip3d_fixed_identity_preserves_targets_and_is_self_inverse() -> None:

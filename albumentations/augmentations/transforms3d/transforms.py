@@ -59,12 +59,6 @@ __all__ = [
     "TransposeAxes3D",
 ]
 
-_SHARED_VOLUME_MASK_HANDLERS: Final[Mapping[str, str]] = {
-    "volume": "apply_to_volume",
-    "mask3d": "apply_to_volume",
-    "masks3d": "apply_to_volumes",
-}
-
 NUM_DIMENSIONS: Final = 3
 AxisIndex3D = Literal[0, 1, 2]
 AxisOrder3D = tuple[AxisIndex3D, AxisIndex3D, AxisIndex3D]
@@ -2307,7 +2301,16 @@ class Flip3D(Transform3D):
     _sampling_spatial_rank = None
     _replay_reference_shape = (3, "volume_shape")
 
-    _target_apply_methods = _SHARED_VOLUME_MASK_HANDLERS
+    _target_apply_methods: ClassVar[Mapping[str, str]] = {
+        "volumes": "_flip_batch",
+        "masks3d": "_flip_batch",
+    }
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # The inherited batch handlers dispatch through the subclass's single-item methods.
+        if cls._target_apply_methods is Flip3D._target_apply_methods:
+            cls._target_apply_methods = {}
 
     class InitSchema(BaseTransformInitSchema):
         axes: tuple[AxisIndex3D, ...]
@@ -2347,7 +2350,7 @@ class Flip3D(Transform3D):
         instead of random sampling.
         """
         args = super().get_transform_init_args()
-        if type(self) is Flip3D and not self.single_axis:
+        if not self.single_axis and type(self).__init__ is Flip3D.__init__:
             args.pop("single_axis")
         if self.flip_axes == ():
             args["flip_axes"] = self.flip_axes
@@ -2382,7 +2385,7 @@ class Flip3D(Transform3D):
         return "Flip3D" if len(flip_axes) % 2 else None
 
     def _reads_strided(self, key: str, value: np.ndarray) -> bool:
-        return True
+        return type(self) is Flip3D
 
     def apply_to_volume(
         self,
@@ -2395,7 +2398,15 @@ class Flip3D(Transform3D):
         axes = tuple(axis - 3 for axis in flip_axes) if isinstance(volume, torch.Tensor) else flip_axes
         return flip_volume(volume, axes)
 
-    def apply_to_volumes(
+    def apply_to_mask3d(
+        self,
+        mask3d: Annotated[VolumeType, torch.Tensor],
+        flip_axes: tuple[AxisIndex3D, ...],
+        **params: Any,
+    ) -> VolumeType:
+        return Flip3D.apply_to_volume(self, mask3d, flip_axes)
+
+    def _flip_batch(
         self,
         volumes: Annotated[np.ndarray, torch.Tensor],
         flip_axes: tuple[AxisIndex3D, ...],
@@ -2488,7 +2499,11 @@ class TransposeAxes3D(Transform3D):
     _targets = VOLUME_GEOMETRIC_TARGETS
     _sampling_spatial_rank = None
 
-    _target_apply_methods = _SHARED_VOLUME_MASK_HANDLERS
+    _target_apply_methods: ClassVar[Mapping[str, str]] = {
+        "volume": "apply_to_volume",
+        "mask3d": "apply_to_volume",
+        "masks3d": "apply_to_volumes",
+    }
 
     class InitSchema(BaseTransformInitSchema):
         axes: tuple[AxisIndex3D, ...]

@@ -71,3 +71,25 @@ def test_patch_swap_does_not_truncate_patches(kwargs):
 def test_patch_swap_rejects_invalid_geometry(kwargs):
     with pytest.raises(ValueError):
         A.PatchSwap3D(**kwargs)
+
+
+@pytest.mark.parametrize("starts", [None, ((0, 0, 0), (1, 0, 0))])
+@pytest.mark.parametrize("other_depth", [1, 3])
+def test_patch_swap_uses_the_common_extent_of_unaligned_volumes(starts, other_depth):
+    volume = np.arange(8, dtype=np.uint8).reshape(2, 2, 2)
+    other = np.arange(other_depth * 4, dtype=np.uint8).reshape(other_depth, 2, 2)
+    pipeline = A.Compose(
+        [A.PatchSwap3D(patch_size=(1, 2, 2), starts=starts, p=1)],
+        additional_targets={"other": "volume"},
+        is_check_shapes=False,
+        save_applied_params=True,
+        seed=137,
+    )
+    result = pipeline(volume=volume, other=other)
+    if other_depth == 1:
+        np.testing.assert_array_equal(result["volume"], volume)
+        np.testing.assert_array_equal(result["other"], other)
+        assert result["applied_transforms"][0][1]["starts"] == "identity"
+    else:
+        np.testing.assert_array_equal(result["volume"], volume[::-1])
+        np.testing.assert_array_equal(result["other"], other[[1, 0, 2]])

@@ -2875,9 +2875,9 @@ class PatchSwap3D(VolumeOnlyTransform):
     for self-supervised restoration tasks.
 
     The same regions move in every channel and every volume in a batch. Masks and annotations stay in
-    place. If a patch is too large, two disjoint patches cannot fit, or a fixed patch extends outside the
-    volume, the input is unchanged. After eight overlapping draws, the transform uses opposite
-    corners so even tightly packed volumes have a bounded sampling cost.
+    place. For targets of different sizes, both patches must fit inside their shared spatial extent.
+    If either patch cannot fit or the pair cannot be separated, all targets stay unchanged.
+    After eight overlapping draws, the transform uses opposite corners.
 
     Args:
         patch_size (tuple[int, int, int]): Positive depth, height and width in voxels. Default: (4, 8, 8).
@@ -2936,9 +2936,15 @@ class PatchSwap3D(VolumeOnlyTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         starts = self.starts
-        if starts == "identity":
+        if starts == "identity" or not targets.ordered:
+            sampling.applied_overrides["starts"] = "identity"
             return SampledParams(params={"starts": None})
-        depth, height, width = _sampling_volume_shape(targets)
+        depth, height, width = targets.ordered[0].raster_shape
+        for view in targets.ordered[1:]:
+            other_depth, other_height, other_width = view.raster_shape
+            depth = min(depth, other_depth)
+            height = min(height, other_height)
+            width = min(width, other_width)
         patch_depth, patch_height, patch_width = self.patch_size
         limits = (depth - patch_depth, height - patch_height, width - patch_width)
         corners = ((0, 0, 0), limits)

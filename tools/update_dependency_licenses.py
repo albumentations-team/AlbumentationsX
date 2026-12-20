@@ -159,6 +159,8 @@ def artifact_evidence(package: dict[str, Any], artifact: dict[str, Any], cache: 
             relative = path.removeprefix(root)
         elif not wheel:
             relative = path.split("/", 1)[-1]
+        if relative in licenses:
+            raise ValueError(f"Duplicate license evidence key: {relative}")
         licenses[relative] = hashlib.sha256(data).hexdigest()
     evidence = {"kind": "wheel" if wheel else "sdist", "metadata": metadata, "files": licenses}
     signature = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()

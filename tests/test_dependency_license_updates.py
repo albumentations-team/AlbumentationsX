@@ -161,6 +161,19 @@ def test_license_directory_is_skipped_but_link_is_rejected(kind: bytes) -> None:
             update._archive_files(stream.getvalue(), wheel=False)
 
 
+def test_wheel_rejects_colliding_license_evidence_keys(tmp_path: Path) -> None:
+    package = _package(
+        tmp_path,
+        "1.0",
+        extra_files={
+            "example_package-1.0.dist-info/licenses/component_LICENSE.txt": b"Declared terms",
+            "component_LICENSE.txt": b"Other terms",
+        },
+    )
+    with pytest.raises(ValueError, match="Duplicate license evidence key"):
+        update.package_evidence(package, tmp_path, _registry()["components"][0])
+
+
 def test_every_platform_wheel_is_checked_and_failed_review_is_atomic(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     baseline = _package(cache, "1.0")

@@ -248,7 +248,7 @@ See [data collection and opt-out](https://github.com/albumentations-team/Albumen
 - [ISONoise](https://albumentations.ai/explore/transform/ISONoise/)
 - [Illumination](https://albumentations.ai/explore/transform/Illumination/)
 - [ImageCompression](https://albumentations.ai/explore/transform/ImageCompression/)
-- [InvertImg](https://albumentations.ai/explore/transform/InvertImg/)
+- [Invert](https://albumentations.ai/explore/transform/Invert/)
 - [LensFlare](https://albumentations.ai/explore/transform/LensFlare/)
 - [MedianBlur](https://albumentations.ai/explore/transform/MedianBlur/)
 - [MotionBlur](https://albumentations.ai/explore/transform/MotionBlur/)

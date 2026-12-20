@@ -66,7 +66,7 @@
   "KSpaceSpikeNoise": [],
   "Illumination": ["mode", "intensity_range", "effect_type", "angle_range", "center_range", "sigma_range", "p"],
   "ImageCompression": ["compression_type", "quality_range", "p"],
-  "InvertImg": ["p"],
+  "Invert": ["p"],
   "LensFlare": ["flare_roi", "num_ghosts_range", "intensity_range", "num_rays_range", "bloom_range", "p"],
   "LetterBox": ["size", "interpolation", "mask_interpolation", "fill", "fill_mask", "position", "p"],
   "LongestMaxSize": ["max_size", "max_size_hw", "interpolation", "mask_interpolation", "area_for_downscale", "p"],

@@ -1100,3 +1100,12 @@ def test_serialization_from_float() -> None:
     transform_dict = A.to_dict(transform)["transform"]
     assert transform_dict["dtype"] == dtype
     assert transform_dict["max_value"] == max_value
+
+
+def test_invert_img_alias_loads_legacy_recipe_and_writes_canonical_name():
+    assert A.InvertImg is A.Invert
+    restored = A.from_dict({"transform": {"__class_fullname__": "InvertImg", "p": 1.0}})
+    assert restored.method == "midpoint"
+    image = np.array([[[13], [137]]], dtype=np.uint8)
+    np.testing.assert_array_equal(restored(image=image)["image"], 255 - image)
+    assert A.to_dict(restored)["transform"]["__class_fullname__"] == "Invert"

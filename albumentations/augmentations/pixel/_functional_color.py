@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import albucore
 import numkong as nk
 import torch
+from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 
 if TYPE_CHECKING:
-    from albucore import ImageInputT
+    from albucore import ImageInputT, TensorLayout
     from numpy.typing import NDArray
 
 from albumentations.core.utils import get_volume_shape, split_channels
@@ -560,25 +561,63 @@ def image_compression(
     return restore_uint8_working_image(result, input_dtype)
 
 
-def invert(
-    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
-) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    """Produce the negative image: each pixel becomes max_val - pixel. uint8/float32, any
-    channels. Use for inversion augmentation or visualization.
+def invert(img: ImageInputT) -> ImageInputT:
+    """Reflect each intensity about the midpoint of the dtype's image range, preserving shape and dtype."""
+    if isinstance(img, torch.Tensor):
+        if img.dtype == torch.float16:
+            return cast("ImageInputT", 1.0 - img)
+        storage = tensor_to_numpy_storage(img)
+        result = np.bitwise_not(storage) if img.dtype == torch.uint8 else 1.0 - storage
+        return cast("ImageInputT", numpy_to_tensor_storage(result))
+    if img.dtype == np.uint8:
+        return cast("ImageInputT", np.bitwise_not(img))
+    if img.dtype == np.float16:
+        return cast("ImageInputT", tensor_to_numpy_storage(1.0 - numpy_to_tensor_storage(img)))
+    return cast("ImageInputT", 1.0 - img)
 
-    This function inverts the colors of an image by subtracting each pixel value from the maximum possible value.
-    The result is a negative of the original image.
 
-    Args:
-        img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): The image to invert.
+_INVERT_VALUES = np.arange(256, dtype=np.float64)[:, None, None]
 
-    Returns:
-        NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: The inverted image.
 
-    """
-    # Supports all the valid dtypes
-    # clips the img to avoid unexpected behaviour.
-    return MAX_VALUES_BY_DTYPE[img.dtype] - img
+def _invert_tables(centers: np.ndarray) -> NDArray[np.uint8]:
+    table = centers[..., None, None, :] * 2 - _INVERT_VALUES
+    np.rint(table, out=table)
+    return table.clip(0, 255, out=table).astype(np.uint8)
+
+
+def _reflect_float(data: torch.Tensor, spatial_dims: tuple[int, ...], row_width: int = 1) -> torch.Tensor:
+    work = data.float()
+    offsets = work.mean(dim=spatial_dims, keepdim=True).mul_(2)
+    if row_width > 1:
+        # Broadcast a whole interleaved row so both operands have a contiguous inner loop.
+        offsets = offsets.repeat(1, 1, row_width)
+        work = work.reshape(work.shape[0], -1, offsets.shape[-1])
+    destination = work if data.dtype == torch.float16 else None
+    result = torch.sub(offsets, work, out=destination).clamp_(0, 1)
+    return result.to(data.dtype).reshape(data.shape)
+
+
+def invert_around_mean(img: ImageInputT, *, layout: TensorLayout) -> ImageInputT:
+    """Reflect each channel about its spatial mean independently for every image or volume in a batch."""
+    batched = layout in ("NCHW", "NCDHW")
+    if isinstance(img, torch.Tensor):
+        if not img.numel():
+            return img
+        spatial_dims = tuple(range(2 if batched else 1, img.ndim))
+        if img.dtype == torch.uint8:
+            sums = nk.sum(tensor_to_numpy_storage(img), axis=spatial_dims)
+            centers = np.asarray(sums, dtype=np.float64) / math.prod(img.shape[i] for i in spatial_dims)
+            return cast("ImageInputT", apply_uint8_lut(img, _invert_tables(centers), layout=layout))
+        return cast("ImageInputT", _reflect_float(img, spatial_dims))
+
+    if not img.size:
+        return img
+    if img.dtype != np.uint8:
+        pixels = numpy_to_tensor_storage(img).reshape(img.shape[0] if batched else 1, -1, img.shape[-1])
+        reflected = _reflect_float(pixels, (1,), img.shape[-2] if img.shape[-1] > 1 else 1)
+        return cast("ImageInputT", tensor_to_numpy_storage(reflected.reshape(img.shape)))
+    centers = np.stack([mean(item, axis="per_channel") for item in img]) if batched else mean(img, axis="per_channel")
+    return cast("ImageInputT", apply_uint8_lut(cast("ImageUInt8", img), _invert_tables(centers)))
 
 
 def _swap_rgb_channels(img: np.ndarray) -> np.ndarray:
@@ -1537,6 +1576,7 @@ __all__ = [
     "grayscale_to_multichannel",
     "image_compression",
     "invert",
+    "invert_around_mean",
     "iso_noise",
     "iso_noise_images",
     "iso_noise_volume",

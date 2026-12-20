@@ -52,6 +52,7 @@ def get_image_only_transforms_info():
     for name, cls in members:
         if (
             inspect.isclass(cls)
+            and name == cls.__name__
             and issubclass(cls, albumentations.ImageOnlyTransform)
             and not issubclass(cls, albumentations.Transform3D)
             and name not in IGNORED_CLASSES

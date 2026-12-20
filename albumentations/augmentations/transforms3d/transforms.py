@@ -64,6 +64,7 @@ __all__ = [
     "RandomResizedCrop3D",
     "RandomRotate90_3D",
     "Resize3D",
+    "StdShiftIntensity",
     "TransposeAxes3D",
 ]
 
@@ -3137,6 +3138,81 @@ class FixedMeanContrast(VolumeOnlyTransform):
         **params: Any,
     ) -> ImageInputT:
         return f3d.fixed_mean_contrast(volume, factor, self.clip_to_input_bounds)
+
+
+class StdShiftIntensity(VolumeOnlyTransform):
+    """Shift a volume's brightness by a multiple of its population standard deviation to scale the
+    perturbation with the input's contrast.
+
+    Args:
+        factor_range (tuple[float, float]): Inclusive range of signed multipliers. Negative values
+            darken the volume and positive values brighten it. Default: (-0.1, 0.1).
+        scope (Literal["volume", "channel"]): Compute one statistic over every voxel and channel,
+            or compute one over the spatial axes of each channel. Default: "volume".
+        p (float): Probability of applying the transform. Default: 0.5.
+
+    Targets:
+        volume, volumes
+
+    Image types:
+        uint8, float16, float32
+
+    Note:
+        - A batch shares the sampled factor. Each volume computes its own standard deviation.
+        - A zero standard deviation gives zero shift. The output is clipped to the dtype's image range.
+          For uint8, the offset is truncated toward zero before addition.
+
+    Examples:
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> volume = np.array([[[0.25, 0.75]]], dtype=np.float32)
+        >>> pipeline = A.Compose([A.StdShiftIntensity(factor_range=(0.5, 0.5), p=1)])
+        >>> pipeline(volume=volume)["volume"].tolist()
+        [[[0.375, 0.875]]]
+
+    See Also:
+        - `FixedMeanContrast`: Scale intensity deviations around the volume mean.
+        - `RandomBrightnessContrast`: Adjust brightness with an offset independent of standard deviation.
+
+    """
+
+    class InitSchema(BaseTransformInitSchema):
+        factor_range: Annotated[
+            tuple[float, float],
+            AfterValidator(check_range_bounds(-float(np.finfo(np.float32).max), float(np.finfo(np.float32).max))),
+            AfterValidator(nondecreasing),
+        ]
+        scope: Literal["volume", "channel"]
+
+    def __init__(
+        self,
+        factor_range: tuple[float, float] = (-0.1, 0.1),
+        scope: Literal["volume", "channel"] = "volume",
+        p: float = 0.5,
+    ):
+        super().__init__(p=p)
+        self.factor_range = factor_range
+        self.scope = scope
+
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        lower, upper = self.factor_range
+        factor = lower if lower == upper else sampling.py_random.uniform(lower, upper)
+        sampling.applied_overrides["factor_range"] = (factor, factor)
+        return SampledParams(params={"factor": factor})
+
+    def apply_to_volume(
+        self,
+        volume: Annotated[ImageInputT, torch.Tensor],
+        factor: float,
+        **params: Any,
+    ) -> ImageInputT:
+        return f3d.std_shift_intensity(volume, factor, self.scope)
 
 
 class CoarseShuffle3D(VolumeOnlyTransform):

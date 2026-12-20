@@ -15,7 +15,19 @@ from typing import Any, Literal, TypeVar, cast
 import cv2
 import numpy as np
 import torch
-from albucore import ImageInputT, apply_uint8_lut, clip, mean, multiply_add, pad3d, remap3d, resize3d, warp_affine3d
+from albucore import (
+    ImageInputT,
+    add,
+    apply_uint8_lut,
+    clip,
+    mean,
+    multiply_add,
+    pad3d,
+    remap3d,
+    resize3d,
+    std,
+    warp_affine3d,
+)
 from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 from numpy.typing import NDArray
 
@@ -1221,6 +1233,40 @@ def shuffle_tiles_within_shape_groups_3d(
             mapping[old_idx] = new_idx
 
     return mapping
+
+
+def std_shift_intensity(volume: ImageInputT, factor: float, scope: Literal["volume", "channel"]) -> ImageInputT:
+    """Add a population-standard-deviation-scaled offset and clip in the original dtype."""
+    if factor == 0:
+        return volume
+
+    if isinstance(volume, torch.Tensor) and scope == "channel" and volume.shape[0] > 1:
+        if not volume.numel():
+            return volume
+        maximum = 255 if volume.dtype == torch.uint8 else 1
+        deviations = tensor_to_numpy_storage(std(volume, axis="per_channel", eps=0, layout="CDHW"))
+        offsets = np.clip(deviations * factor, -maximum, maximum)
+        result = add(volume, offsets, layout="CDHW")
+        return cast(
+            "ImageInputT", result.clamp_(0, 1) if volume.dtype != torch.uint8 and result is not volume else result
+        )
+
+    tensor_input = isinstance(volume, torch.Tensor)
+    data: VolumeType = tensor_to_numpy_storage(volume) if isinstance(volume, torch.Tensor) else volume
+    if not data.size:
+        return volume
+    axis: Literal["per_channel", "global"] = (
+        "per_channel" if scope == "channel" and not tensor_input and data.shape[-1] > 1 else "global"
+    )
+    maximum = 255 if data.dtype == np.uint8 else 1
+    deviation = std(data, axis=axis, eps=0)
+    offset = np.clip(np.asarray(deviation) * factor, -maximum, maximum)
+    array = add(data, offset)
+    if array is data:
+        return volume
+    if data.dtype != np.uint8:
+        clip(array, out=array)
+    return cast("ImageInputT", numpy_to_tensor_storage(array) if tensor_input else array)
 
 
 def fixed_mean_contrast(volume: ImageInputT, factor: float, clip_to_input_bounds: bool) -> ImageInputT:

@@ -144,6 +144,7 @@
   "ToRGB": ["num_output_channels", "p"],
   "ToSepia": ["p"],
   "Transpose": ["p"],
+  "StdShiftIntensity": ["factor_range", "scope", "p"],
   "TransposeAxes3D": ["axes", "order", "p"],
   "UniformTemporalSubsample": ["num_frames", "p"],
   "UnsharpMask": ["blur_range", "sigma_range", "alpha_range", "threshold", "p"],

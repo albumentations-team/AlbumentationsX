@@ -9,7 +9,7 @@ interface and implements specific 3D augmentation logic.
 
 import math
 from collections.abc import Mapping
-from itertools import combinations, permutations
+from itertools import permutations, product
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
@@ -3038,6 +3038,31 @@ def _sample_shuffle_starts(
     return tuple(starts)
 
 
+_NEIGHBORING_PATCH_CELLS: Final = tuple(product((-1, 0, 1), repeat=3))
+
+
+def _has_overlapping_patches(starts: tuple[PatchOrigin3D, ...], size: tuple[int, int, int]) -> bool:
+    if len(starts) <= 1:
+        return False
+    depth, height, width = size
+    first_z, first_y, first_x = starts[0]
+    offset = (first_z % depth, first_y % height, first_x % width)
+    if all((z % depth, y % height, x % width) == offset for z, y, x in starts):
+        return len(set(starts)) != len(starts)
+
+    # Overlapping origins can only occupy the same cell or neighboring cells.
+    occupied: dict[tuple[int, int, int], PatchOrigin3D] = {}
+    for origin in starts:
+        z, y, x = origin
+        cell = (z // depth, y // height, x // width)
+        for dz, dy, dx in _NEIGHBORING_PATCH_CELLS:
+            neighbor = occupied.get((cell[0] + dz, cell[1] + dy, cell[2] + dx))
+            if neighbor is not None and _patches_overlap((origin, neighbor), size):
+                return True
+        occupied[cell] = origin
+    return False
+
+
 class CoarseShuffle3D(VolumeOnlyTransform):
     """Shuffle voxels within local cuboids to disrupt texture while preserving each channel's histogram
     and leaving the surrounding volume unchanged.
@@ -3091,7 +3116,7 @@ class CoarseShuffle3D(VolumeOnlyTransform):
             if self.starts is not None:
                 if len(self.starts) != self.num_patches:
                     raise ValueError("starts must contain one origin per patch")
-                if any(_patches_overlap(pair, self.patch_size) for pair in combinations(self.starts, 2)):
+                if _has_overlapping_patches(self.starts, self.patch_size):
                     raise ValueError("starts must define non-overlapping patches")
             return self
 

@@ -73,6 +73,8 @@ def test_coarse_shuffle_no_fit_keeps_identity_on_larger_replay(starts):
         {"num_patches": -1},
         {"shuffle_seed": -1},
         {"starts": ((0, 0, 0), (0, 1, 1)), "num_patches": 2},
+        {"patch_size": (2, 2, 2), "starts": ((1, 1, 1), (2, 2, 2)), "num_patches": 2},
+        {"starts": ((0, 0, 0), (0, 0, 0)), "num_patches": 2},
         {"starts": ((-1, 0, 0),)},
         {"starts": ((0, 0, 0),), "num_patches": 2},
     ],
@@ -80,3 +82,22 @@ def test_coarse_shuffle_no_fit_keeps_identity_on_larger_replay(starts):
 def test_coarse_shuffle_invalid_configuration(kwargs):
     with pytest.raises(ValueError):
         A.CoarseShuffle3D(**kwargs)
+
+
+def test_coarse_shuffle_reconstructs_a_large_grid_record():
+    starts = [(0, y, x) for y in range(128) for x in range(0, 512, 2)]
+    replay = A.Compose.from_applied_transforms(
+        [
+            (
+                "CoarseShuffle3D",
+                {"patch_size": (1, 1, 2), "starts": starts, "num_patches": len(starts), "shuffle_seed": 137},
+            )
+        ],
+    )
+    assert replay.transforms[0].starts == tuple(starts)
+
+
+def test_coarse_shuffle_accepts_touching_cuboids_on_different_offsets():
+    starts = ((0, 1, 1), (0, 3, 2))
+    transform = A.CoarseShuffle3D(patch_size=(1, 2, 2), num_patches=2, starts=starts)
+    assert transform.starts == starts

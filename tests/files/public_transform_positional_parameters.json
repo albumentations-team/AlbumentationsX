@@ -22,6 +22,7 @@
   "ChromaticAberration": ["primary_distortion_range", "secondary_distortion_range", "mode", "interpolation", "p"],
   "CoarseDropout": ["num_holes_range", "hole_height_range", "hole_width_range", "fill", "fill_mask", "p"],
   "CoarseDropout3D": ["num_holes_range", "hole_depth_range", "hole_height_range", "hole_width_range", "fill", "fill_mask", "p"],
+  "CoarseShuffle3D": ["patch_size", "num_patches", "starts", "shuffle_seed", "p"],
   "ColorJitter": ["brightness_range", "contrast_range", "saturation_range", "hue_range", "p"],
   "Colorize": ["black_range", "white_range", "mid_range", "mid_value_range", "p"],
   "ConstrainedCoarseDropout": ["num_holes_range", "hole_height_range", "hole_width_range", "fill", "fill_mask", "p", "mask_indices", "bbox_labels"],

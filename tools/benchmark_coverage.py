@@ -253,6 +253,7 @@ VOLUME_ALIAS_TO_TRANSFORM = {
     "transpose_axes_3d": "TransposeAxes3D",
     "invert_mean": "Invert",
     "flip3d": "Flip3D",
+    "coarse_shuffle3d": "CoarseShuffle3D",
     "patch_swap3d": "PatchSwap3D",
     "grid_shuffle3d": "GridShuffle3D",
     "pad3d": "Pad3D",

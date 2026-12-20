@@ -59,3 +59,10 @@ def test_clip_percentiles_large_half_histogram_matches_linear_quantiles(scope):
     ).astype(np.float16)
     result = A.Compose([A.ClipPercentiles(percentiles=percentiles, scope=scope, p=1)])(volume=volume)
     np.testing.assert_array_equal(result["volume"], volume.clip(lower, upper))
+
+
+def test_clip_percentiles_interpolates_half_cutoffs_before_rounding():
+    volume = np.array([[[0.1429443359375, 0.488037109375]]], dtype=np.float16)
+    pipeline = A.Compose([A.ClipPercentiles(percentiles=(20, 80), p=1)])
+    expected = np.percentile(volume.astype(np.float32), (20, 80)).astype(np.float16).reshape(volume.shape)
+    np.testing.assert_array_equal(pipeline(volume=volume)["volume"], expected)

@@ -1298,6 +1298,25 @@ def _discrete_percentile_cutoffs(
     return np.stack([_half_percentiles(channel, percentiles) for channel in np.moveaxis(half, channel_axis, 0)], axis=1)
 
 
+def _partition_half_percentiles(
+    data: NDArray[np.float16],
+    percentiles: tuple[float, float],
+    channel_axis: int | None,
+) -> np.ndarray:
+    rows = (
+        data.ravel()
+        if channel_axis is None
+        else np.moveaxis(data, channel_axis, 0).reshape(data.shape[channel_axis], -1)
+    )
+    ranks = (np.asarray(percentiles, dtype=np.float64) / 100) * (rows.shape[-1] - 1)
+    lower_ranks = np.floor(ranks).astype(np.int64)
+    upper_ranks = np.ceil(ranks).astype(np.int64)
+    clipped_ranks = np.concatenate((lower_ranks, upper_ranks))
+    neighbors = np.partition(rows, clipped_ranks, axis=-1)[..., clipped_ranks].astype(np.float64)
+    lower, upper = np.split(neighbors, 2, axis=-1)
+    return (lower + (ranks - lower_ranks) * (upper - lower)).astype(np.float16).T
+
+
 def clip_percentiles(
     volume: ImageInputT,
     percentiles: tuple[float, float],
@@ -1322,6 +1341,10 @@ def clip_percentiles(
     ):
         # At this size the bounded histogram scratch fits within the ordinary percentile copy budget.
         cutoffs = _discrete_percentile_cutoffs(cast("NDArray[np.float16]", data), percentiles, axis, channel_axis)
+    elif data.dtype == np.float16:
+        cutoffs = _partition_half_percentiles(
+            cast("NDArray[np.float16]", data), percentiles, channel_axis if axis is not None else None
+        )
     else:
         cutoffs = np.percentile(data, percentiles, axis=axis).astype(data.dtype)
 

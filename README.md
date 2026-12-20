@@ -375,6 +375,7 @@ Use their public names through `albumentations`, such as `A.GibbsRinging` and `A
 | [CoarseShuffle3D](https://albumentations.ai/explore/transform/CoarseShuffle3D/)         | ✓      | ✓       |        |         |           |
 | [CubicSymmetry](https://albumentations.ai/explore/transform/CubicSymmetry/)             | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [ElasticTransform3D](https://albumentations.ai/explore/transform/ElasticTransform3D/)   | ✓      | ✓       | ✓      | ✓       | ✓         |
+| [FixedMeanContrast](https://albumentations.ai/explore/transform/FixedMeanContrast/)     | ✓      | ✓       |        |         |           |
 | [Flip3D](https://albumentations.ai/explore/transform/Flip3D/)                           | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [GridShuffle3D](https://albumentations.ai/explore/transform/GridShuffle3D/)             | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [Pad3D](https://albumentations.ai/explore/transform/Pad3D/)                             | ✓      | ✓       | ✓      | ✓       | ✓         |

@@ -55,3 +55,15 @@ def test_fixed_mean_contrast_preserves_constant_volumes(dtype, value, factor):
 def test_fixed_mean_contrast_rejects_invalid_factor_ranges(factor_range):
     with pytest.raises(ValueError, match="factor_range"):
         A.FixedMeanContrast(factor_range=factor_range)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_fixed_mean_contrast_keeps_sub_ulp_mean_residual(dtype):
+    middle = dtype(0.5)
+    upper = np.nextafter(middle, dtype(1))
+    volume = np.full((1, 1, 32768 if dtype == np.float16 else 49), middle, dtype=dtype)
+    volume[..., -1] = upper
+    result = A.Compose([A.FixedMeanContrast(factor_range=(1e10, 1e10), p=1)])(volume=volume)["volume"]
+    expected = np.zeros_like(volume)
+    expected[..., -1] = 1
+    np.testing.assert_array_equal(result, expected)

@@ -1241,13 +1241,15 @@ def fixed_mean_contrast(volume: ImageInputT, factor: float, clip_to_input_bounds
         np.rint(table, out=table)
         result = apply_uint8_lut(cast("NDArray[np.uint8]", data), table.clip(lower, upper).astype(np.uint8))
     else:
-        # Center before scaling so large factors do not magnify cancellation around the mean.
+        # Keep the mean's rounding residual in the affine offset without widening the voxel buffer.
+        working_center = np.float32(center)
+        offset = center + factor * (float(working_center) - center)
         if data.dtype == np.float16:
             work = tensor_to_numpy_storage(numpy_to_tensor_storage(data).float())
-            np.subtract(work, np.float32(center), out=work)
+            np.subtract(work, working_center, out=work)
         else:
-            work = np.subtract(data, np.float32(center), dtype=np.float32)
-        multiply_add(work, factor, center, out=work)
+            work = np.subtract(data, working_center, dtype=np.float32)
+        multiply_add(work, factor, offset, out=work)
         if clip_to_input_bounds:
             np.clip(work, data.min(), data.max(), out=work)
         else:

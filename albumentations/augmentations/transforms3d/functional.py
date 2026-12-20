@@ -15,7 +15,7 @@ from typing import Any, Literal, TypeVar, cast
 import cv2
 import numpy as np
 import torch
-from albucore import ImageInputT, clip, pad3d, remap3d, resize3d, warp_affine3d
+from albucore import ImageInputT, apply_uint8_lut, clip, mean, multiply_add, pad3d, remap3d, resize3d, warp_affine3d
 from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 from numpy.typing import NDArray
 
@@ -1221,6 +1221,42 @@ def shuffle_tiles_within_shape_groups_3d(
             mapping[old_idx] = new_idx
 
     return mapping
+
+
+def fixed_mean_contrast(volume: ImageInputT, factor: float, clip_to_input_bounds: bool) -> ImageInputT:
+    """Scale contrast around the global volume mean and clip the result in the input dtype."""
+    if factor == 1:
+        return volume
+
+    tensor_input = isinstance(volume, torch.Tensor)
+    data = tensor_to_numpy_storage(volume) if isinstance(volume, torch.Tensor) else volume
+    if not data.size:
+        return volume
+
+    center = float(mean(data))
+    result: VolumeType
+    if data.dtype == np.uint8:
+        lower, upper = (int(data.min()), int(data.max())) if clip_to_input_bounds else (0, 255)
+        table = center + factor * (np.arange(256, dtype=np.float64) - center)
+        np.rint(table, out=table)
+        result = apply_uint8_lut(cast("NDArray[np.uint8]", data), table.clip(lower, upper).astype(np.uint8))
+    else:
+        # Center before scaling so large factors do not magnify cancellation around the mean.
+        if data.dtype == np.float16:
+            work = tensor_to_numpy_storage(numpy_to_tensor_storage(data).float())
+            np.subtract(work, np.float32(center), out=work)
+        else:
+            work = np.subtract(data, np.float32(center), dtype=np.float32)
+        multiply_add(work, factor, center, out=work)
+        if clip_to_input_bounds:
+            np.clip(work, data.min(), data.max(), out=work)
+        else:
+            clip(work, out=work)
+        if data.dtype == np.float16:
+            rounded = numpy_to_tensor_storage(work).half()
+            return cast("ImageInputT", rounded if tensor_input else tensor_to_numpy_storage(rounded))
+        result = work
+    return cast("ImageInputT", numpy_to_tensor_storage(result) if tensor_input else result)
 
 
 def shuffle_patches_3d(

@@ -54,6 +54,7 @@ __all__ = [
     "CoarseShuffle3D",
     "CubicSymmetry",
     "ElasticTransform3D",
+    "FixedMeanContrast",
     "Flip3D",
     "GridShuffle3D",
     "Pad3D",
@@ -3061,6 +3062,81 @@ def _has_overlapping_patches(starts: tuple[PatchOrigin3D, ...], size: tuple[int,
                 return True
         occupied[cell] = origin
     return False
+
+
+class FixedMeanContrast(VolumeOnlyTransform):
+    """Scale a volume's contrast around its global mean to change intensity spread while keeping the
+    same center whenever clipping permits.
+
+    Args:
+        factor_range (tuple[float, float]): Inclusive range for the nonnegative contrast factor.
+            Zero produces a constant at the global mean. One preserves the input. Values above one
+            increase contrast. Default: (0.75, 1.25).
+        clip_to_input_bounds (bool): Clip to the minimum and maximum of each input volume when enabled.
+            Otherwise clip to the dtype's image range. Default: False.
+        p (float): Probability of applying the transform. Default: 0.5.
+
+    Targets:
+        volume, volumes
+
+    Image types:
+        uint8, float16, float32
+
+    Note:
+        - The mean includes every channel and voxel in each volume. The same factor applies across a batch.
+        - Clipping or integer quantization can change the mean. Masks and landmarks stay unchanged.
+
+    Examples:
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> volume = np.array([[[0.25]], [[0.75]]], dtype=np.float32)
+        >>> pipeline = A.Compose([A.FixedMeanContrast(factor_range=(2, 2), p=1)])
+        >>> pipeline(volume=volume)["volume"].ravel().tolist()
+        [0.0, 1.0]
+
+    See Also:
+        - `RandomBrightnessContrast`: Adjust brightness and contrast in images and volumes.
+        - `Invert`: Reverse contrast about the midpoint or individual channel means.
+
+    """
+
+    class InitSchema(BaseTransformInitSchema):
+        factor_range: Annotated[
+            tuple[float, float],
+            AfterValidator(check_range_bounds(0, float(np.finfo(np.float32).max))),
+            AfterValidator(nondecreasing),
+        ]
+        clip_to_input_bounds: bool
+
+    def __init__(
+        self,
+        factor_range: tuple[float, float] = (0.75, 1.25),
+        clip_to_input_bounds: bool = False,
+        p: float = 0.5,
+    ):
+        super().__init__(p=p)
+        self.factor_range = factor_range
+        self.clip_to_input_bounds = clip_to_input_bounds
+
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        lower, upper = self.factor_range
+        factor = lower if lower == upper else sampling.py_random.uniform(lower, upper)
+        sampling.applied_overrides["factor_range"] = (factor, factor)
+        return SampledParams(params={"factor": factor})
+
+    def apply_to_volume(
+        self,
+        volume: Annotated[ImageInputT, torch.Tensor],
+        factor: float,
+        **params: Any,
+    ) -> ImageInputT:
+        return f3d.fixed_mean_contrast(volume, factor, self.clip_to_input_bounds)
 
 
 class CoarseShuffle3D(VolumeOnlyTransform):

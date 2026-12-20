@@ -302,14 +302,16 @@ class Invert(ImageOnlyTransform):
     def apply_to_images(self, images: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
         if self.method == "mean":
             return fpixel.invert_around_mean(images, layout="NCHW")
-        return fpixel.invert(images)
+        return self.apply(images, **params)
 
     def apply_to_volume(self, volume: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
         if self.method == "mean":
             return fpixel.invert_around_mean(volume, layout="CDHW")
-        return fpixel.invert(volume)
+        return self.apply_to_images(volume, **params)
 
-    def apply_to_volumes(self, volumes: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
+    def apply_to_volumes(self, volumes: Annotated[VolumeType, torch.Tensor], **params: Any) -> VolumeType:
+        if type(self) is not Invert:
+            return cast("VolumeType", super().apply_to_volumes(volumes, **params))
         if self.method == "mean":
             return fpixel.invert_around_mean(volumes, layout="NCDHW")
         return fpixel.invert(volumes)

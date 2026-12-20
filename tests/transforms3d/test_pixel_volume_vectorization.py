@@ -128,3 +128,15 @@ def test_invert_mean_rounds_uint8_halfway_values():
 def test_invert_rejects_invalid_method():
     with pytest.raises(ValueError, match="method"):
         A.Invert(method="other")
+
+
+def test_invert_img_subclass_apply_runs_on_each_volume_and_image_batch():
+    class CustomInvert(A.InvertImg):
+        def apply(self, img, **params):
+            return img + 1
+
+    pipeline = A.Compose([CustomInvert(p=1)])
+    volume = np.arange(30, dtype=np.uint8).reshape(2, 3, 5, 1)
+    np.testing.assert_array_equal(pipeline(images=volume)["images"], volume + 1)
+    np.testing.assert_array_equal(pipeline(volume=volume)["volume"], volume + 1)
+    np.testing.assert_array_equal(pipeline(volumes=volume[None])["volumes"], volume[None] + 1)

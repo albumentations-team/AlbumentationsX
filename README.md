@@ -51,7 +51,7 @@ For supplier questionnaires and purchasing documents, see
 
 ```bash
 # Install the PyTorch build for your platform first. For Linux CPU-only:
-pip install "torch>=2.13.0" --index-url https://download.pytorch.org/whl/cpu
+pip install "torch>=2.16.0" --index-url https://download.pytorch.org/whl/cpu
 
 # Then install AlbumentationsX with OpenCV.
 pip install "albumentationsx[headless]"
@@ -132,7 +132,7 @@ Install the PyTorch build for your CPU, CUDA, or MPS environment before installi
 CPU-only environment:
 
 ```bash
-pip install "torch>=2.13.0" --index-url https://download.pytorch.org/whl/cpu
+pip install "torch>=2.16.0" --index-url https://download.pytorch.org/whl/cpu
 ```
 
 For CUDA or macOS (MPS), use the matching command from the [PyTorch installation selector](https://pytorch.org/get-started/locally/).

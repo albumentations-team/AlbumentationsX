@@ -197,7 +197,7 @@ ci-release = [
   "cyclonedx-bom>=7.3.1",
 ]
 ci-torch-cpu = [
-  "torch>=2.13.0",
+  "torch>=2.16.0",
 ]
 dev = [
   { include-group = "ci-test" },

@@ -88,7 +88,7 @@ jobs:
       with:
         mode: install
         python: python
-        requirement: "torch>=2.13.0"
+        requirement: "torch>=2.16.0"
     - name: Prepare nightly evidence directory
       run: python -c "from pathlib import Path; Path('nightly-evidence').mkdir(exist_ok=True)"
     - name: Collect lower-bound environment evidence

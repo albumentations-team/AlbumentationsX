@@ -108,7 +108,7 @@ use the published Albucore wheel.
 
 The development branch records Albucore 0.3.2 in Python and Conda metadata. Its lock selects NumKong 7.8.7 and
 StringZilla 5.3.2. Changed distributions are reviewed through `tools/update_dependency_licenses.py` and the existing
-license registry. Torch remains an externally selected runtime; the `ci-torch-cpu` validation profile selects 2.15.0.
+license registry. Torch remains an externally selected runtime; the `ci-torch-cpu` validation profile requires 2.16.0 or later.
 
 The source currently has these integration boundaries:
 

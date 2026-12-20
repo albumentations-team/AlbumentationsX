@@ -80,10 +80,10 @@ def test_asv_install_commands_are_separate_cpu_torch_steps() -> None:
 
         assert isinstance(commands, list)
         assert len(commands) == 2
-        assert "torch>=2.13.0" in commands[0]
+        assert "torch>=2.16.0" in commands[0]
         assert "https://download.pytorch.org/whl/cpu" in commands[0]
         assert config["build_command"] == "python -m pip wheel --no-deps -w {build_cache_dir} {build_dir}"
-        assert "{wheel_file}" in commands[1]
+        assert "{wheel_file}[headless]" in commands[1]
         assert "&&" not in " ".join(commands)
 
 

@@ -453,7 +453,7 @@ jobs:
         with:
           mode: install
           python: ${{ steps.release-install-contract.outputs.python }}
-          requirement: "torch>=2.13.0"
+          requirement: "torch>=2.16.0"
       - name: Smoke test final wheel with CPU-only Torch
         run: >-
           python tools/install_contract.py smoke

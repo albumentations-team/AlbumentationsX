@@ -1659,6 +1659,95 @@ def test_flip3d_random_mode_samples_the_full_reflection_group() -> None:
     assert sampled_axes == {(), (0,), (2,), (0, 2)}
 
 
+@pytest.mark.parametrize("axes", [(0,), (0, 2), (0, 1, 2)])
+def test_flip3d_single_axis_keeps_targets_aligned(axes):
+    volume = np.arange(30, dtype=np.uint8).reshape(2, 3, 5)
+    field = np.ones((*volume.shape, 3), dtype=np.float32)
+    pipeline = A.Compose(
+        [A.Flip3D(axes=axes, single_axis=True)],
+        keypoint_params=A.KeypointParams(coord_format="xyz"),
+        seed=137,
+    )
+    seen = set()
+    for _ in range(32):
+        result = pipeline(
+            volume=volume,
+            mask3d=volume.copy(),
+            keypoints=np.zeros((1, 3), dtype=np.float32),
+            vector_field3d=field,
+        )
+        corner = np.unravel_index(result["volume"][0, 0, 0], volume.shape)
+        (axis,) = np.flatnonzero(corner)
+        seen.add(axis)
+        expected = np.flip(volume, axis)
+        np.testing.assert_array_equal(result["volume"], expected)
+        np.testing.assert_array_equal(result["mask3d"], expected)
+        np.testing.assert_array_equal(result["keypoints"], [corner[::-1]])
+        direction = np.ones(3, dtype=np.float32)
+        direction[2 - axis] = -1
+        np.testing.assert_array_equal(result["vector_field3d"], np.broadcast_to(direction, field.shape))
+    assert seen == set(axes)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_flip3d_single_axis_preserves_batch_and_channel_order(axis, as_tensor):
+    volumes = np.arange(2 * 3 * 4 * 5 * 2, dtype=np.uint8).reshape(2, 3, 4, 5, 2)
+    masks = volumes[..., 0].copy()
+    pipeline = A.Compose([A.Flip3D(axes=(axis,), single_axis=True)])
+    if as_tensor:
+        tensors = torch.from_numpy(volumes).movedim(-1, 1)
+        result = pipeline(volumes=tensors, masks3d=torch.from_numpy(masks))
+        torch.testing.assert_close(result["volumes"], tensors.flip(axis + 2))
+        torch.testing.assert_close(result["masks3d"], torch.from_numpy(masks).flip(axis + 1))
+    else:
+        result = pipeline(volumes=volumes, masks3d=masks)
+        np.testing.assert_array_equal(result["volumes"], np.flip(volumes, axis + 1))
+        np.testing.assert_array_equal(result["masks3d"], np.flip(masks, axis + 1))
+
+
+def test_flip3d_serializes_single_axis_only_when_enabled():
+    assert "single_axis" not in A.to_dict(A.Flip3D())["transform"]
+    recipe = A.to_dict(A.Flip3D(single_axis=True))
+    assert A.from_dict(recipe).single_axis is True
+
+
+def test_flip3d_serializes_subclass_constructor_options():
+    class InheritedFlip(A.Flip3D):
+        """Use the standard constructor."""
+
+    class SingleAxisFlip(A.Flip3D):
+        def __init__(self, single_axis=True, p=1.0):
+            super().__init__(single_axis=single_axis, p=p)
+
+    class DepthFlip(A.Flip3D):
+        def __init__(self, p=1.0):
+            super().__init__(axes=(0,), p=p)
+
+    assert A.from_dict(A.to_dict(SingleAxisFlip(single_axis=False))).single_axis is False
+    assert "single_axis" not in A.to_dict(DepthFlip())["transform"]
+    assert "single_axis" not in A.to_dict(InheritedFlip())["transform"]
+
+
+def test_flip3d_subclass_keeps_separate_volume_and_mask_handlers():
+    class CustomFlip(A.Flip3D):
+        def apply_to_volume(self, volume, **params):
+            return super().apply_to_volume(volume, **params) + 1
+
+        def apply_to_mask3d(self, mask3d, **params):
+            return super().apply_to_mask3d(mask3d, **params) + 2
+
+    volume = np.arange(30, dtype=np.uint8).reshape(2, 3, 5, 1)
+    mask = volume[..., 0]
+    pipeline = A.Compose([CustomFlip(flip_axes=(0,))])
+    single = pipeline(volume=volume, mask3d=mask)
+    batch = pipeline(volumes=volume[None], masks3d=mask[None])
+    np.testing.assert_array_equal(single["volume"], volume[::-1] + 1)
+    np.testing.assert_array_equal(single["mask3d"], mask[::-1] + 2)
+    np.testing.assert_array_equal(batch["volumes"][0], single["volume"])
+    np.testing.assert_array_equal(batch["masks3d"][0], single["mask3d"])
+
+
 def test_flip3d_fixed_identity_preserves_targets_and_is_self_inverse() -> None:
     volume = np.arange(2 * 3 * 5, dtype=np.uint8).reshape(2, 3, 5, 1)
     mask3d = (volume[..., 0] % 2).astype(np.uint8)
@@ -1698,6 +1787,8 @@ def test_flip3d_fixed_identity_preserves_targets_and_is_self_inverse() -> None:
         {"axes": (0, 0)},
         {"axes": (0,), "flip_axes": (1,)},
         {"flip_axes": (0, 0)},
+        {"single_axis": True, "flip_axes": ()},
+        {"single_axis": True, "flip_axes": (0, 1)},
     ],
 )
 def test_flip3d_rejects_invalid_configuration(kwargs):

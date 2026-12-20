@@ -14,6 +14,7 @@ from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
 import torch
+from albucore import flip_volume
 from pydantic import AfterValidator, field_validator, model_validator
 
 from albumentations.augmentations.crops._sampling import SamplingMethod, sample_3d_crop_shape
@@ -2250,13 +2251,13 @@ class CoarseDropout3D(Transform3D):
 
 
 class Flip3D(Transform3D):
-    """Reflect a volume independently across depth, height, and width voxel-index axes while retaining its shape and
-    channel layout.
+    """Reflect a volume across one randomly chosen spatial axis or a subset of axes to vary orientation
+    while keeping masks and landmarks aligned.
 
-    In random mode, each allowed axis is independently reflected, including the empty subset (identity). This samples
-    the full reflection group uniformly. Set `flip_axes` to a fixed subset, including `()`, for reversible test-time
-    augmentation; reflections are self-inverse. This is a voxel-index reflection only: it does not update affine
-    metadata or perform a physical-space reorientation.
+    By default, each allowed axis has a 50% chance of being flipped independently, so the volume can
+    stay unchanged. Set `flip_axes` to a fixed subset, including `()`, for reversible test-time
+    augmentation. Reflections are self-inverse. This operation leaves affine metadata unchanged. NumPy
+    outputs can share storage with the input, including when processing a batch.
 
     Args:
         axes (tuple[int, ...]): Non-empty spatial axes that random mode may flip, in `(depth, height, width)` order.
@@ -2264,6 +2265,8 @@ class Flip3D(Transform3D):
         flip_axes (tuple[int, ...] | None): Fixed subset of `axes` to reflect for deterministic test-time augmentation.
             Use `()` for identity. Default: None.
         p (float): Probability of applying the transform. Default: 1.0.
+        single_axis (bool): If True, choose exactly one axis uniformly from `axes` on each application.
+            A fixed `flip_axes` must then contain exactly one axis. Default: False.
 
     Targets:
         volume, volumes, mask3d, masks3d, keypoints, gradient3d, displacement3d, vector_field3d, normal3d
@@ -2272,6 +2275,8 @@ class Flip3D(Transform3D):
         uint8, float16, float32
 
     Note:
+        - Load random single-axis recipes only with versions that support `single_axis`. Older versions can
+          ignore this option and sample each allowed axis independently.
         - A realized reflection across an odd number of axes emits the `Flip3D` label-mapping event. Its semantic-mask
           mapping applies only to `mask3d` and `masks3d`; keypoint label mappings rename label values without changing
           coordinate-row order.
@@ -2282,7 +2287,7 @@ class Flip3D(Transform3D):
         >>> import numpy as np
         >>> import albumentations as A
         >>> volume = np.arange(2 * 3 * 5, dtype=np.uint8).reshape(2, 3, 5, 1)
-        >>> transform = A.Flip3D(flip_axes=(0, 2), p=1.0)
+        >>> transform = A.Flip3D(axes=(0, 2), single_axis=True)
         >>> result = transform(volume=volume)
         >>> result["volume"].shape
         (2, 3, 5, 1)
@@ -2296,9 +2301,21 @@ class Flip3D(Transform3D):
     _sampling_spatial_rank = None
     _replay_reference_shape = (3, "volume_shape")
 
+    _target_apply_methods: ClassVar[Mapping[str, str]] = {
+        "volumes": "_flip_batch",
+        "masks3d": "_flip_batch",
+    }
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        # The inherited batch handlers dispatch through the subclass's single-item methods.
+        if cls._target_apply_methods is Flip3D._target_apply_methods:
+            cls._target_apply_methods = {}
+
     class InitSchema(BaseTransformInitSchema):
         axes: tuple[AxisIndex3D, ...]
         flip_axes: tuple[AxisIndex3D, ...] | None
+        single_axis: bool
 
         @model_validator(mode="after")
         def _validate_flip_config(self) -> Self:
@@ -2307,6 +2324,8 @@ class Flip3D(Transform3D):
             if len(self.axes) != len(set(self.axes)):
                 raise ValueError("axes must not contain duplicate spatial axes")
             if self.flip_axes is not None:
+                if self.single_axis and len(self.flip_axes) != 1:
+                    raise ValueError("single_axis=True requires exactly one axis in flip_axes when specified")
                 if len(self.flip_axes) != len(set(self.flip_axes)):
                     raise ValueError("flip_axes must not contain duplicate spatial axes")
                 if not set(self.flip_axes).issubset(self.axes):
@@ -2318,16 +2337,21 @@ class Flip3D(Transform3D):
         axes: tuple[AxisIndex3D, ...] = SPATIAL_AXES_3D,
         flip_axes: tuple[AxisIndex3D, ...] | None = None,
         p: float = 1.0,
+        *,
+        single_axis: bool = False,
     ):
         super().__init__(p=p)
         self.axes = axes
         self.flip_axes = flip_axes
+        self.single_axis = single_axis
 
     def get_transform_init_args(self) -> dict[str, Any]:
         """Return constructor arguments while preserving the empty axis tuple that selects deterministic identity
         instead of random sampling.
         """
         args = super().get_transform_init_args()
+        if not self.single_axis and type(self).__init__ is Flip3D.__init__:
+            args.pop("single_axis")
         if self.flip_axes == ():
             args["flip_axes"] = self.flip_axes
         return args
@@ -2341,7 +2365,10 @@ class Flip3D(Transform3D):
     ) -> SampledParams:
         flip_axes = self.flip_axes
         if flip_axes is None:
-            flip_axes = tuple(axis for axis in self.axes if sampling.py_random.random() < 0.5)
+            if self.single_axis:
+                flip_axes = (sampling.py_random.choice(self.axes),)
+            else:
+                flip_axes = tuple(axis for axis in self.axes if sampling.py_random.random() < 0.5)
 
         sampling.applied_overrides["flip_axes"] = flip_axes
         return SampledParams(params={"flip_axes": flip_axes, "volume_shape": _reference_volume_shape(targets)})
@@ -2357,27 +2384,38 @@ class Flip3D(Transform3D):
         flip_axes = params.get("flip_axes", ())
         return "Flip3D" if len(flip_axes) % 2 else None
 
+    def _reads_strided(self, key: str, value: np.ndarray) -> bool:
+        return type(self) is Flip3D
+
     def apply_to_volume(
         self,
-        volume: VolumeType,
+        volume: Annotated[VolumeType, torch.Tensor],
         flip_axes: tuple[AxisIndex3D, ...],
         **params: Any,
     ) -> VolumeType:
         if not flip_axes:
             return volume
-        flipped: np.ndarray = np.flip(volume, axis=flip_axes)
-        return cast("VolumeType", flipped)
+        axes = tuple(axis - 3 for axis in flip_axes) if isinstance(volume, torch.Tensor) else flip_axes
+        return flip_volume(volume, axes)
 
     def apply_to_mask3d(
         self,
-        mask3d: VolumeType,
+        mask3d: Annotated[VolumeType, torch.Tensor],
         flip_axes: tuple[AxisIndex3D, ...],
         **params: Any,
     ) -> VolumeType:
+        return Flip3D.apply_to_volume(self, mask3d, flip_axes)
+
+    def _flip_batch(
+        self,
+        volumes: Annotated[np.ndarray, torch.Tensor],
+        flip_axes: tuple[AxisIndex3D, ...],
+        **params: Any,
+    ) -> np.ndarray:
         if not flip_axes:
-            return mask3d
-        flipped: np.ndarray = np.flip(mask3d, axis=flip_axes)
-        return cast("VolumeType", flipped)
+            return volumes
+        offset = -3 if isinstance(volumes, torch.Tensor) else 1
+        return flip_volume(volumes, tuple(axis + offset for axis in flip_axes))
 
     def _apply_vector_field_target(
         self,

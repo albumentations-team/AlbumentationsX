@@ -323,6 +323,7 @@ VOLUME_TRANSFORMS: Mapping[str, Factory] = {
     "coarse_shuffle3d": lambda: albumentations.CoarseShuffle3D(patch_size=(2, 4, 6), num_patches=3, p=1.0),
     "fixed_mean_contrast": lambda: albumentations.FixedMeanContrast(p=1.0),
     "std_shift_intensity": lambda: albumentations.StdShiftIntensity(p=1.0),
+    "clip_percentiles": lambda: albumentations.ClipPercentiles(p=1.0),
     "patch_swap3d": lambda: albumentations.PatchSwap3D(patch_size=(2, 4, 6), p=1.0),
     "grid_shuffle3d": lambda: albumentations.GridShuffle3D(grid_zyx=(2, 2, 2), p=1.0),
     "cubic_symmetry": lambda: albumentations.CubicSymmetry(p=1.0),

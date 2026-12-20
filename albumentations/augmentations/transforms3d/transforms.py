@@ -50,6 +50,7 @@ from albumentations.core.type_definitions import (
 __all__ = [
     "Affine3D",
     "CenterCrop3D",
+    "ClipPercentiles",
     "CoarseDropout3D",
     "CoarseShuffle3D",
     "CubicSymmetry",
@@ -3138,6 +3139,62 @@ class FixedMeanContrast(VolumeOnlyTransform):
         **params: Any,
     ) -> ImageInputT:
         return f3d.fixed_mean_contrast(volume, factor, self.clip_to_input_bounds)
+
+
+class ClipPercentiles(VolumeOnlyTransform):
+    """Clamp a volume's intensity tails at chosen percentiles to suppress outliers while preserving
+    values between the two cutoffs.
+
+    Args:
+        percentiles (tuple[float, float]): Lower and upper percentiles from 0 to 100, using linear
+            interpolation between ranks. Equal percentiles select a single value. Default: (1, 99).
+        scope (Literal["volume", "channel"]): Use shared cutoffs from the full volume or separate
+            cutoffs from each channel's spatial values. Default: "volume".
+        p (float): Probability of applying the transform. Default: 0.5.
+
+    Targets:
+        volume, volumes
+
+    Image types:
+        uint8, float16, float32
+
+    Note:
+        - Each volume in a batch computes its own cutoffs. Constant volumes stay unchanged.
+        - Cutoffs are represented in the input dtype. For uint8, fractional cutoffs round to the
+          nearest integer with ties to even.
+
+    Examples:
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> volume = np.array([[[0, 4, 8, 12]]], dtype=np.uint8)
+        >>> pipeline = A.Compose([A.ClipPercentiles(percentiles=(25, 75), p=1)])
+        >>> pipeline(volume=volume)["volume"].tolist()
+        [[[3, 4, 8, 9]]]
+
+    See Also:
+        - `AutoContrast`: Stretch the remaining intensity range after cutting histogram tails.
+        - `FixedMeanContrast`: Scale deviations around the volume mean.
+
+    """
+
+    class InitSchema(BaseTransformInitSchema):
+        percentiles: Annotated[
+            tuple[float, float], AfterValidator(check_range_bounds(0, 100)), AfterValidator(nondecreasing)
+        ]
+        scope: Literal["volume", "channel"]
+
+    def __init__(
+        self,
+        percentiles: tuple[float, float] = (1, 99),
+        scope: Literal["volume", "channel"] = "volume",
+        p: float = 0.5,
+    ):
+        super().__init__(p=p)
+        self.percentiles = percentiles
+        self.scope = scope
+
+    def apply_to_volume(self, volume: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
+        return f3d.clip_percentiles(volume, self.percentiles, self.scope)
 
 
 class StdShiftIntensity(VolumeOnlyTransform):

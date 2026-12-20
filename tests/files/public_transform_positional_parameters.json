@@ -85,6 +85,7 @@
   "Pad3D": ["padding", "fill", "fill_mask", "p"],
   "PadIfNeeded": ["min_height", "min_width", "pad_height_divisor", "pad_width_divisor", "position", "border_mode", "fill", "fill_mask", "p"],
   "PadIfNeeded3D": ["min_zyx", "pad_divisor_zyx", "position", "fill", "fill_mask", "p"],
+  "PatchSwap3D": ["patch_size", "starts", "p"],
   "Perspective": ["scale", "keep_size", "fit_output", "interpolation", "mask_interpolation", "border_mode", "fill", "fill_mask", "p"],
   "PhotoMetricDistort": ["brightness_range", "contrast_range", "saturation_range", "hue_range", "distort_p", "p"],
   "PiecewiseAffine": ["scale_range", "nb_rows_range", "nb_cols_range", "interpolation", "mask_interpolation", "absolute_scale", "keypoint_remapping_method", "p", "border_mode", "fill", "fill_mask", "map_resolution_range"],

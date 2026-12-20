@@ -1180,13 +1180,12 @@ def test_center_crop3d_keypoints(
         },
         except_augmentations={
             A.CoarseDropout3D,
-            A.Anisotropy3D,
             A.ElasticTransform3D,
         },
     ),
 )
 def test_3d_transforms_keypoint_positions(augmentation_cls, params):
-    """Test that keypoints match marked points in transformed volume."""
+    """Check landmark movement for geometry and coordinate preservation for volume-only effects."""
     # Create test volume with marked points
     volume = np.zeros((6, 6, 6), dtype=np.uint8)
     keypoints = np.array(
@@ -1213,7 +1212,10 @@ def test_3d_transforms_keypoint_positions(augmentation_cls, params):
 
     transformed = transform(volume=volume, keypoints=keypoints)
 
-    # Verify each transformed keypoint matches a marked point in volume
+    if issubclass(augmentation_cls, A.VolumeOnlyTransform):
+        np.testing.assert_array_equal(transformed["keypoints"], keypoints)
+        return
+
     for x, y, z in transformed["keypoints"]:
         assert transformed["volume"][int(z), int(y), int(x)] == 1, (
             f"Keypoint at ({x}, {y}, {z}) should match marked point in volume "

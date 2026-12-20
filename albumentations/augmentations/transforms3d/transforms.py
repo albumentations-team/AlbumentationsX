@@ -2281,6 +2281,8 @@ class Flip3D(Transform3D):
         uint8, float16, float32
 
     Note:
+        - Load random single-axis recipes only with versions that support `single_axis`. Older versions can
+          ignore this option and sample each allowed axis independently.
         - A realized reflection across an odd number of axes emits the `Flip3D` label-mapping event. Its semantic-mask
           mapping applies only to `mask3d` and `masks3d`; keypoint label mappings rename label values without changing
           coordinate-row order.
@@ -2345,6 +2347,8 @@ class Flip3D(Transform3D):
         instead of random sampling.
         """
         args = super().get_transform_init_args()
+        if not self.single_axis:
+            args.pop("single_axis")
         if self.flip_axes == ():
             args["flip_axes"] = self.flip_axes
         return args

@@ -1706,6 +1706,12 @@ def test_flip3d_single_axis_preserves_batch_and_channel_order(axis, as_tensor):
         np.testing.assert_array_equal(result["masks3d"], np.flip(masks, axis + 1))
 
 
+def test_flip3d_serializes_single_axis_only_when_enabled():
+    assert "single_axis" not in A.to_dict(A.Flip3D())["transform"]
+    recipe = A.to_dict(A.Flip3D(single_axis=True))
+    assert A.from_dict(recipe).single_axis is True
+
+
 def test_flip3d_fixed_identity_preserves_targets_and_is_self_inverse() -> None:
     volume = np.arange(2 * 3 * 5, dtype=np.uint8).reshape(2, 3, 5, 1)
     mask3d = (volume[..., 0] % 2).astype(np.uint8)

@@ -1223,6 +1223,33 @@ def shuffle_tiles_within_shape_groups_3d(
     return mapping
 
 
+def shuffle_patches_3d(
+    volume: ImageInputT,
+    patch_size: tuple[int, int, int],
+    starts: tuple[tuple[int, int, int], ...],
+    rng: np.random.Generator,
+) -> ImageInputT:
+    """Shuffle each channel independently within disjoint cuboids, sharing permutations across batch items."""
+    output: VolumeType | torch.Tensor
+    if isinstance(volume, torch.Tensor):
+        output = volume.clone()
+        data = np.moveaxis(tensor_to_numpy_storage(output), -4, -1)
+    else:
+        output = volume.copy() if volume.flags.c_contiguous else c_order_copy(volume)
+        data = output
+    if data.ndim == NUM_VOLUME_DIMENSIONS:
+        data = data[None]
+    depth, height, width = patch_size
+    voxels = depth * height * width
+    for z, y, x in starts:
+        patch = data[:, z : z + depth, y : y + height, x : x + width]
+        for channel in range(patch.shape[-1]):
+            values = patch[..., channel]
+            order = rng.permutation(voxels)
+            values[...] = values.reshape(len(data), voxels)[:, order].reshape(values.shape)
+    return cast("ImageInputT", output)
+
+
 def swap_patches_3d(
     volume: ImageInputT,
     patch_size: tuple[int, int, int],

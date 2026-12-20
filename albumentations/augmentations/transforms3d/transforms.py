@@ -9,13 +9,13 @@ interface and implements specific 3D augmentation logic.
 
 import math
 from collections.abc import Mapping
-from itertools import permutations
+from itertools import combinations, permutations
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
 import torch
 from albucore import ImageInputT, flip_volume
-from pydantic import AfterValidator, field_validator, model_validator
+from pydantic import AfterValidator, NonNegativeInt, field_validator, model_validator
 
 from albumentations.augmentations.crops._sampling import SamplingMethod, sample_3d_crop_shape
 from albumentations.augmentations.geometric import functional as fgeometric
@@ -51,6 +51,7 @@ __all__ = [
     "Affine3D",
     "CenterCrop3D",
     "CoarseDropout3D",
+    "CoarseShuffle3D",
     "CubicSymmetry",
     "ElasticTransform3D",
     "Flip3D",
@@ -2886,11 +2887,11 @@ def _patch_start_limits(targets: TargetSet, patch_size: tuple[int, int, int]) ->
     return (depth - patch_depth, height - patch_height, width - patch_width)
 
 
-def _patch_pair_fits(starts: PatchPair3D, limits: tuple[int, int, int]) -> bool:
-    return all(max(a, b) <= end for a, b, end in zip(*starts, limits, strict=True))
+def _patches_fit(starts: tuple[PatchOrigin3D, ...], limits: tuple[int, int, int]) -> bool:
+    return all(z <= limits[0] and y <= limits[1] and x <= limits[2] for z, y, x in starts)
 
 
-def _materialize_patch_swap(
+def _materialize_patch_operation(
     params: Mapping[str, Any],
     targets: TargetSet,
     transform: BasicTransform,
@@ -2899,8 +2900,8 @@ def _materialize_patch_swap(
     if starts is None or not targets.ordered:
         return None
     if transform.replay_mode:
-        limits = _patch_start_limits(targets, cast("PatchSwap3D", transform).patch_size)
-        if not _patch_pair_fits(starts, limits):
+        limits = _patch_start_limits(targets, cast("PatchSwap3D | CoarseShuffle3D", transform).patch_size)
+        if not _patches_fit(starts, limits):
             return None
     return params
 
@@ -2942,7 +2943,7 @@ class PatchSwap3D(VolumeOnlyTransform):
     """
 
     _target_apply_methods: ClassVar[Mapping[str, str]] = {"volumes": "apply_to_volume"}
-    _runtime_param_materializer = staticmethod(_materialize_patch_swap)
+    _runtime_param_materializer = staticmethod(_materialize_patch_operation)
 
     class InitSchema(BaseTransformInitSchema):
         patch_size: Annotated[tuple[int, int, int], AfterValidator(check_range_bounds(1, None))]
@@ -2980,7 +2981,7 @@ class PatchSwap3D(VolumeOnlyTransform):
         cannot_fit = (
             min(limits) < 0 or _patches_overlap(corners, self.patch_size)
             if starts is None
-            else not _patch_pair_fits(starts, limits)
+            else not _patches_fit(starts, limits)
         )
         if cannot_fit:
             sampling.applied_overrides["starts"] = "identity"
@@ -3015,6 +3016,134 @@ class PatchSwap3D(VolumeOnlyTransform):
         **params: Any,
     ) -> ImageInputT:
         return f3d.swap_patches_3d(volume, self.patch_size, starts)
+
+
+def _sample_shuffle_starts(
+    limits: tuple[int, int, int],
+    size: tuple[int, int, int],
+    count: int,
+    sampling: SamplingContext,
+) -> tuple[PatchOrigin3D, ...]:
+    rng = sampling.py_random
+    if count == 1:
+        return ((rng.randint(0, limits[0]), rng.randint(0, limits[1]), rng.randint(0, limits[2])),)
+    layers, rows, columns = (limit // step + 1 for limit, step in zip(limits, size, strict=True))
+    capacity = layers * rows * columns
+    z0, y0, x0 = (rng.randint(0, limit % step) for limit, step in zip(limits, size, strict=True))
+    starts = []
+    for index in rng.sample(range(capacity), min(count, capacity)):
+        layer, cell = divmod(index, rows * columns)
+        row, column = divmod(cell, columns)
+        starts.append((z0 + layer * size[0], y0 + row * size[1], x0 + column * size[2]))
+    return tuple(starts)
+
+
+class CoarseShuffle3D(VolumeOnlyTransform):
+    """Shuffle voxels within local cuboids to disrupt texture while preserving each channel's histogram
+    and leaving the surrounding volume unchanged.
+
+    Each channel gets an independent permutation. A batch shares the regions and permutations across items.
+    Masks and annotations stay in place. If a patch cannot fit in every volume, all volumes stay unchanged.
+
+    Args:
+        patch_size (tuple[int, int, int]): Positive depth, height and width in voxels. Default: (4, 8, 8).
+        num_patches (int): Number of non-overlapping cuboids. A single patch can start anywhere it fits.
+            Multiple patches occupy distinct cells of a randomly offset grid, up to its capacity.
+            Zero selects the identity. Default: 1.
+        starts (tuple[tuple[int, int, int], ...] | None): Fixed origins in (depth, height, width) order.
+            Provide one per patch or use None for random locations. Default: None.
+        shuffle_seed (int | None): Nonnegative seed for the within-patch permutations. Set together
+            with `starts` to reproduce the same shuffle. Default: None (sample on each call).
+        p (float): Probability of applying the transform. Default: 0.5.
+
+    Targets:
+        volume, volumes
+
+    Image types:
+        uint8, float16, float32
+
+    Examples:
+        >>> import numpy as np
+        >>> import albumentations as A
+        >>> volume = np.arange(64, dtype=np.uint8).reshape(2, 4, 8)
+        >>> pipeline = A.Compose([A.CoarseShuffle3D(patch_size=(2, 2, 3), num_patches=2, p=1)])
+        >>> output = pipeline(volume=volume)["volume"]
+        >>> np.array_equal(np.sort(output, axis=None), volume.ravel())
+        True
+
+    See Also:
+        - `PatchSwap3D`: Exchange two patches while keeping their contents intact.
+        - `GridShuffle3D`: Move grid cells and associated annotations together.
+
+    """
+
+    _target_apply_methods: ClassVar[Mapping[str, str]] = {"volumes": "apply_to_volume"}
+    _runtime_param_materializer = staticmethod(_materialize_patch_operation)
+
+    class InitSchema(BaseTransformInitSchema):
+        patch_size: Annotated[tuple[int, int, int], AfterValidator(check_range_bounds(1, None))]
+        num_patches: NonNegativeInt
+        starts: tuple[PatchOrigin3D, ...] | None
+        shuffle_seed: NonNegativeInt | None
+
+        @model_validator(mode="after")
+        def _validate_origins(self) -> Self:
+            if self.starts is not None:
+                if len(self.starts) != self.num_patches:
+                    raise ValueError("starts must contain one origin per patch")
+                if any(_patches_overlap(pair, self.patch_size) for pair in combinations(self.starts, 2)):
+                    raise ValueError("starts must define non-overlapping patches")
+            return self
+
+    def __init__(
+        self,
+        patch_size: tuple[int, int, int] = (4, 8, 8),
+        num_patches: int = 1,
+        starts: tuple[PatchOrigin3D, ...] | None = None,
+        shuffle_seed: int | None = None,
+        p: float = 0.5,
+    ):
+        super().__init__(p=p)
+        self.patch_size = patch_size
+        self.num_patches = num_patches
+        self.starts = starts
+        self.shuffle_seed = shuffle_seed
+
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        starts = self.starts
+        if self.num_patches and targets.ordered and self.patch_size != (1, 1, 1):
+            limits = _patch_start_limits(targets, self.patch_size)
+            if starts is None and min(limits) >= 0:
+                starts = _sample_shuffle_starts(limits, self.patch_size, self.num_patches, sampling)
+            elif starts is not None and not _patches_fit(starts, limits):
+                starts = None
+        else:
+            starts = None
+        if not starts:
+            sampling.applied_overrides.update({"starts": None, "num_patches": 0})
+            return SampledParams(params={"starts": None, "shuffle_seed": None})
+
+        seed = self.shuffle_seed if self.shuffle_seed is not None else sampling.py_random.getrandbits(63)
+        sampling.applied_overrides.update({"num_patches": len(starts), "starts": starts, "shuffle_seed": seed})
+        return SampledParams(params={"starts": starts, "shuffle_seed": seed})
+
+    def _reads_strided(self, key: str, value: np.ndarray) -> bool:
+        return True
+
+    def apply_to_volume(
+        self,
+        volume: Annotated[ImageInputT, torch.Tensor],
+        starts: tuple[PatchOrigin3D, ...],
+        shuffle_seed: int,
+        **params: Any,
+    ) -> ImageInputT:
+        return f3d.shuffle_patches_3d(volume, self.patch_size, starts, np.random.default_rng(shuffle_seed))
 
 
 class GridShuffle3D(Transform3D):

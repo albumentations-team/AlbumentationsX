@@ -9,6 +9,7 @@ interface and implements specific 3D augmentation logic.
 
 import math
 from collections.abc import Mapping
+from itertools import permutations
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
@@ -54,10 +55,12 @@ __all__ = [
     "RandomResizedCrop3D",
     "RandomRotate90_3D",
     "Resize3D",
+    "TransposeAxes3D",
 ]
 
 NUM_DIMENSIONS: Final = 3
 AxisIndex3D = Literal[0, 1, 2]
+AxisOrder3D = tuple[AxisIndex3D, AxisIndex3D, AxisIndex3D]
 AxisPair3D = tuple[AxisIndex3D, AxisIndex3D]
 RotationCount3D = Literal[0, 1, 2, 3]
 AxisName3D = Literal["x", "y", "z"]
@@ -70,7 +73,7 @@ PositiveAxisRange3D = Annotated[
 AxisRanges3D = dict[AxisName3D, AxisRange3D]
 PositiveAxisRanges3D = dict[AxisName3D, PositiveAxisRange3D]
 DEFAULT_ROTATION_AXIS_PAIRS: tuple[AxisPair3D, ...] = ((0, 1), (0, 2), (1, 2))
-DEFAULT_FLIP_AXES: tuple[AxisIndex3D, ...] = (0, 1, 2)
+SPATIAL_AXES_3D: tuple[AxisIndex3D, ...] = (0, 1, 2)
 AXIS_NAMES_3D: tuple[AxisName3D, ...] = ("x", "y", "z")
 
 
@@ -2312,7 +2315,7 @@ class Flip3D(Transform3D):
 
     def __init__(
         self,
-        axes: tuple[AxisIndex3D, ...] = DEFAULT_FLIP_AXES,
+        axes: tuple[AxisIndex3D, ...] = SPATIAL_AXES_3D,
         flip_axes: tuple[AxisIndex3D, ...] | None = None,
         p: float = 1.0,
     ):
@@ -2410,6 +2413,124 @@ class Flip3D(Transform3D):
         if self.flip_axes is None:
             raise ValueError("Cannot invert Flip3D in random mode. Set flip_axes for TTA.")
         return type(self)(axes=self.axes, flip_axes=self.flip_axes, p=1.0)
+
+
+def _axis_orders(axes: tuple[AxisIndex3D, ...]) -> tuple[AxisOrder3D, ...]:
+    return tuple(
+        (depth, height, width)
+        for depth, height, width in permutations(SPATIAL_AXES_3D)
+        if all(axis == source or axis in axes for axis, source in enumerate((depth, height, width)))
+    )
+
+
+class TransposeAxes3D(Transform3D):
+    """Permute spatial axes without flipping or interpolating voxels to train on scans stored in different
+    axis orders while preserving landmark alignment.
+
+    Swapping two axes reverses orientation and triggers configured label mappings. The identity and
+    cyclic permutations preserve orientation. The output can share storage with the input.
+
+    Args:
+        axes (tuple[int, ...]): Two or three distinct axes eligible for permutation. Depth, height and
+            width are numbered 0, 1 and 2. All permutations, including the identity, are equally likely.
+            Default: (0, 1, 2).
+        order (tuple[int, int, int] | None): Source axes in output depth, height and width order.
+            Axes outside `axes` must stay in place. Default: None (sample a permutation).
+        p (float): Probability of applying the transform. Default: 1.0.
+
+    Targets:
+        volume, volumes, mask3d, masks3d, keypoints, gradient3d, displacement3d, vector_field3d, normal3d
+
+    Image types:
+        uint8, float16, float32
+
+    Examples:
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> volume = np.zeros((2, 3, 5), dtype=np.float32)
+        >>> pipeline = A.Compose([A.TransposeAxes3D(order=(2, 0, 1))])
+        >>> pipeline(volume=volume)["volume"].shape
+        (5, 2, 3)
+
+    See Also:
+        - `CubicSymmetry`: Include rotations and reflections.
+        - `RandomRotate90_3D`: Rotate in a selected plane by multiples of 90 degrees.
+
+    """
+
+    _targets = VOLUME_GEOMETRIC_TARGETS
+    _sampling_spatial_rank = None
+
+    _target_apply_methods: ClassVar[Mapping[str, str]] = {
+        "volume": "apply_to_volume",
+        "mask3d": "apply_to_volume",
+        "masks3d": "apply_to_volumes",
+    }
+
+    class InitSchema(BaseTransformInitSchema):
+        axes: tuple[AxisIndex3D, ...]
+        order: AxisOrder3D | None
+
+        @model_validator(mode="after")
+        def _validate_axes(self) -> Self:
+            if len(self.axes) < 2 or len(set(self.axes)) != len(self.axes):
+                raise ValueError("axes must contain two or three distinct spatial axes")
+            if self.order is not None and self.order not in _axis_orders(self.axes):
+                raise ValueError("order must permute only the selected axes")
+            return self
+
+    def __init__(
+        self,
+        axes: tuple[AxisIndex3D, ...] = SPATIAL_AXES_3D,
+        order: AxisOrder3D | None = None,
+        p: float = 1.0,
+    ):
+        super().__init__(p=p)
+        self.axes = axes
+        self.order = order
+        self._orders = _axis_orders(axes) if order is None else ()
+
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        order = self.order if self.order is not None else sampling.py_random.choice(self._orders)
+        sampling.applied_overrides["order"] = order
+        return SampledParams(params={"order": order})
+
+    def _get_label_transform_name(self, **params: Any) -> str | None:
+        return "TransposeAxes3D" if params["order"] in ((0, 2, 1), (1, 0, 2), (2, 1, 0)) else None
+
+    def _reads_strided(self, key: str, value: np.ndarray) -> bool:
+        return True
+
+    def apply_to_volume(
+        self,
+        volume: Annotated[VolumeType, torch.Tensor],
+        order: AxisOrder3D,
+        **params: Any,
+    ) -> VolumeType:
+        return f3d.transpose_axes_3d(volume, order)
+
+    def apply_to_volumes(
+        self,
+        volumes: Annotated[np.ndarray, torch.Tensor],
+        order: AxisOrder3D,
+        **params: Any,
+    ) -> np.ndarray:
+        return f3d.transpose_axes_3d(volumes, order, batched=True)
+
+    def apply_to_keypoints(self, keypoints: np.ndarray, order: AxisOrder3D, **params: Any) -> np.ndarray:
+        return f3d.keypoints_transpose_axes_3d(keypoints, order)
+
+    def _apply_vector_field_target(self, target: str, field: np.ndarray, **params: Any) -> np.ndarray:
+        order = params["order"]
+        if order == SPATIAL_AXES_3D:
+            return field
+        return _apply_reindexed_vector_field_3d(field, _CUBE_AXIS_PROBE.transpose(order))
 
 
 class CubicSymmetry(Transform3D):

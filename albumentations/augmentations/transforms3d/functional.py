@@ -10,7 +10,7 @@ import math
 import random
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast
 
 import cv2
 import numpy as np
@@ -810,6 +810,29 @@ def cutout3d(
     for z1, y1, x1, z2, y2, x2 in holes:
         volume[z1:z2, y1:y2, x1:x2] = value
     return volume
+
+
+_VolumeT = TypeVar("_VolumeT", bound=np.ndarray | torch.Tensor)
+
+
+def transpose_axes_3d(volume: _VolumeT, order: tuple[int, int, int], *, batched: bool = False) -> _VolumeT:
+    """Reorder the depth, height and width axes of a volume or mask, preserving the optional channel axis."""
+    if isinstance(volume, torch.Tensor):
+        start = volume.ndim - 3
+        return cast("_VolumeT", volume.permute(*range(start), start + order[0], start + order[1], start + order[2]))
+    if batched:
+        axes = (0, order[0] + 1, order[1] + 1, order[2] + 1)
+        return cast("_VolumeT", volume.transpose(axes if volume.ndim == 4 else (*axes, 4)))
+    return cast("_VolumeT", volume.transpose(order if volume.ndim == 3 else (*order, 3)))
+
+
+def keypoints_transpose_axes_3d(keypoints: np.ndarray, order: tuple[int, int, int]) -> np.ndarray:
+    """Permute XYZ coordinates according to a depth, height and width permutation, preserving extra columns."""
+    result = keypoints.copy()
+    for destination, source in enumerate(reversed(order)):
+        if destination != 2 - source:
+            result[:, destination] = keypoints[:, 2 - source]
+    return result
 
 
 def rotate90_3d(

@@ -2881,8 +2881,9 @@ class PatchSwap3D(VolumeOnlyTransform):
 
     Args:
         patch_size (tuple[int, int, int]): Positive depth, height and width in voxels. Default: (4, 8, 8).
-        starts (tuple[tuple[int, int, int], tuple[int, int, int]] | None): Two nonnegative origins in
-            (depth, height, width) order. The cuboids may touch but cannot overlap. Default: None (random).
+        starts (tuple[tuple[int, int, int], tuple[int, int, int]] | Literal["identity"] | None): Two
+            nonnegative origins in (depth, height, width) order. The cuboids may touch but cannot overlap.
+            Use "identity" to keep the input unchanged even when a swap would fit. Default: None (random).
         p (float): Probability of applying the swap. Default: 0.5.
 
     Targets:
@@ -2909,18 +2910,18 @@ class PatchSwap3D(VolumeOnlyTransform):
 
     class InitSchema(BaseTransformInitSchema):
         patch_size: Annotated[tuple[int, int, int], AfterValidator(check_range_bounds(1, None))]
-        starts: PatchPair3D | None
+        starts: PatchPair3D | Literal["identity"] | None
 
         @model_validator(mode="after")
         def _validate_disjoint_patches(self) -> Self:
-            if self.starts is not None and _patches_overlap(self.starts, self.patch_size):
+            if isinstance(self.starts, tuple) and _patches_overlap(self.starts, self.patch_size):
                 raise ValueError("starts must define two non-overlapping patches")
             return self
 
     def __init__(
         self,
         patch_size: tuple[int, int, int] = (4, 8, 8),
-        starts: PatchPair3D | None = None,
+        starts: PatchPair3D | Literal["identity"] | None = None,
         p: float = 0.5,
     ):
         super().__init__(p=p)
@@ -2935,14 +2936,22 @@ class PatchSwap3D(VolumeOnlyTransform):
         sampling: SamplingContext,
     ) -> SampledParams:
         starts = self.starts
-        if starts is None:
-            depth, height, width = _sampling_volume_shape(targets)
-            patch_depth, patch_height, patch_width = self.patch_size
-            limits = (depth - patch_depth, height - patch_height, width - patch_width)
-            corners = ((0, 0, 0), limits)
-            if min(limits) < 0 or _patches_overlap(corners, self.patch_size):
-                return SampledParams(params={"starts": None})
+        if starts == "identity":
+            return SampledParams(params={"starts": None})
+        depth, height, width = _sampling_volume_shape(targets)
+        patch_depth, patch_height, patch_width = self.patch_size
+        limits = (depth - patch_depth, height - patch_height, width - patch_width)
+        corners = ((0, 0, 0), limits)
+        cannot_fit = (
+            min(limits) < 0 or _patches_overlap(corners, self.patch_size)
+            if starts is None
+            else any(max(a, b) > end for a, b, end in zip(*starts, limits, strict=True))
+        )
+        if cannot_fit:
+            sampling.applied_overrides["starts"] = "identity"
+            return SampledParams(params={"starts": None})
 
+        if starts is None:
             # One flat draw selects two independent origins, including the last legal start on every axis.
             columns = limits[2] + 1
             plane = columns * (limits[1] + 1)

@@ -1193,6 +1193,7 @@ _PARAMETER_MODE_SPECS: list[tuple[str, type[A.BasicTransform], dict[str, Any]]] 
     ("fixed-element", A.RandomRotate90, {"group_element": "r90"}),
     ("subset-elements", A.RandomRotate90, {"group_elements": ("r90", "r270")}),
     ("fixed-axis-rotation", A.RandomRotate90_3D, {"axis_pair": (0, 2), "group_element": "r90"}),
+    ("identity", A.PatchSwap3D, {"starts": "identity"}),
     ("fixed-patches", A.PatchSwap3D, {"starts": ((0, 0, 0), (2, 0, 0))}),
     ("single-axis", A.Flip3D, {"single_axis": True}),
     ("fixed-axes", A.Flip3D, {"flip_axes": (0, 2)}),

@@ -50,8 +50,14 @@ def test_patch_swap_moves_exactly_two_disjoint_boxes_and_replays(shape):
 )
 def test_patch_swap_does_not_truncate_patches(kwargs):
     source = np.arange(12, dtype=np.uint8).reshape(1, 3, 4)
-    result = A.Compose([A.PatchSwap3D(**kwargs, p=1)])(volume=source)
+    pipeline = A.Compose([A.PatchSwap3D(**kwargs, p=1)], save_applied_params=True)
+    result = pipeline(volume=source)
     np.testing.assert_array_equal(result["volume"], source)
+    larger = np.arange(4 * 6 * 8, dtype=np.uint8).reshape(4, 6, 8)
+    replay = A.Compose.from_applied_transforms(json.loads(json.dumps(result["applied_transforms"])))
+    np.testing.assert_array_equal(replay(volume=larger)["volume"], larger)
+    restored = A.from_dict(A.to_dict(replay))
+    np.testing.assert_array_equal(restored(volume=larger)["volume"], larger)
 
 
 @pytest.mark.parametrize(

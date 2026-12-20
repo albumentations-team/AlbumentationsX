@@ -382,6 +382,7 @@ Use their public names through `albumentations`, such as `A.GibbsRinging` and `A
 | [RandomResizedCrop3D](https://albumentations.ai/explore/transform/RandomResizedCrop3D/) | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [RandomRotate90_3D](https://albumentations.ai/explore/transform/RandomRotate90_3D/)     | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [Resize3D](https://albumentations.ai/explore/transform/Resize3D/)                       | ✓      | ✓       | ✓      | ✓       | ✓         |
+| [TransposeAxes3D](https://albumentations.ai/explore/transform/TransposeAxes3D/)         | ✓      | ✓       | ✓      | ✓       | ✓         |
 
 ### Semantic segmentation on the Inria dataset
 

@@ -663,6 +663,7 @@ _BASE_CASE_SPECS: list[list[Any]] = [
         },
     ],
     [A.CubicSymmetry, {}],
+    [A.TransposeAxes3D, {"axes": (0, 2)}],
     [A.Flip3D, {"axes": (0, 2)}],
     [A.RandomRotate90_3D, {"axis_pairs": ((0, 2),)}],
     [A.AtLeastOneBBoxRandomCrop, {"height": 80, "width": 80, "erosion_factor": 0.2}],
@@ -920,6 +921,7 @@ _PARAMETER_MODE_SPECS: list[tuple[str, type[A.BasicTransform], dict[str, Any]]] 
         A.ElasticTransform3D,
         {"interpolation": cv2.INTER_NEAREST},
     ),
+    ("fixed-order", A.TransposeAxes3D, {"axes": (0, 1, 2), "order": (2, 0, 1)}),
     ("wide-alpha", A.Enhance, {"alpha_range": (0.2, 0.8)}),
     ("explicit-mask", A.Equalize, {"mask": np.ones((128, 128, 1), dtype=np.uint8), "mask_params": ("mask",)}),
     ("fixed-fill-and-shape", A.Erasing, {"scale": (0.1, 0.2), "ratio": (0.8, 1.2), "fill": 11, "fill_mask": 2}),
@@ -1401,6 +1403,7 @@ _EXACT_TRANSFORMS = {
     A.Resize,
     A.Resize3D,
     A.Transpose,
+    A.TransposeAxes3D,
     A.UniformTemporalSubsample,
     A.VerticalFlip,
 }

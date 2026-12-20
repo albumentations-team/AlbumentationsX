@@ -248,6 +248,7 @@ VOLUME_ALIAS_TO_TRANSFORM = {
     "center_crop3d": "CenterCrop3D",
     "coarse_dropout3d": "CoarseDropout3D",
     "cubic_symmetry": "CubicSymmetry",
+    "transpose_axes_3d": "TransposeAxes3D",
     "flip3d": "Flip3D",
     "grid_shuffle3d": "GridShuffle3D",
     "pad3d": "Pad3D",

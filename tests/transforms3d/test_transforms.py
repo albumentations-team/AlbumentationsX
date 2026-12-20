@@ -1,3 +1,4 @@
+from itertools import permutations
 from typing import Any
 from unittest.mock import Mock
 
@@ -1707,3 +1708,55 @@ def test_flip3d_rejects_invalid_configuration(kwargs):
 def test_flip3d_random_mode_cannot_be_inverted():
     with pytest.raises(ValueError, match="random mode"):
         A.Flip3D().inverse()
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+@pytest.mark.parametrize("shape", [(1, 3, 5), (2, 3, 5, 2)])
+def test_transpose_axes_3d_alignment(order, shape):
+    volume = np.random.default_rng(137).random(shape, dtype=np.float32)
+    mask = np.zeros(shape[:3], dtype=np.uint8)
+    point = (shape[0] - 1, 2, 3)
+    mask[point] = 7
+    field = np.broadcast_to(np.array([1, 2, 3], dtype=np.float32), (*mask.shape, 3))
+    pipeline = A.Compose([A.TransposeAxes3D(order=order)], keypoint_params=A.KeypointParams(coord_format="xyz"))
+    result = pipeline(
+        volume=volume, mask3d=mask, keypoints=np.asarray([point[::-1]], dtype=np.float32), vector_field3d=field
+    )
+    np.testing.assert_array_equal(result["volume"], np.moveaxis(volume, order, (0, 1, 2)))
+    np.testing.assert_array_equal(result["mask3d"], mask.transpose(order))
+    expected = tuple(point[axis] for axis in order)
+    np.testing.assert_array_equal(result["keypoints"], [expected[::-1]])
+    np.testing.assert_array_equal(result["vector_field3d"][expected], [3 - axis for axis in reversed(order)])
+
+
+@pytest.mark.parametrize("axes", [(0, 1), (0, 2), (1, 2), (0, 1, 2)])
+def test_transpose_axes_3d_samples_only_selected_axes(axes):
+    pipeline = A.Compose([A.TransposeAxes3D(axes=axes)], seed=137)
+    volume = np.zeros((1, 2, 3), dtype=np.uint8)
+    shapes = {pipeline(volume=volume)["volume"].shape for _ in range(137)}
+    assert shapes == {
+        shape
+        for shape in permutations(volume.shape)
+        if all(shape[i] == length for i, length in enumerate(volume.shape) if i not in axes)
+    }
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"axes": ()}, {"axes": (0, 0)}, {"axes": (1, 3)}, {"order": (1, 1, 2)}, {"axes": (0, 1), "order": (2, 1, 0)}],
+)
+def test_transpose_axes_3d_invalid_configuration(kwargs):
+    with pytest.raises(ValueError):
+        A.TransposeAxes3D(**kwargs)
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_transpose_axes_3d_maps_labels_only_when_orientation_changes(order):
+    mask = np.full((2, 3, 4), 2, dtype=np.uint8)
+    result = A.Compose(
+        [A.TransposeAxes3D(order=order)],
+        semantic_mask_label_mappings={"TransposeAxes3D": {2: 3, 3: 2}},
+    )(volume=mask.copy(), mask3d=mask)
+    expected_label = 3 if np.linalg.det(np.eye(3)[list(order)]) < 0 else 2
+    np.testing.assert_array_equal(result["mask3d"], expected_label)
+    np.testing.assert_array_equal(mask, 2)

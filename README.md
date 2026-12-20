@@ -378,6 +378,7 @@ Use their public names through `albumentations`, such as `A.GibbsRinging` and `A
 | [GridShuffle3D](https://albumentations.ai/explore/transform/GridShuffle3D/)             | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [Pad3D](https://albumentations.ai/explore/transform/Pad3D/)                             | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [PadIfNeeded3D](https://albumentations.ai/explore/transform/PadIfNeeded3D/)             | ✓      | ✓       | ✓      | ✓       | ✓         |
+| [PatchSwap3D](https://albumentations.ai/explore/transform/PatchSwap3D/)                 | ✓      | ✓       |        |         |           |
 | [RandomCrop3D](https://albumentations.ai/explore/transform/RandomCrop3D/)               | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [RandomResizedCrop3D](https://albumentations.ai/explore/transform/RandomResizedCrop3D/) | ✓      | ✓       | ✓      | ✓       | ✓         |
 | [RandomRotate90_3D](https://albumentations.ai/explore/transform/RandomRotate90_3D/)     | ✓      | ✓       | ✓      | ✓       | ✓         |

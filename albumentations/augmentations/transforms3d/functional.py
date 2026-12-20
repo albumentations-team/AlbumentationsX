@@ -15,12 +15,13 @@ from typing import Any, Literal, TypeVar, cast
 import cv2
 import numpy as np
 import torch
-from albucore import clip, pad3d, remap3d, resize3d, warp_affine3d
+from albucore import ImageInputT, clip, pad3d, remap3d, resize3d, warp_affine3d
 from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array, round_fill
+from albumentations.core.memory_layout import c_order_copy
 from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
 from albumentations.core.utils import get_volume_shape
 
@@ -1220,6 +1221,32 @@ def shuffle_tiles_within_shape_groups_3d(
             mapping[old_idx] = new_idx
 
     return mapping
+
+
+def swap_patches_3d(
+    volume: ImageInputT,
+    patch_size: tuple[int, int, int],
+    starts: tuple[tuple[int, int, int], tuple[int, int, int]],
+) -> ImageInputT:
+    """Exchange disjoint cuboids across all channels and batch items without modifying the source."""
+    first, second = starts
+    shape = volume.shape[-3:] if isinstance(volume, torch.Tensor) else volume.shape[-4:-1]
+    if any(max(a, b) + size > length for a, b, size, length in zip(first, second, patch_size, shape, strict=True)):
+        return volume
+    dz, dy, dx = patch_size
+    z1, y1, x1 = first
+    z2, y2, x2 = second
+    left = (slice(z1, z1 + dz), slice(y1, y1 + dy), slice(x1, x1 + dx))
+    right = (slice(z2, z2 + dz), slice(y2, y2 + dy), slice(x2, x2 + dx))
+    if isinstance(volume, torch.Tensor):
+        result = volume.clone()
+        result[..., *left] = volume[..., *right]
+        result[..., *right] = volume[..., *left]
+        return cast("ImageInputT", result)
+    output = volume.copy() if volume.flags.c_contiguous else c_order_copy(volume)
+    output[..., *left, :] = volume[..., *right, :]
+    output[..., *right, :] = volume[..., *left, :]
+    return cast("ImageInputT", output)
 
 
 def swap_tiles_on_volume(

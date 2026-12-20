@@ -1,0 +1,67 @@
+import json
+
+import numpy as np
+import pytest
+import torch
+
+import albumentations as A
+
+
+@pytest.mark.parametrize("as_tensor", [False, True])
+def test_patch_swap_exchanges_all_channels_across_the_batch(as_tensor):
+    source = np.arange(2 * 3 * 4 * 5 * 2, dtype=np.uint8).reshape(2, 3, 4, 5, 2)
+    if not as_tensor:
+        source = source[:, :, :, ::-1]
+    original = source.copy()
+    expected = source.copy()
+    expected[:, :2, :2, 1:4] = source[:, 1:3, 2:4, 2:5]
+    expected[:, 1:3, 2:4, 2:5] = source[:, :2, :2, 1:4]
+    volumes = torch.from_numpy(source).movedim(-1, 1) if as_tensor else source
+    masks = volumes[:, 0] if as_tensor else source[..., 0]
+    transform = A.PatchSwap3D(patch_size=(2, 2, 3), starts=((0, 0, 1), (1, 2, 2)), p=1)
+    result = A.Compose([transform])(volumes=volumes, masks3d=masks)
+    actual = result["volumes"].movedim(1, -1).numpy() if as_tensor else result["volumes"]
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(result["masks3d"], masks)
+    np.testing.assert_array_equal(source, original)
+
+
+@pytest.mark.parametrize("shape", [(1, 2, 6), (3, 4, 7, 2)])
+def test_patch_swap_moves_exactly_two_disjoint_boxes_and_replays(shape):
+    volume = np.linspace(0, 1, np.prod(shape), dtype=np.float32).reshape(shape)
+    pipeline = A.Compose([A.PatchSwap3D(patch_size=(1, 2, 3), p=1)], seed=137, save_applied_params=True)
+    for _ in range(12):
+        result = pipeline(volume=volume)
+        swapped = result["volume"]
+        assert np.count_nonzero(volume != swapped) == 12 * (shape[-1] if volume.ndim == 4 else 1)
+        np.testing.assert_array_equal(np.sort(swapped, axis=None), volume.ravel())
+        replay = A.Compose.from_applied_transforms(json.loads(json.dumps(result["applied_transforms"])))
+        np.testing.assert_array_equal(replay(volume=volume)["volume"], swapped)
+        np.testing.assert_array_equal(replay(volume=swapped)["volume"], volume)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"patch_size": (2, 1, 1)},
+        {"patch_size": (1, 2, 3)},
+        {"patch_size": (1, 1, 2), "starts": ((0, 0, 0), (0, 0, 3))},
+    ],
+)
+def test_patch_swap_does_not_truncate_patches(kwargs):
+    source = np.arange(12, dtype=np.uint8).reshape(1, 3, 4)
+    result = A.Compose([A.PatchSwap3D(**kwargs, p=1)])(volume=source)
+    np.testing.assert_array_equal(result["volume"], source)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"patch_size": (1, 0, 3)},
+        {"starts": ((0, 0, 0), (-1, 0, 0))},
+        {"patch_size": (2, 3, 4), "starts": ((0, 0, 0), (1, 2, 3))},
+    ],
+)
+def test_patch_swap_rejects_invalid_geometry(kwargs):
+    with pytest.raises(ValueError):
+        A.PatchSwap3D(**kwargs)

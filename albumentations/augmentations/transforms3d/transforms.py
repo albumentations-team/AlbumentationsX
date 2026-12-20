@@ -14,7 +14,7 @@ from typing import Annotated, Any, ClassVar, Final, Literal, Self, cast
 
 import numpy as np
 import torch
-from albucore import flip_volume
+from albucore import ImageInputT, flip_volume
 from pydantic import AfterValidator, field_validator, model_validator
 
 from albumentations.augmentations.crops._sampling import SamplingMethod, sample_3d_crop_shape
@@ -29,7 +29,7 @@ from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
 from albumentations.core.transform_params import SampledParams, SampledParamsError, TargetSet
-from albumentations.core.transforms_interface import BaseTransformInitSchema, Transform3D
+from albumentations.core.transforms_interface import BaseTransformInitSchema, Transform3D, VolumeOnlyTransform
 from albumentations.core.type_definitions import (
     C4_INVERSE,
     CV2_BORDER_CONSTANT,
@@ -52,6 +52,7 @@ __all__ = [
     "GridShuffle3D",
     "Pad3D",
     "PadIfNeeded3D",
+    "PatchSwap3D",
     "RandomCrop3D",
     "RandomResizedCrop3D",
     "RandomRotate90_3D",
@@ -2854,6 +2855,124 @@ class RandomRotate90_3D(Transform3D):  # noqa: N801 - Public API name specified 
             group_element=C4_INVERSE[self.group_element],
             p=1.0,
         )
+
+
+PatchOrigin3D = Annotated[tuple[int, int, int], AfterValidator(check_range_bounds(0, None))]
+PatchPair3D = tuple[PatchOrigin3D, PatchOrigin3D]
+
+
+def _patches_overlap(starts: PatchPair3D, patch_size: tuple[int, int, int]) -> bool:
+    first, second = starts
+    return (
+        abs(first[0] - second[0]) < patch_size[0]
+        and abs(first[1] - second[1]) < patch_size[1]
+        and abs(first[2] - second[2]) < patch_size[2]
+    )
+
+
+class PatchSwap3D(VolumeOnlyTransform):
+    """Exchange two disjoint cuboids within a volume to disrupt local context while preserving voxel values
+    for self-supervised restoration tasks.
+
+    The same regions move in every channel and every volume in a batch. Masks and annotations stay in
+    place. If a patch is too large, two disjoint patches cannot fit, or a fixed patch extends outside the
+    volume, the input is unchanged. After eight overlapping draws, the transform uses opposite
+    corners so even tightly packed volumes have a bounded sampling cost.
+
+    Args:
+        patch_size (tuple[int, int, int]): Positive depth, height and width in voxels. Default: (4, 8, 8).
+        starts (tuple[tuple[int, int, int], tuple[int, int, int]] | None): Two nonnegative origins in
+            (depth, height, width) order. The cuboids may touch but cannot overlap. Default: None (random).
+        p (float): Probability of applying the swap. Default: 0.5.
+
+    Targets:
+        volume, volumes
+
+    Image types:
+        uint8, float16, float32
+
+    Examples:
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> volume = np.arange(8, dtype=np.uint8).reshape(1, 2, 4)
+        >>> swap = A.PatchSwap3D(patch_size=(1, 2, 2), p=1)
+        >>> A.Compose([swap])(volume=volume)["volume"].tolist()
+        [[[2, 3, 0, 1], [6, 7, 4, 5]]]
+
+    See Also:
+        - `GridShuffle3D`: Rearrange whole grid cells together with their annotations.
+        - `CoarseDropout3D`: Replace regions with a fill value.
+
+    """
+
+    _target_apply_methods: ClassVar[Mapping[str, str]] = {"volumes": "apply_to_volume"}
+
+    class InitSchema(BaseTransformInitSchema):
+        patch_size: Annotated[tuple[int, int, int], AfterValidator(check_range_bounds(1, None))]
+        starts: PatchPair3D | None
+
+        @model_validator(mode="after")
+        def _validate_disjoint_patches(self) -> Self:
+            if self.starts is not None and _patches_overlap(self.starts, self.patch_size):
+                raise ValueError("starts must define two non-overlapping patches")
+            return self
+
+    def __init__(
+        self,
+        patch_size: tuple[int, int, int] = (4, 8, 8),
+        starts: PatchPair3D | None = None,
+        p: float = 0.5,
+    ):
+        super().__init__(p=p)
+        self.patch_size = patch_size
+        self.starts = starts
+
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        starts = self.starts
+        if starts is None:
+            depth, height, width = _sampling_volume_shape(targets)
+            patch_depth, patch_height, patch_width = self.patch_size
+            limits = (depth - patch_depth, height - patch_height, width - patch_width)
+            corners = ((0, 0, 0), limits)
+            if min(limits) < 0 or _patches_overlap(corners, self.patch_size):
+                return SampledParams(params={"starts": None})
+
+            # One flat draw selects two independent origins, including the last legal start on every axis.
+            columns = limits[2] + 1
+            plane = columns * (limits[1] + 1)
+            count = plane * (limits[0] + 1)
+            for _ in range(8):
+                first, second = divmod(sampling.py_random.randrange(count * count), count)
+                first_z, first_plane = divmod(first, plane)
+                second_z, second_plane = divmod(second, plane)
+                first_y, first_x = divmod(first_plane, columns)
+                second_y, second_x = divmod(second_plane, columns)
+                starts = ((first_z, first_y, first_x), (second_z, second_y, second_x))
+                if not _patches_overlap(starts, self.patch_size):
+                    break
+            else:
+                starts = corners
+            sampling.applied_overrides["starts"] = starts
+        return SampledParams(params={"starts": starts})
+
+    def _reads_strided(self, key: str, value: np.ndarray) -> bool:
+        return True
+
+    def apply_to_volume(
+        self,
+        volume: Annotated[ImageInputT, torch.Tensor],
+        starts: PatchPair3D | None,
+        **params: Any,
+    ) -> ImageInputT:
+        if starts is None:
+            return volume
+        return f3d.swap_patches_3d(volume, self.patch_size, starts)
 
 
 class GridShuffle3D(Transform3D):

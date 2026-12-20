@@ -34,7 +34,7 @@ from tools.verify_dependency_licenses import (
     requirement_components,
 )
 
-LICENSE_NAME = re.compile(r"^(licen[cs]e|notice|copying|copyright|authors)(?:[._-]|$)", re.IGNORECASE)
+LICENSE_NAME = re.compile(r"(?:^|[._-])(?:licen[cs]e|notice|copying|copyright|authors)(?:[._-]|$)", re.IGNORECASE)
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 
@@ -100,7 +100,7 @@ def _evidence_path(path: str) -> bool:
     return (
         path.endswith(("/METADATA", "/PKG-INFO"))
         or ".dist-info/licenses/" in path
-        or any(LICENSE_NAME.match(part) for part in parts)
+        or any(LICENSE_NAME.search(part) for part in parts)
     )
 
 

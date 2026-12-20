@@ -46,7 +46,7 @@ except ModuleNotFoundError as e:
     msg = (
         "AlbumentationsX requires PyTorch when it is imported.\n\n"
         "Install the PyTorch build for your platform first. For Linux CPU-only:\n"
-        '  pip install "torch>=2.13.0" --index-url https://download.pytorch.org/whl/cpu\n\n'
+        '  pip install "torch>=2.16.0" --index-url https://download.pytorch.org/whl/cpu\n\n'
         "Then install AlbumentationsX with an OpenCV extra:\n"
         '  pip install "albumentationsx[headless]"\n\n'
         "Use PyTorch's platform-specific command for CUDA or MPS, and replace "

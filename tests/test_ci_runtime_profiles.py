@@ -104,9 +104,9 @@ def test_runtime_dependencies_must_declare_lower_bounds() -> None:
 @pytest.mark.parametrize(
     ("dependency", "prohibited"),
     [
-        ("pytorch>=2.13.0", True),
+        ("pytorch>=2.16.0", True),
         ("torchvision>=0.24", True),
-        ("conda-forge::pytorch>=2.13.0", True),
+        ("conda-forge::pytorch>=2.16.0", True),
         ("conda-forge::torchvision >=0.24", True),
         ("conda-forge/linux-64::torchvision", True),
         ("https://conda.anaconda.org/pytorch::pytorch", True),

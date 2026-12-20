@@ -130,6 +130,19 @@ def test_changed_or_incomplete_evidence_stops_review(tmp_path: Path, wheel: bool
     assert registry == _registry()
 
 
+def test_sdist_includes_prefixed_license_in_review(tmp_path: Path) -> None:
+    path = "src/dragon4_LICENSE.txt"
+    package = _package(
+        tmp_path,
+        "1.0",
+        wheel=False,
+        metadata=f"Name: example-package\nVersion: 1.0\nLicense: MIT\nLicense-File: {path}\n",
+        extra_files={f"example_package-1.0/{path}": b"Component license"},
+    )
+    evidence = update.package_evidence(package, tmp_path, _registry()["components"][0])
+    assert evidence[0]["files"][path] == hashlib.sha256(b"Component license").hexdigest()
+
+
 def test_every_platform_wheel_is_checked_and_failed_review_is_atomic(tmp_path: Path) -> None:
     cache = tmp_path / "cache"
     baseline = _package(cache, "1.0")

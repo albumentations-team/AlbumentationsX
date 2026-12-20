@@ -42,7 +42,7 @@ suggests:
 
 test:
   requires:
-    - pytorch>=2.13.0
+    - pytorch>=2.16.0
   imports:
     - albumentations
 

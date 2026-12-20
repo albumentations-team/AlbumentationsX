@@ -1235,6 +1235,126 @@ def shuffle_tiles_within_shape_groups_3d(
     return mapping
 
 
+def _uint8_percentiles(data: NDArray[np.uint8], percentiles: tuple[float, float]) -> np.ndarray:
+    ranks = (np.asarray(percentiles, dtype=np.float64) / 100) * (data.size - 1)
+    # calcHist stores counts in float32, where integers through 2**24 are exact.
+    values = data.reshape(-1, 1)
+    if values.size <= 2**24:
+        counts = cv2.calcHist([values], [0], None, [256], [0, 256]).ravel()
+    else:
+        counts = np.bincount(values.ravel(), minlength=256)
+    cumulative = np.cumsum(counts, dtype=np.int64)
+    left = np.floor(ranks).astype(np.int64)
+    lower = np.searchsorted(cumulative, left, side="right")
+    upper = np.searchsorted(cumulative, np.ceil(ranks).astype(np.int64), side="right")
+    return np.rint(lower + (ranks - left) * (upper - lower)).astype(np.uint8)
+
+
+def _half_percentiles(data: NDArray[np.float16], percentiles: tuple[float, float]) -> np.ndarray:
+    counts = np.zeros(65536, dtype=np.int64)
+    bits = data.view(np.uint16)
+    for chunk in np.nditer(bits, flags=("external_loop", "buffered"), buffersize=32768):
+        bin_counts = np.bincount(chunk)
+        counts[: bin_counts.size] += bin_counts
+
+    # Negative half codes run in reverse numerical order. Accumulate both halves without an index table.
+    negatives = counts[32768:][::-1]
+    nonnegative = counts[:32768]
+    np.cumsum(negatives, out=negatives)
+    np.cumsum(nonnegative, out=nonnegative)
+    negative_count = int(negatives[-1])
+    nonnegative += negative_count
+
+    ranks = (np.asarray(percentiles, dtype=np.float64) / 100) * (data.size - 1)
+    lower_ranks = np.floor(ranks).astype(np.int64)
+    upper_ranks = np.ceil(ranks).astype(np.int64)
+    neighbors = np.stack((lower_ranks, upper_ranks))
+    codes = np.where(
+        neighbors < negative_count,
+        65535 - np.searchsorted(negatives, neighbors, side="right"),
+        np.searchsorted(nonnegative, neighbors, side="right"),
+    )
+    lower, upper = codes.astype(np.uint16).view(np.float16).astype(np.float64)
+    return (lower + (ranks - lower_ranks) * (upper - lower)).astype(np.float16)
+
+
+def _discrete_percentile_cutoffs(
+    data: NDArray[np.uint8] | NDArray[np.float16],
+    percentiles: tuple[float, float],
+    axis: tuple[int, ...] | None,
+    channel_axis: int,
+) -> np.ndarray:
+    if data.dtype == np.uint8:
+        image = cast("NDArray[np.uint8]", data)
+        if axis is None:
+            return _uint8_percentiles(image, percentiles)
+        return np.stack(
+            [_uint8_percentiles(channel, percentiles) for channel in np.moveaxis(image, channel_axis, 0)], axis=1
+        )
+
+    half = cast("NDArray[np.float16]", data)
+    if axis is None:
+        return _half_percentiles(half, percentiles)
+    return np.stack([_half_percentiles(channel, percentiles) for channel in np.moveaxis(half, channel_axis, 0)], axis=1)
+
+
+def _partition_half_percentiles(
+    data: NDArray[np.float16],
+    percentiles: tuple[float, float],
+    channel_axis: int | None,
+) -> np.ndarray:
+    rows = (
+        data.ravel()
+        if channel_axis is None
+        else np.moveaxis(data, channel_axis, 0).reshape(data.shape[channel_axis], -1)
+    )
+    ranks = (np.asarray(percentiles, dtype=np.float64) / 100) * (rows.shape[-1] - 1)
+    lower_ranks = np.floor(ranks).astype(np.int64)
+    upper_ranks = np.ceil(ranks).astype(np.int64)
+    clipped_ranks = np.concatenate((lower_ranks, upper_ranks))
+    neighbors = np.partition(rows, clipped_ranks, axis=-1)[..., clipped_ranks].astype(np.float64)
+    lower, upper = np.split(neighbors, 2, axis=-1)
+    return (lower + (ranks - lower_ranks) * (upper - lower)).astype(np.float16).T
+
+
+def clip_percentiles(
+    volume: ImageInputT,
+    percentiles: tuple[float, float],
+    scope: Literal["volume", "channel"],
+) -> ImageInputT:
+    """Clip only the tails of each chosen intensity distribution."""
+    if percentiles == (0, 100):
+        return volume
+    tensor_input = isinstance(volume, torch.Tensor)
+    data: VolumeType = tensor_to_numpy_storage(volume) if isinstance(volume, torch.Tensor) else volume
+    if not data.size:
+        return volume
+
+    channel_axis = 0 if tensor_input else -1
+    axis = None if scope == "volume" else (1, 2, 3) if tensor_input else (0, 1, 2)
+    if data.dtype == np.uint8:
+        cutoffs = _discrete_percentile_cutoffs(cast("NDArray[np.uint8]", data), percentiles, axis, channel_axis)
+    elif (
+        data.dtype == np.float16
+        and data.size >= 524_288
+        and (axis is None or data.size // data.shape[channel_axis] >= 131_072)
+    ):
+        # At this size the bounded histogram scratch fits within the ordinary percentile copy budget.
+        cutoffs = _discrete_percentile_cutoffs(cast("NDArray[np.float16]", data), percentiles, axis, channel_axis)
+    elif data.dtype == np.float16:
+        cutoffs = _partition_half_percentiles(
+            cast("NDArray[np.float16]", data), percentiles, channel_axis if axis is not None else None
+        )
+    else:
+        cutoffs = np.percentile(data, percentiles, axis=axis).astype(data.dtype)
+
+    lower, upper = cutoffs
+    if tensor_input and axis is not None:
+        lower, upper = lower.reshape(-1, 1, 1, 1), upper.reshape(-1, 1, 1, 1)
+    result = np.clip(data, lower, upper)
+    return cast("ImageInputT", numpy_to_tensor_storage(result) if tensor_input else result)
+
+
 def _add_half_intensity_offset(volume: torch.Tensor, offset: np.ndarray) -> torch.Tensor:
     # Apply the offset before rounding to half, especially when subtracting nearly equal values.
     return volume.float().add_(numpy_to_tensor_storage(np.asarray(offset, dtype=np.float32))).clamp_(0, 1).half()

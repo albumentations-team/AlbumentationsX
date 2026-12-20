@@ -274,7 +274,8 @@ class Invert(ImageOnlyTransform):
         - The output keeps the input dtype. The mean method clips floating-point values to [0, 1]
           and rounds uint8 values to the nearest integer (ties to even) within [0, 255].
           Clipping and rounding can prevent a second inversion from restoring the original.
-        - `InvertImg` is an alias for `Invert`.
+        - `InvertImg` is an alias for `Invert`. Existing `InvertImg` recipes still load. New recipes and
+          replay records use `Invert` with either spelling. Update older readers before sharing new records.
 
     Examples:
         >>> import albumentations as A
@@ -303,12 +304,12 @@ class Invert(ImageOnlyTransform):
             return fpixel.invert_around_mean(images, layout="NCHW")
         return fpixel.invert(images)
 
-    def apply_to_volume(self, volume: Annotated[VolumeType, torch.Tensor], **params: Any) -> VolumeType:
+    def apply_to_volume(self, volume: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
         if self.method == "mean":
             return fpixel.invert_around_mean(volume, layout="CDHW")
         return fpixel.invert(volume)
 
-    def apply_to_volumes(self, volumes: Annotated[np.ndarray, torch.Tensor], **params: Any) -> np.ndarray:
+    def apply_to_volumes(self, volumes: Annotated[ImageInputT, torch.Tensor], **params: Any) -> ImageInputT:
         if self.method == "mean":
             return fpixel.invert_around_mean(volumes, layout="NCDHW")
         return fpixel.invert(volumes)

@@ -26,7 +26,7 @@ from albumentations.core.random_utils import (
 
 if TYPE_CHECKING:
     from albumentations.core.binding import FrameBinding
-    from albumentations.core.composition import Compose
+    from albumentations.core.composition import BaseCompose, Compose, _CompiledChild
     from albumentations.core.utils import DataProcessor
 
 
@@ -547,6 +547,7 @@ class InvocationContext:
     _processor_sessions: dict[int, dict[str, Any]] | None = None
     active_processors: dict[str, Any] | None = None
     check_each_transform: tuple[DataProcessor[Any], ...] | None = None
+    post_transform_hook: tuple[object, _CompiledChild] | None = None
     _active_processors_by_id: dict[int, Any] | None = None
     _filtered_processor_ids: set[int] | None = None
     _sampling_context: SamplingContext | None = None
@@ -753,6 +754,19 @@ class InvocationContext:
         else:
             context.applied_overrides = applied_overrides
         return context
+
+    def run_post_transform_hook(
+        self, owner: BaseCompose, child: _CompiledChild, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Expose the current edge only while its one-argument annotation hook runs."""
+        previous = self.post_transform_hook
+        self.post_transform_hook = (owner.invocation_key, child)
+        try:
+            return owner.check_data_post_transform(data)
+        finally:
+            self.post_transform_hook = previous
+            # The hook may have changed rows after delegating, invalidating even earlier checks.
+            self._filtered_processor_ids = None
 
     def mark_processor_filtered(self, configured_processor: object) -> None:
         """Remember that this policy filtered after a node so root finalization avoids scanning,

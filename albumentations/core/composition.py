@@ -1281,6 +1281,14 @@ class BaseCompose(InvocationRngOwner, Serializable):
         if trace is not None:
             self._emit_skipped_trace_subtree(trace, self, trace.node_path, status)
 
+    def _delegated_filter_context(self) -> tuple[InvocationContext | None, _CompiledChild | None]:
+        """Recover the edge for super() without borrowing another container's filter policy."""
+        active = get_current_invocation()
+        hook = None if active is None else active.post_transform_hook
+        if hook is None or hook[0] is not self.invocation_key:
+            return None, None
+        return active, hook[1]
+
     def check_data_post_transform(
         self,
         data: dict[str, Any],
@@ -1305,9 +1313,11 @@ class BaseCompose(InvocationRngOwner, Serializable):
             dict[str, Any]: Filtered data dictionary
 
         """
-        # A one-argument override can call super() and then change the annotations.
-        # Share the active sessions, but only mark explicit scheduler calls as filtered.
-        active = invocation if invocation is not None else get_current_invocation()
+        active = invocation
+        if invocation is None:
+            active, edge = self._delegated_filter_context()
+            if transform is None and compiled_child is None:
+                compiled_child = edge
         checks = self.check_each_transform if active is None else active.check_each_transform
         if not checks:
             return data
@@ -1332,14 +1342,13 @@ class BaseCompose(InvocationRngOwner, Serializable):
             proc = configured_proc if proc is None else proc
             if binding is not None and "bboxes" in binding and isinstance(proc, BboxProcessor):
                 self._bbox_filter_with_mirror(proc, data, shape, binding)
-                if invocation is not None:
-                    invocation.mark_processor_filtered(configured_proc)
-                continue
-            for data_name, data_value in data.items():
-                if data_name in proc.data_fields or (
-                    data_name in self._additional_targets and self._additional_targets[data_name] in proc.data_fields
-                ):
-                    data[data_name] = proc.filter(data_value, shape)
+            else:
+                for data_name, data_value in data.items():
+                    if data_name in proc.data_fields or (
+                        data_name in self._additional_targets
+                        and self._additional_targets[data_name] in proc.data_fields
+                    ):
+                        data[data_name] = proc.filter(data_value, shape)
             if invocation is not None:
                 invocation.mark_processor_filtered(configured_proc)
         return data
@@ -1351,19 +1360,16 @@ class BaseCompose(InvocationRngOwner, Serializable):
         compiled_child: _CompiledChild,
         invocation: InvocationContext | None,
     ) -> dict[str, Any]:
-        """Run post-node annotation policy, passing the transform only to the base scheduler so it can
-        make target-aware filtering decisions for affected annotations.
-
-        A custom Compose policy owns its full post-node boundary.  The base policy
-        receives the transform so it can schedule target-aware filtering.
-        """
+        """Schedule target-aware filters while preserving the single-argument custom hook."""
         root_policy = None if invocation is None else invocation.annotation_policy
         policy = self if root_policy is None else root_policy
         if type(policy).check_data_post_transform is BaseCompose.check_data_post_transform:
             if invocation is None or invocation.check_each_transform:
                 data = policy.check_data_post_transform(data, transform, compiled_child, invocation)
-        else:
+        elif invocation is None:
             data = policy.check_data_post_transform(data)
+        else:
+            data = invocation.run_post_transform_hook(policy, compiled_child, data)
         if root_policy is not None and (
             compiled_child.parent_finalizes_bboxes
             or (

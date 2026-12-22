@@ -180,7 +180,35 @@ def test_delegated_filter_respects_parent_crop_boundary(traced: bool, check_each
     assert result["labels"] == (["inside"] if check_each_transform else ["inside", "outside"])
 
 
-def test_delegated_filter_allows_final_check_after_override_changes_boxes() -> None:
+@pytest.mark.parametrize("traced", [False, True])
+def test_delegated_filter_waits_for_geometry_before_checking_area(traced: bool) -> None:
+    visited = []
+
+    class ObservingCompose(A.Compose):
+        def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
+            visited.append(data["image"].shape[:2])
+            return super().check_data_post_transform(data)
+
+    child = ObservingCompose([A.InvertImg(p=1), A.Resize(8, 16, p=1)])
+    parent = A.Compose(
+        [child],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=5, label_fields=["labels"]),
+    )
+    result = _run(
+        parent,
+        traced,
+        image=np.zeros((4, 8, 3), np.uint8),
+        bboxes=np.array([[1, 1, 3, 3]], np.float32),
+        labels=["x"],
+    )
+
+    assert visited == [(4, 8), (8, 16)]
+    np.testing.assert_array_equal(result["bboxes"], [[2, 2, 6, 6]])
+    assert result["labels"] == ["x"]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_delegated_filter_allows_final_check_after_override_changes_boxes(nested: bool) -> None:
     class NarrowingCompose(A.Compose):
         def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
             result = super().check_data_post_transform(data)
@@ -188,10 +216,9 @@ def test_delegated_filter_allows_final_check_after_override_changes_boxes() -> N
             boxes[:, 2] = (boxes[:, 0] + boxes[:, 2]) / 2
             return {**result, "bboxes": boxes}
 
-    pipeline = NarrowingCompose(
-        [A.HorizontalFlip(p=1)],
-        bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=5),
-    )
+    params = A.BboxParams(coord_format="pascal_voc", min_area=5)
+    child = NarrowingCompose([A.HorizontalFlip(p=1)], bbox_params=params)
+    pipeline = A.Compose([A.VerticalFlip(p=1), child], bbox_params=params) if nested else child
     result = pipeline(image=np.zeros((4, 8), np.uint8), bboxes=np.array([[1, 1, 5, 3]], np.float32))
 
     # The box passes the first check at area 8, then the override reduces it to area 4.

@@ -223,3 +223,48 @@ def test_delegated_filter_allows_final_check_after_override_changes_boxes(nested
 
     # The box passes the first check at area 8, then the override reduces it to area 4.
     assert result["bboxes"].shape == (0, 4)
+
+
+@pytest.mark.parametrize("compose_type", [A.Compose, _DelegatingCompose])
+@pytest.mark.parametrize("traced", [False, True])
+def test_child_binding_cannot_remove_independent_parent_masks(compose_type: type[A.Compose], traced: bool) -> None:
+    child = compose_type(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", check_each_transform=False),
+        instance_binding=["masks", "bboxes"],
+    )
+    parent = A.Compose([child], bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=5))
+    image = np.zeros((4, 8, 3), np.uint8)
+    masks = np.arange(32, dtype=np.uint8).reshape(1, 4, 8)
+    boxes = np.array([[1, 1, 3, 3]], np.float32)
+
+    nested = _run(parent, traced, image=image, bboxes=boxes, masks=masks)
+    direct = _run(child, traced, image=image, instances=[{"bbox": boxes[0], "mask": masks[0]}])
+
+    assert nested["bboxes"].shape == (0, 4)
+    np.testing.assert_array_equal(nested["masks"], masks[:, :, ::-1], strict=True)
+    np.testing.assert_array_equal(direct["instances"][0]["bbox"], [5, 1, 7, 3])
+    np.testing.assert_array_equal(direct["instances"][0]["mask"], masks[0, :, ::-1], strict=True)
+
+
+@pytest.mark.parametrize("compose_type", [A.Compose, _DelegatingCompose])
+@pytest.mark.parametrize("traced", [False, True])
+def test_final_filter_keeps_frame_owners_and_labels_together(compose_type: type[A.Compose], traced: bool) -> None:
+    with pytest.warns(UserWarning, match="Got processor for bboxes"):
+        child = compose_type(
+            [A.InvertImg(p=1)],
+            bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=5, label_fields=["labels"]),
+            frame_binding=["images", "frame_annotations"],
+        )
+    A.Compose([child])
+    annotations = [
+        {"bboxes": np.array([[1, 1, 3, 3]], np.float32), "labels": ["small"]},
+        {"bboxes": np.array([[1, 1, 5, 3]], np.float32), "labels": ["big"]},
+    ]
+    result = _run(child, traced, images=np.zeros((2, 4, 8, 3), np.uint8), frame_annotations=annotations)
+
+    first, second = result["frame_annotations"]
+    assert first["bboxes"].shape == (0, 4)
+    assert first["labels"] == []
+    np.testing.assert_array_equal(second["bboxes"], [[1, 1, 5, 3]])
+    assert second["labels"] == ["big"]

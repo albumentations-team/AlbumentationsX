@@ -1322,7 +1322,8 @@ class BaseCompose(InvocationRngOwner, Serializable):
         if not checks:
             return data
 
-        binding = getattr(self, "_instance_binding", None)
+        # An unbound root must not inherit a nested container's mask-to-box binding.
+        binding = getattr(self if active is None else active.annotation_policy, "_instance_binding", None)
         filter_processors = tuple(
             configured_proc
             for configured_proc in checks
@@ -3095,7 +3096,8 @@ class Compose(BaseCompose, HubMixin):
         if self._configured_processors:
             invocation = get_current_invocation()
             processors = self.processors
-            if invocation is not None and invocation.frame_state is not None:
+            if invocation is not None and invocation.frame_state is not None and invocation.frame_state.frame_columns:
+                self._finish_frame_filters(data, invocation)
                 self._detach_frame_columns(data, invocation.frame_state)
             # Bboxes run last, so a label field shared with keypoints returns their labels.
             for name, configured_processor in reversed(self._configured_processors.items()):
@@ -3194,6 +3196,20 @@ class Compose(BaseCompose, HubMixin):
                 and value.shape[TENSOR_CHANNEL_AXIS[canonical]] == 1
             ):
                 data[key] = torch.squeeze(value, dim=TENSOR_CHANNEL_AXIS[canonical])
+
+    def _finish_frame_filters(self, data: dict[str, Any], invocation: InvocationContext) -> None:
+        """Filter pending coordinate rows while their frame IDs and encoded labels still travel with them."""
+        shape = None
+        for name, processor in self.processors.items():
+            configured = self._configured_processors[name]
+            if invocation.was_processor_filtered(configured):
+                continue
+            for field in processor.data_fields:
+                if field in data:
+                    if shape is None:
+                        shape = get_shape(data)
+                    data[field] = processor.filter(data[field], shape)
+            invocation.mark_processor_filtered(configured)
 
     @staticmethod
     def _detach_frame_columns(data: dict[str, Any], state: FrameBinding) -> None:

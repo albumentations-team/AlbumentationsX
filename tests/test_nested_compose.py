@@ -8,6 +8,11 @@ import pytest
 import albumentations as A
 
 
+class _DelegatingCompose(A.Compose):
+    def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
+        return super().check_data_post_transform(data)
+
+
 def _run(pipeline: A.Compose, traced: bool, **data: Any) -> dict[str, Any]:
     return pipeline.run_with_trace(**data).data if traced else pipeline(**data)
 
@@ -136,3 +141,58 @@ def test_each_call_uses_its_own_filters_through_sequential(traced: bool) -> None
     np.testing.assert_array_equal(direct["bboxes"], [[5, 1, 7, 3]])
     for result in (direct, nested):
         np.testing.assert_array_equal(result["keypoints"], [[6, 2]])
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_delegated_filter_uses_root_min_area(traced: bool) -> None:
+    child = _DelegatingCompose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=5),
+    )
+    parent = A.Compose([child], bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=0))
+    image = np.zeros((4, 8), dtype=np.uint8)
+    boxes = np.array([[1, 1, 3, 3]], dtype=np.float32)
+
+    nested = _run(parent, traced, image=image, bboxes=boxes)
+    direct = _run(child, traced, image=image, bboxes=boxes)
+
+    np.testing.assert_array_equal(nested["bboxes"], [[5, 1, 7, 3]])
+    assert direct["bboxes"].shape == (0, 4)
+    np.testing.assert_array_equal(boxes, [[1, 1, 3, 3]])
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("check_each_transform", [True, False])
+def test_delegated_filter_respects_parent_crop_boundary(traced: bool, check_each_transform: bool) -> None:
+    child = _DelegatingCompose([A.Crop(0, 0, 50, 50), A.PadIfNeeded(100, 100)])
+    parent = A.Compose(
+        [child],
+        bbox_params=A.BboxParams(
+            coord_format="pascal_voc", label_fields=["labels"], check_each_transform=check_each_transform
+        ),
+    )
+    boxes = np.array([[0, 0, 10, 10], [60, 60, 70, 70]], dtype=np.float32)
+    result = _run(parent, traced, image=np.zeros((100, 100), np.uint8), bboxes=boxes, labels=["inside", "outside"])
+
+    # Padding brings the second box back into the image only when filtering is deferred.
+    expected = [[25, 25, 35, 35]] if check_each_transform else [[25, 25, 35, 35], [85, 85, 95, 95]]
+    np.testing.assert_array_equal(result["bboxes"], np.array(expected, dtype=np.float32), strict=True)
+    assert result["labels"] == (["inside"] if check_each_transform else ["inside", "outside"])
+
+
+def test_delegated_filter_allows_final_check_after_override_changes_boxes() -> None:
+    class NarrowingCompose(A.Compose):
+        def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
+            result = super().check_data_post_transform(data)
+            boxes = result["bboxes"].copy()
+            boxes[:, 2] = (boxes[:, 0] + boxes[:, 2]) / 2
+            return {**result, "bboxes": boxes}
+
+    pipeline = NarrowingCompose(
+        [A.HorizontalFlip(p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", min_area=5),
+    )
+    result = pipeline(image=np.zeros((4, 8), np.uint8), bboxes=np.array([[1, 1, 5, 3]], np.float32))
+
+    # The box passes the first check at area 8, then the override reduces it to area 4.
+    assert result["bboxes"].shape == (0, 4)

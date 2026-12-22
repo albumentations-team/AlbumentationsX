@@ -1305,7 +1305,10 @@ class BaseCompose(InvocationRngOwner, Serializable):
             dict[str, Any]: Filtered data dictionary
 
         """
-        checks = self.check_each_transform if invocation is None else invocation.check_each_transform
+        # A one-argument override can call super() and then change the annotations.
+        # Share the active sessions, but only mark explicit scheduler calls as filtered.
+        active = invocation if invocation is not None else get_current_invocation()
+        checks = self.check_each_transform if active is None else active.check_each_transform
         if not checks:
             return data
 
@@ -1325,7 +1328,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         shape = get_shape(data)
 
         for configured_proc in filter_processors:
-            proc = None if invocation is None else invocation.get_processor_session(configured_proc)
+            proc = None if active is None else active.get_processor_session(configured_proc)
             proc = configured_proc if proc is None else proc
             if binding is not None and "bboxes" in binding and isinstance(proc, BboxProcessor):
                 self._bbox_filter_with_mirror(proc, data, shape, binding)

@@ -56,6 +56,38 @@ def test_direct_call_processes_boxes_after_nesting(
         np.testing.assert_array_equal(result["bboxes"], expected, strict=True)
 
 
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("trace_replay", [False, True])
+def test_replay_skipped_root_preserves_small_boxes_after_nesting(traced: bool, trace_replay: bool) -> None:
+    def params() -> A.BboxParams:
+        return A.BboxParams(coord_format="pascal_voc", min_area=5, label_fields=["labels"])
+
+    child = A.ReplayCompose([A.HorizontalFlip(p=1)], p=0, bbox_params=params(), save_key="saved")
+    parent = A.Compose([child], bbox_params=params())
+    image = np.arange(32, dtype=np.uint8).reshape(4, 8)
+    boxes = np.array([[1, 1, 3, 3]], np.float32)
+
+    # The parent runs its processors even when its only child skips.
+    nested = _run(parent, traced, image=image, bboxes=boxes.copy(), labels=["small"])
+    assert nested["bboxes"].shape == (0, 4)
+    assert nested["labels"] == []
+
+    direct = _run(child, traced, image=image, bboxes=boxes, labels=["small"])
+    np.testing.assert_array_equal(direct["bboxes"], [[1, 1, 3, 3]])
+    assert direct["labels"] == ["small"]
+
+    # Replay the child's own skipped call on a different area-four box.
+    sample = {"image": image.copy(), "bboxes": np.array([[4, 1, 6, 3]], np.float32), "labels": ["new"]}
+    if trace_replay:
+        replayed = A.ReplayCompose.replay_with_trace(direct["saved"], **sample).data
+    else:
+        replayed = A.ReplayCompose.replay(direct["saved"], **sample)
+    np.testing.assert_array_equal(replayed["bboxes"], [[4, 1, 6, 3]])
+    assert replayed["labels"] == ["new"]
+    for name, value in sample.items():
+        assert replayed[name] is value
+
+
 @pytest.mark.parametrize("compose_type", [A.Compose, A.ReplayCompose])
 @pytest.mark.parametrize("traced", [False, True])
 @pytest.mark.parametrize("step", [None, A.NoOp, A.HorizontalFlip])

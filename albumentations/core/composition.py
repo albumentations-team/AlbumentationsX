@@ -4649,6 +4649,9 @@ class ReplayCompose(Compose):
                     recorded[name] = changed
             if recorded:
                 data[self.save_key].setdefault(id(self), {})["label_metadata"] = recorded
+        if invocation is not None and self.p < 1.0 and not self.replay_mode:
+            # Reaching postprocess proves the root ran, even without visits or label metadata.
+            data[self.save_key].setdefault(id(self), None)
         return super().postprocess(data)
 
     def _new_invocation_context(
@@ -4677,8 +4680,8 @@ class ReplayCompose(Compose):
         invocation_seed: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Apply transforms and record params for replay. Stores in save_key; fill_with_params
-        and fill_applied complete serialized form for replay().
+        """Record the root decision and sampled parameters so replay can reproduce this call even when
+        every child skips its transformation.
 
         Args:
             *args (Any): Positional arguments are not supported.
@@ -4697,13 +4700,25 @@ class ReplayCompose(Compose):
             invocation_seed=invocation_seed,
             **kwargs,
         )
-        if self.replay_mode:
-            return result
-        serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, result[self.save_key])
-        self.fill_applied(serialized)
-        result[self.save_key] = serialized
+        if not self.replay_mode:
+            self._save_root_record(result)
         return result
+
+    def _save_root_record(self, data: dict[str, Any]) -> None:
+        params = data[self.save_key]
+        serialized = self.get_dict_with_id()
+        if self.p < 1.0 and id(self) not in params:
+            # Older flat records also said applied=False when the root ran but every child skipped.
+            self._fill_with_execution(serialized, None)
+            serialized["params"] = {"root_skipped": True}
+        else:
+            self.fill_with_params(serialized, params)
+            if "applied" not in serialized:
+                # Flat records need leaf flags. Visit snapshots already contain the complete tree.
+                for child in serialized["transforms"]:
+                    self.fill_applied(child)
+                serialized["applied"] = True
+        data[self.save_key] = serialized
 
     def apply_in_invocation(
         self,
@@ -4749,12 +4764,8 @@ class ReplayCompose(Compose):
             invocation_seed=invocation_seed,
             **data,
         )
-        if self.replay_mode:
-            return trace_result
-        serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, trace_result.data[self.save_key])
-        self.fill_applied(serialized)
-        trace_result.data[self.save_key] = serialized
+        if not self.replay_mode:
+            self._save_root_record(trace_result.data)
         return trace_result
 
     @staticmethod
@@ -4776,9 +4787,28 @@ class ReplayCompose(Compose):
         return {**encode_replay_value(_plain_replay_record(replay)), _JSON_RECORD_KEY: True}
 
     @staticmethod
+    def _force_replay_root(augs: TransformType, record: dict[str, Any]) -> bool:
+        """Keep the historical forced execution unless the record explicitly identifies a skipped root."""
+        if not isinstance(augs, ReplayCompose):
+            return True
+        params = record["params"]
+        if params is not None and "root_skipped" in params:
+            if params["root_skipped"] is not True or augs.applied_in_replay or augs.p >= 1.0:
+                raise ValueError("A skipped replay root requires root_skipped=True, applied=False and p < 1.")
+            return False
+        if not augs.applied_in_replay and augs.p < 1.0:
+            warnings.warn(
+                "This older ReplayCompose record cannot distinguish a skipped root from skipped children. "
+                "Replay will run the root and may filter annotations. Capture a new record for exact replay.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return True
+
+    @staticmethod
     def replay(saved_augmentations: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        """Replay saved augmentations. Restores pipeline from saved_augmentations via
-        _restore_for_replay; runs with force_apply=True. Use for TTA or reproducibility.
+        """Apply the recorded decisions to a compatible sample without resampling. A skipped root
+        preserves the new sample's original targets.
 
         Args:
             saved_augmentations (dict[str, Any]): A replay record, plain or from `to_json_ready`.
@@ -4787,10 +4817,15 @@ class ReplayCompose(Compose):
         Returns:
             dict[str, Any]: Dictionary with transformed data using saved parameters.
 
+        Warns:
+            UserWarning: An older record leaves the root decision ambiguous. Replay runs the root,
+                which can filter annotations.
+
         """
         saved_augmentations = _plain_replay_record(saved_augmentations)
         augs = ReplayCompose._restore_for_replay(saved_augmentations)
-        result = augs(force_apply=True, **kwargs)
+        force_apply = ReplayCompose._force_replay_root(augs, saved_augmentations)
+        result = augs(force_apply=force_apply, **kwargs)
         if isinstance(augs, ReplayCompose):
             result[augs.save_key] = copy.deepcopy(saved_augmentations)
         return result
@@ -4805,13 +4840,18 @@ class ReplayCompose(Compose):
         """Replay saved augmentations with a structural trace, exposing recorded decisions without resampling
         probabilities or storing observation configuration.
 
+        Warns:
+            UserWarning: An older record leaves the root decision ambiguous. Replay runs the root,
+                which can filter annotations.
+
         """
         saved_augmentations = _plain_replay_record(saved_augmentations)
         augs = ReplayCompose._restore_for_replay(saved_augmentations)
         if not isinstance(augs, Compose):
             msg = "A replay trace requires a serialized Compose or ReplayCompose pipeline"
             raise TypeError(msg)
-        result = augs.run_with_trace(options=options, force_apply=True, **data)
+        force_apply = ReplayCompose._force_replay_root(augs, saved_augmentations)
+        result = augs.run_with_trace(options=options, force_apply=force_apply, **data)
         if isinstance(augs, ReplayCompose):
             result.data[augs.save_key] = copy.deepcopy(saved_augmentations)
         return result

@@ -273,15 +273,18 @@ def test_final_filter_keeps_frame_owners_and_labels_together(compose_type: type[
 
 @pytest.mark.parametrize("compose_type", [A.Compose, _DelegatingCompose, A.ReplayCompose])
 @pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("check_each_transform", [True, False])
 @pytest.mark.parametrize("crop", [False, True], ids=["pad", "crop"])
-def test_deferred_frame_xyz_filter_uses_transformed_volume(
-    compose_type: type[A.Compose], traced: bool, crop: bool
+def test_frame_xyz_filter_uses_transformed_volume(
+    compose_type: type[A.Compose], traced: bool, check_each_transform: bool, crop: bool
 ) -> None:
     step = A.CenterCrop3D(size=(2, 4, 8), p=1) if crop else A.Pad3D(padding=(0, 0, 2), p=1)
     child = compose_type(
         [step],
         frame_binding=["images", "frame_annotations"],
-        keypoint_params=A.KeypointParams(coord_format="xyz", check_each_transform=False, label_fields=["labels"]),
+        keypoint_params=A.KeypointParams(
+            coord_format="xyz", check_each_transform=check_each_transform, label_fields=["labels"]
+        ),
     )
     A.Compose([child])
     sample = {
@@ -305,3 +308,49 @@ def test_deferred_frame_xyz_filter_uses_transformed_volume(
             assert first["labels"] == ["a"]
         np.testing.assert_array_equal(second["keypoints"], [[2, 2, 0]] if crop else [[4, 2, 1]])
         assert second["labels"] == ["b"]
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("target", ["volume", "volumes"])
+@pytest.mark.parametrize("check_each_transform", [True, False])
+def test_delegated_xyz_filter_uses_padded_width_with_images(
+    traced: bool, target: str, check_each_transform: bool
+) -> None:
+    child = _DelegatingCompose([A.Pad3D(padding=(0, 0, 2), p=1)])
+    parent = A.Compose(
+        [child],
+        keypoint_params=A.KeypointParams(
+            coord_format="xyz", label_fields=["labels"], check_each_transform=check_each_transform
+        ),
+    )
+    volume = np.zeros((4, 4, 8, 1), np.uint8)
+    result = _run(
+        parent,
+        traced,
+        images=np.zeros((2, 4, 8, 1), np.uint8),
+        keypoints=np.array([[6, 1, 0], [2, 2, 1]], np.float32),
+        labels=["a", "b"],
+        **{target: volume if target == "volume" else np.stack([volume, volume])},
+    )
+
+    assert result[target].shape[-4:] == (4, 4, 12, 1)
+    np.testing.assert_array_equal(result["keypoints"], np.array([[8, 1, 0], [4, 2, 1]], np.float32), strict=True)
+    assert result["labels"] == ["a", "b"]
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("check_each_transform", [True, False])
+def test_delegated_xyz_filter_respects_parent_depth_crop(traced: bool, check_each_transform: bool) -> None:
+    child = _DelegatingCompose([A.CenterCrop3D(size=(2, 4, 8), p=1), A.Pad3D(padding=(1, 0, 0), p=1)])
+    parent = A.Compose(
+        [child],
+        keypoint_params=A.KeypointParams(
+            coord_format="xyz", check_each_transform=check_each_transform, label_fields=["labels"]
+        ),
+    )
+    points = np.array([[6, 1, 0], [2, 2, 1]], np.float32)
+    result = _run(parent, traced, volume=np.zeros((4, 4, 8, 1), np.uint8), keypoints=points.copy(), labels=["a", "b"])
+
+    # The first point is outside the cropped volume until padding restores its depth.
+    np.testing.assert_array_equal(result["keypoints"], points[1:] if check_each_transform else points, strict=True)
+    assert result["labels"] == (["b"] if check_each_transform else ["a", "b"])

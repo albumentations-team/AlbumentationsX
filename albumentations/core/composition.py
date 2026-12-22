@@ -1336,11 +1336,10 @@ class BaseCompose(InvocationRngOwner, Serializable):
         if not filter_processors:
             return data
 
-        shape = get_shape(data)
-
         for configured_proc in filter_processors:
             proc = None if active is None else active.get_processor_session(configured_proc)
             proc = configured_proc if proc is None else proc
+            shape = proc.get_coordinate_shape(data)
             if binding is not None and "bboxes" in binding and isinstance(proc, BboxProcessor):
                 self._bbox_filter_with_mirror(proc, data, shape, binding)
             else:
@@ -3203,7 +3202,7 @@ class Compose(BaseCompose, HubMixin):
             configured = self._configured_processors[name]
             if invocation.was_processor_filtered(configured):
                 continue
-            shape = processor.get_postprocess_shape(data)
+            shape = processor.get_coordinate_shape(data)
             for field in processor.data_fields:
                 if field in data:
                     data[field] = processor.filter(data[field], shape)

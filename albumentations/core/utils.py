@@ -337,12 +337,15 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
         """
 
-    def get_postprocess_shape(self, data: dict[str, Any]) -> tuple[int, int] | tuple[int, int, int]:
-        """Use the transformed volume for xyz points even when the sample also contains images."""
+    def get_coordinate_shape(self, data: dict[str, Any]) -> tuple[int, int] | tuple[int, int, int]:
+        """Use the current volume dimensions for xyz points even when the sample also contains images."""
         if getattr(self.params, "coord_format", None) == "xyz":
             volume = data.get("volume")
             if volume is not None:
                 return get_volume_shape(volume)
+            volumes = data.get("volumes")
+            if volumes is not None:
+                return get_volumes_shape(volumes)
         return get_shape(data)
 
     def postprocess(self, data: dict[str, Any], *, filter_already_applied: bool = False) -> dict[str, Any]:
@@ -358,7 +361,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             dict[str, Any]: Processed data dictionary.
 
         """
-        shape = self.get_postprocess_shape(data)
+        shape = self.get_coordinate_shape(data)
         data = self._process_data_fields(data, shape, filter_already_applied=filter_already_applied)
         return self.remove_label_fields_from_data(data)
 

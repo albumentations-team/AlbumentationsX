@@ -546,6 +546,7 @@ class InvocationContext:
     _compose_states: dict[object, ComposeInvocationState] | None = None
     _processor_sessions: dict[int, dict[str, Any]] | None = None
     active_processors: dict[str, Any] | None = None
+    check_each_transform: tuple[DataProcessor[Any], ...] | None = None
     _active_processors_by_id: dict[int, Any] | None = None
     _filtered_processor_ids: set[int] | None = None
     _sampling_context: SamplingContext | None = None

@@ -2310,7 +2310,8 @@ class Compose(BaseCompose, HubMixin):
         context = self._new_invocation_context(
             collect_applied=True if trace is not None else None,
             invocation_seed=invocation_seed,
-            prime_py_random=may_skip and not preprocess_before_draw,
+            # Replay reads the recorded decision without claiming a DataLoader worker stream.
+            prime_py_random=may_skip and not preprocess_before_draw and not self.replay_mode,
         )
         context.has_tensor_inputs = tensor_boundary_state.has_tensor_inputs
         context.vector_fields_validated = True

@@ -5,6 +5,8 @@ import random
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from typing import Any
 
 import numpy as np
 import pytest
@@ -394,6 +396,34 @@ def test_unseeded_pipelines_are_independent_and_reproducible_in_dataloader_worke
     assert not torch.equal(first, second)
     assert torch.equal(first, seed_zero)
     assert torch.equal(first_run, run())
+
+
+def _replay_before_crops(_worker_id: int, *, record: dict[str, Any], traced: bool) -> None:
+    replay = A.ReplayCompose.replay_with_trace if traced else A.ReplayCompose.replay
+    replay(record, image=np.zeros((8, 8, 3), np.uint8))
+
+
+@pytest.mark.pytorch
+@pytest.mark.skipif(not _TORCH_AVAILABLE, reason="PyTorch not available")
+@pytest.mark.parametrize("traced", [False, True])
+def test_skipped_replay_preserves_first_worker_stream(traced: bool) -> None:
+    recorder = A.ReplayCompose([A.HorizontalFlip(p=0)], p=0.5)
+    record = recorder(image=np.zeros((8, 8, 3), np.uint8), invocation_seed=0)["replay"]
+    assert not record["applied"]
+
+    loader = torch.utils.data.DataLoader(
+        PipelinePairDataset(use_compose=True, build_in_worker=True),
+        batch_size=None,
+        num_workers=1,
+        multiprocessing_context="spawn",
+        generator=torch.Generator().manual_seed(137),
+        worker_init_fn=partial(_replay_before_crops, record=record, traced=traced),
+    )
+
+    # Stream zero uses the unoffset worker seed, just like a pipeline with seed=0.
+    first, second, seed_zero = torch.stack(list(loader)).unbind(dim=1)
+    assert torch.equal(first, seed_zero)
+    assert not torch.equal(first, second)
 
 
 def test_concurrent_first_use_takes_one_worker_stream(monkeypatch: pytest.MonkeyPatch) -> None:

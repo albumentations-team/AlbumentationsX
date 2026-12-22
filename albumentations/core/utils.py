@@ -337,9 +337,17 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
         """
 
+    def get_postprocess_shape(self, data: dict[str, Any]) -> tuple[int, int] | tuple[int, int, int]:
+        """Use the transformed volume for xyz points even when the sample also contains images."""
+        if getattr(self.params, "coord_format", None) == "xyz":
+            volume = data.get("volume")
+            if volume is not None:
+                return get_volume_shape(volume)
+        return get_shape(data)
+
     def postprocess(self, data: dict[str, Any], *, filter_already_applied: bool = False) -> dict[str, Any]:
         """Convert data from Albumentations format back to user format and remove label fields.
-        Uses shape from get_shape(data). Called after all transforms applied.
+        Called after all transforms have been applied.
 
         Args:
             data (dict[str, Any]): Data dictionary after transformation.
@@ -350,14 +358,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             dict[str, Any]: Processed data dictionary.
 
         """
-        shape: tuple[int, int] | tuple[int, int, int] = get_shape(data)
-
-        # For xyz keypoints, get full 3D shape if available
-        if hasattr(self.params, "coord_format") and self.params.coord_format == "xyz":
-            volume = data.get("volume")
-            if volume is not None:
-                shape = get_volume_shape(volume)
-
+        shape = self.get_postprocess_shape(data)
         data = self._process_data_fields(data, shape, filter_already_applied=filter_already_applied)
         return self.remove_label_fields_from_data(data)
 

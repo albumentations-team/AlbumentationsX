@@ -1,5 +1,6 @@
 """A configured child can still be the root of a separate public call."""
 
+from copy import deepcopy
 from typing import Any
 
 import numpy as np
@@ -17,12 +18,12 @@ def _run(pipeline: A.Compose, traced: bool, **data: Any) -> dict[str, Any]:
     return pipeline.run_with_trace(**data).data if traced else pipeline(**data)
 
 
-def _replays(pipeline: A.Compose, result: dict[str, Any], **data: np.ndarray) -> tuple[dict[str, Any], ...]:
+def _replays(pipeline: A.Compose, result: dict[str, Any], **data: Any) -> tuple[dict[str, Any], ...]:
     if not isinstance(pipeline, A.ReplayCompose):
         return ()
     return (
-        A.ReplayCompose.replay(result["replay"], **{key: value.copy() for key, value in data.items()}),
-        A.ReplayCompose.replay_with_trace(result["replay"], **{key: value.copy() for key, value in data.items()}).data,
+        A.ReplayCompose.replay(result["replay"], **deepcopy(data)),
+        A.ReplayCompose.replay_with_trace(result["replay"], **deepcopy(data)).data,
     )
 
 
@@ -268,3 +269,39 @@ def test_final_filter_keeps_frame_owners_and_labels_together(compose_type: type[
     assert first["labels"] == []
     np.testing.assert_array_equal(second["bboxes"], [[1, 1, 5, 3]])
     assert second["labels"] == ["big"]
+
+
+@pytest.mark.parametrize("compose_type", [A.Compose, _DelegatingCompose, A.ReplayCompose])
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("crop", [False, True], ids=["pad", "crop"])
+def test_deferred_frame_xyz_filter_uses_transformed_volume(
+    compose_type: type[A.Compose], traced: bool, crop: bool
+) -> None:
+    step = A.CenterCrop3D(size=(2, 4, 8), p=1) if crop else A.Pad3D(padding=(0, 0, 2), p=1)
+    child = compose_type(
+        [step],
+        frame_binding=["images", "frame_annotations"],
+        keypoint_params=A.KeypointParams(coord_format="xyz", check_each_transform=False, label_fields=["labels"]),
+    )
+    A.Compose([child])
+    sample = {
+        "images": np.zeros((2, 4, 8, 1), np.uint8),
+        "volume": np.zeros((4, 4, 8, 1), np.uint8),
+        "frame_annotations": [
+            {"keypoints": np.array([[6, 1, 0]], np.float32), "labels": ["a"]},
+            {"keypoints": np.array([[2, 2, 1]], np.float32), "labels": ["b"]},
+        ],
+    }
+    direct = _run(child, traced, **deepcopy(sample))
+
+    for result in (direct, *_replays(child, direct, **sample)):
+        assert result["volume"].shape == ((2, 4, 8, 1) if crop else (4, 4, 12, 1))
+        first, second = result["frame_annotations"]
+        if crop:
+            assert first["keypoints"].shape == (0, 3)
+            assert first["labels"] == []
+        else:
+            np.testing.assert_array_equal(first["keypoints"], [[8, 1, 0]])
+            assert first["labels"] == ["a"]
+        np.testing.assert_array_equal(second["keypoints"], [[2, 2, 0]] if crop else [[4, 2, 1]])
+        assert second["labels"] == ["b"]

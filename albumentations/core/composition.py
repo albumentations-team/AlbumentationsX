@@ -3199,15 +3199,13 @@ class Compose(BaseCompose, HubMixin):
 
     def _finish_frame_filters(self, data: dict[str, Any], invocation: InvocationContext) -> None:
         """Filter pending coordinate rows while their frame IDs and encoded labels still travel with them."""
-        shape = None
         for name, processor in self.processors.items():
             configured = self._configured_processors[name]
             if invocation.was_processor_filtered(configured):
                 continue
+            shape = processor.get_postprocess_shape(data)
             for field in processor.data_fields:
                 if field in data:
-                    if shape is None:
-                        shape = get_shape(data)
                     data[field] = processor.filter(data[field], shape)
             invocation.mark_processor_filtered(configured)
 

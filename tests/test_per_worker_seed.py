@@ -1,5 +1,6 @@
 """Tests for worker-aware seed functionality in Compose."""
 
+import json
 import pickle
 import random
 import sys
@@ -398,18 +399,22 @@ def test_unseeded_pipelines_are_independent_and_reproducible_in_dataloader_worke
     assert torch.equal(first_run, run())
 
 
-def _replay_before_crops(_worker_id: int, *, record: dict[str, Any], traced: bool) -> None:
+def _replay_before_crops(_worker_id: int, *, record: dict[str, Any], traced: bool, through_json: bool) -> None:
+    if through_json:
+        record = json.loads(json.dumps(A.ReplayCompose.to_json_ready(record)))
     replay = A.ReplayCompose.replay_with_trace if traced else A.ReplayCompose.replay
     replay(record, image=np.zeros((8, 8, 3), np.uint8))
 
 
 @pytest.mark.pytorch
 @pytest.mark.skipif(not _TORCH_AVAILABLE, reason="PyTorch not available")
-@pytest.mark.parametrize("traced", [False, True])
-def test_skipped_replay_preserves_first_worker_stream(traced: bool) -> None:
-    recorder = A.ReplayCompose([A.HorizontalFlip(p=0)], p=0.5)
+@pytest.mark.parametrize("traced", [False, True], ids=["replay", "replay_with_trace"])
+@pytest.mark.parametrize("through_json", [False, True], ids=["plain", "json"])
+def test_skipped_replay_preserves_first_worker_stream(traced: bool, through_json: bool) -> None:
+    recorder = A.ReplayCompose([A.HorizontalFlip(p=0)], p=0.5, telemetry=False)
     record = recorder(image=np.zeros((8, 8, 3), np.uint8), invocation_seed=0)["replay"]
     assert not record["applied"]
+    assert record["params"]["root_skipped"] is True
 
     loader = torch.utils.data.DataLoader(
         PipelinePairDataset(use_compose=True, build_in_worker=True),
@@ -417,7 +422,7 @@ def test_skipped_replay_preserves_first_worker_stream(traced: bool) -> None:
         num_workers=1,
         multiprocessing_context="spawn",
         generator=torch.Generator().manual_seed(137),
-        worker_init_fn=partial(_replay_before_crops, record=record, traced=traced),
+        worker_init_fn=partial(_replay_before_crops, record=record, traced=traced, through_json=through_json),
     )
 
     # Stream zero uses the unoffset worker seed, just like a pipeline with seed=0.

@@ -411,13 +411,13 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
     def preprocess(self, data: dict[str, Any]) -> None:
         """Convert data to Albumentations format and add label fields. Mutates data in place.
-        Uses get_shape(data). Called before transforms applied.
+        Use the same coordinate frame as the filters after each transform.
 
         Args:
             data (dict[str, Any]): Data dictionary to preprocess.
 
         """
-        shape = get_shape(data)
+        shape = self.get_coordinate_shape(data)
 
         active_fields = self._present_data_fields(data)
         for data_name in active_fields:

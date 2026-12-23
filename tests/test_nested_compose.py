@@ -214,6 +214,36 @@ def test_delegated_filter_respects_parent_crop_boundary(traced: bool, check_each
 
 
 @pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("each", [False, True])
+def test_delegated_filter_recognizes_parent_aliases(traced: bool, each: bool) -> None:
+    class ForwardingCompose(_DelegatingCompose):
+        def add_targets(self, additional_targets: dict[str, str] | None) -> None:
+            # Let the leaves transform the aliases without storing them on this container.
+            if additional_targets:
+                for step in self.transforms:
+                    step.add_targets(additional_targets)
+
+    child = ForwardingCompose([A.Crop(0, 0, 50, 50), A.PadIfNeeded(100, 100)])
+    parent = A.Compose(
+        [child],
+        bbox_params=A.BboxParams("pascal_voc", check_each_transform=each),
+        keypoint_params=A.KeypointParams("xy", check_each_transform=each),
+        additional_targets={"boxes": "bboxes", "points": "keypoints"},
+    )
+    assert not child.additional_targets
+    result = _run(
+        parent,
+        traced,
+        image=np.zeros((100, 100, 1), np.uint8),
+        boxes=np.array([[0, 0, 10, 10], [60, 60, 70, 70]], np.float32),
+        points=np.array([[3, 4], [64, 64]], np.float32),
+    )
+    count = 1 if each else 2
+    np.testing.assert_array_equal(result["boxes"], [[25, 25, 35, 35], [85, 85, 95, 95]][:count])
+    np.testing.assert_array_equal(result["points"], [[28, 29], [89, 89]][:count])
+
+
+@pytest.mark.parametrize("traced", [False, True])
 def test_delegated_filter_waits_for_geometry_before_checking_area(traced: bool) -> None:
     visited = []
 
@@ -238,6 +268,89 @@ def test_delegated_filter_waits_for_geometry_before_checking_area(traced: bool) 
     assert visited == [(4, 8), (8, 16)]
     np.testing.assert_array_equal(result["bboxes"], [[2, 2, 6, 6]])
     assert result["labels"] == ["x"]
+
+
+@pytest.mark.parametrize("each", [True, False])
+def test_delegated_filter_checks_replaced_keypoint_alias_before_padding(each: bool) -> None:
+    class MovingCompose(A.Compose):
+        def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
+            if data["image"].shape[1] == 8:
+                points = data["points"].copy()
+                points[0, 0] = 9
+                data = {**data, "points": points}
+            return super().check_data_post_transform(data)
+
+    child = MovingCompose([A.InvertImg(p=1), A.PadIfNeeded(4, 16)])
+    parent = A.Compose(
+        [child],
+        additional_targets={"points": "keypoints"},
+        keypoint_params=A.KeypointParams("xy", check_each_transform=each),
+    )
+    points = np.array([[1, 2]], np.float32)
+    result = parent(image=np.zeros((4, 8, 3), np.uint8), points=points)
+    np.testing.assert_array_equal(points, [[1, 2]])
+    np.testing.assert_array_equal(result["points"], np.empty((0, 2)) if each else [[13, 2]])
+
+
+@pytest.mark.parametrize("each", [True, False])
+def test_delegated_full_check_respects_deferred_filters(each: bool) -> None:
+    class CheckingCompose(A.Compose):
+        def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
+            return super().check_data_post_transform(data, check_all=True)
+
+    child = CheckingCompose([A.InvertImg(p=1), A.Resize(8, 16)])
+    parent = A.Compose([child], bbox_params=A.BboxParams("pascal_voc", min_area=5, check_each_transform=each))
+    result = parent(image=np.zeros((4, 8, 3), np.uint8), bboxes=np.array([[1, 1, 3, 3]], np.float32))
+    np.testing.assert_array_equal(result["bboxes"], np.empty((0, 4)) if each else [[2, 2, 6, 6]])
+
+
+class _NarrowingCompose(A.Compose):
+    def check_data_post_transform(self, data: dict[str, Any]) -> dict[str, Any]:
+        if data["image"].shape[0] == 4:
+            boxes = data["bboxes"]
+            boxes[0, 2] = (boxes[0, 0] + boxes[0, 2]) / 2
+        return super().check_data_post_transform(data)
+
+
+@pytest.mark.parametrize("each", [True, False])
+@pytest.mark.parametrize("traced", [False, True])
+def test_delegated_filter_checks_edited_boxes_before_resize(each: bool, traced: bool) -> None:
+    child = _NarrowingCompose([A.InvertImg(p=1), A.Resize(8, 16)])
+    parent = A.Compose(
+        [child], bbox_params=A.BboxParams("pascal_voc", min_area=5, check_each_transform=each, label_fields=["labels"])
+    )
+    boxes = np.array([[1, 1, 5, 3]], np.float32)
+    result = _run(parent, traced, image=np.zeros((4, 8, 3), np.uint8), bboxes=boxes, labels=["x"])
+
+    # The hook reduces the area to 4. Resize can only rescue it if checks are deferred.
+    np.testing.assert_array_equal(boxes, [[1, 1, 5, 3]])
+    assert result["labels"] == ([] if each else ["x"])
+    np.testing.assert_array_equal(result["bboxes"], np.empty((0, 4)) if each else [[2, 2, 6, 6]])
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_delegated_filter_keeps_bound_keypoints_with_surviving_box(traced: bool) -> None:
+    with pytest.warns(UserWarning, match="Got processor for"):
+        pipeline = _NarrowingCompose(
+            [A.InvertImg(p=1)],
+            bbox_params=A.BboxParams("pascal_voc", min_area=5, label_fields=["name"]),
+            keypoint_params=A.KeypointParams("xy"),
+            instance_binding=["masks", "bboxes", "keypoints"],
+        )
+    instances = [
+        {
+            "bbox": np.array([left, 1, left + 4, 3], np.float32),
+            "bbox_labels": {"name": name},
+            "mask": np.full((4, 8), value, np.uint8),
+            "keypoints": np.array([[left + 1, 2]], np.float32),
+        }
+        for left, name, value in [(0, "first", 1), (4, "second", 2)]
+    ]
+    result = _run(pipeline, traced, image=np.zeros((4, 8, 3), np.uint8), instances=instances)
+    (kept,) = result["instances"]
+    assert kept["bbox_labels"] == {"name": "second"}
+    for key in ("bbox", "mask", "keypoints"):
+        np.testing.assert_array_equal(kept[key], instances[1][key])
 
 
 @pytest.mark.parametrize("nested", [False, True])

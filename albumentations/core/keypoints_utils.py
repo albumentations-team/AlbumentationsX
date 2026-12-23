@@ -485,7 +485,7 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         return convert_keypoints_to_albumentations(
             data,
             params.coord_format,
-            shape[:2],  # Only use height, width for conversion
+            shape[-2:],  # Validate x and y on input. Depth visibility is checked after transforms.
             check_validity=params.remove_invisible,
             angle_in_degrees=params.angle_in_degrees,
         )

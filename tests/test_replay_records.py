@@ -102,6 +102,36 @@ def test_replay_root_without_processors_respects_early_skip_and_forcing(empty: b
         ]
 
 
+@pytest.mark.parametrize("trace", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    ("probability", "seed", "force", "applied"), [(0.5, 1, False, True), (0.5, 0, False, False), (0, 0, True, True)]
+)
+def test_replay_root_decision_survives_custom_postprocess(
+    trace: bool, nested: bool, probability: float, seed: int, force: bool, applied: bool
+) -> None:
+    class CustomReplay(A.ReplayCompose):
+        def postprocess(self, data: dict[str, Any]) -> dict[str, Any]:
+            return data
+
+    flip = A.HorizontalFlip(p=1)
+    pipeline = CustomReplay([A.Compose([flip]) if nested else flip], p=probability)
+    image = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
+    expected = image[:, ::-1] if applied else image
+    sample: dict[str, Any] = {"image": image.copy(), "force_apply": force, "invocation_seed": seed}
+    result = pipeline.run_with_trace(**sample).data if trace else pipeline(**sample)
+    np.testing.assert_array_equal(result["image"], expected)
+    assert result["replay"]["applied"] is applied
+    for record in (result["replay"], _through_json(result["replay"])):
+        replayed = A.ReplayCompose.replay(record, image=image.copy())
+        traced = A.ReplayCompose.replay_with_trace(record, image=image.copy())
+        np.testing.assert_array_equal(replayed["image"], expected)
+        np.testing.assert_array_equal(traced.data["image"], expected)
+        assert [event.status for event in traced.records if event.node_path == ()] == [
+            "applied" if applied else "skipped_probability"
+        ]
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_replay_skipped_root_still_validates_annotations(strict: bool) -> None:
     def pipeline() -> A.ReplayCompose:

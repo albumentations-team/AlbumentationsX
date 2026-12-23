@@ -483,6 +483,29 @@ class ChannelRestorationState:
     normalized_value: Any
 
 
+def _annotation_snapshot(rows: np.ndarray) -> tuple[tuple[int, ...], np.dtype[Any], bytes]:
+    """Capture numeric annotation rows, including strided views, before an override can edit them in place."""
+    return rows.shape, rows.dtype, rows.tobytes()
+
+
+@dataclass(slots=True)
+class _PostTransformHook:
+    """Track rows a custom override can edit without a filter scheduled by the child."""
+
+    owner_key: object
+    child: _CompiledChild
+    before: dict[str, tuple[tuple[int, ...], np.dtype[Any], bytes]]
+    filtered_bound_boxes: bool = False
+
+    def requires_filter(self, processor: DataProcessor[Any], data: dict[str, Any]) -> bool:
+        if self.child.requires_filter(processor):
+            return True
+        for name in processor.data_fields:
+            if name in data and _annotation_snapshot(data[name]) != self.before.get(name):
+                return True
+        return False
+
+
 @dataclass(slots=True)
 class ComposeInvocationState:
     """Stores grayscale normalization and instance-binding details for one Compose call. It prevents temporary target
@@ -547,7 +570,7 @@ class InvocationContext:
     _processor_sessions: dict[int, dict[str, Any]] | None = None
     active_processors: dict[str, Any] | None = None
     check_each_transform: tuple[DataProcessor[Any], ...] | None = None
-    post_transform_hook: tuple[object, _CompiledChild] | None = None
+    post_transform_hook: _PostTransformHook | None = None
     _active_processors_by_id: dict[int, Any] | None = None
     _filtered_processor_ids: set[int] | None = None
     _sampling_context: SamplingContext | None = None
@@ -757,12 +780,21 @@ class InvocationContext:
 
     def run_post_transform_hook(
         self, owner: BaseCompose, child: _CompiledChild, data: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Expose the current edge only while its one-argument annotation hook runs."""
+    ) -> tuple[dict[str, Any], bool]:
+        """Expose the current edge and detect edits made in place before super() runs."""
         previous = self.post_transform_hook
-        self.post_transform_hook = (owner.invocation_key, child)
+        before = {
+            name: _annotation_snapshot(data[name])
+            for processor in self.check_each_transform or ()
+            if not child.requires_filter(processor)
+            for name in processor.data_fields
+            if name in data
+        }
+        hook = _PostTransformHook(owner.invocation_key, child, before)
+        self.post_transform_hook = hook
         try:
-            return owner.check_data_post_transform(data)
+            result = owner.check_data_post_transform(data)
+            return result, hook.filtered_bound_boxes
         finally:
             self.post_transform_hook = previous
             # The hook may have changed rows after delegating, invalidating even earlier checks.

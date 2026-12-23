@@ -1119,6 +1119,9 @@ class BaseCompose(InvocationRngOwner, Serializable):
                 BaseCompose._check_target_conflicts(transform, additional_targets)
             elif registered := getattr(transform, "_additional_targets", None):
                 _check_target_conflicts(registered, additional_targets)
+        for processor in self.processors.values():
+            if registered := getattr(processor, "_additional_targets", None):
+                _check_target_conflicts(registered, additional_targets)
 
     def _add_targets(self, additional_targets: dict[str, str] | None) -> None:
         if additional_targets:

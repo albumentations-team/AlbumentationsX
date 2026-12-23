@@ -260,6 +260,15 @@ def test_add_targets_supports_custom_target_in_one_branch_and_preserves_on_confl
     np.testing.assert_array_equal(result["extra"], image[:, ::-1], strict=True)
 
 
+def test_add_targets_conflict_with_existing_processor_alias_preserves_graph() -> None:
+    graph = A.Compose([A.HorizontalFlip(p=1)], bbox_params=A.BboxParams(coord_format="pascal_voc"))
+    graph.processors["bboxes"].add_targets({"extra": "bboxes"})
+    before = _target_state(graph)
+    with pytest.raises(ValueError, match="Key=extra Exists=bboxes New value: keypoints"):
+        graph.add_targets({"new": "image", "extra": "keypoints"})
+    assert _target_state(graph) == before
+
+
 def test_add_targets_ignores_none_and_empty_mapping() -> None:
     graph = A.Compose([A.HorizontalFlip(p=1)])
     before = _target_state(graph)

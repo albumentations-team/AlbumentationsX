@@ -266,6 +266,10 @@ class _CompiledChild:
     parent_finalizes_bboxes: bool
     parent_finalizes_keypoints: bool
 
+    def requires_filter(self, processor: DataProcessor[Any]) -> bool:
+        """Check the target effect without inspecting the sample or traversing the graph."""
+        return self.parent_finalizes_bboxes if isinstance(processor, BboxProcessor) else self.parent_finalizes_keypoints
+
 
 class ComposeTransformNotFoundError(ArithmeticError, ValueError):
     """Raised when compose subtraction cannot find a requested transform class."""
@@ -1193,17 +1197,6 @@ class BaseCompose(InvocationRngOwner, Serializable):
         return not isinstance(transform, BaseCompose) or not transform.filters_annotations_during_dispatch
 
     @staticmethod
-    def _compiled_child_requires_filter(compiled_child: _CompiledChild, processor: DataProcessor[Any]) -> bool:
-        """Read a precomputed processor effect, so image-only edges skip shape discovery and filtering while geometry
-        edges retain required annotation work.
-        """
-        return (
-            compiled_child.parent_finalizes_bboxes
-            if isinstance(processor, BboxProcessor)
-            else compiled_child.parent_finalizes_keypoints
-        )
-
-    @staticmethod
     def _leaf_skip_status(transform: BasicTransform, invocation: InvocationContext | None = None) -> str:
         """Choose trace skip status from leaf policy, distinguishing replay suppression from probability
         non-selection for consumers reconstructing the graph run.
@@ -1281,15 +1274,44 @@ class BaseCompose(InvocationRngOwner, Serializable):
         if trace is not None:
             self._emit_skipped_trace_subtree(trace, self, trace.node_path, status)
 
+    def _post_transform_filters(
+        self,
+        data: dict[str, Any],
+        transform: TransformType | None,
+        compiled_child: _CompiledChild | None,
+        invocation: InvocationContext | None,
+        check_all: bool,
+    ) -> tuple[InvocationContext | None, tuple[DataProcessor[Any], ...]]:
+        """Use the current edge for a delegated check, plus any targets edited by the override."""
+        if invocation is None:
+            active = get_current_invocation()
+            hook = None if active is None else active.post_transform_hook
+            if active is not None and hook is not None and hook.owner_key is self.invocation_key:
+                invocation = active
+                if transform is None and compiled_child is None and not check_all:
+                    checks = active.check_each_transform or ()
+                    return active, tuple(proc for proc in checks if hook.requires_filter(proc, data))
+        checks = (self.check_each_transform if invocation is None else invocation.check_each_transform) or ()
+        if check_all:
+            return invocation, checks
+        if compiled_child is not None:
+            return invocation, tuple(proc for proc in checks if compiled_child.requires_filter(proc))
+        return invocation, tuple(proc for proc in checks if self._needs_annotation_filter(transform, proc))
+
     def check_data_post_transform(
         self,
         data: dict[str, Any],
         transform: TransformType | None = None,
         compiled_child: _CompiledChild | None = None,
         invocation: InvocationContext | None = None,
+        *,
+        check_all: bool = False,
     ) -> dict[str, Any]:
-        """Check and filter data after transformation. Runs each check_each_transform
-        processor (e.g. bbox filter) on matching data keys. Returns filtered data dict.
+        """Filter annotations affected by a transform or edited before a delegated check.
+
+        An override calling `super().check_data_post_transform(data)` keeps the active root's
+        filtering schedule. If the override changes the coordinate frame without editing the
+        rows, use `super().check_data_post_transform(data, check_all=True)`.
 
         With instance binding, use the bbox processor's keep mask to align bound masks.
         The subsequent ID resync aligns grouped keypoints before the next transform.
@@ -1300,42 +1322,33 @@ class BaseCompose(InvocationRngOwner, Serializable):
                 change are skipped.
             compiled_child (_CompiledChild | None): Precomputed target effects for a configured graph edge.
             invocation (InvocationContext | None): Active call-local processor state for a configured edge.
+            check_all (bool): Run all processors with `check_each_transform=True` for this step.
 
         Returns:
             dict[str, Any]: Filtered data dictionary
 
         """
-        if not self.check_each_transform:
-            return data
-
-        binding = getattr(self, "_instance_binding", None)
-        filter_processors = tuple(
-            configured_proc
-            for configured_proc in self.check_each_transform
-            if (
-                self._needs_annotation_filter(transform, configured_proc)
-                if compiled_child is None
-                else self._compiled_child_requires_filter(compiled_child, configured_proc)
-            )
-        )
+        active, filter_processors = self._post_transform_filters(data, transform, compiled_child, invocation, check_all)
         if not filter_processors:
             return data
 
-        shape = get_shape(data)
-
+        # An unbound root must not inherit a nested container's mask-to-box binding.
+        binding = getattr(self if active is None else active.annotation_policy, "_instance_binding", None)
         for configured_proc in filter_processors:
-            proc = None if invocation is None else invocation.get_processor_session(configured_proc)
+            proc = None if active is None else active.get_processor_session(configured_proc)
             proc = configured_proc if proc is None else proc
+            shape = proc.get_coordinate_shape(data)
             if binding is not None and "bboxes" in binding and isinstance(proc, BboxProcessor):
                 self._bbox_filter_with_mirror(proc, data, shape, binding)
-                if invocation is not None:
-                    invocation.mark_processor_filtered(configured_proc)
-                continue
-            for data_name, data_value in data.items():
-                if data_name in proc.data_fields or (
-                    data_name in self._additional_targets and self._additional_targets[data_name] in proc.data_fields
-                ):
-                    data[data_name] = proc.filter(data_value, shape)
+                if active is not None and active.post_transform_hook is not None:
+                    active.post_transform_hook.filtered_bound_boxes = True
+            else:
+                for data_name, data_value in data.items():
+                    if data_name in proc.data_fields or (
+                        data_name in self._additional_targets
+                        and self._additional_targets[data_name] in proc.data_fields
+                    ):
+                        data[data_name] = proc.filter(data_value, shape)
             if invocation is not None:
                 invocation.mark_processor_filtered(configured_proc)
         return data
@@ -1347,21 +1360,20 @@ class BaseCompose(InvocationRngOwner, Serializable):
         compiled_child: _CompiledChild,
         invocation: InvocationContext | None,
     ) -> dict[str, Any]:
-        """Run post-node annotation policy, passing the transform only to the base scheduler so it can
-        make target-aware filtering decisions for affected annotations.
-
-        A custom Compose policy owns its full post-node boundary.  The base policy
-        receives the transform so it can schedule target-aware filtering.
-        """
+        """Schedule target-aware filters while preserving the single-argument custom hook."""
         root_policy = None if invocation is None else invocation.annotation_policy
         policy = self if root_policy is None else root_policy
+        resync_boxes = compiled_child.parent_finalizes_bboxes
         if type(policy).check_data_post_transform is BaseCompose.check_data_post_transform:
-            if policy.check_each_transform:
+            if invocation is None or invocation.check_each_transform:
                 data = policy.check_data_post_transform(data, transform, compiled_child, invocation)
-        else:
+        elif invocation is None:
             data = policy.check_data_post_transform(data)
+        else:
+            data, filtered_bound_boxes = invocation.run_post_transform_hook(policy, compiled_child, data)
+            resync_boxes |= filtered_bound_boxes
         if root_policy is not None and (
-            compiled_child.parent_finalizes_bboxes
+            resync_boxes
             or (
                 policy is not self
                 and compiled_child.may_change_bboxes
@@ -2000,13 +2012,12 @@ class Compose(BaseCompose, HubMixin):
         self.check_each_transform = tuple(  # processors that check after each transform
             proc for proc in self.processors.values() if getattr(proc.params, "check_each_transform", False)
         )
-        self._set_check_args_for_transforms(self.transforms)
+        self._mark_nested_composes(self.transforms)
         self._tensor_metadata_keys = self._declared_tensor_metadata_keys(self.transforms)
         self._has_tensor_terminal = self._contains_tensor_terminal(self.transforms)
 
         self.save_applied_params = save_applied_params
 
-        # Telemetry runs after nested composes so main_compose=False is already set on them.
         self._maybe_send_telemetry(telemetry)
 
     def _find_shared_label_fields(self) -> tuple[str, ...]:
@@ -2199,20 +2210,13 @@ class Compose(BaseCompose, HubMixin):
             for transform_name, fields in label_mapping.items()
         }
 
-    def _set_check_args_for_transforms(self, transforms: TransformsSeqType) -> None:
+    def _mark_nested_composes(self, transforms: TransformsSeqType) -> None:
+        """Keep the nesting marker for telemetry. Only the call entry point determines the execution boundary."""
         for transform in transforms:
-            if isinstance(transform, BaseCompose):
-                self._set_check_args_for_transforms(transform.transforms)
-                transform.check_each_transform = self.check_each_transform
             if isinstance(transform, Compose):
-                transform.disable_check_args_private()
-
-    def disable_check_args_private(self) -> None:
-        """Disable strict argument checking and root preprocessing for configured nested compositions.
-        Called for nested Compose so only top-level validates.
-        """
-        self.strict = False
-        self.main_compose = False
+                transform.main_compose = False
+            elif isinstance(transform, BaseCompose):
+                self._mark_nested_composes(transform.transforms)
 
     def __call__(
         self,
@@ -2259,22 +2263,18 @@ class Compose(BaseCompose, HubMixin):
         # including when input validation fails before an invocation can open.
         clear_completed_observation()
         tensor_boundary_state = self._prepare_root_input(data)
-        if self.save_applied_params and self.main_compose:
+        if self.save_applied_params:
             data["applied_transforms"] = []
         may_skip = not force_apply and self.p < 1.0
-        preprocess_before_draw = (
-            may_skip
-            and self.main_compose
-            and (
-                bool(self._configured_processors)
-                or self._instance_binding is not None
-                or self._frame_binding == ("images", "frame_annotations")
-            )
+        preprocess_before_draw = may_skip and (
+            bool(self._configured_processors)
+            or self._instance_binding is not None
+            or self._frame_binding == ("images", "frame_annotations")
         )
         if may_skip and self.p == 0.0 and not preprocess_before_draw:
             if trace is not None:
                 self._emit_skipped_trace_subtree(trace, self, (), _TRACE_STATUS_SKIPPED_PROBABILITY)
-            return data
+            return data if type(self) is Compose else self._finish_root(data, applied=False)
         if (
             not self.transforms
             and not may_skip
@@ -2312,7 +2312,8 @@ class Compose(BaseCompose, HubMixin):
         context = self._new_invocation_context(
             collect_applied=True if trace is not None else None,
             invocation_seed=invocation_seed,
-            prime_py_random=may_skip and not preprocess_before_draw,
+            # Replay reads the recorded decision without claiming a DataLoader worker stream.
+            prime_py_random=may_skip and not preprocess_before_draw and not self.replay_mode,
         )
         context.has_tensor_inputs = tensor_boundary_state.has_tensor_inputs
         context.vector_fields_validated = True
@@ -2344,17 +2345,18 @@ class Compose(BaseCompose, HubMixin):
             self.preprocess(prepared_data, tensor_boundary_state)
         if not self._should_apply_in_context(invocation, force_apply=force_apply):
             self._emit_trace_skip(invocation.trace_session, _TRACE_STATUS_SKIPPED_PROBABILITY)
-            return data
+            return self._finish_root(data, applied=False)
         if not preprocess_before_draw:
             self.preprocess(prepared_data, tensor_boundary_state)
-        result = self.postprocess(self._apply_children(prepared_data, invocation))
-        if not self.main_compose and not self.transforms:
-            # postprocess skips channel restoration on a Compose previously registered as a child.
-            self._remove_grayscale_channels(result)
+        result = self._finish_root(self._apply_children(prepared_data, invocation), applied=True)
         if tensor_boundary_state.annotation_targets:
             self._restore_tensor_annotations(result, tensor_boundary_state)
         self._emit_trace_composition(invocation.trace_session)
         return result
+
+    def _finish_root(self, data: dict[str, Any], *, applied: bool) -> dict[str, Any]:
+        """Keep the root's probability decision independent of the public postprocess hook."""
+        return self.postprocess(data) if applied else data
 
     def apply_in_invocation(
         self,
@@ -2421,7 +2423,7 @@ class Compose(BaseCompose, HubMixin):
         if self._additional_targets:
             self._validate_additional_target_sources(data)
         if self.is_check_shapes:
-            self._validate_spatial_inputs(data, invocation)
+            self._validate_spatial_inputs(data, invocation, nested=True)
 
     def run_with_trace(
         self,
@@ -2753,25 +2755,20 @@ class Compose(BaseCompose, HubMixin):
     def preprocess(self, data: Any, tensor_boundary_state: _TensorBoundaryState | None = None) -> None:
         """Prepare validated targets for dispatch and expose any bound annotations."""
         invocation = get_current_invocation()
-        if self.main_compose and self._frame_binding == ("images", "frame_annotations"):
+        if self._frame_binding == ("images", "frame_annotations"):
             if data.get("frame_annotations") is not None:
                 self._flatten_frame_annotations(data)
                 self._validate_spatial_inputs(data, invocation)
-        elif self._instance_binding and "instances" in data and self.main_compose:
+        elif self._instance_binding and "instances" in data:
             self._unpack_instances(data)
             self._validate_spatial_inputs(data, invocation)
-        elif self._instance_binding and self.main_compose and isinstance(data, dict):
+        elif self._instance_binding and isinstance(data, dict):
             self._require_instance_binding_data_present(data)
 
         # Add channel dimensions first, before processors run
         tensor_boundary_state = tensor_boundary_state or _EMPTY_TENSOR_BOUNDARY_STATE
         self._add_grayscale_channels(data)
-        if (
-            self.main_compose
-            and self._frame_binding == ("images", "masks")
-            and self._requires_frame_binding_params
-            and "images" in data
-        ):
+        if self._frame_binding == ("images", "masks") and self._requires_frame_binding_params and "images" in data:
             self._prepare_collection_binding(data)
         if tensor_boundary_state.annotation_targets:
             self._bridge_tensor_annotations_to_numpy(data, tensor_boundary_state)
@@ -2918,6 +2915,8 @@ class Compose(BaseCompose, HubMixin):
         self,
         data: dict[str, Any],
         invocation: InvocationContext | None = None,
+        *,
+        nested: bool = False,
     ) -> bool:
         """Check target containers and ranks, then compare spatial metadata when enabled."""
         shapes: list[tuple[str, tuple[int, ...]]] = []
@@ -2928,7 +2927,7 @@ class Compose(BaseCompose, HubMixin):
             canonical = routes.get(name, self._additional_targets.get(name, name))
             optional_rank = _OPTIONAL_CHANNEL_RANKS.get(canonical)
             if optional_rank is not None:
-                if value is None and not self.strict and canonical in MASK_KEYS:
+                if value is None and (nested or not self.strict) and canonical in MASK_KEYS:
                     continue
                 if isinstance(value, np.ndarray):
                     needs_channel_axis |= value.ndim == optional_rank
@@ -2944,7 +2943,7 @@ class Compose(BaseCompose, HubMixin):
                 continue
             vector_field_info = VECTOR_FIELD_TARGET_INFO_BY_NAME.get(canonical)
             if vector_field_info is not None:
-                if value is None and not self.strict:
+                if value is None and (nested or not self.strict):
                     continue
                 spatial_rank, _ = vector_field_info
                 self._append_vector_field_shapes(name, canonical, value, spatial_rank, shapes, volume_shapes)
@@ -3014,18 +3013,15 @@ class Compose(BaseCompose, HubMixin):
         return key in self._available_keys or key in MASK_KEYS or key in IMAGE_KEYS or key == "applied_transforms"
 
     def _preprocess_processors(self, data: dict[str, Any]) -> None:
-        """Run preprocessors if this is the main compose. Calls ensure_data_valid and
-        preprocess on each processor (bboxes, keypoints). No-op when main_compose is False.
-        """
-        if not self.main_compose or not self._configured_processors:
+        """Prepare the public caller's annotation processors for every edge of this invocation."""
+        if not self._configured_processors:
             return
 
         invocation = get_current_invocation()
-        processors = (
-            invocation.activate_processors(self._configured_processors)
-            if invocation is not None
-            else self._configured_processors
-        )
+        processors = self._configured_processors
+        if invocation is not None:
+            invocation.check_each_transform = self.check_each_transform
+            processors = invocation.activate_processors(self._configured_processors)
         active = (
             [processor for processor in processors.values() if any(name in data for name in processor.data_fields)]
             if self._frame_binding == ("images", "frame_annotations")
@@ -3090,8 +3086,8 @@ class Compose(BaseCompose, HubMixin):
             )
 
     def postprocess(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Apply post-processing after all transforms. Runs processor postprocess and
-        _remove_grayscale_channels when main_compose. Returns data dict.
+        """Restore annotations and optional channel axes after the last transform so the caller receives
+        targets in their original representation.
 
         Args:
             data (dict[str, Any]): Data after transformation.
@@ -3100,35 +3096,35 @@ class Compose(BaseCompose, HubMixin):
             dict[str, Any]: Post-processed data.
 
         """
-        if self.main_compose:
-            if self._instance_binding:
-                self._filter_bound_bboxes_before_postprocess(data)
+        if self._instance_binding:
+            self._filter_bound_bboxes_before_postprocess(data)
 
-            if self._configured_processors:
-                invocation = get_current_invocation()
-                processors = self.processors
-                if invocation is not None and invocation.frame_state is not None:
-                    self._detach_frame_columns(data, invocation.frame_state)
-                # Bboxes run last, so a label field shared with keypoints returns their labels.
-                for name, configured_processor in reversed(self._configured_processors.items()):
-                    processors[name].postprocess(
-                        data,
-                        filter_already_applied=(
-                            invocation is not None and invocation.was_processor_filtered(configured_processor)
-                        ),
-                    )
+        if self._configured_processors:
+            invocation = get_current_invocation()
+            processors = self.processors
+            if invocation is not None and invocation.frame_state is not None and invocation.frame_state.frame_columns:
+                self._finish_frame_filters(data, invocation)
+                self._detach_frame_columns(data, invocation.frame_state)
+            # Bboxes run last, so a label field shared with keypoints returns their labels.
+            for name, configured_processor in reversed(self._configured_processors.items()):
+                processors[name].postprocess(
+                    data,
+                    filter_already_applied=(
+                        invocation is not None and invocation.was_processor_filtered(configured_processor)
+                    ),
+                )
 
-            if self._frame_binding == ("images", "frame_annotations"):
-                invocation = get_current_invocation()
-                if invocation is not None and invocation.frame_state is not None:
-                    self._restore_frame_annotations(data)
-            elif self._instance_binding:
-                invocation_state = self._invocation_state()
-                if invocation_state.repack_after_processors:
-                    self._repack_instances(data)
+        if self._frame_binding == ("images", "frame_annotations"):
+            invocation = get_current_invocation()
+            if invocation is not None and invocation.frame_state is not None:
+                self._restore_frame_annotations(data)
+        elif self._instance_binding:
+            invocation_state = self._invocation_state()
+            if invocation_state.repack_after_processors:
+                self._repack_instances(data)
 
-            # Remove channel dimensions that were added during preprocessing
-            self._remove_grayscale_channels(data)
+        # Remove channel dimensions that were added during preprocessing
+        self._remove_grayscale_channels(data)
 
         return data
 
@@ -3206,6 +3202,18 @@ class Compose(BaseCompose, HubMixin):
                 and value.shape[TENSOR_CHANNEL_AXIS[canonical]] == 1
             ):
                 data[key] = torch.squeeze(value, dim=TENSOR_CHANNEL_AXIS[canonical])
+
+    def _finish_frame_filters(self, data: dict[str, Any], invocation: InvocationContext) -> None:
+        """Filter pending coordinate rows while their frame IDs and encoded labels still travel with them."""
+        for name, processor in self.processors.items():
+            configured = self._configured_processors[name]
+            if invocation.was_processor_filtered(configured):
+                continue
+            shape = processor.get_coordinate_shape(data)
+            for field in processor.data_fields:
+                if field in data:
+                    data[field] = processor.filter(data[field], shape)
+            invocation.mark_processor_filtered(configured)
 
     @staticmethod
     def _detach_frame_columns(data: dict[str, Any], state: FrameBinding) -> None:
@@ -4609,14 +4617,14 @@ class ReplayCompose(Compose):
         return False
 
     def _preprocess_processors(self, data: dict[str, Any]) -> None:
-        if self.main_compose and self._replay_label_state is not None:
+        if self._replay_label_state is not None:
             missing = self._replay_label_state.keys() - self._configured_processors.keys()
             if missing:
                 raise ValueError(
                     f"Replay label metadata requires missing annotation processors: {', '.join(sorted(missing))}"
                 )
         super()._preprocess_processors(data)
-        if not self.main_compose or not self._configured_processors:
+        if not self._configured_processors:
             return
         invocation = get_current_invocation()
         if invocation is None:
@@ -4632,14 +4640,14 @@ class ReplayCompose(Compose):
                 if isinstance(processor, KeypointsProcessor):
                     processor.convert_label_mappings_to_encoded()
 
-    def postprocess(self, data: dict[str, Any]) -> dict[str, Any]:
+    def _capture_root_params(self, data: dict[str, Any]) -> None:
         invocation = get_current_invocation()
         state = None if invocation is None else invocation.get_compose_state(self)
         if invocation is not None and invocation.replay_params is not None:
             state = invocation.compose_state(self)
             state.replay_applied = True
             data[self.save_key].setdefault(id(self), {})["_execution"] = self._replay_snapshot(self, invocation)
-        if self.main_compose and state is not None and state.replay_label_metadata is not None:
+        if state is not None and state.replay_label_metadata is not None:
             recorded: dict[str, LabelReplayState] = {}
             for name, processor in self.processors.items():
                 initial = state.replay_label_metadata[name]
@@ -4648,7 +4656,6 @@ class ReplayCompose(Compose):
                     recorded[name] = changed
             if recorded:
                 data[self.save_key].setdefault(id(self), {})["label_metadata"] = recorded
-        return super().postprocess(data)
 
     def _new_invocation_context(
         self,
@@ -4676,8 +4683,8 @@ class ReplayCompose(Compose):
         invocation_seed: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Apply transforms and record params for replay. Stores in save_key; fill_with_params
-        and fill_applied complete serialized form for replay().
+        """Record the root decision and sampled parameters so replay can reproduce this call even when
+        every child skips its transformation.
 
         Args:
             *args (Any): Positional arguments are not supported.
@@ -4690,19 +4697,34 @@ class ReplayCompose(Compose):
 
         """
         kwargs[self.save_key] = defaultdict(dict)
-        result = super().__call__(
+        return super().__call__(
             *args,
             force_apply=force_apply,
             invocation_seed=invocation_seed,
             **kwargs,
         )
+
+    def _finish_root(self, data: dict[str, Any], *, applied: bool) -> dict[str, Any]:
         if self.replay_mode:
-            return result
+            return super()._finish_root(data, applied=applied)
+        params = data[self.save_key]
+        if applied:
+            self._capture_root_params(data)
+            data = self.postprocess(data)
         serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, result[self.save_key])
-        self.fill_applied(serialized)
-        result[self.save_key] = serialized
-        return result
+        if not applied:
+            # Older flat records also said applied=False when the root ran but every child skipped.
+            self._fill_with_execution(serialized, None)
+            serialized["params"] = {"root_skipped": True}
+        else:
+            self.fill_with_params(serialized, params)
+            if "applied" not in serialized:
+                # Flat records need leaf flags. Visit snapshots already contain the complete tree.
+                for child in serialized["transforms"]:
+                    self.fill_applied(child)
+                serialized["applied"] = True
+        data[self.save_key] = serialized
+        return data
 
     def apply_in_invocation(
         self,
@@ -4742,19 +4764,12 @@ class ReplayCompose(Compose):
 
         """
         data[self.save_key] = defaultdict(dict)
-        trace_result = super().run_with_trace(
+        return super().run_with_trace(
             options=options,
             force_apply=force_apply,
             invocation_seed=invocation_seed,
             **data,
         )
-        if self.replay_mode:
-            return trace_result
-        serialized = self.get_dict_with_id()
-        self.fill_with_params(serialized, trace_result.data[self.save_key])
-        self.fill_applied(serialized)
-        trace_result.data[self.save_key] = serialized
-        return trace_result
 
     @staticmethod
     def to_json_ready(replay: dict[str, Any]) -> dict[str, Any]:
@@ -4775,9 +4790,28 @@ class ReplayCompose(Compose):
         return {**encode_replay_value(_plain_replay_record(replay)), _JSON_RECORD_KEY: True}
 
     @staticmethod
+    def _force_replay_root(augs: TransformType, record: dict[str, Any]) -> bool:
+        """Keep the historical forced execution unless the record explicitly identifies a skipped root."""
+        if not isinstance(augs, ReplayCompose):
+            return True
+        params = record["params"]
+        if params is not None and "root_skipped" in params:
+            if params["root_skipped"] is not True or augs.applied_in_replay or augs.p >= 1.0:
+                raise ValueError("A skipped replay root requires root_skipped=True, applied=False and p < 1.")
+            return False
+        if not augs.applied_in_replay and augs.p < 1.0:
+            warnings.warn(
+                "This older ReplayCompose record cannot distinguish a skipped root from skipped children. "
+                "Replay will run the root and may filter annotations. Capture a new record for exact replay.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return True
+
+    @staticmethod
     def replay(saved_augmentations: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        """Replay saved augmentations. Restores pipeline from saved_augmentations via
-        _restore_for_replay; runs with force_apply=True. Use for TTA or reproducibility.
+        """Apply the recorded decisions to a compatible sample without resampling. A skipped root
+        preserves the new sample's original targets.
 
         Args:
             saved_augmentations (dict[str, Any]): A replay record, plain or from `to_json_ready`.
@@ -4786,10 +4820,15 @@ class ReplayCompose(Compose):
         Returns:
             dict[str, Any]: Dictionary with transformed data using saved parameters.
 
+        Warns:
+            UserWarning: An older record leaves the root decision ambiguous. Replay runs the root,
+                which can filter annotations.
+
         """
         saved_augmentations = _plain_replay_record(saved_augmentations)
         augs = ReplayCompose._restore_for_replay(saved_augmentations)
-        result = augs(force_apply=True, **kwargs)
+        force_apply = ReplayCompose._force_replay_root(augs, saved_augmentations)
+        result = augs(force_apply=force_apply, **kwargs)
         if isinstance(augs, ReplayCompose):
             result[augs.save_key] = copy.deepcopy(saved_augmentations)
         return result
@@ -4804,13 +4843,18 @@ class ReplayCompose(Compose):
         """Replay saved augmentations with a structural trace, exposing recorded decisions without resampling
         probabilities or storing observation configuration.
 
+        Warns:
+            UserWarning: An older record leaves the root decision ambiguous. Replay runs the root,
+                which can filter annotations.
+
         """
         saved_augmentations = _plain_replay_record(saved_augmentations)
         augs = ReplayCompose._restore_for_replay(saved_augmentations)
         if not isinstance(augs, Compose):
             msg = "A replay trace requires a serialized Compose or ReplayCompose pipeline"
             raise TypeError(msg)
-        result = augs.run_with_trace(options=options, force_apply=True, **data)
+        force_apply = ReplayCompose._force_replay_root(augs, saved_augmentations)
+        result = augs.run_with_trace(options=options, force_apply=force_apply, **data)
         if isinstance(augs, ReplayCompose):
             result.data[augs.save_key] = copy.deepcopy(saved_augmentations)
         return result

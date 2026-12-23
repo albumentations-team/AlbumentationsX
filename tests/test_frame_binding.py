@@ -16,10 +16,20 @@ def _clip(frame_count: int = 3, height: int = 8, width: int = 12) -> np.ndarray:
     return np.arange(frame_count * height * width, dtype=np.uint8).reshape(frame_count, height, width, 1)
 
 
-def _labeled_coordinate_params(target: str) -> dict[str, A.BboxParams | A.KeypointParams]:
+def _labeled_coordinate_params(
+    target: str, *, check_each_transform: bool = True
+) -> dict[str, A.BboxParams | A.KeypointParams]:
     if target == "bboxes":
-        return {"bbox_params": A.BboxParams(coord_format="pascal_voc", label_fields=["label"])}
-    return {"keypoint_params": A.KeypointParams(coord_format="xy", label_fields=["label"])}
+        return {
+            "bbox_params": A.BboxParams(
+                coord_format="pascal_voc", label_fields=["label"], check_each_transform=check_each_transform
+            )
+        }
+    return {
+        "keypoint_params": A.KeypointParams(
+            coord_format="xy", label_fields=["label"], check_each_transform=check_each_transform
+        )
+    }
 
 
 def test_image_and_mask_binding_validates_one_mask_per_frame() -> None:
@@ -899,7 +909,8 @@ def test_frame_bbox_and_keypoint_shared_labels_come_from_bboxes(boxes, points, e
 
 
 @pytest.mark.parametrize("target", ["bboxes", "keypoints"])
-def test_frame_alias_labels_follow_filtering_to_empty(target) -> None:
+@pytest.mark.parametrize("check_each_transform", [False, True])
+def test_frame_alias_labels_follow_filtering_to_empty(target, check_each_transform) -> None:
     alias = "boxes" if target == "bboxes" else "points"
     rows = np.array(
         [[1, 1, 3, 3, 137], [8, 1, 10, 3, 138]] if target == "bboxes" else [[1, 1, 137], [8, 1, 138]],
@@ -910,7 +921,7 @@ def test_frame_alias_labels_follow_filtering_to_empty(target) -> None:
         additional_targets={alias: target},
         frame_binding=["images", "frame_annotations"],
         telemetry=False,
-        **_labeled_coordinate_params(target),
+        **_labeled_coordinate_params(target, check_each_transform=check_each_transform),
     )
 
     result = compose(

@@ -655,10 +655,10 @@ def test_traced_compose_overlaps_tensor_fallback_calls() -> None:
 
 def test_traced_parent_and_direct_nested_compose_calls_overlap() -> None:
     probe = _BlockingNumpyOnlyProbe()
-    nested = A.Compose([probe], strict=True)
+    nested = A.Compose([probe], strict=True, save_applied_params=True)
     compose = A.Compose([nested], strict=True)
     first_image = np.full((5, 7, 3), 1, dtype=np.uint8)
-    second_image = np.full((5, 7, 3), 2, dtype=np.uint8)
+    second_image = np.full((5, 7), 2, dtype=np.uint8)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         first_future = _submit(executor, lambda: compose.run_with_trace(image=first_image).data)
@@ -672,6 +672,8 @@ def test_traced_parent_and_direct_nested_compose_calls_overlap() -> None:
 
     np.testing.assert_array_equal(first_result["image"], first_image)
     np.testing.assert_array_equal(second_result["image"], second_image)
+    assert "applied_transforms" not in first_result
+    assert len(second_result["applied_transforms"]) == 1
 
 
 def test_compose_overlaps_grayscale_and_instance_binding_bookkeeping() -> None:

@@ -8,6 +8,7 @@ import logging
 import sys
 from contextlib import contextmanager
 from importlib import import_module
+from importlib.machinery import PathFinder
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -26,6 +27,13 @@ _ARGUMENT_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_u
 _LOGGER = logging.getLogger(__name__)
 _LOCK = Lock()
 _INTERNAL = "cuda.bindings._internal"
+# Only these package imports require a submodule. Missing attributes also raise ImportError.
+_REQUIRED_SUBMODULES = {
+    "cuda.bindings": ("utils",),
+    "cuda.pathfinder._binaries": ("supported_nvidia_binaries", "windows_nsight"),
+    "cuda.pathfinder._utils": ("windows_arch",),
+    "cuda.pathfinder._dynamic_libs": ("load_dl_windows" if sys.platform == "win32" else "load_dl_linux",),
+}
 
 _SOURCE = b"""
 using Size = unsigned long long;
@@ -108,6 +116,8 @@ def _incompatible_binary(path: str, message: str) -> bool:
     owner, _, reason = message.partition(": ")
     if reason.startswith("version ") and reason.endswith(f" not found (required by {path})"):
         return True
+    # A different filename alone cannot establish a DT_NEEDED relationship.
+    # Leave such failures retryable at both extension import and lazy library load.
     if not path or owner != path:
         return False
     if reason.startswith(("undefined symbol: ", "wrong ELF class: ")):
@@ -157,6 +167,26 @@ def _unavailable_library(error: RuntimeError) -> bool:
     return _missing_library(cause) or (cause.errno is None and _incompatible_binary(path, str(cause)))
 
 
+def _missing_from_import(error: ImportError) -> bool:
+    parent = error.name or ""
+    for child in _REQUIRED_SUBMODULES.get(parent, ()):
+        if str(error).startswith(f"cannot import name '{child}' from "):
+            break
+    else:
+        return False
+
+    # The failed initializer may already be gone from sys.modules. Search the
+    # active cuda package directly so the check never executes it a second time.
+    package, _, subdir = parent.removeprefix("cuda.").partition(".")
+    spec = PathFinder.find_spec(f"cuda.{package}", getattr(sys.modules.get("cuda"), "__path__", ()))
+    if spec is None or not spec.origin:
+        return False
+    folder = Path(spec.origin).parent / subdir
+    if error.path and Path(error.path) != folder / "__init__.py":
+        return False
+    return PathFinder.find_spec(child, [str(folder)]) is None
+
+
 def _binding_unavailable(module: str, error: ImportError) -> bool:
     if error.__cause__ is not None:
         return False
@@ -171,10 +201,11 @@ def _binding_unavailable(module: str, error: ImportError) -> bool:
     if not error.name:
         return _missing_library(error)
     package, _, name = module.rpartition(".")
-    if package != "cuda.bindings" or not error.path:
-        return False
-    path = Path(error.path)
-    return _binding_extension(name, error.name, path) and _extension_unavailable(path, error)
+    if package == "cuda.bindings" and error.path:
+        path = Path(error.path)
+        if _binding_extension(name, error.name, path):
+            return _extension_unavailable(path, error)
+    return error.__context__ is None and _missing_from_import(error)
 
 
 def _binding_extension(binding: str, reported: str, path: Path) -> bool:

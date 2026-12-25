@@ -7,6 +7,8 @@ import math
 import random
 import sys
 from collections.abc import Iterator
+from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -517,6 +519,64 @@ def test_nvrtc_missing_package_dependency(
 ) -> None:
     error = ModuleNotFoundError(f"No module named '{missing}'", name=missing)
     _check_import_failure(loaders[target], error, recover=recover)
+
+
+@pytest.mark.parametrize(
+    ("parent", "child", "recover"),
+    [
+        ("cuda.bindings", "utils", True),
+        ("cuda.pathfinder._dynamic_libs", "load_dl_windows" if sys.platform == "win32" else "load_dl_linux", True),
+        ("cuda.pathfinder._binaries", "supported_nvidia_binaries", True),
+        ("cuda.pathfinder._binaries", "windows_nsight", True),
+        ("cuda.pathfinder._utils", "windows_arch", True),
+        ("cuda.bindings", "unknown_attribute", False),
+        ("cuda.pathfinder._dynamic_libs", "utils", False),
+        ("cuda.bindings_extra", "utils", False),
+    ],
+)
+def test_nvrtc_missing_from_import(
+    loaders: dict[str, Mock], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str, child: str, *, recover: bool
+) -> None:
+    # Exercise CPython's actual ImportError for both a failed package initializer and a namespace package.
+    package = ".".join(parent.split(".")[:2])
+    root = tmp_path / "cuda"
+    root.mkdir()
+    (root / "__init__.py").write_text("attempts = 0")
+    (tmp_path / parent.replace(".", "/")).mkdir(parents=True)
+    (tmp_path / package.replace(".", "/") / "__init__.py").write_text(
+        f"import cuda\ncuda.attempts += 1\nfrom {parent} import {child}\n"
+    )
+    monkeypatch.syspath_prepend(tmp_path)
+    with patch.dict(sys.modules):
+        for name in tuple(sys.modules):
+            if name == "cuda" or name.startswith("cuda."):
+                del sys.modules[name]
+        with pytest.raises(ImportError) as caught:
+            import_module(package)
+        assert type(caught.value) is ImportError and caught.value.name == parent
+        target = "cuda.pathfinder" if package == "cuda.pathfinder" else "cuda.bindings.driver"
+        _check_import_failure(loaders[target], caught.value, recover=recover)
+        assert sys.modules["cuda"].attempts == 1
+
+
+@pytest.mark.parametrize("failure", ["present", "foreign", "memory", "io"])
+def test_nvrtc_from_import_preserves_other_errors(
+    loaders: dict[str, Mock], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    package = tmp_path / "bindings"
+    package.mkdir()
+    init = package / "__init__.py"
+    init.touch()
+    monkeypatch.setitem(sys.modules, "cuda", SimpleNamespace(__path__=[str(tmp_path)]))
+    path = tmp_path / "other" / "__init__.py" if failure == "foreign" else init
+    error = ImportError("cannot import name 'utils' from 'cuda.bindings'", name="cuda.bindings", path=str(path))
+    if failure == "present":
+        (package / "utils.py").write_text("raise ImportError('broken module')")
+    elif failure == "memory":
+        error.__cause__ = MemoryError()
+    elif failure == "io":
+        error.__cause__ = OSError(errno.EIO, "read failed")
+    _check_import_failure(loaders["cuda.bindings.driver"], error, recover=False)
 
 
 @pytest.mark.parametrize(

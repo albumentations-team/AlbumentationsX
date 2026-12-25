@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 import albumentations.batch.mixup as mixing
 from albumentations.batch import InputNormalizer, MixUpPlan, apply_mixup, sample_mixup
@@ -16,6 +18,7 @@ from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
 
 def test_mixup_pairs_leave_an_odd_sample_untouched() -> None:
@@ -446,7 +449,10 @@ def test_cpu_batches_never_reach_the_cuda_kernel() -> None:
         (torch.uint8, True),
         (torch.float16, False),
         (torch.float16, True),
+        (torch.bfloat16, False),
+        (torch.bfloat16, True),
         (torch.float32, False),
+        (torch.float32, True),
     ],
 )
 @pytest.mark.parametrize("shape", [(1, 3, 5, 7), (7, 3, 33, 31), (16, 3, 64, 64), (4, 3, 2, 3, 17), (3, 2049)])
@@ -470,11 +476,17 @@ def test_mixup_cuda_matches_the_unfused_blend_bit_for_bit(
         mode=mode,
     )
     plan = MixUpPlan(drawn.permutation.to(permutation_dtype), drawn.lambdas)
+    expected = _reference_mixup(values, plan, flip_donor=flip_donor)
     cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
-    with patch.object(cuda, "mixup", wraps=cuda.mixup) as fused:
+    with (
+        patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")),
+        patch.object(cuda, "mixup", wraps=cuda.mixup) as fused,
+    ):
         actual = apply_mixup(values, plan, flip_donor=flip_donor)
     fused.assert_called_once()
-    assert torch.equal(actual, _reference_mixup(values, plan, flip_donor=flip_donor))
+    assert torch.equal(actual, expected)
+    if expected.is_floating_point():
+        assert torch.equal(torch.signbit(actual), torch.signbit(expected))
 
 
 @pytest.mark.usefixtures("triton_cuda")
@@ -490,24 +502,51 @@ def test_mixup_cuda_rounds_uint8_ties_to_even_and_keeps_endpoint_weights(flip_do
 
 
 @pytest.mark.usefixtures("triton_cuda")
-def test_mixup_cuda_allocates_only_the_result() -> None:
-    values = _cuda_values(torch.uint8, (16, 3, 128, 128))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("flip_donor", [False, True])
+def test_mixup_cuda_keeps_near_endpoint_weights_bit_exact(dtype: torch.dtype, flip_donor: bool) -> None:
+    values = torch.tensor([[[[0.0, 2.0]]], [[[1.0, 0.0]]]], device="cuda", dtype=dtype)
+    for weights in ([0.0, 1.0], [1e-8, 1 - 1e-8], [1 - 1e-8, 1e-8]):
+        plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor(weights, device="cuda"))
+        expected = _reference_mixup(values, plan, flip_donor=flip_donor)
+        with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+            actual = apply_mixup(values, plan, flip_donor=flip_donor)
+        assert torch.equal(actual, expected)
+        assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "flip_donor"),
+    [(torch.uint8, True), (torch.bfloat16, False), (torch.bfloat16, True), (torch.float32, True)],
+)
+def test_mixup_cuda_allocates_only_the_result(dtype: torch.dtype, flip_donor: bool) -> None:
+    values = _cuda_values(dtype, (16, 3, 128, 128))
     plan = sample_mixup(
         batch_size=16, alpha=0.4, device=values.device, generator=torch.Generator(device="cuda").manual_seed(137)
     )
-    apply_mixup(values, plan, flip_donor=True)
+    apply_mixup(values, plan, flip_donor=flip_donor)
     torch.cuda.synchronize()
     before = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
-    result = apply_mixup(values, plan, flip_donor=True)
+    result = apply_mixup(values, plan, flip_donor=flip_donor)
     torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() - before <= result.numel() * result.element_size() + 4096
 
 
 @pytest.mark.usefixtures("triton_cuda")
-@pytest.mark.parametrize("flip_donor", [False, True])
-def test_mixup_cuda_falls_back_on_compilation_failure(flip_donor: bool) -> None:
-    values = _cuda_values(torch.uint8, (4, 3, 8, 8))
+@pytest.mark.parametrize(
+    ("dtype", "flip_donor"),
+    [
+        (torch.uint8, False),
+        (torch.uint8, True),
+        (torch.bfloat16, False),
+        (torch.bfloat16, True),
+        (torch.float32, True),
+    ],
+)
+def test_mixup_cuda_falls_back_on_compilation_failure(dtype: torch.dtype, flip_donor: bool) -> None:
+    values = _cuda_values(dtype, (4, 3, 8, 8))
     plan = sample_mixup(
         batch_size=4, alpha=0.4, device=values.device, generator=torch.Generator(device="cuda").manual_seed(137)
     )
@@ -521,15 +560,25 @@ def test_mixup_cuda_falls_back_on_compilation_failure(flip_donor: bool) -> None:
 
 @pytest.mark.usefixtures("triton_cuda")
 @pytest.mark.parametrize(
-    ("dtype", "flip_donor", "strided"),
-    [(torch.float32, True, False), (torch.bfloat16, False, False), (torch.uint8, False, True)],
+    ("dtype", "flip_donor", "layout"),
+    [
+        (torch.float64, False, "contiguous"),
+        (torch.float64, True, "contiguous"),
+        (torch.uint8, False, "strided"),
+        (torch.uint8, True, "channels_last"),
+        (torch.float16, True, "channels_last"),
+        (torch.bfloat16, True, "channels_last"),
+        (torch.float32, True, "channels_last"),
+    ],
 )
 def test_mixup_cuda_leaves_unsupported_inputs_to_the_unfused_path(
-    dtype: torch.dtype, flip_donor: bool, strided: bool
+    dtype: torch.dtype, flip_donor: bool, layout: Literal["contiguous", "strided", "channels_last"]
 ) -> None:
     values = _cuda_values(dtype, (4, 3, 8, 16))
-    if strided:
+    if layout == "strided":
         values = values[..., ::2]
+    elif layout == "channels_last":
+        values = values.contiguous(memory_format=torch.channels_last)
     plan = sample_mixup(
         batch_size=4, alpha=0.4, device=values.device, generator=torch.Generator(device="cuda").manual_seed(137)
     )
@@ -570,12 +619,420 @@ def test_mixup_cuda_reads_strided_weights_like_the_gather(flip_donor: bool, weig
 
 @pytest.mark.usefixtures("triton_cuda")
 @pytest.mark.parametrize(("donors", "valid"), [([2, 0, -3], True), ([3, 0, 1], False), ([0, 1, -4], False)])
-def test_mixup_cuda_reports_donors_outside_the_batch_through_a_device_assertion(donors: list[int], valid: bool) -> None:
-    values = _cuda_values(torch.uint8, (3, 1, 4, 4))
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
+def test_mixup_cuda_reports_donors_outside_the_batch_through_a_device_assertion(
+    donors: list[int], valid: bool, dtype: torch.dtype
+) -> None:
+    values = _cuda_values(dtype, (3, 1, 4, 4))
     plan = MixUpPlan(torch.tensor(donors, device="cuda"), torch.tensor([0.5, 0.5, 0.5], device="cuda"))
     cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
-    with patch.object(cuda.torch, "_assert_async") as assertion:
+    with (
+        patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")),
+        patch.object(cuda.torch, "_assert_async") as assertion,
+    ):
         apply_mixup(values, plan)
     torch.cuda.synchronize()
     assertion.assert_called_once()
     assert bool(assertion.call_args.args[0].item()) is valid
+
+
+class _TensorSubclass(torch.Tensor):
+    pass
+
+
+def _make_cuda_batch(
+    dtype: torch.dtype, shape: tuple[int, ...], layout: Literal["contiguous", "channels_last"] = "contiguous"
+) -> torch.Tensor:
+    values = _cuda_values(dtype, shape)
+    return values.contiguous(memory_format=torch.channels_last) if layout == "channels_last" else values
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "shape",
+    [(1, 3, 5, 7), (7, 3, 5, 17), (3, 3, 2, 1025), (2, 3, 1, 5), (2, 3, 4, 1), (2, 1, 4, 5)],
+)
+@pytest.mark.parametrize("mode", ["pair", "element", "batch"])
+@pytest.mark.parametrize("permutation_dtype", [torch.int32, torch.int64])
+def test_mixup_cuda_channels_last_matches_unfused_bit_for_bit(
+    dtype: torch.dtype,
+    shape: tuple[int, int, int, int],
+    mode: mixing.MixingMode,
+    permutation_dtype: torch.dtype,
+) -> None:
+    values = _make_cuda_batch(dtype, shape, "channels_last")
+    original = values.clone()
+    assert values.is_contiguous(memory_format=torch.channels_last)
+    drawn = sample_mixup(
+        batch_size=shape[0],
+        alpha=0.4,
+        device=values.device,
+        generator=torch.Generator(device="cuda").manual_seed(137),
+        mode=mode,
+    )
+    plan = MixUpPlan(drawn.permutation.to(permutation_dtype), drawn.lambdas)
+    saved_donors, saved_weights = plan.permutation.clone(), plan.lambdas.clone()
+    expected = _reference_mixup(values, plan, flip_donor=False)
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    with (
+        patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")),
+        patch.object(cuda, "mixup", wraps=cuda.mixup) as fused,
+    ):
+        actual = apply_mixup(values, plan, flip_donor=False)
+    fused.assert_called_once()
+    source = fused.call_args.args[0]
+    assert source.data_ptr() == values.data_ptr()
+    assert source.stride() == values.stride()
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+    assert actual.dtype == expected.dtype
+    assert actual.device == expected.device
+    assert actual.untyped_storage().data_ptr() != values.untyped_storage().data_ptr()
+    assert torch.equal(actual, expected)
+    if expected.is_floating_point():
+        assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+    assert torch.equal(values, original)
+    assert torch.equal(plan.permutation, saved_donors)
+    assert torch.equal(plan.lambdas, saved_weights)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "layout", "flip_donor"),
+    [
+        (torch.bfloat16, "contiguous", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.float32, "contiguous", True),
+        (torch.uint8, "channels_last", False),
+        (torch.float16, "channels_last", False),
+        (torch.bfloat16, "channels_last", False),
+        (torch.float32, "channels_last", False),
+    ],
+)
+def test_mixup_cuda_manual_tile_boundaries_and_storage(
+    dtype: torch.dtype, layout: Literal["contiguous", "channels_last"], flip_donor: bool
+) -> None:
+    manual = torch.tensor([[[0, 4, 8]], [[12, 20, 28]]], device="cuda", dtype=dtype)
+    expected_rows = [[[7, 8, 9]], [[10, 12, 14]]] if flip_donor else [[[3, 8, 13]], [[6, 12, 18]]]
+    expected_manual = torch.tensor(expected_rows, device="cuda", dtype=dtype)
+    if layout == "channels_last":
+        offsets = torch.tensor([0, 32, 64], device="cuda", dtype=dtype).view(1, 3, 1, 1)
+        manual = (manual.unsqueeze(1) + offsets).contiguous(memory_format=torch.channels_last)
+        expected_manual = (expected_manual.unsqueeze(1) + offsets).contiguous(memory_format=torch.channels_last)
+    manual_plan = MixUpPlan(torch.tensor([-1, 0], device="cuda"), torch.tensor([0.75, 0.5], device="cuda"))
+    with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+        actual_manual = apply_mixup(manual, manual_plan, flip_donor=flip_donor)
+    assert actual_manual.stride() == expected_manual.stride()
+    assert torch.equal(actual_manual, expected_manual)
+
+    shapes = ((3, 4, 5),) if layout == "channels_last" else ((1, 1023), (1, 1, 1024), (1, 1, 1, 1025), (3, 2, 1))
+    donors = torch.tensor([-4, -1, 3, 3], device="cuda")
+    weights = torch.tensor([0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.5], device="cuda", dtype=torch.float64)[::2]
+    for shape in shapes:
+        sliced = _make_cuda_batch(dtype, (5, *shape), layout)[1:]
+        original_sliced = sliced.clone()
+        assert sliced.storage_offset() > 0
+        with patch.object(mixing, "_MIXUP_WORKSPACE_BYTES", 1):
+            expected_sliced = _reference_mixup(sliced, MixUpPlan(donors, weights), flip_donor=flip_donor)
+        with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+            actual_sliced = apply_mixup(sliced, MixUpPlan(donors, weights), flip_donor=flip_donor)
+        assert actual_sliced.stride() == expected_sliced.stride()
+        assert actual_sliced.untyped_storage().data_ptr() != sliced.untyped_storage().data_ptr()
+        assert torch.equal(actual_sliced, expected_sliced)
+        if expected_sliced.is_floating_point():
+            assert torch.equal(torch.signbit(actual_sliced), torch.signbit(expected_sliced))
+        actual_sliced.zero_()
+        assert torch.equal(sliced, original_sliced)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.bfloat16, torch.float32])
+def test_mixup_cuda_channels_last_memory_stride_and_device_assertion(dtype: torch.dtype) -> None:
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    weird_single = _make_cuda_batch(dtype, (2, 3, 4, 5), "channels_last").as_strided((1, 3, 4, 5), (999, 1, 15, 3))
+    single_plan = MixUpPlan(torch.tensor([0], device="cuda"), torch.tensor([0.25], device="cuda"))
+    expected_single = _reference_mixup(weird_single, single_plan, flip_donor=False)
+    with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+        actual_single = apply_mixup(weird_single, single_plan)
+    assert actual_single.stride() == expected_single.stride()
+    assert torch.equal(actual_single, expected_single)
+
+    mem_values = _make_cuda_batch(dtype, (16, 3, 128, 128), "channels_last")
+    mem_plan = sample_mixup(
+        batch_size=16, alpha=0.4, device=mem_values.device, generator=torch.Generator(device="cuda").manual_seed(137)
+    )
+    apply_mixup(mem_values, mem_plan)
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    result = apply_mixup(mem_values, mem_plan)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - before <= result.numel() * result.element_size() + 4096
+
+    bad_values = _make_cuda_batch(dtype, (3, 3, 4, 4), "channels_last")
+    for bad_index in (3, -4):
+        bad_plan = MixUpPlan(torch.tensor([0, bad_index, 1], device="cuda"), torch.ones(3, device="cuda"))
+        with (
+            patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")),
+            patch.object(cuda.torch, "_assert_async") as assertion,
+        ):
+            apply_mixup(bad_values, bad_plan)
+        torch.cuda.synchronize()
+        assertion.assert_called_once()
+        assert bool(assertion.call_args.args[0].item()) is False
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_mixup_cuda_channels_last_uint8_rounding_and_clamping() -> None:
+    rows = [[0, 2, 0], [1, 1, 255], [0, 255, 0], [255, 0, 255]]
+    values = torch.tensor(rows, dtype=torch.uint8, device="cuda").view(4, 1, 1, 3)
+    values = values.repeat(1, 3, 1, 1).contiguous(memory_format=torch.channels_last)
+    plan = MixUpPlan(torch.tensor([1, 0, 3, 2], device="cuda"), torch.tensor([0.5, 0.5, 2.0, 2.0], device="cuda"))
+    with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+        mixed = apply_mixup(values, plan)
+    assert mixed[:, 0, 0].tolist() == [[0, 2, 128], [0, 2, 128], [0, 255, 0], [255, 0, 255]]
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weight", [0.0, 0.5, 1.0])
+def test_mixup_cuda_reflected_opposite_endpoints_avoid_fp32_overflow(dtype: torch.dtype, weight: float) -> None:
+    extreme = torch.tensor([[[2e38, -2e38]]], device="cuda", dtype=dtype)
+    expected = {0.0: extreme.flip((-1,)), 0.5: torch.zeros_like(extreme), 1.0: extreme}[weight]
+    plan = MixUpPlan(torch.tensor([0], device="cuda"), torch.tensor([weight], device="cuda"))
+    with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+        actual = apply_mixup(extreme, plan, flip_donor=True)
+    assert torch.isfinite(actual).all()
+    assert torch.equal(actual, expected)
+    assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_mixup_cuda_reflected_recipient_precision(dtype: torch.dtype) -> None:
+    values = torch.tensor([[[32768, 1, 0]]], device="cuda", dtype=dtype).repeat(3, 1, 1)
+    weights = torch.tensor([2**-26, 0.5 - 2**-25, 0.5 + 2**-24], device="cuda")
+    plan = MixUpPlan(torch.arange(3, device="cuda"), weights)
+    expected = _reference_mixup(values, plan, flip_donor=True)
+    with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+        actual = apply_mixup(values, plan, flip_donor=True)
+    assert actual[0, 0, 0].item() == 2**-11
+    assert torch.equal(actual, expected)
+    assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "layout", "flip_donor"),
+    [
+        (torch.bfloat16, "contiguous", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.float32, "contiguous", True),
+        (torch.float16, "channels_last", False),
+        (torch.bfloat16, "channels_last", False),
+        (torch.float32, "channels_last", False),
+    ],
+)
+def test_mixup_cuda_preserves_signed_zeros_and_autograd_isolation(
+    dtype: torch.dtype, layout: Literal["contiguous", "channels_last"], flip_donor: bool
+) -> None:
+    zeros = torch.tensor([[[0.0, -0.0, 0.0, -0.0]], [[-0.0, -0.0, 0.0, 0.0]]], device="cuda", dtype=dtype)
+    if layout == "channels_last":
+        zeros = zeros.unsqueeze(1).repeat(1, 3, 1, 1).contiguous(memory_format=torch.channels_last)
+    zeros.requires_grad_()
+    zero_plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor([0.5, 0.0], device="cuda"))
+    expected = _reference_mixup(zeros.detach(), zero_plan, flip_donor=flip_donor)
+    with (
+        torch.autograd.forward_ad.dual_level(),
+        patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")),
+    ):
+        dual_zeros = torch.autograd.forward_ad.make_dual(zeros, torch.ones_like(zeros))
+        mixed = apply_mixup(dual_zeros, zero_plan, flip_donor=flip_donor)
+        assert torch.autograd.forward_ad.unpack_dual(mixed).tangent is None
+    assert not mixed.requires_grad and not mixed.is_inference()
+    assert mixed.stride() == expected.stride()
+    assert torch.equal(mixed, expected)
+    assert torch.equal(torch.signbit(mixed), torch.signbit(expected))
+    projection = torch.nn.Parameter(torch.ones(mixed[0].numel(), 1, device="cuda"))
+    (mixed.reshape(2, -1).float() @ projection).sum().backward()
+    assert projection.grad is not None and zeros.grad is None
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "layout", "flip_donor"),
+    [
+        (torch.float16, "contiguous", False),
+        (torch.bfloat16, "contiguous", False),
+        (torch.float32, "contiguous", False),
+        (torch.uint8, "channels_last", False),
+        (torch.float16, "channels_last", False),
+        (torch.bfloat16, "channels_last", False),
+        (torch.float32, "channels_last", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.float32, "contiguous", True),
+    ],
+)
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+def test_mixup_cuda_falls_back_during_fx_tracing_and_replays_new_plans(
+    dtype: torch.dtype, layout: Literal["contiguous", "channels_last"], flip_donor: bool, pre_dispatch: bool
+) -> None:
+    def mix(data: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        return apply_mixup(data, MixUpPlan(indices, weights), flip_donor=flip_donor)
+
+    raw = torch.arange(120, device="cuda", dtype=torch.uint8 if dtype is torch.uint8 else torch.float32)
+    values = raw.to(dtype).reshape(2, 3, 4, 5)
+    changed = values.flip((-1,))
+    if layout == "channels_last":
+        values = values.contiguous(memory_format=torch.channels_last)
+        changed = changed.contiguous(memory_format=torch.channels_last)
+    else:
+        changed = changed.contiguous()
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    with patch.object(cuda, "mixup", side_effect=AssertionError("fused kernel executed during FX tracing")):
+        graph = make_fx(mix, pre_dispatch=pre_dispatch)(
+            values, torch.arange(2, device="cuda"), torch.ones(2, device="cuda")
+        )
+    plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor([0.75, 0.5], device="cuda"))
+    replayed = graph(changed, plan.permutation, plan.lambdas)
+    expected = _reference_mixup(changed, plan, flip_donor=flip_donor)
+    assert replayed.stride() == expected.stride()
+    assert not torch.equal(replayed, values)
+    assert torch.equal(replayed, expected)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "layout", "flip_donor"),
+    [
+        (torch.uint8, "channels_last", False),
+        (torch.float16, "channels_last", False),
+        (torch.bfloat16, "channels_last", False),
+        (torch.uint8, "strided", False),
+        (torch.float16, "strided", False),
+        (torch.bfloat16, "strided", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.float32, "contiguous", True),
+    ],
+)
+def test_mixup_cuda_falls_back_for_vmap(
+    dtype: torch.dtype, layout: Literal["contiguous", "strided", "channels_last"], flip_donor: bool
+) -> None:
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor([0.75, 0.5], device="cuda"))
+    if layout == "strided":
+        sample = _cuda_values(dtype, (2, 3, 4, 10))[..., ::2]
+    else:
+        sample = _make_cuda_batch(dtype, (2, 3, 4, 5), layout)
+    batches = sample.unsqueeze(0).expand(3, -1, -1, -1, -1)
+    if layout != "contiguous":
+        assert not batches[0].is_contiguous()
+    expected = torch.stack([_reference_mixup(batch, plan, flip_donor=flip_donor) for batch in batches])
+    with patch.object(cuda, "mixup", side_effect=AssertionError("fused kernel executed inside vmap")):
+        if dtype is torch.float32 and flip_donor:
+            # PyTorch's unfused float32 reflected path uses addcmul(..., out=...), which vmap does not batch.
+            with pytest.raises(RuntimeError, match=r"aten::addcmul\.out"):
+                torch.vmap(lambda batch: apply_mixup(batch, plan, flip_donor=flip_donor))(batches)
+        else:
+            actual = torch.vmap(lambda batch: apply_mixup(batch, plan, flip_donor=flip_donor))(batches)
+            assert torch.equal(actual, expected)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+def test_mixup_cuda_falls_back_for_views_subclasses_empty_and_grid_limits() -> None:
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    values = _cuda_values(torch.bfloat16, (2, 3, 4, 5))
+    cl_values = values.contiguous(memory_format=torch.channels_last)
+    donors = torch.tensor([1, 0], device="cuda")
+    weights = torch.tensor([0.75, 0.5], device="cuda")
+    plan = MixUpPlan(donors, weights)
+    fallback_cases = [
+        (values._neg_view(), plan, False),
+        (values.as_subclass(_TensorSubclass), plan, False),
+        (cl_values._neg_view(), plan, False),
+        (cl_values.as_subclass(_TensorSubclass), plan, False),
+        (values.unsqueeze(2).repeat(1, 1, 2, 1, 1).contiguous(memory_format=torch.channels_last_3d), plan, False),
+        (values[:1].contiguous(memory_format=torch.channels_last).expand(2, -1, -1, -1), plan, False),
+        (values, MixUpPlan(donors._neg_view(), weights), False),
+        (values, MixUpPlan(donors.as_subclass(_TensorSubclass), weights), False),
+        (values, MixUpPlan(donors, weights._neg_view()), False),
+        (values, MixUpPlan(donors, weights.as_subclass(_TensorSubclass)), False),
+        (values, MixUpPlan(donors, weights.clone().requires_grad_()), False),
+        (torch.empty((2, 3, 4, 0), device="cuda", dtype=torch.float32), plan, True),
+    ]
+    for candidate_values, candidate_plan, flip_donor in fallback_cases:
+        expected = _reference_mixup(candidate_values, candidate_plan, flip_donor=flip_donor)
+        with patch.object(cuda, "mixup", side_effect=AssertionError("unexpected fused kernel")):
+            assert torch.equal(apply_mixup(candidate_values, candidate_plan, flip_donor=flip_donor), expected)
+
+    for dtype, layout, flip_donor in (
+        (torch.bfloat16, "contiguous", False),
+        (torch.uint8, "channels_last", False),
+        (torch.float32, "contiguous", True),
+    ):
+        for size, expect_fused in ((65535, True), (65536, False)):
+            grid_values = _make_cuda_batch(dtype, (size, 3, 1, 2), layout)
+            grid_plan = MixUpPlan(torch.arange(size, device="cuda"), torch.full((size,), 0.5, device="cuda"))
+            expected_grid = _reference_mixup(grid_values, grid_plan, flip_donor=flip_donor)
+            if expect_fused:
+                with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
+                    actual_grid = apply_mixup(grid_values, grid_plan, flip_donor=flip_donor)
+            else:
+                with patch.object(cuda, "mixup", side_effect=AssertionError("unexpected fused kernel")):
+                    actual_grid = apply_mixup(grid_values, grid_plan, flip_donor=flip_donor)
+            assert torch.equal(actual_grid, expected_grid)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "layout", "flip_donor"),
+    [
+        (torch.bfloat16, "contiguous", False),
+        (torch.float16, "channels_last", False),
+        (torch.float32, "channels_last", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.float32, "contiguous", True),
+    ],
+)
+def test_mixup_cuda_falls_back_on_cancelled_launch_async_compile_and_missing_detectors(
+    dtype: torch.dtype,
+    layout: Literal["contiguous", "channels_last"],
+    flip_donor: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    values = _make_cuda_batch(dtype, (2, 3, 4, 5), layout)
+    plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor([0.75, 0.5], device="cuda"))
+    expected = _reference_mixup(values, plan, flip_donor=flip_donor)
+
+    with (
+        patch.object(cuda, "_mixup_kernel", {(1, 2): lambda *args, **kwargs: None}),
+        patch.object(cuda.torch, "_assert_async") as assertion,
+    ):
+        assert torch.equal(apply_mixup(values, plan, flip_donor=flip_donor), expected)
+    assertion.assert_not_called()
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(cuda.triton, "AsyncCompileMode", None, raising=False)
+        assert cuda.can_compile() is True
+
+    async_mode = getattr(cuda.triton, "AsyncCompileMode", None)
+    if async_mode is not None:
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            async_mode(executor),
+            patch.object(cuda, "mixup", side_effect=AssertionError("unexpected fused launch in AsyncCompileMode")),
+        ):
+            for _ in range(2):
+                assert torch.equal(apply_mixup(values, plan, flip_donor=flip_donor), expected)
+        with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("expected fused recovery")):
+            assert torch.equal(apply_mixup(values, plan, flip_donor=flip_donor), expected)
+
+    for detector in ("_get_proxy_mode", "_is_tracing", "_are_functorch_transforms_active"):
+        with (
+            monkeypatch.context() as ctx,
+            patch.object(cuda, "mixup", side_effect=AssertionError("unexpected fused launch without detector")),
+        ):
+            ctx.setattr(mixing, detector, None)
+            assert torch.equal(apply_mixup(values, plan, flip_donor=flip_donor), expected)

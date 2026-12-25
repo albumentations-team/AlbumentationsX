@@ -131,15 +131,21 @@ def _load(driver: ModuleType, code: bytearray, device: torch.device) -> None:
         raise
 
 
-def _missing_library(error: ImportError | OSError | RuntimeError) -> bool:
-    # cuda-pathfinder wraps dlopen errors on Linux and reports GetLastError directly on Windows.
-    if isinstance(error, RuntimeError):
-        message = str(error)
-        if message.startswith("Failed to load DLL at "):
-            return message.endswith(": Windows error 126")
-        if not message.startswith("Failed to dlopen ") or not isinstance(error.__cause__, OSError):
-            return False
-        error = error.__cause__
+def _invalid_binary(path: str, message: str) -> bool:
+    # Both CPython and ctypes expose dlerror() text without an errno. Only classify
+    # the requested object, never an unrelated import or an OS error during a read.
+    prefix = f"{path}: "
+    if not message.startswith(prefix):
+        return False
+    reason = message[len(prefix) :]
+    return reason in {"file too short", "cannot read file data"} or reason.startswith(
+        ("invalid ELF ", "wrong ELF ", "ELF file ", "ELF load command ", "only ET_DYN ")
+    )
+
+
+def _missing_library(error: ImportError | OSError) -> bool:
+    if error.__cause__ is not None:
+        return False
     if isinstance(error, ModuleNotFoundError):
         return error.name is None or error.name.partition(".")[0] == "cuda"
     if isinstance(error, FileNotFoundError):
@@ -150,17 +156,32 @@ def _missing_library(error: ImportError | OSError | RuntimeError) -> bool:
     return "no such file" in message or "the specified module could not be found" in message
 
 
+def _unavailable_library(error: ImportError | OSError | RuntimeError) -> bool:
+    if not isinstance(error, RuntimeError):
+        return _missing_library(error)
+    # cuda-pathfinder wraps dlopen on Linux and reports GetLastError directly on Windows.
+    message = str(error)
+    cause = error.__cause__
+    if message.startswith("Failed to load DLL at "):
+        return cause is None and message.endswith((": Windows error 126", ": Windows error 193"))
+    if not message.startswith("Failed to dlopen ") or not isinstance(cause, OSError) or cause.__cause__ is not None:
+        return False
+    path = message.removeprefix("Failed to dlopen ").partition(": ")[0]
+    if cause.errno == errno.ENOEXEC:
+        return cause.filename is None or cause.filename == path
+    return _missing_library(cause) or (cause.errno is None and _invalid_binary(path, str(cause)))
+
+
 def _import_binding(name: str) -> ModuleType:
     module = f"cuda.bindings.{name}"
     try:
         return import_module(module)
     except ImportError as error:
         # CPython can report the short name when dlopen rejects the extension itself.
-        if (
-            error.name in (name, module)
-            and error.path
-            and str(error) in (f"{error.path}: file too short", f"{error.path}: invalid ELF header")
-        ):
+        if error.name not in (name, module) or not error.path or error.__cause__ is not None:
+            raise
+        missing_entry = f"dynamic module does not define module export function (PyInit_{name})"
+        if str(error) == missing_entry or _invalid_binary(error.path, str(error)):
             raise _UnavailableError(str(error)) from error
         raise
 
@@ -179,7 +200,7 @@ def _prepare(device: torch.device) -> None:
         else:
             return
     except (ImportError, OSError, RuntimeError) as error:
-        if not isinstance(error, _UnavailableError) and not _missing_library(error):
+        if not isinstance(error, _UnavailableError) and not _unavailable_library(error):
             raise
         reason = str(error)
     _LOGGER.warning("Using PyTorch for Solarize on %s because NVRTC is unavailable: %s", device, reason)

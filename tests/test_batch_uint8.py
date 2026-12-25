@@ -18,7 +18,7 @@ import albumentations as A
 from albumentations import batch
 from albumentations.batch import _solarize_cuda as cuda
 from albumentations.batch import uint8 as byte_ops
-from tests.helpers.tensor_memory import assert_cuda_output_only
+from tests.helpers.tensor_memory import assert_cuda_output_only, report_cuda_peak
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 _NVIDIA = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="NVIDIA CUDA required")
@@ -313,15 +313,34 @@ def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
 def test_cuda_peak_detects_an_extra_uint8_buffer() -> None:
     # A non-aligned size distinguishes the requested size from an allocator's rounded size.
     images = torch.zeros((3, 1, 137, 137), dtype=torch.uint8, device="cuda")
-    assert_cuda_output_only(images.clone, images, images)
+    if not assert_cuda_output_only(images.clone, images, images):
+        pytest.skip("Requires allocation statistics to detect a second buffer")
     with pytest.raises(AssertionError, match="peak grew by"):
         assert_cuda_output_only(lambda: images.clone().clone(), images, images)
 
 
 @_CUDA
+@pytest.mark.parametrize("stats", [{}, {"allocated_bytes.all.current": 0, "allocated_bytes.all.peak": 0}])
+def test_cuda_result_checked_on_retry_without_statistics(stats: dict[str, int]) -> None:
+    values = torch.full((2, 1, 4, 4), 51, dtype=torch.uint8, device="cuda")
+    expected = torch.full_like(values, 204)
+    operation = Mock(side_effect=[expected.clone(), values.clone()])
+    previous = torch.cuda.get_sync_debug_mode()
+    with (
+        patch.object(torch.cuda, "get_allocator_backend", return_value="unknown"),
+        patch.object(torch.cuda, "memory_stats", return_value=stats),
+    ):
+        assert not assert_cuda_output_only(operation, values, expected)
+        with pytest.raises(AssertionError):
+            assert_cuda_output_only(operation, values, expected)
+    assert operation.call_count == 2
+    assert torch.cuda.get_sync_debug_mode() == previous
+
+
+@_CUDA
 @pytest.mark.parametrize("size", [4, 16])
 @pytest.mark.parametrize("fallback", [pytest.param(False, marks=_NVIDIA), True])
-def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
+def test_solarize_cuda_peak_and_no_sync(size: int, subtests: pytest.Subtests, *, fallback: bool) -> None:
     images = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(size, 8192).view(size, 2, 1024, 1024)
     plan = batch.SolarizePlan(torch.tensor([51, 256] * (size // 2), device="cuda", dtype=torch.int16))
     expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
@@ -329,7 +348,8 @@ def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
     if not fallback and cuda._KERNELS.get(images.device) is None:
         pytest.skip("Requires the optional NVRTC backend")
     with patch.dict(cuda._KERNELS, {images.device: None} if fallback else {}):
-        assert_cuda_output_only(lambda: batch.apply_solarize(images, plan), images, expected)
+        measured = assert_cuda_output_only(lambda: batch.apply_solarize(images, plan), images, expected)
+    report_cuda_peak(subtests, measured=measured)
 
 
 def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) -> None:
@@ -389,14 +409,26 @@ def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(
     _check_import_failure(loaders[target], error, recover=recover)
 
 
+_BINARY_FAILURES = (
+    "file too short",
+    "cannot read file data",
+    "invalid ELF header",
+    "wrong ELF class: ELFCLASS32",
+    "ELF file data encoding not little-endian",
+    "ELF file version ident does not match current one",
+    "only ET_DYN and ET_EXEC can be loaded",
+)
+
+
 @pytest.mark.parametrize("binding", ["driver", "nvrtc"])
 @pytest.mark.parametrize(
     ("name", "reason", "recover"),
     [
-        ("short", "file too short", True),
+        *(("short", reason, True) for reason in _BINARY_FAILURES),
         ("full", "invalid ELF header", True),
         ("other", "file too short", False),
         ("short", "cannot allocate memory", False),
+        ("short", "cannot read file data: Input/output error", False),
         ("full", "unrelated import error", False),
     ],
 )
@@ -408,6 +440,21 @@ def test_nvrtc_binary_import_is_scoped_to_requested_binding(
     reported = {"short": binding, "full": target, "other": "other"}[name]
     error = ImportError(f"{path}: {reason}", name=reported, path=path)
     _check_import_failure(loaders[target], error, recover=recover)
+
+
+@pytest.mark.parametrize("cause", [MemoryError(), OSError(errno.ENOMEM, "out of memory")])
+def test_nvrtc_binary_import_preserves_memory_failure(loaders: dict[str, Mock], cause: Exception) -> None:
+    error = ImportError("/nvrtc.so: file too short", name="nvrtc", path="/nvrtc.so")
+    error.__cause__ = cause
+    _check_import_failure(loaders["cuda.bindings.nvrtc"], error, recover=False)
+
+
+@pytest.mark.parametrize("entry", ["nvrtc", "unrelated"])
+def test_nvrtc_import_requires_the_requested_entry_point(loaders: dict[str, Mock], entry: str) -> None:
+    target = "cuda.bindings.nvrtc"
+    message = f"dynamic module does not define module export function (PyInit_{entry})"
+    error = ImportError(message, name=target, path="/nvrtc.so")
+    _check_import_failure(loaders[target], error, recover=entry == "nvrtc")
 
 
 @pytest.fixture
@@ -448,6 +495,15 @@ def bindings(loaders: dict[str, Mock]) -> tuple[Mock, Mock]:
         ("Failed to load DLL at nvrtc.dll: Windows error 126", None, True),
         ("Failed to load DLL at nvrtc.dll: Windows error 8", None, False),
         ("device fault", FileNotFoundError("no such file"), False),
+        ("Failed to load DLL at nvrtc.dll: Windows error 193", None, True),
+        *(
+            (f"Failed to dlopen /libnvrtc.so: /libnvrtc.so: {reason}", OSError(f"/libnvrtc.so: {reason}"), True)
+            for reason in _BINARY_FAILURES
+        ),
+        ("Failed to dlopen /libnvrtc.so: /other.so: file too short", OSError("/other.so: file too short"), False),
+        ("Failed to dlopen /libnvrtc.so: read failed", OSError(errno.EIO, "cannot read file data"), False),
+        ("Failed to dlopen /libnvrtc.so: bad format", OSError(errno.ENOEXEC, "bad format"), True),
+        ("Failed to dlopen /libnvrtc.so: bad format", OSError(errno.ENOEXEC, "bad format", "/other.so"), False),
     ],
 )
 def test_nvrtc_lazy_load_failure_is_scoped_to_device(
@@ -580,7 +636,9 @@ def test_launch_failure_never_falls_back(status: str) -> None:
 
 
 @_NVIDIA
-def test_cold_failure_before_allocation_and_cancelled_setup_retry(bindings: tuple[Mock, Mock]) -> None:
+def test_cold_failure_before_allocation_and_cancelled_setup_retry(
+    bindings: tuple[Mock, Mock], subtests: pytest.Subtests
+) -> None:
     rtc, _ = bindings
 
     def missing(*_args: Any) -> None:
@@ -600,8 +658,11 @@ def test_cold_failure_before_allocation_and_cancelled_setup_retry(bindings: tupl
         allocate.assert_not_called()
         assert values.device not in cuda._KERNELS
         rtc.nvrtcCreateProgram.side_effect = missing
-        for _ in range(2):
-            assert_cuda_output_only(lambda: batch.apply_solarize(values, plan), values, expected)
+        peaks = [
+            assert_cuda_output_only(lambda: batch.apply_solarize(values, plan), values, expected) for _ in range(2)
+        ]
         assert rtc.nvrtcCreateProgram.call_count == 2
         assert allocate.call_count == 2
+        assert cuda._KERNELS[values.device] is None
     assert torch.equal(state, torch.cuda.get_rng_state())
+    report_cuda_peak(subtests, measured=all(peaks))

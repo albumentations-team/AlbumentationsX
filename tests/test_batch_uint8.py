@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import math
+import random
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -17,6 +20,7 @@ from albumentations.batch import _solarize_cuda as cuda
 from albumentations.batch import uint8 as byte_ops
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+_NVIDIA = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="NVIDIA CUDA required")
 _OPERATIONS = ("solarize", "posterize", "invert")
 _CODES = np.arange(256, dtype=np.uint8).reshape(16, 16, 1)
 
@@ -173,6 +177,41 @@ def test_independent_selection_and_conditional_parameter_laws(device: torch.devi
     torch.testing.assert_close(counts / counts.sum(), torch.full((14,), 1 / 14), rtol=0, atol=0.01)
 
 
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize(
+    ("low", "high", "code"),
+    [
+        (0.0, math.nextafter(0.0, 1.0), 0),
+        (0.2, math.nextafter(0.2, 1.0), 51),
+        (1 / 3, math.nextafter(math.nextafter(1 / 3, 1.0), 1.0), 85),
+        (math.nextafter(0.2, 0.0), 0.2, 51),
+    ],
+)
+def test_solarize_nearby_thresholds_match_cpu_rounding(
+    device: torch.device, low: float, high: float, code: int, p: float
+) -> None:
+    size = 4096
+    generator = torch.Generator(device=device).manual_seed(137)
+    plan = _sample("solarize", generator, size, threshold_range=(low, high), p=p)
+    selected = plan.thresholds != 256
+    images = torch.full((size, 1, 1, 1), code, dtype=torch.uint8, device=device)
+    state = generator.get_state()
+    output = batch.apply_solarize(images, plan)
+    assert torch.equal(output, batch.apply_solarize(images, plan))
+    assert torch.equal(generator.get_state(), state)
+    assert torch.equal(output[~selected], images[~selected])
+    if p == 0:
+        assert not selected.any()
+        return
+    # CPU Solarize uses Python uniform and compares the original code with threshold * 255.
+    oracle = random.Random(137)
+    expected = sum(code >= oracle.uniform(low, high) * 255 for _ in range(size)) / size
+    active = plan.thresholds[selected]
+    assert len(active) / size == pytest.approx(p, abs=0.04)
+    assert set(active.tolist()) == ({code} if expected == 1 else {code, code + 1})
+    assert (output[selected] == 255 - code).float().mean().item() == pytest.approx(expected, abs=0.05)
+
+
 @pytest.mark.parametrize("name", _OPERATIONS)
 def test_apply_validates_batch_and_plan_before_dispatch(name: str, device: torch.device) -> None:
     values = torch.ones((2, 3, 1, 1), dtype=torch.uint8, device=device)
@@ -245,7 +284,7 @@ def test_cpu_lut_leaves_storage_resizable(layout: str) -> None:
     assert torch.equal(result, expected)
 
 
-@_CUDA
+@_NVIDIA
 @pytest.mark.parametrize("offset", [0, 1])
 def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
     # 256 images exceed the dispatch threshold. The odd image size varies alignment across the batch.
@@ -271,7 +310,7 @@ def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
 
 @_CUDA
 @pytest.mark.parametrize("size", [4, 16])
-@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("fallback", [pytest.param(False, marks=_NVIDIA), True])
 def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
     images = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(size, 8192).view(size, 2, 1024, 1024)
     plan = batch.SolarizePlan(torch.tensor([51, 256] * (size // 2), device="cuda", dtype=torch.int16))
@@ -300,6 +339,13 @@ def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
     ("error", "recover"),
     [
         (ModuleNotFoundError("cuda.bindings"), True),
+        (ModuleNotFoundError("No module named 'other'", name="other"), False),
+        (ImportError("libnvrtc.so: cannot open shared object file: No such file or directory"), True),
+        (ImportError("DLL load failed while importing nvrtc: The specified module could not be found."), True),
+        (ImportError("libnvrtc.so: cannot allocate memory"), False),
+        (ImportError("unrelated import error"), False),
+        (FileNotFoundError(errno.ENOENT, "missing library"), True),
+        (OSError(errno.ENOMEM, "cannot allocate memory"), False),
         (OSError("dlopen(libnvrtc.dylib, 0x0006): no such file"), True),
         (OSError("libnvrtc.so: cannot open shared object file: No such file or directory"), True),
         (OSError("libnvrtc.so: cannot allocate memory"), False),
@@ -325,9 +371,98 @@ def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(error: Ex
             assert device not in cuda._KERNELS
 
 
+@pytest.fixture
+def bindings() -> Iterator[tuple[Mock, Mock]]:
+    rtc = Mock()
+    rtc.nvrtcCreateProgram.return_value = (0, "program")
+    rtc.nvrtcCompileProgram.return_value = (0,)
+    rtc.nvrtcDestroyProgram.return_value = (0,)
+    rtc.nvrtcGetCUBINSize.return_value = (0, 1)
+    rtc.nvrtcGetCUBIN.return_value = (0,)
+    driver = Mock()
+    driver.cuModuleLoadData.return_value = (0, "module")
+    driver.cuModuleGetFunction.return_value = (0, "function")
+    driver.cuModuleUnload.return_value = (0,)
+    modules = {
+        "cuda.bindings.driver": driver,
+        "cuda.bindings.nvrtc": rtc,
+        "cuda.pathfinder": SimpleNamespace(DynamicLibNotFoundError=FileNotFoundError),
+    }
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+        patch.object(cuda, "import_module", side_effect=modules.__getitem__),
+        patch.object(cuda, "_KERNELS", {}),
+    ):
+        yield rtc, driver
+
+
+@pytest.mark.parametrize(
+    ("message", "cause", "recover"),
+    [
+        ("Failed to dlopen /libnvrtc.so: missing", OSError("dep.so: No such file or directory"), True),
+        ("Failed to dlopen /libnvrtc.so: allocation failed", OSError(errno.ENOMEM, "out of memory"), False),
+        ("Failed to load DLL at nvrtc.dll: Windows error 126", None, True),
+        ("Failed to load DLL at nvrtc.dll: Windows error 8", None, False),
+        ("device fault", FileNotFoundError("no such file"), False),
+    ],
+)
+def test_nvrtc_lazy_load_failure_is_scoped_to_device(
+    bindings: tuple[Mock, Mock], message: str, cause: OSError | None, *, recover: bool
+) -> None:
+    rtc, driver = bindings
+    device = torch.device("cuda:0")
+    failure = RuntimeError(message)
+    failure.__cause__ = cause
+    rtc.nvrtcCreateProgram.side_effect = failure
+    if recover:
+        assert cuda._kernel(device) is None
+        assert cuda._kernel(device) is None
+        device = torch.device("cuda:1")
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            cuda._kernel(device)
+        assert raised.value is failure
+    rtc.nvrtcCreateProgram.assert_called_once()
+    rtc.nvrtcDestroyProgram.assert_not_called()
+    assert device not in cuda._KERNELS
+    rtc.nvrtcCreateProgram.side_effect = None
+    kernel = cuda._kernel(device)
+    assert kernel is not None and cuda._kernel(device) is kernel
+    driver.cuModuleUnload.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["create", "load"])
+def test_cancel_after_nvrtc_acquisition_releases_only_owned_handles(bindings: tuple[Mock, Mock], stage: str) -> None:
+    rtc, driver = bindings
+    acquired = rtc.nvrtcCreateProgram if stage == "create" else driver.cuModuleLoadData
+    device = torch.device("cuda:0")
+    check = cuda._check
+
+    def interrupt(status: Any, *, preparing: bool = False) -> None:
+        if preparing and acquired.called:
+            raise KeyboardInterrupt
+        check(status, preparing=preparing)
+
+    with patch.object(cuda, "_check", interrupt), pytest.raises(KeyboardInterrupt):
+        cuda._kernel(device)
+    assert device not in cuda._KERNELS
+    rtc.nvrtcDestroyProgram.assert_called_once_with("program")
+    if stage == "load":
+        driver.cuModuleUnload.assert_called_once_with("module")
+    else:
+        driver.cuModuleUnload.assert_not_called()
+    driver.reset_mock()
+    kernel = cuda._kernel(device)
+    assert kernel is not None and cuda._kernel(device) is kernel
+    driver.cuModuleUnload.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("stage", "failure", "expected"),
     [
+        ("create", "NVRTC_ERROR_PROGRAM_CREATION_FAILURE", None),
+        ("create", "NVRTC_ERROR_OUT_OF_MEMORY", MemoryError),
+        ("create", "NVRTC_ERROR_INVALID_INPUT", RuntimeError),
         ("compile", "NVRTC_ERROR_COMPILATION", None),
         ("compile", "NVRTC_ERROR_OUT_OF_MEMORY", MemoryError),
         ("load", "CUDA_ERROR_NO_BINARY_FOR_GPU", None),
@@ -336,33 +471,31 @@ def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(error: Ex
         ("lookup", "CUDA_ERROR_ILLEGAL_ADDRESS", RuntimeError),
     ],
 )
-def test_nvrtc_preparation_releases_resources(stage: str, failure: str, expected: type[Exception] | None) -> None:
+def test_nvrtc_preparation_releases_resources(
+    bindings: tuple[Mock, Mock], stage: str, failure: str, expected: type[Exception] | None
+) -> None:
     device = torch.device("cuda:0")
+    rtc, driver = bindings
     status = SimpleNamespace(name=failure)
-    rtc = Mock()
-    rtc.nvrtcCreateProgram.return_value = (0, "program")
-    rtc.nvrtcCompileProgram.return_value = (status if stage == "compile" else 0,)
-    rtc.nvrtcDestroyProgram.return_value = (0,)
-    rtc.nvrtcGetCUBINSize.return_value = (0, 1)
-    rtc.nvrtcGetCUBIN.return_value = (0,)
-    driver = Mock()
-    driver.cuModuleLoadData.return_value = (status if stage == "load" else 0, "module")
-    driver.cuModuleGetFunction.return_value = (status, None)
-    driver.cuModuleUnload.return_value = (0,)
-    finder = SimpleNamespace(DynamicLibNotFoundError=FileNotFoundError)
-    with (
-        patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
-        patch.object(cuda, "import_module", side_effect=[driver, rtc, finder]),
-        patch.object(cuda, "_KERNELS", {}),
-    ):
-        if expected is None:
-            assert cuda._kernel(device) is None
-            assert cuda._kernel(device) is None
-        else:
-            with pytest.raises(expected, match=failure):
-                cuda._kernel(device)
-            assert device not in cuda._KERNELS
-    rtc.nvrtcDestroyProgram.assert_called_once_with("program")
+    call = {
+        "create": rtc.nvrtcCreateProgram,
+        "compile": rtc.nvrtcCompileProgram,
+        "load": driver.cuModuleLoadData,
+        "lookup": driver.cuModuleGetFunction,
+    }[stage]
+    call.return_value = (status, *call.return_value[1:])
+    if expected is None:
+        assert cuda._kernel(device) is None
+        assert cuda._kernel(device) is None
+    else:
+        with pytest.raises(expected, match=failure):
+            cuda._kernel(device)
+        assert device not in cuda._KERNELS
+    call.assert_called_once()
+    if stage == "create":
+        rtc.nvrtcDestroyProgram.assert_not_called()
+    else:
+        rtc.nvrtcDestroyProgram.assert_called_once_with("program")
     if stage == "lookup":
         driver.cuModuleUnload.assert_called_once_with("module")
     else:
@@ -371,6 +504,21 @@ def test_nvrtc_preparation_releases_resources(stage: str, failure: str, expected
 
 
 @_CUDA
+def test_solarize_without_nvidia_build_skips_nvrtc() -> None:
+    values = torch.full((2, 1, 4, 4), 51, dtype=torch.uint8, device="cuda")
+    plan = batch.SolarizePlan(torch.tensor([51, 256], device="cuda", dtype=torch.int16))
+    with (
+        patch.object(byte_ops, "_MIN_CUDA_ELEMENTS", 1),
+        patch.object(torch.version, "cuda", None),
+        patch.object(cuda, "solarize") as accelerated,
+    ):
+        result = batch.apply_solarize(values, plan)
+    accelerated.assert_not_called()
+    assert torch.equal(result[0], 255 - values[0])
+    assert torch.equal(result[1], values[1])
+
+
+@_NVIDIA
 @pytest.mark.parametrize("status", ["CUDA_ERROR_NOT_FOUND", "CUDA_ERROR_OUT_OF_MEMORY"])
 def test_launch_failure_never_falls_back(status: str) -> None:
     values = torch.zeros((2, 1, 4, 4), dtype=torch.uint8, device="cuda")
@@ -387,22 +535,38 @@ def test_launch_failure_never_falls_back(status: str) -> None:
     launch.assert_called_once()
 
 
-@_CUDA
-def test_cold_failure_before_allocation_and_cancelled_setup_retry() -> None:
-    values = torch.full((2, 1, 4, 4), 51, dtype=torch.uint8, device="cuda")
-    plan = batch.SolarizePlan(torch.tensor([51, 256], device="cuda", dtype=torch.int16))
+@_NVIDIA
+def test_cold_failure_before_allocation_and_cancelled_setup_retry(bindings: tuple[Mock, Mock]) -> None:
+    rtc, _ = bindings
+
+    def missing(*_args: Any) -> None:
+        raise RuntimeError("Failed to dlopen /libnvrtc.so: dependency missing") from OSError(
+            "dep.so: No such file or directory"
+        )
+
+    rtc.nvrtcCreateProgram.side_effect = KeyboardInterrupt
+    values = torch.full((8, 3, 512, 512), 51, dtype=torch.uint8, device="cuda")
+    plan = batch.SolarizePlan(torch.tensor([51] + [256] * 7, device="cuda", dtype=torch.int16))
     expected = values.clone()
     expected[0].fill_(204)
-    with (
-        patch.object(byte_ops, "_MIN_CUDA_ELEMENTS", 1),
-        patch.object(cuda, "_KERNELS", {}),
-        patch.object(cuda, "_prepare", side_effect=[KeyboardInterrupt, None]) as prepare,
-        patch.object(torch, "empty_like", wraps=torch.empty_like) as allocate,
-    ):
+    state = torch.cuda.get_rng_state()
+    with patch.object(torch, "empty_like", wraps=torch.empty_like) as allocate:
         with pytest.raises(KeyboardInterrupt):
             batch.apply_solarize(values, plan)
         allocate.assert_not_called()
+        assert values.device not in cuda._KERNELS
+        rtc.nvrtcCreateProgram.side_effect = missing
+        torch.cuda.synchronize()
+        initial = torch.cuda.memory_stats()["requested_bytes.all.current"]
         for _ in range(2):
-            assert torch.equal(batch.apply_solarize(values, plan), expected)
-        assert prepare.call_count == 2
+            torch.cuda.reset_peak_memory_stats()
+            result = batch.apply_solarize(values, plan)
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["requested_bytes.all.peak"] - initial == values.nbytes
+            assert result.data_ptr() != values.data_ptr()
+            assert torch.equal(result, expected)
+            del result
+            assert torch.cuda.memory_stats()["requested_bytes.all.current"] == initial
+        assert rtc.nvrtcCreateProgram.call_count == 2
         assert allocate.call_count == 2
+    assert torch.equal(state, torch.cuda.get_rng_state())

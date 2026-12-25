@@ -16,6 +16,7 @@ _IMAGE_RANK = 4
 _PAIR = 2
 _MAX_BITS = 7
 _SKIP_SOLARIZE = 256
+_MAX_UNIT_DRAW = math.nextafter(1.0, 0.0)
 # For smaller batches, launching three ATen operations costs less than dispatch through the CUDA driver.
 _MIN_CUDA_ELEMENTS = 6 * 1024 * 1024
 
@@ -116,7 +117,17 @@ def sample_solarize(
     if low == high:
         thresholds = torch.full((batch_size,), math.ceil(low * 255), dtype=torch.int16, device=target)
     else:
-        draws = torch.empty(batch_size, dtype=torch.float64, device=target).uniform_(low, high, generator=generator)
+        # uniform_ wraps a rounded upper endpoint to the lower one. Delay the offset when adding it
+        # can reach high, or the scale itself when even the width rounds up (subnormal intervals).
+        width = high - low
+        last = width * _MAX_UNIT_DRAW
+        draws = torch.empty(batch_size, dtype=torch.float64, device=target)
+        if low + last < high:
+            draws.uniform_(low, high, generator=generator)
+        elif last < width:
+            draws.uniform_(0, width, generator=generator).add_(low)
+        else:
+            draws.uniform_(generator=generator).mul_(width).add_(low)
         thresholds = draws.mul_(255).ceil_().short()
     _mask_skipped(thresholds, p, _SKIP_SOLARIZE, generator)
     return SolarizePlan(thresholds)

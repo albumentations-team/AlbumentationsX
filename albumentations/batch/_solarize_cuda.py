@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import logging
 from importlib import import_module
 from threading import Lock
@@ -72,6 +73,7 @@ class _UnavailableError(RuntimeError):
 
 
 _SETUP_FAILURES = {
+    "NVRTC_ERROR_PROGRAM_CREATION_FAILURE",
     "NVRTC_ERROR_INVALID_OPTION",
     "NVRTC_ERROR_COMPILATION",
     "NVRTC_ERROR_BUILTIN_OPERATION_FAILURE",
@@ -97,9 +99,11 @@ def _check(status: Any, *, preparing: bool = False) -> None:
 
 
 def _compile(rtc: ModuleType, arch: bytes) -> bytearray:
-    status, program = rtc.nvrtcCreateProgram(_SOURCE, b"solarize.cu", 0, [], [])
-    _check(status, preparing=True)
+    created = None
     try:
+        created = rtc.nvrtcCreateProgram(_SOURCE, b"solarize.cu", 0, [], [])
+        status, program = created
+        _check(status, preparing=True)
         _check(rtc.nvrtcCompileProgram(program, 1, [arch])[0], preparing=True)
         status, size = rtc.nvrtcGetCUBINSize(program)
         _check(status, preparing=True)
@@ -107,47 +111,71 @@ def _compile(rtc: ModuleType, arch: bytes) -> bytearray:
         _check(rtc.nvrtcGetCUBIN(program, code)[0], preparing=True)
         return code
     finally:
-        _check(rtc.nvrtcDestroyProgram(program)[0])
+        if created is not None and not created[0]:
+            _check(rtc.nvrtcDestroyProgram(created[1])[0])
 
 
-def _load(driver: ModuleType, code: bytearray) -> _Kernel:
-    status, module = driver.cuModuleLoadData(code)
-    _check(status, preparing=True)
+def _load(driver: ModuleType, code: bytearray, device: torch.device) -> None:
+    loaded = None
     try:
+        loaded = driver.cuModuleLoadData(code)
+        status, module = loaded
+        _check(status, preparing=True)
         status, function = driver.cuModuleGetFunction(module, b"solarize")
         _check(status, preparing=True)
-        return _Kernel(module, function, driver.cuLaunchKernel)
+        # Publish under the preparation lock before giving up ownership of the module.
+        _KERNELS[device] = _Kernel(module, function, driver.cuLaunchKernel)
     except BaseException:
-        _check(driver.cuModuleUnload(module)[0])
+        if loaded is not None and not loaded[0] and device not in _KERNELS:
+            _check(driver.cuModuleUnload(loaded[1])[0])
         raise
 
 
-def _prepare(device: torch.device) -> _Kernel | None:
+def _missing_library(error: ImportError | OSError | RuntimeError) -> bool:
+    # cuda-pathfinder wraps dlopen errors on Linux and reports GetLastError directly on Windows.
+    if isinstance(error, RuntimeError):
+        message = str(error)
+        if message.startswith("Failed to load DLL at "):
+            return message.endswith(": Windows error 126")
+        if not message.startswith("Failed to dlopen ") or not isinstance(error.__cause__, OSError):
+            return False
+        error = error.__cause__
+    if isinstance(error, ModuleNotFoundError):
+        return error.name is None or error.name.partition(".")[0] == "cuda"
+    if isinstance(error, FileNotFoundError):
+        return True
+    if isinstance(error, OSError) and error.errno is not None:
+        return error.errno == errno.ENOENT
+    message = str(error).lower()
+    return "no such file" in message or "the specified module could not be found" in message
+
+
+def _prepare(device: torch.device) -> None:
     major, minor = torch.cuda.get_device_capability(device)
     arch = f"--gpu-architecture=sm_{major}{minor}".encode()
     try:
-        driver = import_module("cuda.bindings.driver")
-        rtc = import_module("cuda.bindings.nvrtc")
         finder = import_module("cuda.pathfinder")
         try:
-            return _load(driver, _compile(rtc, arch))
+            driver = import_module("cuda.bindings.driver")
+            rtc = import_module("cuda.bindings.nvrtc")
+            _load(driver, _compile(rtc, arch), device)
         except finder.DynamicLibNotFoundError as error:
             raise _UnavailableError(str(error)) from error
-    except (ImportError, _UnavailableError) as error:
-        reason = str(error)
-    except OSError as error:
-        reason = str(error)
-        if not isinstance(error, FileNotFoundError) and "no such file" not in reason.lower():
+        else:
+            return
+    except (ImportError, OSError, RuntimeError) as error:
+        if not isinstance(error, _UnavailableError) and not _missing_library(error):
             raise
+        reason = str(error)
     _LOGGER.warning("Using PyTorch for Solarize on %s because NVRTC is unavailable: %s", device, reason)
-    return None
+    _KERNELS[device] = None
 
 
 def _kernel(device: torch.device) -> _Kernel | None:
     if device not in _KERNELS:
         with _LOCK:
             if device not in _KERNELS:
-                _KERNELS[device] = _prepare(device)
+                _prepare(device)
     return _KERNELS[device]
 
 

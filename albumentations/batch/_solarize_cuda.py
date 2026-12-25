@@ -150,14 +150,29 @@ def _missing_library(error: ImportError | OSError | RuntimeError) -> bool:
     return "no such file" in message or "the specified module could not be found" in message
 
 
+def _import_binding(name: str) -> ModuleType:
+    module = f"cuda.bindings.{name}"
+    try:
+        return import_module(module)
+    except ImportError as error:
+        # CPython can report the short name when dlopen rejects the extension itself.
+        if (
+            error.name in (name, module)
+            and error.path
+            and str(error) in (f"{error.path}: file too short", f"{error.path}: invalid ELF header")
+        ):
+            raise _UnavailableError(str(error)) from error
+        raise
+
+
 def _prepare(device: torch.device) -> None:
     major, minor = torch.cuda.get_device_capability(device)
     arch = f"--gpu-architecture=sm_{major}{minor}".encode()
     try:
         finder = import_module("cuda.pathfinder")
         try:
-            driver = import_module("cuda.bindings.driver")
-            rtc = import_module("cuda.bindings.nvrtc")
+            driver = _import_binding("driver")
+            rtc = _import_binding("nvrtc")
             _load(driver, _compile(rtc, arch), device)
         except finder.DynamicLibNotFoundError as error:
             raise _UnavailableError(str(error)) from error

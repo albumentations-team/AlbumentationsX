@@ -335,44 +335,86 @@ def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
         assert torch.cuda.memory_stats()["requested_bytes.all.current"] == initial
 
 
+def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) -> None:
+    device = torch.device("cuda:0")
+    loader.side_effect = error
+    if recover:
+        assert cuda._kernel(device) is None
+        assert cuda._kernel(device) is None
+        device = torch.device("cuda:1")
+    else:
+        with pytest.raises(type(error)) as raised:
+            cuda._kernel(device)
+        assert raised.value is error
+    loader.assert_called_once()
+    loader.side_effect = None
+    assert device not in cuda._KERNELS
+    assert cuda._kernel(device) is not None
+
+
 @pytest.mark.parametrize(
-    ("error", "recover"),
+    ("target", "error", "recover"),
     [
-        (ModuleNotFoundError("cuda.bindings"), True),
-        (ModuleNotFoundError("No module named 'other'", name="other"), False),
-        (ImportError("libnvrtc.so: cannot open shared object file: No such file or directory"), True),
-        (ImportError("DLL load failed while importing nvrtc: The specified module could not be found."), True),
-        (ImportError("libnvrtc.so: cannot allocate memory"), False),
-        (ImportError("unrelated import error"), False),
-        (FileNotFoundError(errno.ENOENT, "missing library"), True),
-        (OSError(errno.ENOMEM, "cannot allocate memory"), False),
-        (OSError("dlopen(libnvrtc.dylib, 0x0006): no such file"), True),
-        (OSError("libnvrtc.so: cannot open shared object file: No such file or directory"), True),
-        (OSError("libnvrtc.so: cannot allocate memory"), False),
-        (RuntimeError("device fault"), False),
-        (torch.cuda.OutOfMemoryError("allocation failed"), False),
+        ("cuda.pathfinder", ModuleNotFoundError("cuda.pathfinder", name="cuda.pathfinder"), True),
+        ("cuda.bindings.driver", ModuleNotFoundError("cuda.bindings"), True),
+        ("cuda.bindings.driver", ModuleNotFoundError("No module named 'other'", name="other"), False),
+        (
+            "cuda.bindings.nvrtc",
+            ImportError("libnvrtc.so: cannot open shared object file: No such file or directory"),
+            True,
+        ),
+        (
+            "cuda.bindings.nvrtc",
+            ImportError("DLL load failed while importing nvrtc: The specified module could not be found."),
+            True,
+        ),
+        ("cuda.bindings.nvrtc", ImportError("/other.so: file too short", name="nvrtc", path="/nvrtc.so"), False),
+        ("cuda.bindings.driver", ImportError("/driver.so: file too short", name="driver"), False),
+        ("cuda.bindings.nvrtc", ImportError("libnvrtc.so: cannot allocate memory"), False),
+        ("cuda.bindings.driver", ImportError("unrelated import error"), False),
+        ("cuda.pathfinder", FileNotFoundError(errno.ENOENT, "missing library"), True),
+        ("cuda.bindings.driver", OSError(errno.ENOMEM, "cannot allocate memory"), False),
+        ("cuda.bindings.nvrtc", OSError("dlopen(libnvrtc.dylib, 0x0006): no such file"), True),
+        (
+            "cuda.bindings.nvrtc",
+            OSError("libnvrtc.so: cannot open shared object file: No such file or directory"),
+            True,
+        ),
+        ("cuda.bindings.nvrtc", OSError("libnvrtc.so: cannot allocate memory"), False),
+        ("cuda.bindings.driver", RuntimeError("device fault"), False),
+        ("cuda.bindings.nvrtc", torch.cuda.OutOfMemoryError("allocation failed"), False),
+        ("cuda.bindings.driver", KeyboardInterrupt(), False),
     ],
 )
-def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(error: Exception, *, recover: bool) -> None:
-    device = torch.device("cuda:0")
-    with (
-        patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
-        patch.object(cuda, "import_module", side_effect=error) as discovery,
-        patch.object(cuda, "_KERNELS", {}),
-    ):
-        if recover:
-            assert cuda._kernel(device) is None
-            assert cuda._kernel(device) is None
-            discovery.assert_called_once()
-        else:
-            with pytest.raises(type(error)) as raised:
-                cuda._kernel(device)
-            assert raised.value is error
-            assert device not in cuda._KERNELS
+def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(
+    loaders: dict[str, Mock], target: str, error: BaseException, *, recover: bool
+) -> None:
+    _check_import_failure(loaders[target], error, recover=recover)
+
+
+@pytest.mark.parametrize("binding", ["driver", "nvrtc"])
+@pytest.mark.parametrize(
+    ("name", "reason", "recover"),
+    [
+        ("short", "file too short", True),
+        ("full", "invalid ELF header", True),
+        ("other", "file too short", False),
+        ("short", "cannot allocate memory", False),
+        ("full", "unrelated import error", False),
+    ],
+)
+def test_nvrtc_binary_import_is_scoped_to_requested_binding(
+    loaders: dict[str, Mock], binding: str, name: str, reason: str, *, recover: bool
+) -> None:
+    target = f"cuda.bindings.{binding}"
+    path = f"/cuda/{binding}.so"
+    reported = {"short": binding, "full": target, "other": "other"}[name]
+    error = ImportError(f"{path}: {reason}", name=reported, path=path)
+    _check_import_failure(loaders[target], error, recover=recover)
 
 
 @pytest.fixture
-def bindings() -> Iterator[tuple[Mock, Mock]]:
+def loaders() -> Iterator[dict[str, Mock]]:
     rtc = Mock()
     rtc.nvrtcCreateProgram.return_value = (0, "program")
     rtc.nvrtcCompileProgram.return_value = (0,)
@@ -383,17 +425,22 @@ def bindings() -> Iterator[tuple[Mock, Mock]]:
     driver.cuModuleLoadData.return_value = (0, "module")
     driver.cuModuleGetFunction.return_value = (0, "function")
     driver.cuModuleUnload.return_value = (0,)
-    modules = {
-        "cuda.bindings.driver": driver,
-        "cuda.bindings.nvrtc": rtc,
-        "cuda.pathfinder": SimpleNamespace(DynamicLibNotFoundError=FileNotFoundError),
+    imports = {
+        "cuda.bindings.driver": Mock(return_value=driver),
+        "cuda.bindings.nvrtc": Mock(return_value=rtc),
+        "cuda.pathfinder": Mock(return_value=SimpleNamespace(DynamicLibNotFoundError=FileNotFoundError)),
     }
     with (
         patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
-        patch.object(cuda, "import_module", side_effect=modules.__getitem__),
+        patch.object(cuda, "import_module", side_effect=lambda name: imports[name]()),
         patch.object(cuda, "_KERNELS", {}),
     ):
-        yield rtc, driver
+        yield imports
+
+
+@pytest.fixture
+def bindings(loaders: dict[str, Mock]) -> tuple[Mock, Mock]:
+    return loaders["cuda.bindings.nvrtc"].return_value, loaders["cuda.bindings.driver"].return_value
 
 
 @pytest.mark.parametrize(

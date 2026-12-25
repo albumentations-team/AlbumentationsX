@@ -1,0 +1,408 @@
+"""Independent CPU oracles and sampling contracts for collated uint8 images."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock, patch
+
+import numpy as np
+import pytest
+import torch
+
+import albumentations as A
+from albumentations import batch
+from albumentations.batch import _solarize_cuda as cuda
+from albumentations.batch import uint8 as byte_ops
+
+_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+_OPERATIONS = ("solarize", "posterize", "invert")
+_CODES = np.arange(256, dtype=np.uint8).reshape(16, 16, 1)
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=_CUDA)])
+def device(request: pytest.FixtureRequest) -> torch.device:
+    return torch.device(request.param)
+
+
+def _sample(name: str, generator: torch.Generator, size: int, **kwargs: Any) -> Any:
+    return getattr(batch, f"sample_{name}")(batch_size=size, generator=generator, device=generator.device, **kwargs)
+
+
+def test_every_solarize_threshold_matches_the_cpu_curve(device: torch.device) -> None:
+    thresholds = torch.arange(256, dtype=torch.int16, device=device)
+    images = torch.arange(256, dtype=torch.uint8, device=device).repeat(256, 1).view(256, 1, 16, 16)
+    expected = []
+    rng = torch.Generator(device=device).manual_seed(137)
+    sampled = []
+    for code in range(256):
+        bounds = (code / 255, code / 255)
+        expected.append(A.Solarize(threshold_range=bounds, p=1)(image=_CODES)["image"])
+        plan = batch.sample_solarize(batch_size=1, generator=rng, device=device, threshold_range=bounds, p=1)
+        sampled.append(plan.thresholds)
+    assert torch.equal(torch.cat(sampled), thresholds)
+    result = batch.apply_solarize(images, batch.SolarizePlan(thresholds))
+    torch.testing.assert_close(result.cpu(), torch.from_numpy(np.stack(expected)).movedim(-1, 1))
+
+
+@pytest.mark.parametrize(
+    ("threshold", "middle"),
+    [(math.nextafter(0.2, 0), 204), (0.2, 204), (math.nextafter(0.2, 1), 51), (0.200000001, 51)],
+)
+def test_fixed_threshold_keeps_original_precision(device: torch.device, threshold: float, middle: int) -> None:
+    bounds = (threshold, threshold)
+    rng = torch.Generator(device=device)
+    plan = batch.sample_solarize(batch_size=1, device=device, generator=rng, threshold_range=bounds, p=1)
+    values = torch.tensor([[[[50, 51, 52]]]], dtype=torch.uint8, device=device)
+    assert batch.apply_solarize(values, plan).tolist() == [[[[50, middle, 203]]]]
+
+
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_every_posterize_depth_matches_cpu(device: torch.device, *, per_channel: bool) -> None:
+    rng = torch.Generator(device=device)
+    image = np.repeat(_CODES, 7, axis=-1)
+    values = torch.from_numpy(image).movedim(-1, 0).unsqueeze(0).to(device)
+    for bits in range(1, 8):
+        ranges = [((bits + offset) % 7 + 1,) * 2 for offset in range(7)] if per_channel else (bits, bits)
+        plan = batch.sample_posterize(batch_size=1, device=device, generator=rng, num_bits=ranges, channels=7, p=1)
+        expected = A.Posterize(num_bits=ranges, p=1)(image=image)["image"]
+        result = batch.apply_posterize(values, plan)
+        torch.testing.assert_close(result[0].cpu(), torch.from_numpy(expected).movedim(-1, 0))
+
+
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("name", _OPERATIONS)
+def test_selection_matches_individual_cpu_calls(device: torch.device, name: str, p: float) -> None:
+    rng = torch.Generator(device=device).manual_seed(137)
+    plan = _sample(name, rng, 32, p=p)
+    transform = {"solarize": A.Solarize, "posterize": A.Posterize, "invert": A.InvertImg}[name](p=1)
+    reference = transform(image=_CODES)["image"]
+    images = torch.arange(256, dtype=torch.uint8, device=device).repeat(32, 1).view(32, 1, 16, 16)
+    operation = getattr(batch, f"apply_{name}")
+    result = operation(images, plan)
+    selected = plan.thresholds != 256 if name == "solarize" else plan.masks != (255 if name == "posterize" else 0)
+    if p == 0.5:
+        assert selected.any() and not selected.all()
+    else:
+        assert (selected == bool(p)).all()
+    expected = np.stack([reference if active else _CODES for active in selected.tolist()])
+    torch.testing.assert_close(result.cpu(), torch.from_numpy(expected).movedim(-1, 1))
+    if name == "invert":
+        assert torch.equal(operation(result, plan), images)
+
+
+@pytest.mark.parametrize("name", _OPERATIONS)
+def test_bad_sampling_arguments_leave_rng_untouched(name: str, device: torch.device) -> None:
+    generator = torch.Generator(device=device).manual_seed(137)
+    fresh = torch.Generator(device=device).manual_seed(137)
+    sample = getattr(batch, f"sample_{name}")
+    invalid: list[dict[str, object]] = [{"batch_size": value} for value in (0, -1, True, 1.5)]
+    invalid.extend({"p": value} for value in (-0.1, 1.1, math.nan, True, torch.tensor([0.25]), np.array([0.25])))
+    if name == "solarize":
+        invalid.extend(
+            {"threshold_range": value}
+            for value in [
+                (-0.01, 1),
+                (0, 1.01),
+                (1, 0),
+                (0, math.nan),
+                (False, 1),
+                (0, torch.tensor([0.5])),
+                (0,),
+                None,
+            ]
+        )
+    elif name == "posterize":
+        invalid.extend(
+            {"num_bits": value}
+            for value in [
+                (0, 1),
+                (7, 8),
+                (3, 2),
+                (True, 1),
+                (4, 4.0),
+                [4, 4],
+                [],
+                (3,),
+                [(2, 5), (6, 8)],
+                [(1, 3), (2, False)],
+            ]
+        )
+        invalid.extend([{"num_bits": [(1, 3)], "channels": 3}, {"channels": 0}, {"channels": True}])
+    devices = ["cpu"] if device.type == "cuda" else ["cuda", "cpu:256"]
+    devices.extend(["meta", "cuda:1", "cuda:255", "cuda:256", "cuda:512"])
+    invalid.extend({"device": other} for other in devices if str(generator.device) != other)
+    for arguments in invalid:
+        with pytest.raises(ValueError):
+            sample(**({"batch_size": 8, "device": device, "generator": generator} | arguments))
+        assert torch.equal(generator.get_state(), fresh.get_state())
+    with pytest.raises(TypeError):
+        sample(batch_size=8, device=device, generator=None)
+    retried = _sample(name, generator, 8)
+    control = _sample(name, fresh, 8)
+    field = "thresholds" if name == "solarize" else "masks"
+    assert torch.equal(getattr(retried, field), getattr(control, field))
+    assert torch.equal(generator.get_state(), fresh.get_state())
+
+
+def test_independent_selection_and_conditional_parameter_laws(device: torch.device) -> None:
+    generator = torch.Generator(device=device).manual_seed(137)
+    size = 32768
+    thresholds = _sample("solarize", generator, size, threshold_range=(0.0, 1.0)).thresholds.cpu()
+    masks = _sample("posterize", generator, size, num_bits=((1, 7), (2, 3))).masks.cpu()
+    inverted = _sample("invert", generator, size).masks.cpu()
+    solarized = thresholds != 256
+    posterized = masks[:, 0] != 255
+    assert torch.equal(posterized, masks[:, 1] != 255)
+    assert ((inverted == 0) | (inverted == 255)).all()
+
+    # Three independent Bernoulli(0.5) decisions yield eight equiprobable combinations.
+    choices = solarized.int() + 2 * posterized.int() + 4 * (inverted == 255).int()
+    torch.testing.assert_close(torch.bincount(choices) / size, torch.full((8,), 1 / 8), rtol=0, atol=0.01)
+    # CPU Solarize draws a continuous uniform threshold. At each integer code the CDF is code / 255.
+    active = thresholds[solarized]
+    assert active.min() >= 0 and active.max() <= 255
+    cdf = torch.bincount(active, minlength=256).cumsum(0) / len(active)
+    torch.testing.assert_close(cdf, torch.arange(256) / 255, rtol=0, atol=0.02)
+    # CPU Posterize draws inclusive uniform integers independently for each channel.
+    pairs, counts = torch.unique(masks[posterized], dim=0, return_counts=True)
+    assert {tuple(row) for row in pairs.tolist()} == {
+        (mask, other) for mask in (128, 192, 224, 240, 248, 252, 254) for other in (192, 224)
+    }
+    torch.testing.assert_close(counts / counts.sum(), torch.full((14,), 1 / 14), rtol=0, atol=0.01)
+
+
+@pytest.mark.parametrize("name", _OPERATIONS)
+def test_apply_validates_batch_and_plan_before_dispatch(name: str, device: torch.device) -> None:
+    values = torch.ones((2, 3, 1, 1), dtype=torch.uint8, device=device)
+    apply = getattr(batch, f"apply_{name}")
+    plan = _sample(name, torch.Generator(device=device), 2)
+    other = "invert" if name == "posterize" else "posterize"
+    with pytest.raises(TypeError):
+        apply(values, _sample(other, torch.Generator(device=device), 2))
+    dtype = torch.int16 if name == "solarize" else torch.uint8
+    for wrong in (values[0], values.unsqueeze(0), values.float().requires_grad_(), values.short(), values.to_sparse()):
+        with pytest.raises(ValueError):
+            apply(wrong, plan)
+    for parameters in (
+        torch.zeros(2, device=device, requires_grad=True),
+        torch.ones((1,), device=device, dtype=dtype),
+        torch.ones((2, 1), device=device, dtype=dtype),
+        torch.ones((2, 3, 1), device=device, dtype=dtype),
+        torch.ones(2, device="meta", dtype=dtype),
+    ):
+        with pytest.raises(ValueError):
+            apply(values, type(plan)(parameters))
+
+
+@_CUDA
+def test_cuda_apply_has_no_host_synchronization() -> None:
+    images = torch.arange(256, dtype=torch.uint8, device="cuda").repeat(8, 1).view(8, 1, 16, 16)
+    generator = torch.Generator(device="cuda").manual_seed(137)
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        for name in _OPERATIONS:
+            plan = _sample(name, generator, 8)
+            apply = getattr(batch, f"apply_{name}")
+            apply(images, plan)
+            apply(images.transpose(2, 3), plan)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
+@pytest.mark.parametrize("name", _OPERATIONS)
+@pytest.mark.parametrize("shape", [(0, 3, 4, 5), (2, 0, 4, 5), (2, 1, 0, 5), (2, 3, 4, 0)])
+def test_empty_batch_owns_its_storage(name: str, shape: tuple[int, ...], device: torch.device) -> None:
+    values = torch.empty(shape, dtype=torch.uint8, device=device)
+    plan = _sample(name, torch.Generator(device=device), max(1, len(values)))
+    if not len(values):
+        plan = type(plan)(torch.empty(0, dtype=torch.int16 if name == "solarize" else torch.uint8, device=device))
+    output = getattr(batch, f"apply_{name}")(values, plan)
+    torch.testing.assert_close(output, values)
+    assert output.untyped_storage() is not values.untyped_storage()
+
+
+@pytest.mark.parametrize("layout", ["offset", "transpose", "channels_last", "expand", "negative"])
+def test_cpu_lut_leaves_storage_resizable(layout: str) -> None:
+    owner = torch.arange(256, dtype=torch.uint8)
+    images = owner[1:241].view(2, 3, 5, 8)
+    if layout == "transpose":
+        images = images.transpose(2, 3)
+    elif layout == "channels_last":
+        owner = images.contiguous(memory_format=torch.channels_last)
+        images = owner.view_as(owner)
+    elif layout == "expand":
+        images = images[:1].expand_as(images)
+    elif layout == "negative":
+        images = torch._neg_view(images)
+    expected = images.clone()
+    expected[0] = 255 - expected[0]
+    result = batch.apply_solarize(images, batch.SolarizePlan(torch.tensor([0, 256], dtype=torch.int16)))
+    assert owner.untyped_storage().resizable()
+    owner.resize_(owner.numel() + 1).zero_()
+    assert torch.equal(result, expected)
+
+
+@_CUDA
+@pytest.mark.parametrize("offset", [0, 1])
+def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
+    # 256 images exceed the dispatch threshold. The odd image size varies alignment across the batch.
+    size = 32769
+    owner = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(size + 1)
+    images = owner[offset : offset + size * 256].view(256, 1, 1, size)
+    plan = batch.SolarizePlan(torch.arange(256, dtype=torch.int16, device="cuda"))
+    expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
+    with torch.cuda.device(images.device):
+        kernel = cuda._kernel(images.device)
+    if kernel is None:
+        pytest.skip("Requires the optional NVRTC backend")
+    launch = Mock(wraps=kernel.launch)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), patch.dict(cuda._KERNELS, {images.device: kernel._replace(launch=launch)}):
+        result = batch.apply_solarize(images, plan)
+    torch.cuda.current_stream().wait_stream(stream)
+    launch.assert_called_once()
+    assert launch.call_args.args[8] == stream.cuda_stream
+    assert torch.equal(result, expected)
+
+
+@_CUDA
+@pytest.mark.parametrize("size", [4, 16])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
+    images = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(size, 8192).view(size, 2, 1024, 1024)
+    plan = batch.SolarizePlan(torch.tensor([51, 256] * (size // 2), device="cuda", dtype=torch.int16))
+    expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
+    batch.apply_solarize(images, plan)
+    if not fallback and cuda._KERNELS.get(images.device) is None:
+        pytest.skip("Requires the optional NVRTC backend")
+    with patch.dict(cuda._KERNELS, {images.device: None} if fallback else {}):
+        torch.cuda.synchronize()
+        initial = torch.cuda.memory_stats()["requested_bytes.all.current"]
+        torch.cuda.reset_peak_memory_stats()
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            result = batch.apply_solarize(images, plan)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["requested_bytes.all.peak"] - initial == images.nbytes
+        assert torch.equal(result, expected)
+        del result
+        assert torch.cuda.memory_stats()["requested_bytes.all.current"] == initial
+
+
+@pytest.mark.parametrize(
+    ("error", "recover"),
+    [
+        (ModuleNotFoundError("cuda.bindings"), True),
+        (OSError("dlopen(libnvrtc.dylib, 0x0006): no such file"), True),
+        (OSError("libnvrtc.so: cannot open shared object file: No such file or directory"), True),
+        (OSError("libnvrtc.so: cannot allocate memory"), False),
+        (RuntimeError("device fault"), False),
+        (torch.cuda.OutOfMemoryError("allocation failed"), False),
+    ],
+)
+def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(error: Exception, *, recover: bool) -> None:
+    device = torch.device("cuda:0")
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+        patch.object(cuda, "import_module", side_effect=error) as discovery,
+        patch.object(cuda, "_KERNELS", {}),
+    ):
+        if recover:
+            assert cuda._kernel(device) is None
+            assert cuda._kernel(device) is None
+            discovery.assert_called_once()
+        else:
+            with pytest.raises(type(error)) as raised:
+                cuda._kernel(device)
+            assert raised.value is error
+            assert device not in cuda._KERNELS
+
+
+@pytest.mark.parametrize(
+    ("stage", "failure", "expected"),
+    [
+        ("compile", "NVRTC_ERROR_COMPILATION", None),
+        ("compile", "NVRTC_ERROR_OUT_OF_MEMORY", MemoryError),
+        ("load", "CUDA_ERROR_NO_BINARY_FOR_GPU", None),
+        ("load", "CUDA_ERROR_OUT_OF_MEMORY", torch.cuda.OutOfMemoryError),
+        ("lookup", "CUDA_ERROR_NOT_FOUND", None),
+        ("lookup", "CUDA_ERROR_ILLEGAL_ADDRESS", RuntimeError),
+    ],
+)
+def test_nvrtc_preparation_releases_resources(stage: str, failure: str, expected: type[Exception] | None) -> None:
+    device = torch.device("cuda:0")
+    status = SimpleNamespace(name=failure)
+    rtc = Mock()
+    rtc.nvrtcCreateProgram.return_value = (0, "program")
+    rtc.nvrtcCompileProgram.return_value = (status if stage == "compile" else 0,)
+    rtc.nvrtcDestroyProgram.return_value = (0,)
+    rtc.nvrtcGetCUBINSize.return_value = (0, 1)
+    rtc.nvrtcGetCUBIN.return_value = (0,)
+    driver = Mock()
+    driver.cuModuleLoadData.return_value = (status if stage == "load" else 0, "module")
+    driver.cuModuleGetFunction.return_value = (status, None)
+    driver.cuModuleUnload.return_value = (0,)
+    finder = SimpleNamespace(DynamicLibNotFoundError=FileNotFoundError)
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+        patch.object(cuda, "import_module", side_effect=[driver, rtc, finder]),
+        patch.object(cuda, "_KERNELS", {}),
+    ):
+        if expected is None:
+            assert cuda._kernel(device) is None
+            assert cuda._kernel(device) is None
+        else:
+            with pytest.raises(expected, match=failure):
+                cuda._kernel(device)
+            assert device not in cuda._KERNELS
+    rtc.nvrtcDestroyProgram.assert_called_once_with("program")
+    if stage == "lookup":
+        driver.cuModuleUnload.assert_called_once_with("module")
+    else:
+        driver.cuModuleUnload.assert_not_called()
+    driver.cuLaunchKernel.assert_not_called()
+
+
+@_CUDA
+@pytest.mark.parametrize("status", ["CUDA_ERROR_NOT_FOUND", "CUDA_ERROR_OUT_OF_MEMORY"])
+def test_launch_failure_never_falls_back(status: str) -> None:
+    values = torch.zeros((2, 1, 4, 4), dtype=torch.uint8, device="cuda")
+    plan = batch.SolarizePlan(torch.tensor([0, 256], device="cuda", dtype=torch.int16))
+    launch = Mock(return_value=(SimpleNamespace(name=status),))
+    kernel = cuda._Kernel(None, None, launch)
+    expected = torch.cuda.OutOfMemoryError if "MEMORY" in status else RuntimeError
+    with (
+        patch.object(byte_ops, "_MIN_CUDA_ELEMENTS", 1),
+        patch.dict(cuda._KERNELS, {values.device: kernel}),
+        pytest.raises(expected, match=status),
+    ):
+        batch.apply_solarize(values, plan)
+    launch.assert_called_once()
+
+
+@_CUDA
+def test_cold_failure_before_allocation_and_cancelled_setup_retry() -> None:
+    values = torch.full((2, 1, 4, 4), 51, dtype=torch.uint8, device="cuda")
+    plan = batch.SolarizePlan(torch.tensor([51, 256], device="cuda", dtype=torch.int16))
+    expected = values.clone()
+    expected[0].fill_(204)
+    with (
+        patch.object(byte_ops, "_MIN_CUDA_ELEMENTS", 1),
+        patch.object(cuda, "_KERNELS", {}),
+        patch.object(cuda, "_prepare", side_effect=[KeyboardInterrupt, None]) as prepare,
+        patch.object(torch, "empty_like", wraps=torch.empty_like) as allocate,
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            batch.apply_solarize(values, plan)
+        allocate.assert_not_called()
+        for _ in range(2):
+            assert torch.equal(batch.apply_solarize(values, plan), expected)
+        assert prepare.call_count == 2
+        assert allocate.call_count == 2

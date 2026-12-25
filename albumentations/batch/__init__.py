@@ -8,6 +8,17 @@ from .flip import FlipPlan, apply_flip_, sample_flip
 from .mixup import MixUpPlan, apply_mixup, sample_mixup
 from .normalization import InputNormalizer
 from .random_resized_crop import RandomResizedCropPlan, apply_random_resized_crop, sample_random_resized_crop
+from .uint8 import (
+    InvertPlan,
+    PosterizePlan,
+    SolarizePlan,
+    apply_invert,
+    apply_posterize,
+    apply_solarize,
+    sample_invert,
+    sample_posterize,
+    sample_solarize,
+)
 
 __all__ = [
     "D4_ELEMENTS",
@@ -18,21 +29,30 @@ __all__ = [
     "ErasingPlan",
     "FlipPlan",
     "InputNormalizer",
+    "InvertPlan",
     "MixUpPlan",
+    "PosterizePlan",
     "RandomResizedCropPlan",
+    "SolarizePlan",
     "apply_brightness_contrast",
     "apply_cutmix",
     "apply_d4",
     "apply_erasing",
     "apply_flip_",
+    "apply_invert",
     "apply_mixup",
+    "apply_posterize",
     "apply_random_resized_crop",
+    "apply_solarize",
     "sample_brightness_contrast",
     "sample_coarse_dropout",
     "sample_cutmix",
     "sample_d4",
     "sample_erasing",
     "sample_flip",
+    "sample_invert",
     "sample_mixup",
+    "sample_posterize",
     "sample_random_resized_crop",
+    "sample_solarize",
 ]

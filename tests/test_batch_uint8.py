@@ -421,6 +421,7 @@ def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) 
             ImportError("/nvrtc.py: file too short", name="nvrtc", path="/nvrtc.py"),
             False,
         ),
+        ("cuda.bindings.driver", ModuleNotFoundError("cuda.bindings.driver: cannot allocate memory"), False),
     ],
 )
 def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(
@@ -437,6 +438,8 @@ _BINARY_FAILURES = (
     "ELF file data encoding not little-endian",
     "ELF file version ident does not match current one",
     "only ET_DYN and ET_EXEC can be loaded",
+    "object file has no dynamic section",
+    "object file has no loadable segments",
     "undefined symbol: missing_dependency",
     "cannot dynamically load position-independent executable",
 )
@@ -497,6 +500,23 @@ def test_nvrtc_missing_internal_module(loaders: dict[str, Mock], binding: str, d
     name = f"cuda.bindings._internal.{dependency}"
     error = ModuleNotFoundError(f"No module named '{name}'", name=name)
     _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=True)
+
+
+@pytest.mark.parametrize(
+    ("target", "missing", "recover"),
+    [
+        ("cuda.bindings.driver", "cuda.bindings._version", True),
+        ("cuda.bindings.nvrtc", "cuda.bindings.utils._envvar", True),
+        ("cuda.pathfinder", "cuda.pathfinder._dynamic_libs.load_dl_common", True),
+        ("cuda.bindings.driver", "cuda.bindings_extra.utils", False),
+        ("cuda.pathfinder", "cuda.pathfinder_extra.loader", False),
+    ],
+)
+def test_nvrtc_missing_package_dependency(
+    loaders: dict[str, Mock], target: str, missing: str, *, recover: bool
+) -> None:
+    error = ModuleNotFoundError(f"No module named '{missing}'", name=missing)
+    _check_import_failure(loaders[target], error, recover=recover)
 
 
 @pytest.mark.parametrize(

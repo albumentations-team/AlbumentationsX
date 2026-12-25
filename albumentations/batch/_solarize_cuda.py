@@ -112,11 +112,14 @@ def _incompatible_binary(path: str, message: str) -> bool:
         return False
     if reason.startswith(("undefined symbol: ", "wrong ELF class: ")):
         return True
-    # A bare short read denotes truncation. A trailing strerror denotes an I/O error.
-    return ": " not in reason and (
-        reason in {"file too short", "cannot read file data", "shared object cannot be dlopen()ed"}
-        or reason.startswith(("invalid ELF ", "wrong ELF ", "ELF ", "only ET_DYN ", "cannot dynamically load "))
-    )
+    # A trailing strerror can turn an apparent short read into an I/O failure.
+    if ": " in reason:
+        return False
+    # Missing object structure (e.g. PT_LOAD or PT_DYNAMIC) is a format error.
+    # Failure to map an existing segment is not evidence of a malformed object.
+    return reason.startswith(
+        ("object file has no ", "invalid ELF ", "wrong ELF ", "ELF ", "only ET_DYN ", "cannot dynamically load ")
+    ) or reason in {"file too short", "cannot read file data", "shared object cannot be dlopen()ed"}
 
 
 def _missing_library(error: ImportError | OSError) -> bool:
@@ -157,21 +160,21 @@ def _unavailable_library(error: RuntimeError) -> bool:
 def _binding_unavailable(module: str, error: ImportError) -> bool:
     if error.__cause__ is not None:
         return False
-    package, _, name = module.rpartition(".")
     if isinstance(error, ModuleNotFoundError):
+        # Both packages import their own dependencies before the requested binding is available.
         missing = error.name or str(error).removeprefix("No module named ").strip("'")
-        return missing in ("cuda", package, module, "cuda.pathfinder") or (
-            package == "cuda.bindings"
-            and (missing in (f"{package}.cy{name}", _INTERNAL) or missing.startswith(f"{_INTERNAL}."))
+        if not error.name and not all(part.isidentifier() for part in missing.split(".")):
+            return False
+        return missing in ("cuda", "cuda.bindings", "cuda.pathfinder") or missing.startswith(
+            ("cuda.bindings.", "cuda.pathfinder.")
         )
     if not error.name:
         return _missing_library(error)
+    package, _, name = module.rpartition(".")
     if package != "cuda.bindings" or not error.path:
         return False
     path = Path(error.path)
-    if not _binding_extension(name, error.name, path):
-        return False
-    return _extension_unavailable(path, error)
+    return _binding_extension(name, error.name, path) and _extension_unavailable(path, error)
 
 
 def _binding_extension(binding: str, reported: str, path: Path) -> bool:

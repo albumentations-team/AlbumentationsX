@@ -32,7 +32,6 @@ def _mixup_kernel(
     values: tl.tensor,
     donors: tl.tensor,
     recipient_weights: tl.tensor,
-    donor_weights: tl.tensor,
     output: tl.tensor,
     donors_valid: tl.tensor,
     sample_size: tl.tensor,
@@ -52,14 +51,19 @@ def _mixup_kernel(
         tl.store(donors_valid, 0)
         donor = donor * 0
     recipient = tl.load(values + row * sample_size + index, valid, other=0).to(tl.float32)
+    weight = tl.load(recipient_weights + row)
     if flip_donor:
         column = index % width
         source = index - column + (width - 1 - column)
         paired = tl.load(values + donor * sample_size + source, valid, other=0).to(tl.float32)
-        mixed = _lerp(paired, recipient, tl.load(recipient_weights + row))
+        if values.dtype.element_ty.is_bf16() or values.dtype.element_ty.is_fp32():
+            # Match mul_ followed by addcmul; subtracting finite opposite-sign endpoints in lerp can overflow FP32.
+            mixed = tl.fma(recipient, weight, paired * (1.0 - weight))
+        else:
+            mixed = _lerp(paired, recipient, weight)
     else:
         paired = tl.load(values + donor * sample_size + index, valid, other=0).to(tl.float32)
-        mixed = _lerp(recipient, paired, tl.load(donor_weights + row))
+        mixed = _lerp(recipient, paired, 1.0 - weight)
     if round_to_uint8:
         mixed = tl.minimum(tl.maximum(libdevice.rint(mixed), 0.0), 255.0)
     tl.store(output + row * sample_size + index, mixed.to(output.dtype.element_ty), valid)
@@ -69,25 +73,23 @@ def mixup(
     values: Tensor,
     donors: Tensor,
     recipient_weights: Tensor,
-    donor_weights: Tensor,
     *,
     flip_donor: bool,
-) -> Tensor:
-    """Write the blend of every contiguous sample with its donor straight into the result.
+) -> Tensor | None:
+    """Write the blend of every dense sample with its donor straight into the result.
 
     A donor outside [-batch_size, batch_size) trips a device-side assertion after the launch, like an out-of-range
-    gather, without synchronizing the host.
+    gather, without synchronizing the host. Returns None if a Triton cache hook cancels the launch.
     """
     output = torch.empty_like(values)
     donors_valid = torch.ones(1, dtype=torch.int32, device=values.device)
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
     with torch.cuda.device(values.device):
-        _mixup_kernel[(triton.cdiv(sample_size, BLOCK_SIZE), batch_size)](
+        launched = _mixup_kernel[(triton.cdiv(sample_size, BLOCK_SIZE), batch_size)](
             values,
             donors,
             recipient_weights,
-            donor_weights,
             output,
             donors_valid,
             sample_size,
@@ -98,6 +100,17 @@ def mixup(
             BLOCK_SIZE,
             enable_fp_fusion=False,
         )
+    if launched is None:
+        return None
     # PyTorch has no public asynchronous assertion; reading the flag on the host would synchronize the stream.
     torch._assert_async(donors_valid)  # noqa: SLF001
     return output
+
+
+def can_compile() -> bool:
+    """Bypass fused launch inside AsyncCompileMode, where a failed future poisons retries."""
+    if getattr(triton, "AsyncCompileMode", None) is None:
+        return True
+    compiler = getattr(triton.runtime, "_async_compile", None)
+    get_mode = getattr(getattr(compiler, "active_mode", None), "get", None)
+    return callable(get_mode) and get_mode() is None

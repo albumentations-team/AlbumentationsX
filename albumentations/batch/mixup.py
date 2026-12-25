@@ -21,6 +21,18 @@ try:
 except ImportError:
     _get_proxy_mode = None
 
+_get_current_dispatch_mode: Callable[[], object] | None
+try:
+    from torch.utils._python_dispatch import _get_current_dispatch_mode
+except ImportError:
+    _get_current_dispatch_mode = None
+
+_get_current_function_mode: Callable[[], object] | None
+try:
+    from torch.overrides import _get_current_function_mode
+except ImportError:
+    _get_current_function_mode = None
+
 _is_tracing: Callable[[], bool] | None = getattr(torch._C, "_is_tracing", None) or getattr(  # noqa: SLF001
     torch.jit, "is_tracing", None
 )
@@ -168,6 +180,8 @@ def _can_mix_directly(values: torch.Tensor, permutation: torch.Tensor, lambdas: 
     """Raw Triton pointers cannot record traced writes or honor tensor overrides and lazy negation."""
     return (
         _get_proxy_mode is not None
+        and _get_current_dispatch_mode is not None
+        and _get_current_function_mode is not None
         and _is_tracing is not None
         and _are_functorch_transforms_active is not None
         and type(values) is torch.Tensor
@@ -180,6 +194,8 @@ def _can_mix_directly(values: torch.Tensor, permutation: torch.Tensor, lambdas: 
         and not _is_tracing()
         and not _are_functorch_transforms_active()
         and _get_proxy_mode() is None
+        and _get_current_dispatch_mode() is None
+        and _get_current_function_mode() is None
     )
 
 

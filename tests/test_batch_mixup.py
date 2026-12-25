@@ -11,6 +11,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.overrides import TorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import albumentations.batch.mixup as mixing
 from albumentations.batch import InputNormalizer, MixUpPlan, apply_mixup, sample_mixup
@@ -506,8 +508,17 @@ def test_mixup_cuda_rounds_uint8_ties_to_even_and_keeps_endpoint_weights(flip_do
 @pytest.mark.parametrize("flip_donor", [False, True])
 def test_mixup_cuda_keeps_near_endpoint_weights_bit_exact(dtype: torch.dtype, flip_donor: bool) -> None:
     values = torch.tensor([[[[0.0, 2.0]]], [[[1.0, 0.0]]]], device="cuda", dtype=dtype)
-    for weights in ([0.0, 1.0], [1e-8, 1 - 1e-8], [1 - 1e-8, 1e-8]):
-        plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor(weights, device="cuda"))
+    for weights in (
+        [0.0, 1.0],
+        [1e-8, 1 - 1e-8],
+        [1 - 1e-8, 1e-8],
+        [1.0 - 2**-24, 2**-24],
+        [2**-24, 1.0 - 2**-24],
+    ):
+        plan = MixUpPlan(
+            torch.tensor([1, 0], device="cuda"),
+            torch.tensor(weights, device="cuda", dtype=torch.float32),
+        )
         expected = _reference_mixup(values, plan, flip_donor=flip_donor)
         with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("unexpected unfused fallback")):
             actual = apply_mixup(values, plan, flip_donor=flip_donor)
@@ -532,6 +543,8 @@ def test_mixup_cuda_allocates_only_the_result(dtype: torch.dtype, flip_donor: bo
     result = apply_mixup(values, plan, flip_donor=flip_donor)
     torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() - before <= result.numel() * result.element_size() + 4096
+    assert result is not values and result.data_ptr() != values.data_ptr()
+    assert torch.equal(result, _reference_mixup(values, plan, flip_donor=flip_donor))
 
 
 @pytest.mark.usefixtures("triton_cuda")
@@ -1029,10 +1042,65 @@ def test_mixup_cuda_falls_back_on_cancelled_launch_async_compile_and_missing_det
         with patch.object(mixing, "_mixup_blocks", side_effect=AssertionError("expected fused recovery")):
             assert torch.equal(apply_mixup(values, plan, flip_donor=flip_donor), expected)
 
-    for detector in ("_get_proxy_mode", "_is_tracing", "_are_functorch_transforms_active"):
+    for detector in (
+        "_get_proxy_mode",
+        "_get_current_dispatch_mode",
+        "_get_current_function_mode",
+        "_is_tracing",
+        "_are_functorch_transforms_active",
+    ):
         with (
             monkeypatch.context() as ctx,
             patch.object(cuda, "mixup", side_effect=AssertionError("unexpected fused launch without detector")),
         ):
             ctx.setattr(mixing, detector, None)
             assert torch.equal(apply_mixup(values, plan, flip_donor=flip_donor), expected)
+
+
+@pytest.mark.usefixtures("triton_cuda")
+@pytest.mark.parametrize(
+    ("dtype", "layout", "flip_donor"),
+    [
+        (torch.bfloat16, "contiguous", False),
+        (torch.uint8, "channels_last", False),
+        (torch.float32, "channels_last", False),
+        (torch.bfloat16, "contiguous", True),
+        (torch.float32, "contiguous", True),
+    ],
+)
+@pytest.mark.parametrize("mode_kind", ["dispatch", "function"])
+def test_mixup_cuda_falls_back_inside_custom_dispatch_and_function_modes(
+    dtype: torch.dtype,
+    layout: Literal["contiguous", "channels_last"],
+    flip_donor: bool,
+    mode_kind: Literal["dispatch", "function"],
+) -> None:
+    cuda = pytest.importorskip("albumentations.batch._mixup_cuda")
+    values = _make_cuda_batch(dtype, (2, 3, 4, 5), layout)
+    plan = MixUpPlan(torch.tensor([1, 0], device="cuda"), torch.tensor([0.75, 0.5], device="cuda"))
+    expected = _reference_mixup(values, plan, flip_donor=flip_donor)
+    seen: list[object] = []
+
+    class _RecordDispatch(TorchDispatchMode):
+        def __torch_dispatch__(
+            self, func: object, types: object, args: tuple[object, ...] = (), kwargs: dict[str, object] | None = None
+        ) -> object:
+            seen.append(func)
+            return func(*args, **(kwargs or {}))  # type: ignore[operator]
+
+    class _RecordFunction(TorchFunctionMode):
+        def __torch_function__(
+            self, func: object, types: object, args: tuple[object, ...] = (), kwargs: dict[str, object] | None = None
+        ) -> object:
+            seen.append(func)
+            return func(*args, **(kwargs or {}))  # type: ignore[operator]
+
+    mode = _RecordDispatch() if mode_kind == "dispatch" else _RecordFunction()
+    with (
+        patch.object(cuda, "mixup", side_effect=AssertionError(f"fused kernel ran inside {mode_kind} mode")),
+        mode,
+    ):
+        actual = apply_mixup(values, plan, flip_donor=flip_donor)
+    assert seen
+    assert actual.stride() == expected.stride()
+    assert torch.equal(actual, expected)

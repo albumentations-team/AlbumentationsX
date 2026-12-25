@@ -18,6 +18,7 @@ import albumentations as A
 from albumentations import batch
 from albumentations.batch import _solarize_cuda as cuda
 from albumentations.batch import uint8 as byte_ops
+from tests.helpers.tensor_memory import assert_cuda_output_only
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 _NVIDIA = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="NVIDIA CUDA required")
@@ -309,6 +310,15 @@ def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
 
 
 @_CUDA
+def test_cuda_peak_detects_an_extra_uint8_buffer() -> None:
+    # A non-aligned size distinguishes the requested size from an allocator's rounded size.
+    images = torch.zeros((3, 1, 137, 137), dtype=torch.uint8, device="cuda")
+    assert_cuda_output_only(images.clone, images, images)
+    with pytest.raises(AssertionError, match="peak grew by"):
+        assert_cuda_output_only(lambda: images.clone().clone(), images, images)
+
+
+@_CUDA
 @pytest.mark.parametrize("size", [4, 16])
 @pytest.mark.parametrize("fallback", [pytest.param(False, marks=_NVIDIA), True])
 def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
@@ -319,20 +329,7 @@ def test_solarize_cuda_peak_and_no_sync(size: int, *, fallback: bool) -> None:
     if not fallback and cuda._KERNELS.get(images.device) is None:
         pytest.skip("Requires the optional NVRTC backend")
     with patch.dict(cuda._KERNELS, {images.device: None} if fallback else {}):
-        torch.cuda.synchronize()
-        initial = torch.cuda.memory_stats()["requested_bytes.all.current"]
-        torch.cuda.reset_peak_memory_stats()
-        previous = torch.cuda.get_sync_debug_mode()
-        try:
-            torch.cuda.set_sync_debug_mode("error")
-            result = batch.apply_solarize(images, plan)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-        torch.cuda.synchronize()
-        assert torch.cuda.memory_stats()["requested_bytes.all.peak"] - initial == images.nbytes
-        assert torch.equal(result, expected)
-        del result
-        assert torch.cuda.memory_stats()["requested_bytes.all.current"] == initial
+        assert_cuda_output_only(lambda: batch.apply_solarize(images, plan), images, expected)
 
 
 def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) -> None:
@@ -603,17 +600,8 @@ def test_cold_failure_before_allocation_and_cancelled_setup_retry(bindings: tupl
         allocate.assert_not_called()
         assert values.device not in cuda._KERNELS
         rtc.nvrtcCreateProgram.side_effect = missing
-        torch.cuda.synchronize()
-        initial = torch.cuda.memory_stats()["requested_bytes.all.current"]
         for _ in range(2):
-            torch.cuda.reset_peak_memory_stats()
-            result = batch.apply_solarize(values, plan)
-            torch.cuda.synchronize()
-            assert torch.cuda.memory_stats()["requested_bytes.all.peak"] - initial == values.nbytes
-            assert result.data_ptr() != values.data_ptr()
-            assert torch.equal(result, expected)
-            del result
-            assert torch.cuda.memory_stats()["requested_bytes.all.current"] == initial
+            assert_cuda_output_only(lambda: batch.apply_solarize(values, plan), values, expected)
         assert rtc.nvrtcCreateProgram.call_count == 2
         assert allocate.call_count == 2
     assert torch.equal(state, torch.cuda.get_rng_state())

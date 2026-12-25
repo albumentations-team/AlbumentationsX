@@ -42,12 +42,13 @@ _POSIX_LOADER_OOM_FRAGMENTS = (
 )
 _POSIX_UNAVAILABLE_LIBRARY_FRAGMENTS = (
     "cannot open shared object file",
-    "no such file or directory",
+    "no such file",
     "permission denied",
     "not a directory",
     "image not found",
     "library not loaded",
     "no suitable image found",
+    "incompatible architecture",
     "wrong elf class",
     "invalid elf header",
     "file too short",

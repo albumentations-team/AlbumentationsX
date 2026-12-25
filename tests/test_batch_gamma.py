@@ -622,6 +622,11 @@ def test_open_library_fallback_and_audit_error_classification(monkeypatch: pytes
     )
     assert _gamma_cuda._is_missing_library_error(OSError("libnvrtc.so.13: wrong ELF class: ELFCLASS32"))
     assert _gamma_cuda._is_missing_library_error(OSError("dlopen(libnvrtc.so.13, 0x0006): image not found"))
+    assert _gamma_cuda._is_missing_library_error(
+        OSError(
+            "dlopen(/nonexistent/ax1041-rtc-loader.so, 0x0006): tried: '/nonexistent/ax1041-rtc-loader.so' (no such file)"
+        )
+    )
 
 
 def _build_ctypes_zip(tmp_path: Path) -> Path:

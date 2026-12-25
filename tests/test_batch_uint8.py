@@ -401,6 +401,25 @@ def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) 
         ("cuda.bindings.driver", RuntimeError("device fault"), False),
         ("cuda.bindings.nvrtc", torch.cuda.OutOfMemoryError("allocation failed"), False),
         ("cuda.bindings.driver", KeyboardInterrupt(), False),
+        ("cuda.bindings.driver", OSError(errno.EMFILE, "too many open files"), False),
+        ("cuda.bindings.driver", ModuleNotFoundError("missing", name="cuda.unrelated"), False),
+        ("cuda.bindings.nvrtc", ModuleNotFoundError("No module named 'other'"), False),
+        ("cuda.bindings.nvrtc", ModuleNotFoundError("cannot allocate memory"), False),
+        ("cuda.bindings.nvrtc", ModuleNotFoundError("No module named 'cuda.bindings.cynvrtc'"), True),
+        (
+            "cuda.bindings.nvrtc",
+            ImportError(
+                "DLL load failed while importing nvrtc: The specified module could not be found.",
+                name="nvrtc",
+                path="/nvrtc.pyd",
+            ),
+            True,
+        ),
+        (
+            "cuda.bindings.nvrtc",
+            ImportError("/nvrtc.py: file too short", name="nvrtc", path="/nvrtc.py"),
+            False,
+        ),
     ],
 )
 def test_nvrtc_discovery_distinguishes_unavailable_from_runtime_errors(
@@ -417,6 +436,8 @@ _BINARY_FAILURES = (
     "ELF file data encoding not little-endian",
     "ELF file version ident does not match current one",
     "only ET_DYN and ET_EXEC can be loaded",
+    "undefined symbol: missing_dependency",
+    "cannot dynamically load position-independent executable",
 )
 
 
@@ -424,12 +445,15 @@ _BINARY_FAILURES = (
 @pytest.mark.parametrize(
     ("name", "reason", "recover"),
     [
-        *(("short", reason, True) for reason in _BINARY_FAILURES),
-        ("full", "invalid ELF header", True),
+        *((kind, reason, True) for kind in ("short", "full") for reason in _BINARY_FAILURES),
         ("other", "file too short", False),
         ("short", "cannot allocate memory", False),
         ("short", "cannot read file data: Input/output error", False),
         ("full", "unrelated import error", False),
+        ("short", "cannot import name 'unrelated'", False),
+        ("short", "cannot open shared object file: Too many open files", False),
+        ("short", "out of memory", False),
+        ("full", "cannot open shared object file: Permission denied", False),
     ],
 )
 def test_nvrtc_binary_import_is_scoped_to_requested_binding(
@@ -440,6 +464,25 @@ def test_nvrtc_binary_import_is_scoped_to_requested_binding(
     reported = {"short": binding, "full": target, "other": "other"}[name]
     error = ImportError(f"{path}: {reason}", name=reported, path=path)
     _check_import_failure(loaders[target], error, recover=recover)
+
+
+@pytest.mark.parametrize(
+    ("binding", "reported", "filename", "recover"),
+    [
+        ("driver", "cydriver", "cydriver.so", True),
+        ("nvrtc", "cynvrtc", "cynvrtc.cpython-311-x86_64-linux-gnu.so", True),
+        ("nvrtc", "cuda.bindings.cynvrtc", "cynvrtc.so", True),
+        ("driver", "cydriver", "other.so", False),
+        ("nvrtc", "other", "cynvrtc.so", False),
+        ("nvrtc", "cydriver", "cydriver.so", False),
+    ],
+)
+def test_nvrtc_import_checks_binary_dependency(
+    loaders: dict[str, Mock], binding: str, reported: str, filename: str, *, recover: bool
+) -> None:
+    path = f"/cuda/{filename}"
+    error = ImportError(f"{path}: invalid ELF header", name=reported, path=path)
+    _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=recover)
 
 
 @pytest.mark.parametrize("cause", [MemoryError(), OSError(errno.ENOMEM, "out of memory")])
@@ -504,6 +547,24 @@ def bindings(loaders: dict[str, Mock]) -> tuple[Mock, Mock]:
         ("Failed to dlopen /libnvrtc.so: read failed", OSError(errno.EIO, "cannot read file data"), False),
         ("Failed to dlopen /libnvrtc.so: bad format", OSError(errno.ENOEXEC, "bad format"), True),
         ("Failed to dlopen /libnvrtc.so: bad format", OSError(errno.ENOEXEC, "bad format", "/other.so"), False),
+        (
+            "Failed to dlopen /libnvrtc.so: read failed",
+            OSError("/libnvrtc.so: cannot read file data: Input/output error"),
+            False,
+        ),
+        ("Failed to dlopen /libnvrtc.so: allocation failed", OSError("/libnvrtc.so: cannot allocate memory"), False),
+        ("Failed to dlopen /libnvrtc.so: busy", OSError(errno.EAGAIN, "try again"), False),
+        ("Failed to load DLL at nvrtc.dll: Windows error 14", None, False),
+        (
+            "Failed to dlopen /libnvrtc.so: dependency",
+            OSError("/dependency.so: version 'v2' not found (required by /libnvrtc.so)"),
+            True,
+        ),
+        (
+            "Failed to dlopen /libnvrtc.so: dependency",
+            OSError("/dependency.so: version 'v2' not found (required by /other.so)"),
+            False,
+        ),
     ],
 )
 def test_nvrtc_lazy_load_failure_is_scoped_to_device(
@@ -529,6 +590,38 @@ def test_nvrtc_lazy_load_failure_is_scoped_to_device(
     kernel = cuda._kernel(device)
     assert kernel is not None and cuda._kernel(device) is kernel
     driver.cuModuleUnload.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["create", "compile", "load", "lookup", "destroy", "unload"])
+@pytest.mark.parametrize("origin", ["cuda.bindings._internal.utils", "unrelated"])
+def test_nvrtc_missing_symbol_only_recovers_during_setup(bindings: tuple[Mock, Mock], stage: str, origin: str) -> None:
+    rtc, driver = bindings
+    device = torch.device("cuda:0")
+    method = {
+        "create": rtc.nvrtcCreateProgram,
+        "compile": rtc.nvrtcCompileProgram,
+        "load": driver.cuModuleLoadData,
+        "lookup": driver.cuModuleGetFunction,
+        "destroy": rtc.nvrtcDestroyProgram,
+        "unload": driver.cuModuleUnload,
+    }[stage]
+    error_type = type("FunctionNotFoundError", (RuntimeError,), {"__module__": origin})
+    failure = error_type("function not found")
+    method.side_effect = failure
+    if stage == "unload":
+        driver.cuModuleGetFunction.return_value = (SimpleNamespace(name="CUDA_ERROR_NOT_FOUND"), None)
+    if origin == "unrelated" or stage in ("destroy", "unload"):
+        with pytest.raises(error_type) as raised:
+            cuda._kernel(device)
+        assert raised.value is failure and device not in cuda._KERNELS
+    else:
+        assert cuda._kernel(device) is None
+        assert cuda._kernel(device) is None
+        assert cuda._KERNELS[device] is None
+    method.assert_called_once()
+    assert rtc.nvrtcDestroyProgram.call_count == int(stage != "create")
+    assert driver.cuModuleUnload.call_count == int(stage in ("lookup", "unload"))
+    driver.cuLaunchKernel.assert_not_called()
 
 
 @pytest.mark.parametrize("stage", ["create", "load"])

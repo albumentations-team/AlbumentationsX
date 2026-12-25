@@ -5,14 +5,17 @@ from __future__ import annotations
 import ctypes
 import errno
 import logging
+import os
+from contextlib import contextmanager
 from importlib import import_module
+from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
     from types import ModuleType
 
 _THREADS = 256
@@ -22,6 +25,7 @@ _MAX_GRID_X = 2**31 - 1
 _ARGUMENT_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulonglong)
 _LOGGER = logging.getLogger(__name__)
 _LOCK = Lock()
+_RESOURCE_ERRORS = (errno.ENOMEM, errno.EIO, errno.EMFILE, errno.ENFILE, errno.EAGAIN, errno.EACCES, errno.EPERM)
 
 _SOURCE = b"""
 using Size = unsigned long long;
@@ -98,67 +102,43 @@ def _check(status: Any, *, preparing: bool = False) -> None:
         raise RuntimeError(reason)
 
 
-def _compile(rtc: ModuleType, arch: bytes) -> bytearray:
-    created = None
-    try:
-        created = rtc.nvrtcCreateProgram(_SOURCE, b"solarize.cu", 0, [], [])
-        status, program = created
-        _check(status, preparing=True)
-        _check(rtc.nvrtcCompileProgram(program, 1, [arch])[0], preparing=True)
-        status, size = rtc.nvrtcGetCUBINSize(program)
-        _check(status, preparing=True)
-        code = bytearray(size)
-        _check(rtc.nvrtcGetCUBIN(program, code)[0], preparing=True)
-        return code
-    finally:
-        if created is not None and not created[0]:
-            _check(rtc.nvrtcDestroyProgram(created[1])[0])
-
-
-def _load(driver: ModuleType, code: bytearray, device: torch.device) -> None:
-    loaded = None
-    try:
-        loaded = driver.cuModuleLoadData(code)
-        status, module = loaded
-        _check(status, preparing=True)
-        status, function = driver.cuModuleGetFunction(module, b"solarize")
-        _check(status, preparing=True)
-        # Publish under the preparation lock before giving up ownership of the module.
-        _KERNELS[device] = _Kernel(module, function, driver.cuLaunchKernel)
-    except BaseException:
-        if loaded is not None and not loaded[0] and device not in _KERNELS:
-            _check(driver.cuModuleUnload(loaded[1])[0])
-        raise
-
-
-def _invalid_binary(path: str, message: str) -> bool:
-    # Both CPython and ctypes expose dlerror() text without an errno. Only classify
-    # the requested object, never an unrelated import or an OS error during a read.
-    prefix = f"{path}: "
-    if not message.startswith(prefix):
+def _loader_rejected(path: str, message: str) -> bool:
+    # dlerror() can lose errno. Require the requested object and preserve OS failures,
+    # including localized strerror suffixes such as "cannot read file data: Input/output error".
+    # A versioned dependency may name its consumer instead of failing in that object.
+    prefix, consumer = f"{path}: ", f" (required by {path})"
+    if not path or not (message.startswith(prefix) or message.endswith(consumer)):
         return False
-    reason = message[len(prefix) :]
-    return reason in {"file too short", "cannot read file data"} or reason.startswith(
-        ("invalid ELF ", "wrong ELF ", "ELF file ", "ELF load command ", "only ET_DYN ")
-    )
+    reason = message.removeprefix(prefix).removesuffix(consumer).casefold()
+    if not reason or any(
+        marker in reason for marker in ("out of memory", "cannot allocate memory", "not enough memory")
+    ):
+        return False
+    return not any(reason.endswith(os.strerror(code).casefold()) for code in _RESOURCE_ERRORS)
 
 
 def _missing_library(error: ImportError | OSError) -> bool:
     if error.__cause__ is not None:
         return False
-    if isinstance(error, ModuleNotFoundError):
-        return error.name is None or error.name.partition(".")[0] == "cuda"
-    if isinstance(error, FileNotFoundError):
-        return True
     if isinstance(error, OSError) and error.errno is not None:
         return error.errno == errno.ENOENT
-    message = str(error).lower()
-    return "no such file" in message or "the specified module could not be found" in message
+    message = str(error).casefold()
+    return (
+        isinstance(error, FileNotFoundError)
+        or "no such file" in message
+        or "the specified module could not be found" in message
+    )
 
 
-def _unavailable_library(error: ImportError | OSError | RuntimeError) -> bool:
-    if not isinstance(error, RuntimeError):
-        return _missing_library(error)
+def _unavailable_library(error: RuntimeError) -> bool:
+    # The bindings resolve native entry points on first use, after dlopen succeeds.
+    kind = type(error)
+    if kind is not RuntimeError:
+        return (
+            kind.__module__.startswith("cuda.bindings.")
+            and kind.__name__ == "FunctionNotFoundError"
+            and error.__cause__ is None
+        )
     # cuda-pathfinder wraps dlopen on Linux and reports GetLastError directly on Windows.
     message = str(error)
     cause = error.__cause__
@@ -169,20 +149,104 @@ def _unavailable_library(error: ImportError | OSError | RuntimeError) -> bool:
     path = message.removeprefix("Failed to dlopen ").partition(": ")[0]
     if cause.errno == errno.ENOEXEC:
         return cause.filename is None or cause.filename == path
-    return _missing_library(cause) or (cause.errno is None and _invalid_binary(path, str(cause)))
+    return _missing_library(cause) or (cause.errno is None and _loader_rejected(path, str(cause)))
 
 
-def _import_binding(name: str) -> ModuleType:
-    module = f"cuda.bindings.{name}"
+def _binding_unavailable(module: str, error: ImportError) -> bool:
+    if error.__cause__ is not None:
+        return False
+    package, _, name = module.rpartition(".")
+    # Cython imports the corresponding cy* extension while initializing each binding.
+    reported = error.name
+    if isinstance(error, ModuleNotFoundError):
+        missing = reported or str(error).removeprefix("No module named ").strip("'")
+        return missing in ("cuda", "cuda.bindings", "cuda.pathfinder", module) or (
+            package == "cuda.bindings" and missing == f"{package}.cy{name}"
+        )
+    if not reported:
+        return _missing_library(error)
+    short = reported.removeprefix(f"{package}.")
+    if package != "cuda.bindings" or short not in (name, f"cy{name}") or not error.path:
+        return False
+    return _extension_unavailable(short, Path(error.path), str(error))
+
+
+def _extension_unavailable(name: str, path: Path, message: str) -> bool:
+    if path.name.partition(".")[0] != name or path.suffix not in (".so", ".pyd"):
+        return False
+    if message.startswith(f"DLL load failed while importing {name}: "):
+        return message.endswith("The specified module could not be found.")
+    if message == f"dynamic module does not define module export function (PyInit_{name})":
+        return True
+    # A Python import failure inside the extension is not a native linker diagnostic.
+    diagnostic = message.removeprefix(f"{path}: ").partition(":")[0]
+    return "import" not in diagnostic.casefold().split() and _loader_rejected(str(path), message)
+
+
+def _import_binding(module: str) -> ModuleType:
     try:
         return import_module(module)
     except ImportError as error:
-        # CPython can report the short name when dlopen rejects the extension itself.
-        if error.name not in (name, module) or not error.path or error.__cause__ is not None:
+        if not _binding_unavailable(module, error):
             raise
-        missing_entry = f"dynamic module does not define module export function (PyInit_{name})"
-        if str(error) == missing_entry or _invalid_binary(error.path, str(error)):
-            raise _UnavailableError(str(error)) from error
+        raise _UnavailableError(str(error)) from error
+    except OSError as error:
+        if not _missing_library(error):
+            raise
+        raise _UnavailableError(str(error)) from error
+
+
+@contextmanager
+def _setup_calls(finder: ModuleType) -> Generator[None]:
+    """Translate only optional component failures. Cleanup and execution are outside this scope."""
+    try:
+        yield
+    except finder.DynamicLibNotFoundError as error:
+        if error.__cause__ is not None:
+            raise
+        raise _UnavailableError(str(error)) from error
+    except OSError as error:
+        if not _missing_library(error):
+            raise
+        raise _UnavailableError(str(error)) from error
+    except RuntimeError as error:
+        if not _unavailable_library(error):
+            raise
+        raise _UnavailableError(str(error)) from error
+
+
+def _compile(rtc: ModuleType, arch: bytes, finder: ModuleType) -> bytearray:
+    created = None
+    try:
+        with _setup_calls(finder):
+            created = rtc.nvrtcCreateProgram(_SOURCE, b"solarize.cu", 0, [], [])
+            status, program = created
+            _check(status, preparing=True)
+            _check(rtc.nvrtcCompileProgram(program, 1, [arch])[0], preparing=True)
+            status, size = rtc.nvrtcGetCUBINSize(program)
+            _check(status, preparing=True)
+            code = bytearray(size)
+            _check(rtc.nvrtcGetCUBIN(program, code)[0], preparing=True)
+            return code
+    finally:
+        if created is not None and not created[0]:
+            _check(rtc.nvrtcDestroyProgram(created[1])[0])
+
+
+def _load(driver: ModuleType, code: bytearray, device: torch.device, finder: ModuleType) -> None:
+    loaded = None
+    try:
+        with _setup_calls(finder):
+            loaded = driver.cuModuleLoadData(code)
+            status, module = loaded
+            _check(status, preparing=True)
+            status, function = driver.cuModuleGetFunction(module, b"solarize")
+            _check(status, preparing=True)
+        # Publish under the preparation lock before giving up ownership of the module.
+        _KERNELS[device] = _Kernel(module, function, driver.cuLaunchKernel)
+    except BaseException:
+        if loaded is not None and not loaded[0] and device not in _KERNELS:
+            _check(driver.cuModuleUnload(loaded[1])[0])
         raise
 
 
@@ -190,21 +254,15 @@ def _prepare(device: torch.device) -> None:
     major, minor = torch.cuda.get_device_capability(device)
     arch = f"--gpu-architecture=sm_{major}{minor}".encode()
     try:
-        finder = import_module("cuda.pathfinder")
-        try:
-            driver = _import_binding("driver")
-            rtc = _import_binding("nvrtc")
-            _load(driver, _compile(rtc, arch), device)
-        except finder.DynamicLibNotFoundError as error:
-            raise _UnavailableError(str(error)) from error
-        else:
-            return
-    except (ImportError, OSError, RuntimeError) as error:
-        if not isinstance(error, _UnavailableError) and not _unavailable_library(error):
-            raise
-        reason = str(error)
-    _LOGGER.warning("Using PyTorch for Solarize on %s because NVRTC is unavailable: %s", device, reason)
-    _KERNELS[device] = None
+        finder = _import_binding("cuda.pathfinder")
+        with _setup_calls(finder):
+            driver = _import_binding("cuda.bindings.driver")
+            rtc = _import_binding("cuda.bindings.nvrtc")
+        _load(driver, _compile(rtc, arch, finder), device, finder)
+    except _UnavailableError as error:
+        # A log handler can retain its arguments, including the traceback and the input tensors.
+        _LOGGER.warning("Using PyTorch for Solarize on %s because NVRTC is unavailable: %s", device, str(error))
+        _KERNELS[device] = None
 
 
 def _kernel(device: torch.device) -> _Kernel | None:

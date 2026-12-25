@@ -40,6 +40,22 @@ _POSIX_LOADER_OOM_FRAGMENTS = (
     "not enough space",
     "memory allocation failed",
 )
+_POSIX_UNAVAILABLE_LIBRARY_FRAGMENTS = (
+    "cannot open shared object file",
+    "no such file or directory",
+    "permission denied",
+    "not a directory",
+    "image not found",
+    "library not loaded",
+    "no suitable image found",
+    "wrong elf class",
+    "invalid elf header",
+    "file too short",
+    "undefined symbol",
+    "symbol not found",
+    "version `",
+    "error loading shared library",
+)
 
 _SOURCE = """
 extern "C" __global__ void build_gamma_tables(
@@ -189,7 +205,9 @@ def _is_posix_unavailable_library_error(error: OSError) -> bool:
     if type(error) is not OSError or error.errno is not None:
         return False
     message = str(error).lower()
-    return not any(fragment in message for fragment in _POSIX_LOADER_OOM_FRAGMENTS)
+    if any(fragment in message for fragment in _POSIX_LOADER_OOM_FRAGMENTS):
+        return False
+    return any(fragment in message for fragment in _POSIX_UNAVAILABLE_LIBRARY_FRAGMENTS)
 
 
 def _is_missing_library_error(error: OSError) -> bool:

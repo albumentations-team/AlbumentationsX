@@ -610,9 +610,18 @@ def test_open_library_fallback_and_audit_error_classification(monkeypatch: pytes
     monkeypatch.setattr(_gamma_cuda, "_is_ctypes_traceback", lambda _err, *, allow_empty=False: True)
     assert not _gamma_cuda._is_missing_library_error(OSError("libnvrtc.so.13: cannot allocate dependency list"))
     assert not _gamma_cuda._is_missing_library_error(OSError("libcuda.so.1: Cannot allocate memory"))
+    assert not _gamma_cuda._is_missing_library_error(
+        OSError("libnvrtc.so.13: failed to map segment from shared object")
+    )
+    assert not _gamma_cuda._is_missing_library_error(
+        OSError("libnvrtc.so.13: cannot open shared object file: Cannot allocate memory")
+    )
+    assert not _gamma_cuda._is_missing_library_error(OSError("libnvrtc.so.13: unexpected loader failure"))
     assert _gamma_cuda._is_missing_library_error(
         OSError("libnvrtc.so.13: cannot open shared object file: No such file or directory")
     )
+    assert _gamma_cuda._is_missing_library_error(OSError("libnvrtc.so.13: wrong ELF class: ELFCLASS32"))
+    assert _gamma_cuda._is_missing_library_error(OSError("dlopen(libnvrtc.so.13, 0x0006): image not found"))
 
 
 def _build_ctypes_zip(tmp_path: Path) -> Path:
@@ -785,6 +794,7 @@ def _patch_linux_loader_oom(
         ("cannot allocate dependency list", False),
         ("Cannot allocate memory", False),
         ("Cannot allocate memory", True),
+        ("failed to map segment from shared object", False),
     ],
 )
 def test_cuda_linux_loader_oom_propagates_and_retries(

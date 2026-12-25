@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import math
 import random
+import sys
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -454,6 +455,11 @@ _BINARY_FAILURES = (
         ("short", "cannot open shared object file: Too many open files", False),
         ("short", "out of memory", False),
         ("full", "cannot open shared object file: Permission denied", False),
+        ("full", "failed to map segment from shared object", False),
+        ("short", "cannot map zero-fill pages", False),
+        ("short", "cannot read file data: Stale file handle", False),
+        ("full", "unknown loader failure", False),
+        ("short", "shared object cannot be dlopen()ed", True),
     ],
 )
 def test_nvrtc_binary_import_is_scoped_to_requested_binding(
@@ -482,6 +488,55 @@ def test_nvrtc_import_checks_binary_dependency(
 ) -> None:
     path = f"/cuda/{filename}"
     error = ImportError(f"{path}: invalid ELF header", name=reported, path=path)
+    _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=recover)
+
+
+@pytest.mark.parametrize("binding", ["driver", "nvrtc"])
+@pytest.mark.parametrize("dependency", ["driver", "nvrtc", "utils"])
+def test_nvrtc_missing_internal_module(loaders: dict[str, Mock], binding: str, dependency: str) -> None:
+    name = f"cuda.bindings._internal.{dependency}"
+    error = ModuleNotFoundError(f"No module named '{name}'", name=name)
+    _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "folder", "recover"),
+    [
+        ("utils", "/cuda/bindings/_internal", True),
+        ("cuda.bindings._internal.utils", "/cuda/bindings/_internal", True),
+        ("other.utils", "/cuda/bindings/_internal", False),
+        ("utils", "/other", False),
+        ("utils", "/other/cuda/bindings/_internal", False),
+        ("driver", "/cuda/bindings/_internal", False),
+    ],
+)
+def test_nvrtc_internal_extension_requires_its_package(
+    loaders: dict[str, Mock], monkeypatch: pytest.MonkeyPatch, name: str, folder: str, *, recover: bool
+) -> None:
+    package = SimpleNamespace(__path__=["/cuda/bindings/_internal"])
+    monkeypatch.setitem(sys.modules, "cuda.bindings._internal", package)
+    path = f"{folder}/utils.cpython-311-x86_64-linux-gnu.so"
+    error = ImportError(f"{path}: file too short", name=name, path=path)
+    _check_import_failure(loaders["cuda.bindings.driver"], error, recover=recover)
+
+
+@pytest.mark.parametrize("binding", ["driver", "nvrtc"])
+@pytest.mark.parametrize(
+    ("reason", "recover"),
+    [
+        ("No such file or directory", True),
+        ("Cannot allocate memory", False),
+        ("Input/output error", False),
+        ("Permission denied", False),
+    ],
+)
+def test_nvrtc_extension_dependency_error(
+    loaders: dict[str, Mock], binding: str, reason: str, *, recover: bool
+) -> None:
+    # CPython identifies the extension in metadata, but the loader names its dependency.
+    error = ImportError(
+        f"libdependency.so: cannot open shared object file: {reason}", name=binding, path=f"/cuda/{binding}.so"
+    )
     _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=recover)
 
 
@@ -564,6 +619,15 @@ def bindings(loaders: dict[str, Mock]) -> tuple[Mock, Mock]:
             "Failed to dlopen /libnvrtc.so: dependency",
             OSError("/dependency.so: version 'v2' not found (required by /other.so)"),
             False,
+        ),
+        *(
+            ("Failed to dlopen /libnvrtc.so: load failed", OSError(f"/libnvrtc.so: {reason}"), False)
+            for reason in (
+                "failed to map segment from shared object",
+                "cannot map zero-fill pages",
+                "cannot read file data: Stale file handle",
+                "unknown loader failure",
+            )
         ),
     ],
 )

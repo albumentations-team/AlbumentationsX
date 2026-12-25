@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import logging
-import os
+import sys
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
@@ -25,7 +25,7 @@ _MAX_GRID_X = 2**31 - 1
 _ARGUMENT_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulonglong)
 _LOGGER = logging.getLogger(__name__)
 _LOCK = Lock()
-_RESOURCE_ERRORS = (errno.ENOMEM, errno.EIO, errno.EMFILE, errno.ENFILE, errno.EAGAIN, errno.EACCES, errno.EPERM)
+_INTERNAL = "cuda.bindings._internal"
 
 _SOURCE = b"""
 using Size = unsigned long long;
@@ -102,19 +102,21 @@ def _check(status: Any, *, preparing: bool = False) -> None:
         raise RuntimeError(reason)
 
 
-def _loader_rejected(path: str, message: str) -> bool:
-    # dlerror() can lose errno. Require the requested object and preserve OS failures,
-    # including localized strerror suffixes such as "cannot read file data: Input/output error".
-    # A versioned dependency may name its consumer instead of failing in that object.
-    prefix, consumer = f"{path}: ", f" (required by {path})"
-    if not path or not (message.startswith(prefix) or message.endswith(consumer)):
+def _incompatible_binary(path: str, message: str) -> bool:
+    # dlerror() can drop errno even for ENOMEM during mmap. Only a format or link
+    # failure establishes incompatibility. Propagate ambiguous OS failures for retry.
+    owner, _, reason = message.partition(": ")
+    if reason.startswith("version ") and reason.endswith(f" not found (required by {path})"):
+        return True
+    if not path or owner != path:
         return False
-    reason = message.removeprefix(prefix).removesuffix(consumer).casefold()
-    if not reason or any(
-        marker in reason for marker in ("out of memory", "cannot allocate memory", "not enough memory")
-    ):
-        return False
-    return not any(reason.endswith(os.strerror(code).casefold()) for code in _RESOURCE_ERRORS)
+    if reason.startswith(("undefined symbol: ", "wrong ELF class: ")):
+        return True
+    # A bare short read denotes truncation. A trailing strerror denotes an I/O error.
+    return ": " not in reason and (
+        reason in {"file too short", "cannot read file data", "shared object cannot be dlopen()ed"}
+        or reason.startswith(("invalid ELF ", "wrong ELF ", "ELF ", "only ET_DYN ", "cannot dynamically load "))
+    )
 
 
 def _missing_library(error: ImportError | OSError) -> bool:
@@ -149,38 +151,53 @@ def _unavailable_library(error: RuntimeError) -> bool:
     path = message.removeprefix("Failed to dlopen ").partition(": ")[0]
     if cause.errno == errno.ENOEXEC:
         return cause.filename is None or cause.filename == path
-    return _missing_library(cause) or (cause.errno is None and _loader_rejected(path, str(cause)))
+    return _missing_library(cause) or (cause.errno is None and _incompatible_binary(path, str(cause)))
 
 
 def _binding_unavailable(module: str, error: ImportError) -> bool:
     if error.__cause__ is not None:
         return False
     package, _, name = module.rpartition(".")
-    # Cython imports the corresponding cy* extension while initializing each binding.
-    reported = error.name
     if isinstance(error, ModuleNotFoundError):
-        missing = reported or str(error).removeprefix("No module named ").strip("'")
-        return missing in ("cuda", "cuda.bindings", "cuda.pathfinder", module) or (
-            package == "cuda.bindings" and missing == f"{package}.cy{name}"
+        missing = error.name or str(error).removeprefix("No module named ").strip("'")
+        return missing in ("cuda", package, module, "cuda.pathfinder") or (
+            package == "cuda.bindings"
+            and (missing in (f"{package}.cy{name}", _INTERNAL) or missing.startswith(f"{_INTERNAL}."))
         )
-    if not reported:
+    if not error.name:
         return _missing_library(error)
-    short = reported.removeprefix(f"{package}.")
-    if package != "cuda.bindings" or short not in (name, f"cy{name}") or not error.path:
+    if package != "cuda.bindings" or not error.path:
         return False
-    return _extension_unavailable(short, Path(error.path), str(error))
+    path = Path(error.path)
+    if not _binding_extension(name, error.name, path):
+        return False
+    return _extension_unavailable(path, error)
 
 
-def _extension_unavailable(name: str, path: Path, message: str) -> bool:
-    if path.name.partition(".")[0] != name or path.suffix not in (".so", ".pyd"):
+def _binding_extension(binding: str, reported: str, path: Path) -> bool:
+    # CPython may report just the basename. For a nested extension require its
+    # actual package directory as well, since names like utils are not unique.
+    name = path.name.partition(".")[0]
+    if path.suffix not in (".so", ".pyd"):
         return False
+    if name in (binding, f"cy{binding}") and reported in (name, f"cuda.bindings.{name}"):
+        return True
+    locations = getattr(sys.modules.get(_INTERNAL), "__path__", ())
+    return reported in (name, f"{_INTERNAL}.{name}") and str(path.parent) in locations
+
+
+def _extension_unavailable(path: Path, error: ImportError) -> bool:
+    name = path.name.partition(".")[0]
+    message = str(error)
     if message.startswith(f"DLL load failed while importing {name}: "):
         return message.endswith("The specified module could not be found.")
     if message == f"dynamic module does not define module export function (PyInit_{name})":
         return True
-    # A Python import failure inside the extension is not a native linker diagnostic.
-    diagnostic = message.removeprefix(f"{path}: ").partition(":")[0]
-    return "import" not in diagnostic.casefold().split() and _loader_rejected(str(path), message)
+    # For a missing DT_NEEDED entry, dlerror names the dependency. ImportError
+    # already identified the importing extension through its name and path.
+    if ": cannot open shared object file: " in message:
+        return _missing_library(error)
+    return _incompatible_binary(str(path), message)
 
 
 def _import_binding(module: str) -> ModuleType:

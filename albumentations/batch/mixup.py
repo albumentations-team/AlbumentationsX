@@ -12,7 +12,35 @@ from typing import TYPE_CHECKING, Final, Literal
 import torch
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
+
+_get_proxy_mode: Callable[[], object] | None
+try:
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode as _get_proxy_mode
+except ImportError:
+    _get_proxy_mode = None
+
+_get_current_dispatch_mode: Callable[[], object] | None
+try:
+    from torch.utils._python_dispatch import _get_current_dispatch_mode
+except ImportError:
+    _get_current_dispatch_mode = None
+
+_get_current_function_mode: Callable[[], object] | None
+try:
+    from torch.overrides import _get_current_function_mode
+except ImportError:
+    _get_current_function_mode = None
+
+_is_tracing: Callable[[], bool] | None = getattr(torch._C, "_is_tracing", None) or getattr(  # noqa: SLF001
+    torch.jit, "is_tracing", None
+)
+_are_functorch_transforms_active: Callable[[], bool] | None = getattr(
+    torch._C,  # noqa: SLF001
+    "_are_functorch_transforms_active",
+    None,
+)
 
 MixingMode = Literal["pair", "element", "batch"]
 _MIXUP_WORKSPACE_BYTES: Final = 64 * 1024**2
@@ -148,17 +176,38 @@ def _cuda_mixup_module(device: torch.device) -> ModuleType | None:
         return _mixup_cuda
 
 
+def _can_mix_directly(values: torch.Tensor, permutation: torch.Tensor, lambdas: torch.Tensor) -> bool:
+    """Raw Triton pointers cannot record traced writes or honor tensor overrides and lazy negation."""
+    return (
+        _get_proxy_mode is not None
+        and _get_current_dispatch_mode is not None
+        and _get_current_function_mode is not None
+        and _is_tracing is not None
+        and _are_functorch_transforms_active is not None
+        and type(values) is torch.Tensor
+        and type(permutation) is torch.Tensor
+        and type(lambdas) is torch.Tensor
+        and not values.is_neg()
+        and not permutation.is_neg()
+        and not lambdas.is_neg()
+        and not torch.compiler.is_compiling()
+        and not _is_tracing()
+        and not _are_functorch_transforms_active()
+        and _get_proxy_mode() is None
+        and _get_current_dispatch_mode() is None
+        and _get_current_function_mode() is None
+    )
+
+
 def _mixup_with_cuda(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor | None:
     """Blend in one fused kernel when the layout and dtype keep the FP32 result bit-identical, else return None."""
-    supported = values.dtype in (torch.uint8, torch.float16) or (values.dtype is torch.float32 and not flip_donor)
     permutation, lambdas = plan.permutation, plan.lambdas
     if not (
         values.is_cuda
-        and supported
+        and values.dtype in (torch.uint8, torch.float16, torch.bfloat16, torch.float32)
         and values.ndim >= 2
         and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
-        and values.is_contiguous()
         and permutation.device == values.device
         and lambdas.device == values.device
         and permutation.ndim == 1
@@ -167,16 +216,19 @@ def _mixup_with_cuda(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool)
         and lambdas.ndim == 1
         and lambdas.is_floating_point()
         and not lambdas.requires_grad
+        and _can_mix_directly(values, permutation, lambdas)
+        and (
+            values.is_contiguous()
+            or (values.ndim == 4 and not flip_donor and values.is_contiguous(memory_format=torch.channels_last))
+        )
     ):
         return None
     module = _cuda_mixup_module(values.device)
-    if module is None:
+    if module is None or not module.can_compile():
         return None
     recipient_weights = lambdas.float().contiguous()
     try:
-        return module.mixup(
-            values, permutation, recipient_weights, (1 - recipient_weights).contiguous(), flip_donor=flip_donor
-        )
+        return module.mixup(values, permutation, recipient_weights, flip_donor=flip_donor)
     except module.COMPILATION_ERRORS:
         return None
 

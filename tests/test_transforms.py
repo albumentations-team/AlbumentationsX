@@ -1608,6 +1608,37 @@ def test_shift_scale_rotate_uses_keep_ratio_true_without_warning() -> None:
     assert caught == []
 
 
+@pytest.mark.parametrize("angle", [0, 10])
+def test_safe_rotate_aligns_pixels_and_annotations(angle: int) -> None:
+    image = np.zeros((64, 65, 1), dtype=np.uint8)
+    image[30:39, 20:29] = 255
+    mask = image[..., 0].copy()
+    bboxes = np.array([[20, 30, 29, 39]], dtype=np.float32)
+    keypoints = np.array([[24, 34]], dtype=np.float32)
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(angle, angle), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+
+    result = transform(image=image, mask=mask, bboxes=bboxes, keypoints=keypoints)
+
+    if angle == 0:
+        np.testing.assert_array_equal(result["image"], image)
+        np.testing.assert_array_equal(result["mask"], mask)
+        np.testing.assert_array_equal(result["bboxes"], bboxes)
+        np.testing.assert_array_equal(result["keypoints"], keypoints)
+
+    # Box coordinates place the center of the first pixel at (0.5, 0.5).
+    rows, cols = np.indices(image.shape[:2], dtype=np.float64)
+    weights = result["image"][..., 0].astype(np.float64)
+    image_center = np.array([(weights * cols).sum(), (weights * rows).sum()]) / weights.sum() + 0.5
+    bbox = result["bboxes"][0]
+    bbox_center = (bbox[:2] + bbox[2:]) / 2
+    np.testing.assert_allclose(image_center, bbox_center, atol=0.03, rtol=0)
+    np.testing.assert_allclose(result["keypoints"][0] + 0.5, bbox_center, atol=1e-5, rtol=0)
+
+
 @pytest.mark.parametrize(
     ["angle", "targets", "expected"],
     [
@@ -1659,22 +1690,22 @@ def test_shift_scale_rotate_uses_keep_ratio_true_without_warning() -> None:
                     ],
                 ],
                 "keypoints": [
-                    [16.455339431762695, 0.35640794038772583, 351.9260559082031, 0.0],
+                    [15.95533943, -0.14359206, 351.9260559082031, 0.0],
                     [
-                        199.61117553710938,
-                        26.338354110717773,
+                        199.11117554,
+                        25.83835411,
                         1.9260603189468384,
                         8.149533,
                     ],
                     [
-                        183.54466247558594,
-                        99.64359283447266,
+                        183.04466248,
+                        99.14359283,
                         11.92605972290039,
                         16.317757,
                     ],
                     [
-                        0.3888263702392578,
-                        73.6616439819336,
+                        -0.11117363,
+                        73.16164398,
                         21.92605972290039,
                         24.476635,
                     ],
@@ -1723,22 +1754,22 @@ def test_shift_scale_rotate_uses_keep_ratio_true_without_warning() -> None:
                     ],
                 ],
                 "keypoints": [
-                    [0.3888259530067444, 26.338354110717773, 8.073939323425293, 0.0],
+                    [-0.11117405, 25.83835411, 8.073939323425293, 0.0],
                     [
-                        183.54466247558594,
-                        0.35640716552734375,
+                        183.04466248,
+                        -0.14359283,
                         18.073938369750977,
                         8.149533,
                     ],
                     [
-                        199.61117553710938,
-                        73.6616439819336,
+                        199.11117554,
+                        73.16164398,
                         28.073936462402344,
                         16.317757,
                     ],
                     [
-                        16.455339431762695,
-                        99.64359283447266,
+                        15.95533943,
+                        99.14359283,
                         38.073936462402344,
                         24.476635,
                     ],

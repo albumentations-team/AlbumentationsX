@@ -778,19 +778,15 @@ class SafeRotate(Affine):
 
         sampling.applied_overrides["angle_range"] = angle
 
-        image_center = fgeometric.center(image_shape)
-        bbox_center = fgeometric.center_bbox(image_shape)
-
-        matrix, scale = self._create_safe_rotate_matrix(
+        bbox_matrix, scale = self._create_safe_rotate_matrix(
             angle,
-            image_center,
+            fgeometric.center_bbox(image_shape),
             image_shape,
         )
-        bbox_matrix, _ = self._create_safe_rotate_matrix(
-            angle,
-            bbox_center,
-            image_shape,
-        )
+        matrix = bbox_matrix.copy()
+        # Box edges are 0.5 ahead of pixel centers on each axis. Shift the input and output origins.
+        matrix[0, 2] += (bbox_matrix[0, 0] + bbox_matrix[0, 1] - 1) * 0.5
+        matrix[1, 2] += (bbox_matrix[1, 0] + bbox_matrix[1, 1] - 1) * 0.5
 
         return SampledParams(
             params={

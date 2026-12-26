@@ -521,6 +521,19 @@ def test_nvrtc_missing_package_dependency(
     _check_import_failure(loaders[target], error, recover=recover)
 
 
+@pytest.fixture
+def cuda_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    root = tmp_path / "cuda"
+    root.mkdir()
+    (root / "__init__.py").write_text("attempts = 0")
+    monkeypatch.syspath_prepend(tmp_path)
+    with patch.dict(sys.modules):
+        for name in tuple(sys.modules):
+            if name == "cuda" or name.startswith("cuda."):
+                del sys.modules[name]
+        yield root
+
+
 @pytest.mark.parametrize(
     ("parent", "child", "recover"),
     [
@@ -535,28 +548,63 @@ def test_nvrtc_missing_package_dependency(
     ],
 )
 def test_nvrtc_missing_from_import(
-    loaders: dict[str, Mock], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: str, child: str, *, recover: bool
+    loaders: dict[str, Mock], cuda_package: Path, parent: str, child: str, *, recover: bool
 ) -> None:
     # Exercise CPython's actual ImportError for both a failed package initializer and a namespace package.
-    package = ".".join(parent.split(".")[:2])
-    root = tmp_path / "cuda"
-    root.mkdir()
-    (root / "__init__.py").write_text("attempts = 0")
-    (tmp_path / parent.replace(".", "/")).mkdir(parents=True)
-    (tmp_path / package.replace(".", "/") / "__init__.py").write_text(
-        f"import cuda\ncuda.attempts += 1\nfrom {parent} import {child}\n"
-    )
-    monkeypatch.syspath_prepend(tmp_path)
-    with patch.dict(sys.modules):
-        for name in tuple(sys.modules):
-            if name == "cuda" or name.startswith("cuda."):
-                del sys.modules[name]
-        with pytest.raises(ImportError) as caught:
-            import_module(package)
-        assert type(caught.value) is ImportError and caught.value.name == parent
-        target = "cuda.pathfinder" if package == "cuda.pathfinder" else "cuda.bindings.driver"
-        _check_import_failure(loaders[target], caught.value, recover=recover)
-        assert sys.modules["cuda"].attempts == 1
+    _, package, *subpackages = parent.split(".")
+    folder = cuda_package / package
+    folder.joinpath(*subpackages).mkdir(parents=True)
+    (folder / "__init__.py").write_text(f"import cuda\ncuda.attempts += 1\nfrom {parent} import {child}\n")
+    with pytest.raises(ImportError) as caught:
+        import_module(f"cuda.{package}")
+    assert type(caught.value) is ImportError and caught.value.name == parent
+    target = "cuda.pathfinder" if package == "pathfinder" else "cuda.bindings.driver"
+    _check_import_failure(loaders[target], caught.value, recover=recover)
+    assert sys.modules["cuda"].attempts == 1
+
+
+@pytest.mark.parametrize("failure", [MemoryError, OSError])
+@pytest.mark.parametrize("context", ["caller", "nested", "cause"])
+def test_nvrtc_from_import_in_exception_handler(
+    loaders: dict[str, Mock], cuda_package: Path, failure: type[Exception], context: str
+) -> None:
+    package = cuda_package / "bindings"
+    package.mkdir()
+    (package / "__init__.py").write_text("from cuda.bindings import utils")
+    target = "cuda.bindings.driver"
+    device = torch.device("cuda:0")
+    caller = failure("caller")
+    inner = failure("loader")
+
+    def load_driver() -> None:
+        if context == "nested":
+            try:
+                raise inner
+            except failure:
+                import_module(target)
+        else:
+            try:
+                import_module(target)
+            except ImportError as error:
+                if context == "cause":
+                    raise error from inner
+                raise
+
+    loader = loaders[target]
+    loader.side_effect = load_driver
+    try:
+        raise caller
+    except failure:
+        if context == "caller":
+            assert cuda._kernel(device) is None
+            assert cuda._kernel(device) is None
+        else:
+            with pytest.raises(ImportError) as caught:
+                cuda._kernel(device)
+            assert (caught.value.__cause__ if context == "cause" else caught.value.__context__) is inner
+            assert device not in cuda._KERNELS
+        assert sys.exception() is caller
+    loader.assert_called_once()
 
 
 @pytest.mark.parametrize("failure", ["present", "foreign", "memory", "io"])

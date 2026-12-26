@@ -187,7 +187,7 @@ def _missing_from_import(error: ImportError) -> bool:
     return PathFinder.find_spec(child, [str(folder)]) is None
 
 
-def _binding_unavailable(module: str, error: ImportError) -> bool:
+def _binding_unavailable(module: str, error: ImportError, caller_error: BaseException | None) -> bool:
     if error.__cause__ is not None:
         return False
     if isinstance(error, ModuleNotFoundError):
@@ -205,7 +205,8 @@ def _binding_unavailable(module: str, error: ImportError) -> bool:
         path = Path(error.path)
         if _binding_extension(name, error.name, path):
             return _extension_unavailable(path, error)
-    return error.__context__ is None and _missing_from_import(error)
+    # A failed from-import inherits the caller's active exception. Preserve any new failure inside the loader.
+    return (error.__context__ is None or error.__context__ is caller_error) and _missing_from_import(error)
 
 
 def _binding_extension(binding: str, reported: str, path: Path) -> bool:
@@ -235,10 +236,11 @@ def _extension_unavailable(path: Path, error: ImportError) -> bool:
 
 
 def _import_binding(module: str) -> ModuleType:
+    caller_error = sys.exception()
     try:
         return import_module(module)
     except ImportError as error:
-        if not _binding_unavailable(module, error):
+        if not _binding_unavailable(module, error, caller_error):
             raise
         raise _UnavailableError(str(error)) from error
     except OSError as error:

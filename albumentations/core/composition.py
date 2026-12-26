@@ -66,7 +66,7 @@ from .tensor import (
     validate_vector_field_input,
 )
 from .tracing import TraceOptions, TraceResult, _ExecutionTrace
-from .transforms_interface import BasicTransform, DualTransform
+from .transforms_interface import BasicTransform, DualTransform, _check_target_conflicts
 from .type_definitions import (
     VECTOR_FIELD_TARGET_INFO_BY_NAME,
     VECTOR_FIELD_TARGET_NAMES,
@@ -1073,12 +1073,17 @@ class BaseCompose(InvocationRngOwner, Serializable):
         }
 
     def add_targets(self, additional_targets: dict[str, str] | None) -> None:
-        """Add additional targets to all transforms. Updates _additional_targets and
-        propagates to every child transform and processor. Call _set_keys after.
+        """Register aliases across the pipeline so additional inputs use the same handlers as their corresponding
+        target types.
 
         Args:
-            additional_targets (dict[str, str] | None): Dict of name -> type mapping for additional targets.
-                If None, no additional targets will be added.
+            additional_targets (dict[str, str] | None): Names mapped to target types, such as
+                `{"right": "image"}`. Repeating a mapping is allowed. Pass None to add no names.
+
+        Raises:
+            TypeError: If the input is not a mapping of strings to strings.
+            ValueError: If a target type is unknown or an alias already names a different type.
+                Existing registrations are preserved when a conflict is detected.
 
         """
         if additional_targets is not None and not isinstance(additional_targets, Mapping):
@@ -1094,6 +1099,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
                         f"additional_targets[{alias!r}] refers to unknown target {target!r}. "
                         "Use a supported target such as 'image' or 'mask'.",
                     )
+            self._check_target_conflicts(additional_targets)
         self._add_targets(additional_targets)
 
     @staticmethod
@@ -1105,37 +1111,42 @@ class BaseCompose(InvocationRngOwner, Serializable):
             for transform in transforms
         )
 
+    def _check_target_conflicts(self, additional_targets: dict[str, str]) -> None:
+        if self._additional_targets:
+            _check_target_conflicts(self._additional_targets, additional_targets)
+        for transform in self.transforms:
+            if isinstance(transform, BaseCompose):
+                BaseCompose._check_target_conflicts(transform, additional_targets)
+            elif registered := getattr(transform, "_additional_targets", None):
+                _check_target_conflicts(registered, additional_targets)
+        for processor in self.processors.values():
+            if registered := getattr(processor, "_additional_targets", None):
+                _check_target_conflicts(registered, additional_targets)
+
     def _add_targets(self, additional_targets: dict[str, str] | None) -> None:
         if additional_targets:
-            for k, v in additional_targets.items():
-                if k in self._additional_targets and v != self._additional_targets[k]:
-                    raise ValueError(
-                        f"Trying to overwrite existed additional targets. "
-                        f"Key={k} Exists={self._additional_targets[k]} New value: {v}",
-                    )
+            if self._additional_targets:
+                _check_target_conflicts(self._additional_targets, additional_targets)
             self._additional_targets.update(additional_targets)
-            for t in self.transforms:
-                if isinstance(t, BaseCompose) and type(t).add_targets is BaseCompose.add_targets:
-                    BaseCompose._add_targets(t, additional_targets)
+            for transform in self.transforms:
+                if isinstance(transform, BaseCompose) and type(transform).add_targets is BaseCompose.add_targets:
+                    BaseCompose._add_targets(transform, additional_targets)
                 else:
-                    t.add_targets(additional_targets)
-            for proc in self.processors.values():
-                proc.add_targets(additional_targets)
+                    transform.add_targets(additional_targets)
+            for processor in self.processors.values():
+                processor.add_targets(additional_targets)
         self._set_keys()
 
     def _set_keys(self) -> None:
         """Set _available_keys from additional_targets and child transforms and targets_as_params.
         Updates processor data_fields; warns if processor has no transform.
         """
-        self._available_keys.update(VECTOR_FIELD_TARGET_NAMES)
-        self._available_keys.update(self._additional_targets.keys())
-        for t in self.transforms:
-            self._available_keys.update(t.available_keys)
-            if hasattr(t, "targets_as_params"):
-                self._available_keys.update(t.targets_as_params)
-        if self.processors:
+        self._available_keys.update(VECTOR_FIELD_TARGET_NAMES, self._additional_targets)
+        for transform in self.transforms:
+            self._available_keys.update(transform.available_keys, getattr(transform, "targets_as_params", ()))
+        if processors := self.processors:
             self._available_keys.update(["labels"])
-            for proc in self.processors.values():
+            for proc in processors.values():
                 if proc.default_data_name not in self._available_keys:  # if no transform to process this data
                     warnings.warn(
                         f"Got processor for {proc.default_data_name}, but no transform to process it.",

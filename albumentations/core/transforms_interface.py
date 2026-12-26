@@ -384,6 +384,15 @@ def _with_first_codes(keypoints: np.ndarray, equal_codes: Mapping[int, Mapping[i
     return grouped
 
 
+def _check_target_conflicts(registered: dict[str, str], additional_targets: dict[str, str]) -> None:
+    for alias, target in additional_targets.items():
+        if alias in registered and target != registered[alias]:
+            raise ValueError(
+                "Trying to overwrite existed additional targets. "
+                f"Key={alias} Exists={registered[alias]} New value: {target}",
+            )
+
+
 class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     """Base class for all transforms in Albumentations. Provides core functionality for application,
     serialization, and params.
@@ -1712,24 +1721,24 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         return self._available_keys
 
     def add_targets(self, additional_targets: dict[str, str]) -> None:
-        """Register additional targets transformed like an existing one (e.g. {'image2': 'image'}).
-        Need at least 'image' in pipeline.
+        """Register aliases for existing targets so a single transform can process additional inputs using the same
+        target handlers.
 
         Args:
-            additional_targets (dict[str, str]): keys - new target name, values
-                - old target name. ex: {'image2': 'image'}
+            additional_targets (dict[str, str]): Names mapped to target types, such as
+                `{"right": "image"}`. Repeating a mapping is allowed.
+
+        Raises:
+            ValueError: If an alias already names a different target type. The entire mapping is rejected.
 
         """
-        for k, v in additional_targets.items():
-            if k in self._additional_targets and v != self._additional_targets[k]:
-                raise ValueError(
-                    f"Trying to overwrite existed additional targets. "
-                    f"Key={k} Exists={self._additional_targets[k]} New value: {v}",
-                )
-            self._additional_targets[k] = v
-            if v in self._available_keys:
-                self._key2func[k] = self._key2func[v]
-                self._available_keys.add(k)
+        if self._additional_targets:
+            _check_target_conflicts(self._additional_targets, additional_targets)
+        for alias, target in additional_targets.items():
+            self._additional_targets[alias] = target
+            if target in self._available_keys:
+                self._key2func[alias] = self._key2func[target]
+                self._available_keys.add(alias)
 
     @property
     def targets_as_params(self) -> list[str]:

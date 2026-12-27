@@ -19,6 +19,37 @@ from albumentations.core.transforms_interface import BasicTransform
 from tests.conftest import RECTANGULAR_UINT8_IMAGE
 
 
+@pytest.mark.parametrize("target", ["volume", "volumes"])
+@pytest.mark.parametrize("remove_invisible", [False, True])
+@pytest.mark.parametrize("probability", [0.0, 1.0])
+def test_xyz_input_uses_volume_width_and_height(target: str, remove_invisible: bool, probability: float) -> None:
+    volume = np.zeros((4, 8, 10, 1), np.uint8)
+    data = {target: volume if target == "volume" else volume[None]}
+    pipeline = A.Compose(
+        [A.NoOp(p=1)],
+        p=probability,
+        is_check_shapes=False,
+        keypoint_params=A.KeypointParams("xyz", remove_invisible=remove_invisible),
+    )
+    outside = np.array([[10, 5, 1]], np.float32)
+    large = np.zeros((16, 16, 1), np.uint8)
+    if remove_invisible:
+        with pytest.raises(ValueError, match="Expected x for keypoint"):
+            pipeline(image=large, keypoints=outside, **data)
+    else:
+        np.testing.assert_array_equal(pipeline(image=large, keypoints=outside, **data)["keypoints"], outside)
+
+    edge = np.array([[9.5, 7.5, 1]], np.float32)
+    result = pipeline(image=np.zeros((4, 4, 1), np.uint8), keypoints=edge, **data)
+    np.testing.assert_array_equal(result["keypoints"], edge, strict=True)
+
+
+def test_xyz_input_allows_depth_padding_before_visibility_filter() -> None:
+    pipeline = A.Compose([A.Pad3D(padding=(1, 0, 0), p=1)], keypoint_params=A.KeypointParams("xyz"))
+    result = pipeline(volume=np.zeros((4, 8, 10, 1), np.uint8), keypoints=np.array([[5, 5, 4]], np.float32))
+    np.testing.assert_array_equal(result["keypoints"], [[5, 5, 5]])
+
+
 @pytest.mark.parametrize(
     "input_angles, expected_angles",
     [

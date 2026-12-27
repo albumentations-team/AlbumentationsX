@@ -337,9 +337,20 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
         """
 
+    def get_coordinate_shape(self, data: dict[str, Any]) -> tuple[int, int] | tuple[int, int, int]:
+        """Use the current volume dimensions for xyz points even when the sample also contains images."""
+        if getattr(self.params, "coord_format", None) == "xyz":
+            volume = data.get("volume")
+            if volume is not None:
+                return get_volume_shape(volume)
+            volumes = data.get("volumes")
+            if volumes is not None:
+                return get_volumes_shape(volumes)
+        return get_shape(data)
+
     def postprocess(self, data: dict[str, Any], *, filter_already_applied: bool = False) -> dict[str, Any]:
         """Convert data from Albumentations format back to user format and remove label fields.
-        Uses shape from get_shape(data). Called after all transforms applied.
+        Called after all transforms have been applied.
 
         Args:
             data (dict[str, Any]): Data dictionary after transformation.
@@ -350,14 +361,7 @@ class DataProcessor(ABC, Generic[ParamsT]):
             dict[str, Any]: Processed data dictionary.
 
         """
-        shape: tuple[int, int] | tuple[int, int, int] = get_shape(data)
-
-        # For xyz keypoints, get full 3D shape if available
-        if hasattr(self.params, "coord_format") and self.params.coord_format == "xyz":
-            volume = data.get("volume")
-            if volume is not None:
-                shape = get_volume_shape(volume)
-
+        shape = self.get_coordinate_shape(data)
         data = self._process_data_fields(data, shape, filter_already_applied=filter_already_applied)
         return self.remove_label_fields_from_data(data)
 
@@ -407,13 +411,13 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
     def preprocess(self, data: dict[str, Any]) -> None:
         """Convert data to Albumentations format and add label fields. Mutates data in place.
-        Uses get_shape(data). Called before transforms applied.
+        Use the same coordinate frame as the filters after each transform.
 
         Args:
             data (dict[str, Any]): Data dictionary to preprocess.
 
         """
-        shape = get_shape(data)
+        shape = self.get_coordinate_shape(data)
 
         active_fields = self._present_data_fields(data)
         for data_name in active_fields:

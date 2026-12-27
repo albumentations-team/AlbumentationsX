@@ -80,6 +80,10 @@ the probability draw where those checks are knowable. Valid empty annotations ar
 targets. A valid skipped call returns the original targets. [Validation contract](validation.md) ·
 [Validation tests](../tests/contracts/test_validation_contract.py)
 
+For `xyz` keypoints, the input bounds for x and y come from `volume` or `volumes` when present,
+even if an image in the same sample has different dimensions. Visibility filtering uses the
+transformed volume's depth as well, so padding can bring a point into range along z.
+
 | Stage | Boxes | Keypoints |
 | --- | --- | --- |
 | Input preparation | Convert to normalized coordinates. `clip_bboxes_on_input=True` clamps the first four normalized fields of an HBB before the pipeline; for an OBB, a box with a rotated corner outside the image becomes the axis-aligned wrap (`angle=0`) of its clipped corners, and a box whose corners are all inside is kept. `filter_invalid_bboxes=True` removes invalid rows during preparation. With the default bounds check, surviving input boxes need positive width and height and coordinates in `[0, 1]`, subject to the check's floating-point tolerance. | `remove_invisible=True` checks positions against the closed intervals `[-0.5, W - 0.5]` and `[-0.5, H - 0.5]`. With `remove_invisible=False`, the processor accepts finite points outside the frame. Individual transforms can still clip or remove points as part of their mapping. |

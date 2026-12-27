@@ -43,7 +43,7 @@ wheels = [
 
 [[package]]
 name = "albumentationsx"
-version = "2.7.6"
+version = "2.7.7"
 source = { editable = "." }
 dependencies = [
     { name = "albucore" },

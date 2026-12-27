@@ -1,4 +1,4 @@
-"""Per-image gamma selection, replay, numerical accuracy and memory use."""
+"""Per-image and per-volume gamma selection, replay, numerical accuracy and memory use."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import logging
 import logging.handlers
 import os
 import py_compile
+import random
 import subprocess
 import sys
 import weakref
@@ -258,6 +259,82 @@ def test_bad_arguments_do_not_consume_draws(invalid: dict[str, Any]) -> None:
     assert torch.equal(retry.exponents, fresh.exponents)
 
 
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize(
+    ("shape", "probability"),
+    [((1, 1), 0.5), ((1,), 0.5), ((1, 1), 0.0), ((1, 1), 1.0), ((2,), 0.5)],
+)
+def test_gamma_rejects_nonscalar_probability_before_draws(
+    device: str, shape: tuple[int, ...], probability: float
+) -> None:
+    # A singleton passes scalar comparisons, but its extra axis expands the selection mask to (1, B).
+    generator = torch.Generator(device=device).manual_seed(137)
+    fresh = torch.Generator(device=device).manual_seed(137)
+    kwargs: dict[str, Any] = {"batch_size": 4, "device": device, "gamma_range": (125, 200)}
+    invalid = torch.full(shape, probability, dtype=torch.float32, device=device)
+    before = generator.get_state()
+    cpu_state = torch.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state(device) if device == "cuda" else None
+
+    def global_states_unchanged() -> tuple[bool, bool]:
+        return (
+            torch.equal(torch.get_rng_state(), cpu_state),
+            cuda_state is None or torch.equal(torch.cuda.get_rng_state(device), cuda_state),
+        )
+
+    uniform = torch.Tensor.uniform_
+    uniform_calls = 0
+
+    def count_uniform(tensor: torch.Tensor, *args: Any, **options: Any) -> torch.Tensor:
+        nonlocal uniform_calls
+        uniform_calls += 1
+        return uniform(tensor, *args, **options)
+
+    failure: ValueError | RuntimeError | None = None
+    with patch.object(torch.Tensor, "uniform_", count_uniform), patch.object(torch, "rand", wraps=torch.rand) as select:
+        try:
+            sample_gamma(generator=generator, **(kwargs | {"p": invalid}))
+        except (ValueError, RuntimeError) as error:
+            failure = error
+        draws = uniform_calls, select.call_count
+        private_unchanged = torch.equal(generator.get_state(), before)
+        globals_unchanged = global_states_unchanged()
+
+        # Collect the retry evidence even if rejection happened after a draw.
+        retry = sample_gamma(generator=generator, p=0.5, **kwargs)
+        retry_draws = uniform_calls - draws[0], select.call_count - draws[1]
+
+    control = sample_gamma(generator=fresh, p=0.5, **kwargs)
+    same_plan = torch.equal(retry.exponents, control.exponents)
+    same_state = torch.equal(generator.get_state(), fresh.get_state())
+    retry_globals_unchanged = global_states_unchanged()
+    assert isinstance(failure, ValueError) and "Gamma" in str(failure), (
+        f"{failure!r}, {draws=}, {private_unchanged=}, {globals_unchanged=}, "
+        f"{retry_draws=}, {same_plan=}, {same_state=}, {retry_globals_unchanged=}"
+    )
+    assert draws == (0, 0) and private_unchanged and all(globals_unchanged)
+    assert retry_draws == (1, 1) and same_plan and same_state
+    assert all(retry_globals_unchanged)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
+def test_gamma_scalar_probability_draw_order(device: str, probability: float) -> None:
+    control = torch.Generator(device=device).manual_seed(137)
+    expected = torch.ones(16, dtype=torch.float32, device=device)
+    if probability:
+        expected.uniform_(1.25, 2.0, generator=control)
+        if probability < 1:
+            skipped = torch.rand(16, device=device, generator=control) >= probability
+            expected[skipped] = 1
+    for scalar in (probability, np.float32(probability), torch.tensor(probability, device=device)):
+        generator = torch.Generator(device=device).manual_seed(137)
+        kwargs: dict[str, Any] = {"gamma_range": (125, 200), "p": scalar}
+        plan = sample_gamma(batch_size=16, device=device, generator=generator, **kwargs)
+        assert torch.equal(plan.exponents, expected)
+        assert torch.equal(generator.get_state(), control.get_state())
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
 @pytest.mark.parametrize("ordinal", [1, 255, 256, 512])
@@ -284,7 +361,7 @@ def test_gamma_rejects_mismatched_cuda_index_before_sampling(ordinal: int, p: fl
     ("images", "exponents"),
     [
         (torch.ones(2, 3, 4), torch.ones(2)),
-        (torch.ones(2, 3, 4, 5, 6), torch.ones(2)),
+        (torch.ones(2, 3, 4, 5, 6, 7), torch.ones(2)),
         (torch.ones(2, 3, 4, 5, dtype=torch.float64), torch.ones(2)),
         (torch.ones(2, 3, 4, 5), torch.ones(1)),
         (torch.ones(2, 3, 4, 5), torch.ones(2, 1)),
@@ -295,6 +372,258 @@ def test_gamma_rejects_mismatched_cuda_index_before_sampling(ordinal: int, p: fl
 def test_bad_batch_or_plan(images: torch.Tensor, exponents: torch.Tensor) -> None:
     with pytest.raises(ValueError, match="Gamma"):
         apply_gamma(images, GammaPlan(exponents))
+
+
+def _check_volume_reference(values: torch.Tensor, plan: GammaPlan, result: torch.Tensor) -> None:
+    assert result.shape == values.shape and result.dtype == values.dtype and result.device == values.device
+    assert not result.requires_grad
+    for volume, exponent, output in zip(values.cpu(), plan.exponents.tolist(), result.cpu(), strict=True):
+        if exponent == 1:
+            assert torch.equal(output, volume)
+        elif values.dtype == torch.uint8:
+            for plane, actual in zip(volume.unbind(1), output.unbind(1), strict=True):
+                assert torch.equal(actual, gamma_transform(plane, exponent))
+        else:
+            assert torch.all((output >= 0) & (output <= 1))
+            expected = np.power(volume.float().numpy(), np.float32(exponent)).astype(volume.numpy().dtype)
+            if values.dtype == torch.float16:
+                np.testing.assert_array_max_ulp(output.numpy(), expected, maxulp=1)
+            else:
+                np.testing.assert_allclose(output.numpy(), expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("powers", [(0.5, 2.0), (1.0, 0.5)])
+def test_gamma_volume_curves(device: str, dtype: torch.dtype, powers: tuple[float, float]) -> None:
+    images = _ramp(2, 3, dtype, device)
+    volumes = images.unsqueeze(2).repeat(1, 1, 5, 1, 1)
+    plan = GammaPlan(torch.tensor(powers, device=device))
+    result = apply_gamma(volumes, plan)
+    _check_volume_reference(volumes, plan, result)
+    assert torch.equal(result, result[:, :, :1].expand_as(result))
+    ramp = result.flatten(-2)
+    assert torch.all(ramp[..., 1:] >= ramp[..., :-1])
+    assert torch.equal(ramp[..., [0, -1]], volumes.flatten(-2)[..., [0, -1]])
+    single = apply_gamma(images.unsqueeze(2), plan)
+    assert torch.equal(single.squeeze(2), apply_gamma(images, plan))
+    assert torch.equal(single, result[:, :, :1])
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("channels", [1, 2, 4, 5])
+def test_gamma_volume_axis_order(device: str, dtype: torch.dtype, channels: int) -> None:
+    # B=C=2 can silently broadcast an image-shaped exponent vector along the channel axis.
+    codes = torch.arange(2 * channels * 3 * 7, dtype=torch.uint8, device=device).view(2, channels, 3, 1, 7)
+    values = codes if dtype == torch.uint8 else (codes.float() / 255).to(dtype)
+    plan = GammaPlan(torch.tensor([0.5, 2.0], device=device))
+    if dtype != torch.uint8:
+        values[:, 0, 0, 0, 0] = 0.25
+    result = apply_gamma(values, plan)
+    _check_volume_reference(values, plan, result)
+    if dtype != torch.uint8:
+        assert result[:, 0, 0, 0, 0].tolist() == [0.5, 0.0625]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+def test_gamma_volume_replay(device: str, dtype: torch.dtype, p: float) -> None:
+    values = _ramp(16, 1, dtype, device).unsqueeze(2).expand(-1, -1, 3, -1, -1)
+    generator = torch.Generator(device=device).manual_seed(137)
+    fresh = torch.Generator(device=device).manual_seed(137)
+    cpu_state = torch.get_rng_state()
+    cuda_state = torch.cuda.get_rng_state() if device == "cuda" else None
+
+    def sample(rng: torch.Generator) -> GammaPlan:
+        return sample_gamma(batch_size=16, device=device, generator=rng, gamma_range=(125, 200), p=p)
+
+    plan = sample(generator)
+    after_draw = generator.get_state()
+    saved = plan.exponents.clone()
+    active = int((saved != 1).sum())
+    assert (0 < active < 16) if p == 0.5 else active == int(16 * p)
+    for depth in (3, 2):
+        view = values[:, :, :depth]
+        output = apply_gamma(view, plan)
+        _check_volume_reference(view, plan, output)
+        assert torch.equal(output, apply_gamma(view, plan))
+    assert torch.equal(plan.exponents, saved)
+    assert torch.equal(generator.get_state(), after_draw)
+    assert torch.equal(sample(fresh).exponents, saved)
+    assert torch.equal(sample(generator).exponents, sample(fresh).exponents)
+    assert torch.equal(generator.get_state(), fresh.get_state())
+    fixed = sample_gamma(batch_size=16, device=device, generator=generator, gamma_range=(200, 200), p=p)
+    assert torch.all((fixed.exponents == 1) | (fixed.exponents == 2))
+    _check_volume_reference(values, fixed, apply_gamma(values, fixed))
+    assert torch.equal(torch.get_rng_state(), cpu_state)
+    if cuda_state is not None:
+        assert torch.equal(torch.cuda.get_rng_state(), cuda_state)
+
+
+def _pair_frequencies(mask: np.ndarray) -> np.ndarray:
+    pairs = mask[: (mask.size // 2) * 2].reshape(-1, 2)
+    return np.bincount(2 * pairs[:, 0] + pairs[:, 1], minlength=4) / len(pairs)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+def test_gamma_volume_distribution(device: str, p: float) -> None:
+    size = 16384
+    generator = torch.Generator(device=device).manual_seed(137)
+    plan = sample_gamma(batch_size=size, device=device, generator=generator, gamma_range=(200, 400), p=p)
+    draws = plan.exponents.cpu().numpy()
+    rng = random.Random(137)
+    reference = np.array([rng.uniform(2, 4) if rng.random() < p else 1 for _ in range(size)])
+    active = draws != 1
+    chosen = reference != 1
+    if p == 0.5:
+        assert abs(active.mean() - p) < 0.025
+        assert abs(active.mean() - chosen.mean()) < 0.04
+        np.testing.assert_allclose(_pair_frequencies(active), 0.25, atol=0.03)
+        np.testing.assert_allclose(_pair_frequencies(active), _pair_frequencies(chosen), atol=0.04)
+    else:
+        assert active.sum() == size * p
+    if p:
+        selected = draws[active]
+        assert np.all((selected >= 2) & (selected <= 4))
+        bins = np.linspace(2, 4, 9)
+        frequencies = np.histogram(selected, bins)[0] / len(selected)
+        control = np.histogram(reference[chosen], bins)[0] / chosen.sum()
+        np.testing.assert_allclose(frequencies, 0.125, atol=0.025)
+        np.testing.assert_allclose(frequencies, control, atol=0.035)
+        np.testing.assert_allclose(_pair_frequencies(selected >= 3), 0.25, atol=0.04)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("depth", [0, 3])
+def test_gamma_volume_validation(device: str, depth: int) -> None:
+    values = torch.ones((2, 3, depth, 1, 1), device=device)
+    plan = GammaPlan(torch.ones(2, device=device))
+    for dtype in (torch.float64, torch.bfloat16, torch.int32):
+        with pytest.raises(ValueError, match="Gamma"):
+            apply_gamma(values.to(dtype), plan)
+    for invalid in (
+        torch.ones(1, device=device),
+        torch.ones(2, 1, device=device),
+        torch.ones(2, depth, device=device),
+        plan.exponents.half(),
+        torch.ones(2, device="meta"),
+    ):
+        with pytest.raises(ValueError, match="Gamma"):
+            apply_gamma(values, GammaPlan(invalid))
+    with pytest.raises(ValueError, match="Gamma"):
+        apply_gamma(values.to("meta"), GammaPlan(plan.exponents.to("meta")))
+    if device == "cuda":
+        with pytest.raises(ValueError, match="Gamma"):
+            apply_gamma(values, GammaPlan(plan.exponents.cpu()))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "transposed", "offset", "expanded", "channels_last_3d", "negative"])
+def test_gamma_volume_ownership(device: str, dtype: torch.dtype, layout: str) -> None:
+    owner = _ramp(2, 3, dtype, device).unsqueeze(2).repeat(1, 1, 3, 1, 1)
+    values = owner
+    if layout == "transposed":
+        values = owner.transpose(2, 4)
+    elif layout == "offset":
+        values = owner[..., 1:]
+    elif layout == "expanded":
+        values = owner[:, :, :1].expand_as(owner)
+    elif layout == "channels_last_3d":
+        values = owner = owner.contiguous(memory_format=torch.channels_last_3d)
+    elif layout == "negative":
+        owner = -owner
+        values = torch.ops.aten._neg_view.default(owner)
+    backing = torch.tensor([-1.0, -3.0, -2.0, -4.0], device=device)
+    plan = GammaPlan(torch.ops.aten._neg_view.default(backing[::2]))
+    original, weights = owner.clone(), backing.clone()
+    snapshot = values.clone()
+    first = apply_gamma(values, plan)
+    second = apply_gamma(values, plan)
+    _check_volume_reference(snapshot, GammaPlan(-weights[::2]), first)
+    first.zero_()
+    _check_volume_reference(snapshot, GammaPlan(-weights[::2]), second)
+    assert torch.equal(owner, original) and torch.equal(backing, weights)
+    assert torch.equal(values, snapshot) and plan.exponents.is_neg()
+    if layout == "negative":
+        singleton = GammaPlan(plan.exponents[1:])
+        assert singleton.exponents.is_contiguous() and singleton.exponents.is_neg()
+        _check_volume_reference(snapshot[1:], GammaPlan(-weights[2:3]), apply_gamma(values[1:], singleton))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", _DTYPES)
+def test_gamma_volume_empty_storage(device: str, dtype: torch.dtype) -> None:
+    owner = torch.ones((2, 3, 5, 4, 7), device=device, dtype=dtype)
+    empty = owner[:, :, 2:2]
+    address = owner.untyped_storage().data_ptr()
+
+    def shares_storage(tensor: torch.Tensor) -> bool:
+        return tensor.untyped_storage().data_ptr() == address
+
+    assert address and empty.numel() == 0 and empty.storage_offset() > 0 and shares_storage(empty)
+    alias = empty.view_as(empty)
+    assert alias is not empty and shares_storage(alias)
+    plan = GammaPlan(torch.tensor([1.0, 2.0], device=device))
+    for result in (apply_gamma(empty, plan), apply_gamma(empty, plan)):
+        assert result.shape == empty.shape and result.dtype == dtype and result.device == owner.device
+        assert result is not empty and not shares_storage(result)
+    for axis in range(owner.ndim):
+        view = owner.narrow(axis, 0, 0)
+        result = apply_gamma(view, GammaPlan(plan.exponents[: len(view)]))
+        assert result.shape == view.shape and result is not view and not shares_storage(result)
+
+
+@pytest.mark.parametrize("negative", [False, True])
+def test_gamma_volume_cpu_byte_storage(negative: bool) -> None:
+    owner = torch.full((2, 3, 5, 4, 7), 192 if negative else 128, dtype=torch.uint8)
+    values = torch.ops.aten._neg_view.default(owner) if negative else owner.view_as(owner)
+    plan = GammaPlan(torch.tensor([1.0, 2.0]))
+    assert owner.untyped_storage().resizable()
+    with patch.object(gamma, "apply_uint8_lut", wraps=gamma.apply_uint8_lut) as lut:
+        result = apply_gamma(values, plan)
+        if negative:
+            lut.assert_not_called()
+        else:
+            lut.assert_called_once()
+            pixels, tables = lut.call_args.args
+            assert pixels.shape == values.shape and tables.shape == (2, 256)
+    assert owner.untyped_storage().resizable()
+    owner.resize_(owner.numel() + 1).zero_()
+    assert not values.any()
+    assert torch.all(result[0] == (64 if negative else 128))
+    assert torch.all(result[1] == (16 if negative else 64))
+    del result
+    owner.resize_(owner.numel() + 1)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("source_index", [0, 1], ids=["data", "plan"])
+@pytest.mark.parametrize("forward", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_gamma_volume_autograd(device: str, dtype: torch.dtype, source_index: int, forward: bool, empty: bool) -> None:
+    values = torch.full((2, 1, 0 if empty else 3, 2, 4), 0.5, dtype=dtype, device=device)[..., ::2]
+    powers = torch.tensor([1.0, 2.0], device=device)
+    inputs = [values, powers]
+    source = inputs[source_index]
+    expected = values.clone()
+    expected[1].fill_(0.25)
+    with torch.autograd.forward_ad.dual_level():
+        if forward:
+            inputs[source_index] = torch.autograd.forward_ad.make_dual(source, torch.ones_like(source))
+        else:
+            source.requires_grad_()
+        result = apply_gamma(inputs[0], GammaPlan(inputs[1]))
+        assert torch.autograd.forward_ad.unpack_dual(result).tangent is None
+        assert not result.requires_grad and result.grad_fn is None and not result.is_inference()
+        weight = torch.ones_like(result, requires_grad=True)
+        (result * weight).sum().backward()
+        assert torch.equal(weight.grad, expected)
+        assert values.grad is None and powers.grad is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1930,6 +2259,261 @@ def test_cuda_nvrtc_independent_of_triton_async_compile_mode(cuda_gamma: ModuleT
             assert torch.cuda.memory_stats()["requested_bytes.all.current"] == baseline
         assert not context.raw_futures
         portable.assert_not_called()
+
+
+@pytest.mark.parametrize(("depth", "width"), [(5, 819), (8, 512), (17, 241)])
+@pytest.mark.parametrize("offset", [0, 1])
+def test_gamma_volume_cuda_blocks(cuda_gamma: ModuleType, depth: int, width: int, offset: int) -> None:
+    # Distinguish adjacent volume rows even at the exact 4096-byte block boundary.
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        storage = torch.arange(3 * depth * width + offset, device="cuda").byte()
+        values = storage[offset:].view(3, 1, depth, 1, width)
+        values[1].add_(37)
+        values[2].add_(73)
+        assert values.is_contiguous() and values.data_ptr() % 4 == offset
+        plan = GammaPlan(torch.tensor([0.5, 1.0, 2.0], device="cuda"))
+        with (
+            patch.object(cuda_gamma, "_launch_build", wraps=cuda_gamma._launch_build) as build,
+            patch.object(cuda_gamma, "_launch_map", wraps=cuda_gamma._launch_map) as mapping,
+            patch.object(gamma, "_apply_uint8_portable", wraps=gamma._apply_uint8_portable) as portable,
+        ):
+            result = apply_gamma(values, plan)
+        build.assert_called_once()
+        mapping.assert_called_once()
+        portable.assert_not_called()
+        blocks = (depth * width + 4095) // 4096
+        assert mapping.call_args.args[5:8] == (depth * width, blocks, 3 * blocks)
+        assert mapping.call_args.args[-1].value == stream.cuda_stream
+    stream.synchronize()
+    _check_volume_reference(values, plan, result)
+
+
+def test_gamma_volume_byte_routes(cuda_gamma: ModuleType) -> None:
+    powers = torch.tensor([1 - 2**-24, 1.0, 1 + 2**-23, 2.0], device="cuda")
+    plan = GammaPlan(torch.ops.aten._neg_view.default(-powers))
+    ramp = _ramp(4, 1, torch.uint8, "cuda").unsqueeze(2).repeat(1, 1, 3, 1, 1)
+    volumes = torch.ops.aten._neg_view.default(-ramp)
+    assert volumes.is_neg() and volumes.is_contiguous() and plan.exponents.is_neg()
+    with patch.object(gamma, "_apply_uint8_portable", wraps=gamma._apply_uint8_portable) as portable:
+        native = apply_gamma(volumes, plan)
+        portable.assert_not_called()
+        with patch.object(gamma, "_cuda_module", return_value=None):
+            fallback = apply_gamma(volumes, plan)
+        transposed = apply_gamma(volumes.transpose(2, 4), plan)
+        assert portable.call_count == 2
+    _check_volume_reference(ramp, GammaPlan(powers), native)
+    assert torch.equal(fallback, native) and torch.equal(transposed, native.transpose(2, 4))
+    assert native[3, 0, 0, 8, 0].item() == 64
+    assert torch.equal(volumes, ramp) and torch.equal(plan.exponents, powers)
+
+
+def test_gamma_volume_launch_arguments() -> None:
+    from albumentations.batch import _gamma_cuda
+
+    sample_size = 2**32 + 1
+    blocks = (sample_size + 4095) // 4096
+    seen: list[int] = []
+
+    def record(*args: Any) -> int:
+        # The pointers refer to scalars on the caller's stack and expire after this callback.
+        seen.extend(ctypes.c_uint64.from_address(args[9][index]).value for index in (3, 4))
+        return 0
+
+    tiny = torch.empty(1, dtype=torch.uint8)
+    _gamma_cuda._launch_map(record, ctypes.c_void_p(), tiny, tiny, tiny, sample_size, blocks, blocks, ctypes.c_void_p())
+    assert seen == [sample_size, blocks]
+
+
+@pytest.mark.parametrize("blocks", [2**31 - 1, 2**31])
+def test_gamma_volume_grid_boundary(blocks: int) -> None:
+    from albumentations.batch import _gamma_cuda
+
+    class Metadata:
+        device = torch.device("cuda:0")
+
+        def __len__(self) -> int:
+            return 1
+
+        def numel(self) -> int:
+            return blocks * 4096
+
+    values: Any = Metadata()
+    with patch.object(_gamma_cuda, "get_runtime", return_value=None) as lookup:
+        assert _gamma_cuda.apply_tables(values, torch.ones(1)) is None
+    if blocks == 2**31 - 1:
+        lookup.assert_called_once_with(values.device)
+    else:
+        lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["_load_into_cache", "_launch_build", "_launch_map"])
+@pytest.mark.parametrize("error_type", [RuntimeError, torch.cuda.OutOfMemoryError])
+def test_gamma_volume_cuda_retry(cuda_gamma: ModuleType, stage: str, error_type: type[Exception]) -> None:
+    values = torch.full((2, 1, 3, 4, 5), 128, dtype=torch.uint8, device="cuda")
+    plan = GammaPlan(torch.tensor([1.0, 2.0], device="cuda"))
+    with (
+        patch.object(gamma, "_apply_uint8_portable") as portable,
+        patch.object(cuda_gamma, stage, side_effect=error_type("injected")) as fail,
+        pytest.raises(error_type, match="injected"),
+    ):
+        apply_gamma(values, plan)
+    fail.assert_called_once()
+    portable.assert_not_called()
+    with patch.object(gamma, "_apply_uint8_portable") as retry_portable:
+        result = apply_gamma(values, plan)
+        retry_portable.assert_not_called()
+    assert torch.all(result[0] == 128) and torch.all(result[1] == 64)
+
+
+def test_gamma_volume_compile_fallback(cuda_gamma: ModuleType) -> None:
+    values = _ramp(2, 1, torch.uint8, "cuda").unsqueeze(2).repeat(1, 1, 3, 1, 1)
+    plan = GammaPlan(torch.tensor([1.0, 2.0], device="cuda"))
+    with (
+        patch.object(cuda_gamma, "_load_into_cache", side_effect=cuda_gamma._RtcSetupError("compile")) as compile_lut,
+        patch.object(gamma, "_apply_uint8_portable", wraps=gamma._apply_uint8_portable) as portable,
+        patch.object(torch, "empty_like", wraps=torch.empty_like) as allocate,
+    ):
+        for _ in range(2):
+            result = apply_gamma(values, plan)
+            _check_volume_reference(values, plan, result)
+    compile_lut.assert_called_once()
+    assert portable.call_count == allocate.call_count == 2
+    assert cuda_gamma._KERNELS[values.device] is None
+
+
+@pytest.mark.parametrize("batch_size", [4, 16])
+@pytest.mark.parametrize("strided", [False, True])
+def test_gamma_volume_peak_cpu_half(batch_size: int, strided: bool, tmp_path: Path) -> None:
+    values = torch.full((batch_size, 3, 8, 128, 128), 0.5, dtype=torch.float16)
+    if strided:
+        values = values.transpose(2, 4)
+    plan = GammaPlan(torch.full((batch_size,), 2.0))
+    apply_gamma(values, plan)
+    output, peak = measure_peak_tensor_bytes(lambda: apply_gamma(values, plan), tmp_path / "peak.json")
+    assert torch.all(output == 0.25)
+    assert output.nbytes <= peak <= output.nbytes + values[0].numel() * torch.float32.itemsize + 4096
+
+
+def _volume_cuda_stats() -> dict[str, int]:
+    torch.cuda.synchronize()
+    return torch.cuda.memory_stats()
+
+
+def _volume_peak_delta(before: dict[str, int], after: dict[str, int], counter: str) -> int | None:
+    start = before.get(f"{counter}_bytes.all.current", 0)
+    peak = after.get(f"{counter}_bytes.all.peak", 0)
+    if not start or not after.get(f"{counter}_bytes.all.current") or peak <= start:
+        return None
+    return peak - start
+
+
+def _volume_peak_limits(values: torch.Tensor, workspace: int) -> dict[str, int]:
+    # Calibrate allocator rounding on the same device. A second live output must exceed this limit.
+    before = _volume_cuda_stats()
+    torch.cuda.reset_peak_memory_stats()
+    output = torch.empty_like(values)
+    scratch = torch.empty(workspace, dtype=torch.uint8, device=values.device)
+    allowed = _volume_cuda_stats()
+    extra = torch.empty_like(values)
+    over = _volume_cuda_stats()
+    del output, scratch, extra
+    limits = {}
+    for counter in ("requested", "allocated"):
+        limit = _volume_peak_delta(before, allowed, counter)
+        excess = _volume_peak_delta(before, over, counter)
+        if limit is not None and excess is not None:
+            assert excess > limit
+            if counter == "requested":
+                assert limit == values.nbytes + workspace
+            limits[counter] = limit
+    return limits
+
+
+def _check_volume_cuda_peak(values: torch.Tensor, plan: GammaPlan, expected: torch.Tensor, workspace: int) -> bool:
+    # Collect cycles from earlier tests before fixing the live allocation baseline.
+    gc.collect()
+    limits = _volume_peak_limits(values, workspace)
+    original, exponents = values.clone(), plan.exponents.clone()
+    cpu_state, cuda_state = torch.get_rng_state(), torch.cuda.get_rng_state()
+    measured = True
+    previous = torch.cuda.get_sync_debug_mode()
+    for _ in range(2):
+        before = _volume_cuda_stats()
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            output = gamma.apply_gamma(values, plan)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        after = _volume_cuda_stats()
+        assert torch.equal(output, expected), "incorrect volume result"
+        output.zero_()
+        del output
+        released = _volume_cuda_stats()
+        assert torch.equal(values, original) and torch.equal(plan.exponents, exponents)
+        for counter, budget in limits.items():
+            delta = _volume_peak_delta(before, after, counter)
+            if delta is not None:
+                assert values.nbytes <= delta <= budget
+                key = f"{counter}_bytes.all.current"
+                assert released[key] == before[key]
+                break
+        else:
+            measured = False
+    assert torch.equal(torch.get_rng_state(), cpu_state)
+    assert torch.equal(torch.cuda.get_rng_state(), cuda_state)
+    return measured
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("batch_size", [4, 16])
+@pytest.mark.parametrize(
+    ("dtype", "layout"),
+    [(dtype, layout) for dtype in _DTYPES for layout in ("dense", "transposed")] + [(torch.uint8, "forced-portable")],
+)
+def test_gamma_volume_peak(
+    batch_size: int, layout: str, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
+) -> None:
+    byte = dtype == torch.uint8
+    values = torch.full((batch_size, 3, 8, 128, 128), 128 if byte else 0.5, dtype=dtype, device="cuda")
+    if layout == "transposed":
+        values = values.transpose(2, 4)
+    if layout == "forced-portable":
+        monkeypatch.setattr(gamma, "_cuda_module", lambda device: None)
+    elif byte and layout == "dense":
+        _ensure_working_nvrtc(values.device)
+    plan = GammaPlan(torch.full((batch_size,), 2.0, device="cuda"))
+    expected = torch.full_like(values, 64 if byte else 0.25)
+    fallback = byte and layout != "dense"
+    workspace = 65536
+    if fallback:
+        workspace += values[0].numel() * (4 + int(layout == "transposed"))
+    assert torch.equal(apply_gamma(values, plan), expected)
+    with patch.object(gamma, "_apply_uint8_portable", wraps=gamma._apply_uint8_portable) as portable:
+        measured = _check_volume_cuda_peak(values, plan, expected, workspace)
+        assert portable.call_count == (2 if fallback else 0)
+    if not measured:
+        with subtests.test(msg="volume memory counters"):
+            pytest.skip("No usable requested or allocated byte counters")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("stats", [{}, {"current": 0, "peak": 0}, {"current": 128}, {"peak": 256}])
+def test_gamma_volume_peak_missing_counters(stats: dict[str, int]) -> None:
+    values = torch.full((2, 1, 2, 2, 2), 0.5, device="cuda")
+    plan = GammaPlan(torch.tensor([1.0, 2.0], device="cuda"))
+    expected = values.clone()
+    expected[1].fill_(0.25)
+    counters = {f"{name}_bytes.all.{key}": value for name in ("allocated", "requested") for key, value in stats.items()}
+    with patch.object(torch.cuda, "memory_stats", return_value=counters):
+        assert not _check_volume_cuda_peak(values, plan, expected, 65536)
+        with (
+            patch.object(gamma, "apply_gamma", side_effect=[expected.clone(), values.clone()]) as calls,
+            pytest.raises(AssertionError, match="incorrect volume result"),
+        ):
+            _check_volume_cuda_peak(values, plan, expected, 65536)
+        assert calls.call_count == 2
 
 
 def test_cuda_nvrtc_runs_without_host_sync(cuda_gamma: ModuleType) -> None:

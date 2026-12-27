@@ -312,7 +312,7 @@ def perspective_keypoints(
     x, y = transformed_points[:, 0], transformed_points[:, 1]
 
     # Update angles
-    angle += rotation2d_matrix_to_euler_angles(matrix[:2, :2], y_up=True)
+    angle += rotation2d_matrix_to_euler_angles(matrix[:2, :2], y_up=False)
 
     scale_x = np.sign(matrix[0, 0]) * np.sqrt(matrix[0, 0] ** 2 + matrix[0, 1] ** 2)
     scale_y = np.sign(matrix[1, 1]) * np.sqrt(matrix[1, 0] ** 2 + matrix[1, 1] ** 2)

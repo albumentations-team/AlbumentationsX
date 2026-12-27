@@ -69,7 +69,7 @@ def keypoints_rot90(
     if rot90_count == 1:
         rotated_keypoints[:, 0] = y
         rotated_keypoints[:, 1] = width - 1 - x
-        rotated_keypoints[:, 3] = angle - np.pi / 2
+        rotated_keypoints[:, 3] = angle + np.pi / 2
     elif rot90_count == ROT90_180_FACTOR:
         rotated_keypoints[:, 0] = width - 1 - x
         rotated_keypoints[:, 1] = height - 1 - y
@@ -77,7 +77,7 @@ def keypoints_rot90(
     elif rot90_count == ROT90_270_FACTOR:
         rotated_keypoints[:, 0] = height - 1 - y
         rotated_keypoints[:, 1] = x
-        rotated_keypoints[:, 3] = angle + np.pi / 2
+        rotated_keypoints[:, 3] = angle - np.pi / 2
 
     return rotated_keypoints
 
@@ -446,7 +446,7 @@ def from_distance_maps(
 @angle_2pi_range
 def keypoints_vflip(keypoints: np.ndarray, rows: int) -> np.ndarray:
     """Flip keypoints vertically. image_shape for pixel coords; y -> height-1-y.
-    Angle and scale preserved. For VerticalFlip transform.
+    Negates the angle and preserves scale.
 
     Args:
         keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 2+)
@@ -471,7 +471,7 @@ def keypoints_vflip(keypoints: np.ndarray, rows: int) -> np.ndarray:
 @angle_2pi_range
 def keypoints_hflip(keypoints: np.ndarray, cols: int) -> np.ndarray:
     """Flip keypoints horizontally. image_shape for pixel coords; x -> width-1-x.
-    Angle and scale preserved. For HorizontalFlip.
+    Reflects the angle about the vertical axis and preserves scale.
 
     Args:
         keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 2+)
@@ -510,9 +510,8 @@ def keypoints_transpose(keypoints: np.ndarray) -> np.ndarray:
     # Swap x and y coordinates
     transposed_keypoints[:, [0, 1]] = keypoints[:, [1, 0]]
 
-    # Adjust angles to reflect the coordinate swap
-    angles = keypoints[:, 3]
-    transposed_keypoints[:, 3] = np.pi / 2 - angles
+    # Transposing maps right (0) to down (270°) under the counterclockwise angle convention.
+    transposed_keypoints[:, 3] = 3 * np.pi / 2 - keypoints[:, 3]
 
     return transposed_keypoints
 

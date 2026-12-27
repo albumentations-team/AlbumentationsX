@@ -98,25 +98,32 @@ def test_cuda_peak_and_replay(mode, dtype, size, side, transpose):
     call, images, plan = _case(mode, dtype, (size, 3, side, side))
     if transpose:
         images = images.transpose(2, 3)
+    _check_peak_and_replay(call, images, plan)
+
+
+def _check_peak_and_replay(call, images, plan):
     expected = _expected(images, plan)
     before = images.clone()
     assert torch.equal(call(images, plan), expected)
     with patch.object(gain_bias, "_portable", wraps=gain_bias._portable) as portable:
         peaks = _check_twice(call, images, plan, expected)
-    assert portable.call_count == 2
+    assert portable.call_count == 2, "portable route"
     assert torch.equal(images, before)
     single, calibration = _peak(lambda: torch.empty_like(images))
     del single
     double, control = _peak(lambda: (torch.empty_like(images), torch.empty_like(images)))
     del double
+    budget = 8 * images[0].numel() + 64 * images.size(0) * images.size(1) + 4096
+    compared = False
     for name, measured in peaks.items():
+        if measured is None or calibration[name] is None or control[name] is None:
+            continue
         if name == "requested" and torch.cuda.get_allocator_backend() == "native":
-            assert calibration[name] == images.nbytes and measured is not None
-        if measured is not None and calibration[name] is not None:
-            assert control[name] > calibration[name]
-            budget = 8 * images[0].numel() + 64 * size * 3 + 4096
-            assert calibration[name] <= measured <= calibration[name] + budget
-    if not any(peaks.values()):
+            assert calibration[name] == images.nbytes
+        assert control[name] > calibration[name] >= images.nbytes
+        assert calibration[name] <= measured <= calibration[name] + budget
+        compared = True
+    if not compared:
         pytest.skip("No usable peak counters. Both calls, routing and replay verified.")
 
 
@@ -133,17 +140,52 @@ def test_missing_peak_counters_still_check_second_result(monkeypatch, stats):
     call, images, plan = _case("rgb", torch.float16, (4, 3, 128, 128))
     expected = _expected(images, plan)
     monkeypatch.setattr(torch.cuda, "memory_stats", lambda *args, **kwargs: stats)
-    assert not any(_check_twice(call, images, plan, expected).values())
-    attempts = []
+    with pytest.raises(pytest.skip.Exception, match="No usable peak counters"):
+        _check_peak_and_replay(call, images, plan)
+    # A premature measurement skip must fail these negative controls, even on async allocators.
+    monkeypatch.setattr(pytest, "skip", pytest.fail)
+    attempts = 0
 
     def corrupt(values, parameters):
+        nonlocal attempts
         result = call(values, parameters)
-        attempts.append(True)
-        return result if len(attempts) == 1 else result.zero_()
+        attempts += 1
+        # One warmup precedes the two measured replay checks.
+        return result.zero_() if attempts == 3 else result
 
     with pytest.raises(AssertionError, match="second output"):
-        _check_twice(corrupt, images, plan, expected)
-    assert len(attempts) == 2
+        _check_peak_and_replay(corrupt, images, plan)
+    assert attempts == 3
+    with pytest.raises(AssertionError, match="portable route"):
+        _check_peak_and_replay(lambda *_: expected.clone(), images, plan)
+
+
+@pytest.mark.parametrize("backend", ["native", "cudaMallocAsync"])
+@pytest.mark.parametrize("missing", ["operation", "calibration", "double", None])
+def test_missing_peak_counters_require_matching_calibration(monkeypatch, missing, backend):
+    call, images, plan = _case("rgb", torch.float16, (4, 3, 128, 128))
+    stages = iter(("operation", "calibration", "double"))
+    stage = "initial"
+
+    def reset():
+        nonlocal stage
+        stage = next(stages)
+
+    def stats():
+        readings = {"allocated_bytes.all.current": 0}
+        if stage != missing:
+            readings["allocated_bytes.all.peak"] = images.nbytes * (2 if stage == "double" else 1)
+        return readings
+
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: backend)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+    monkeypatch.setattr(torch.cuda, "memory_stats", stats)
+    if missing is None:
+        monkeypatch.setattr(pytest, "skip", pytest.fail)
+        _check_peak_and_replay(call, images, plan)
+    else:
+        with pytest.raises(pytest.skip.Exception, match="No usable peak counters"):
+            _check_peak_and_replay(call, images, plan)
 
 
 @pytest.mark.parametrize("mode", MODES)

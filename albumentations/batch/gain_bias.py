@@ -14,6 +14,7 @@ _RGB_CHANNELS = 3
 _PAIR = 2
 _MAX_CODE = 255
 _MAX_GAIN = torch.finfo(torch.float32).max
+_MAX_SIZE = torch.iinfo(torch.int64).max
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -37,8 +38,8 @@ class MultiplicativeNoisePlan:
 
 
 def _positive_size(value: int) -> None:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-        raise ValueError("Batch size and channel count must be positive integers.")
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= _MAX_SIZE:
+        raise ValueError("Batch size and channel count must be positive int64 dimensions.")
 
 
 def _number(value: float) -> None:
@@ -106,6 +107,10 @@ def _sample(
     if not 0 <= p <= 1:
         raise ValueError("Probability must be in [0, 1].")
     target = _sampling_device(device, generator)
+    if generator is torch.default_generator or (
+        target.type == "cuda" and any(generator is default for default in torch.cuda.default_generators)
+    ):
+        raise ValueError("Sampling requires a private torch.Generator. Default generators are global.")
     identity = 0.0 if shift else 1.0
     if p == 0:
         return torch.full(shape, identity, device=target, dtype=torch.float32)
@@ -138,7 +143,8 @@ def sample_rgb_shift(
     Args:
         batch_size (int): Positive number of images.
         device (torch.device | str): CPU or CUDA device of the images and generator.
-        generator (torch.Generator): Explicit generator for uniform offsets and independent image selection.
+        generator (torch.Generator): Private generator for offsets and selection. Default generators,
+            including the one returned by torch.manual_seed, are rejected.
         r_shift_range (_Bounds): Ordered red bounds as a tuple or list. Use normalized units in [-1, 1]
             unless either magnitude exceeds 1. Then both endpoints use pixel units in [-255, 255].
         g_shift_range (_Bounds): Green bounds follow the same rule. Each pair defaults to (-20, 20).
@@ -177,7 +183,8 @@ def sample_multiplicative_noise(
         batch_size (int): Positive number of images.
         channels (int): Positive number of channels per image.
         device (torch.device | str): CPU or CUDA device of the batch and generator.
-        generator (torch.Generator): Explicit generator for uniform gains and image selection.
+        generator (torch.Generator): Private generator for gains and selection. Default generators,
+            including the one returned by torch.manual_seed, are rejected.
         multiplier_range (_Bounds): Tuple or list of ordered, finite nonnegative bounds within float32
             range. Defaults to (0.9, 1.1).
         per_channel (bool): Draw a factor per channel if True, otherwise one per image. Defaults to False.
@@ -262,14 +269,22 @@ def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> t
     return output
 
 
-def _apply_gain_bias(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
-    _validate(values, controls, shift=shift)
+def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
     if values.dtype != torch.uint8:
         values = _primal(values)
     controls = _primal(controls)
     if values.numel() == 0:
         return values.clone()
     return _portable(values, controls, shift=shift)
+
+
+def _apply_gain_bias(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+    _validate(values, controls, shift=shift)
+    if torch.is_inference_mode_enabled():
+        # A later training step must be able to save the result for backward.
+        with torch.inference_mode(False):
+            return _apply_primals(values, controls, shift=shift)
+    return _apply_primals(values, controls, shift=shift)
 
 
 def apply_rgb_shift(values: torch.Tensor, plan: RGBShiftPlan) -> torch.Tensor:
@@ -283,7 +298,7 @@ def apply_rgb_shift(values: torch.Tensor, plan: RGBShiftPlan) -> torch.Tensor:
 
     Returns:
         torch.Tensor: Fresh, clipped images outside autograd with unchanged shape, dtype and device.
-            Neither the input nor the plan is modified.
+            Results remain usable for training after leaving inference mode. Neither input nor plan is modified.
 
     Examples:
         >>> import torch
@@ -313,7 +328,7 @@ def apply_multiplicative_noise(values: torch.Tensor, plan: MultiplicativeNoisePl
     Returns:
         torch.Tensor: Fresh images outside autograd with unchanged shape, dtype and device.
             Products use float32. Clip to [0, 1] for floats or [0, 255] for bytes and truncate fractional
-            codes. Neither the input nor the plan is modified.
+            codes. Results remain usable for training after leaving inference mode. Neither input nor plan is modified.
 
     Examples:
         >>> import torch

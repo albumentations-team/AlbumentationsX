@@ -34,6 +34,20 @@ def _cpu(transform: A.BasicTransform, image: torch.Tensor) -> torch.Tensor:
     return torch.from_numpy(result.reshape(hwc.shape)).movedim(-1, 0)
 
 
+def _cpu_row(mode: str, image: torch.Tensor, field: torch.Tensor) -> torch.Tensor:
+    if mode == "rgb":
+        return _cpu(A.RGBShift(*[(shift, shift) for shift in field.tolist()], p=1), image)
+    if mode == "image":
+        gain = field.item()
+        return _cpu(A.MultiplicativeNoise(multiplier=(gain, gain), per_channel=False, p=1), image)
+    return torch.cat(
+        [
+            _cpu(A.MultiplicativeNoise(multiplier=(gain, gain), p=1), image[index : index + 1])
+            for index, gain in enumerate(field.tolist())
+        ]
+    )
+
+
 def _compare(actual: torch.Tensor, expected: torch.Tensor) -> None:
     value = actual.cpu()
     assert value.dtype == expected.dtype
@@ -100,6 +114,60 @@ def _apply(mode, values, plan):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("p", [0, 0.5, 1])
+def test_sampled_plan_cpu_parity(mode: str, device: str, p: float) -> None:
+    # Exclude identity from every interval so identity rows unambiguously identify skips.
+    limits = (
+        dict(r_shift_range=(-20, -2), g_shift_range=(0.125, 0.375), b_shift_range=(0.5, 0.75))
+        if mode == "rgb"
+        else dict(multiplier_range=(1.25, 1.75))
+    )
+    generator = _generator(device)
+    plan = _draw(mode, generator, p=p, **limits)
+    state = generator.get_state()
+    fields = _field(plan).cpu()
+    skipped = (fields.reshape(len(fields), -1) == (0 if mode == "rgb" else 1)).all(1)
+    assert skipped.all() == (p == 0)
+    assert skipped.any() == (p < 1)
+    for dtype in DTYPES:
+        pattern = _images(dtype)
+        images = torch.stack([pattern.roll(row, dims=-1) for row in range(len(fields))])
+        expected = torch.stack([_cpu_row(mode, image, field) for image, field in zip(images, fields, strict=True)])
+        inputs = images.to(device)
+        for step in (1, 2):
+            actual = _apply(mode, inputs[..., ::step], plan).cpu()
+            _compare(actual, expected[..., ::step])
+            assert torch.equal(actual[skipped], images[skipped, ..., ::step])
+    assert torch.equal(generator.get_state(), state)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("p", [0, 0.5, 1])
+def test_reject_global_generator_and_retry(mode: str, device: str, p: float) -> None:
+    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
+        cpu_default = torch.manual_seed(137)
+        assert cpu_default is torch.default_generator
+        default = cpu_default if device == "cpu" else torch.cuda.default_generators[torch.cuda.current_device()]
+        state = torch.get_rng_state()
+        cuda_states = torch.cuda.get_rng_state_all()
+        private, peer = _generator(device), _generator(device)
+        assert torch.equal(private.get_state(), default.get_state())
+        fixed = dict(r_shift_range=(0.25, 0.25)) if mode == "rgb" else dict(multiplier_range=(1.5, 1.5))
+        for target, limits in ((device, {}), (default.device, fixed)):
+            with pytest.raises(ValueError, match="private"):
+                _draw(mode, default, device=target, p=p, **limits)
+        assert torch.equal(_field(_draw(mode, private, p=p)), _field(_draw(mode, peer, p=p)))
+        assert torch.equal(private.get_state(), peer.get_state())
+        assert torch.equal(
+            torch.rand(1, device=device, generator=private), torch.rand(1, device=device, generator=peer)
+        )
+        assert torch.equal(torch.get_rng_state(), state)
+        assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("p", [0, 0.5, 1])
 def test_private_draw_order_replay_and_selection(mode: str, device: str, p: float) -> None:
     generator, reference = _generator(device), _generator(device)
     state = torch.get_rng_state()
@@ -136,6 +204,7 @@ def test_validation_precedes_sampling(mode: str, device: str) -> None:
     invalid = [
         ({"batch_size": True}, ValueError),
         ({"batch_size": 0}, ValueError),
+        ({"batch_size": 2**63}, ValueError),
         ({"p": True}, TypeError),
         ({"p": [0.5]}, TypeError),
         ({"p": torch.tensor(0.5)}, TypeError),
@@ -164,8 +233,16 @@ def test_validation_precedes_sampling(mode: str, device: str) -> None:
             [
                 ({"channels": False}, ValueError),
                 ({"channels": 0}, ValueError),
+                ({"channels": 2**63}, ValueError),
                 ({"per_channel": 1}, TypeError),
                 ({"multiplier_range": (-1, 1)}, ValueError),
+            ]
+        )
+    else:
+        invalid.extend(
+            [
+                ({name: (0, math.nextafter(255, math.inf))}, ValueError),
+                ({name: (math.nextafter(-255, -math.inf), 0)}, ValueError),
             ]
         )
     for changes, exception in invalid:
@@ -273,6 +350,62 @@ def test_training_and_duals(mode, device, dtype, source, identity):
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("identity", [False, True])
+def test_inference_context(mode: str, device: str, dtype: torch.dtype, identity: bool) -> None:
+    factor = 0.25 if mode == "rgb" else 2.0
+    if identity:
+        factor = 0.0 if mode == "rgb" else 1.0
+    field = torch.full((2,) if mode == "image" else (2, 3), factor, device=device, requires_grad=True)
+    byte = dtype == torch.uint8
+    images = torch.full((2, 3, 3, 7), 64 if byte else 0.25, dtype=dtype, device=device, requires_grad=not byte)
+    original = images.detach().clone()
+    for view in (images, images[..., ::2], images[:0], images[:, :, :0], images[..., :0]):
+        plan = _plan(mode, field[: len(view)])
+        with torch.inference_mode():
+            first = _apply(mode, view, plan)
+            second = _apply(mode, view, plan)
+            assert torch.is_inference_mode_enabled()
+            with pytest.raises(ValueError, match="Controls"):
+                _apply(mode, view, _plan(mode, field[:1]))
+            assert torch.is_inference_mode_enabled()
+        assert not torch.is_inference_mode_enabled()
+        assert not first.is_inference() and not second.is_inference()
+        assert not second.requires_grad and second.grad_fn is None
+        assert first.untyped_storage() is not second.untyped_storage()
+        code = 127 if mode == "rgb" else 128
+        expected = view.detach() if identity else torch.full_like(view, code if byte else 0.5)
+        assert torch.equal(first, expected)
+        first.zero_()
+        assert torch.equal(second, expected)
+        weight = torch.ones_like(second, dtype=torch.float32, requires_grad=True)
+        (weight * second).sum().backward()
+        assert torch.equal(weight.grad, expected.float())
+    assert torch.equal(images, original) and torch.all(field == factor)
+    assert images.grad is None and field.grad is None
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_inference_context_restored_after_allocation_failure(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    images = torch.ones(2, 3, 1, 1, device=device)
+    plan = batch.RGBShiftPlan(torch.zeros(2, 3, device=device))
+
+    def fail_allocation(*args, **kwargs):
+        assert not torch.is_inference_mode_enabled()
+        raise torch.OutOfMemoryError("output allocation")
+
+    with torch.inference_mode():
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "empty_like", fail_allocation)
+            with pytest.raises(torch.OutOfMemoryError, match="output allocation"):
+                batch.apply_rgb_shift(images, plan)
+        assert torch.is_inference_mode_enabled()
+        retry = batch.apply_rgb_shift(images, plan)
+    assert not retry.is_inference() and torch.equal(retry, images)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_logical_views_and_ownership(mode, device, dtype):
     controls = torch.full((3, 4), -0.25 if mode == "rgb" else -2.0, device=device)
     original = controls.clone()
@@ -347,17 +480,7 @@ def test_multiplicative_noise_cpu_parity(device: str, dtype: torch.dtype, size: 
             assert actual[0, 0, 5, 11] == 255
     rows = torch.arange(channels * size, dtype=torch.float32).reshape(channels, size).T * 0.25
     actual = apply_multiplicative_noise(inputs, MultiplicativeNoisePlan(rows.to(device)))
-    reference = torch.stack(
-        [
-            torch.cat(
-                [
-                    _cpu(A.MultiplicativeNoise(multiplier=(gain, gain), p=1), source[i : i + 1])
-                    for i, gain in enumerate(row)
-                ]
-            )
-            for row in rows.tolist()
-        ]
-    )
+    reference = torch.stack([_cpu_row("channel", source, row) for row in rows])
     _compare(actual, reference)
     compose = A.ReplayCompose(
         [A.MultiplicativeNoise(multiplier=(0.5, 1.5), per_channel=True, p=1)], seed=137, telemetry=False

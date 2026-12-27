@@ -86,7 +86,11 @@ def _check_twice(call, images, plan, expected):
     torch.cuda.synchronize()
     restored = _read_stats()
     for name in peaks:
-        assert restored[name, "current"] == initial[name, "current"]
+        before, after = initial[name, "current"], restored[name, "current"]
+        if before is None or after is None:
+            peaks[name] = None
+        else:
+            assert after == before, f"{name} live bytes changed after release"
     return peaks
 
 
@@ -182,6 +186,40 @@ def test_missing_peak_counters_require_matching_calibration(monkeypatch, missing
     monkeypatch.setattr(torch.cuda, "memory_stats", stats)
     if missing is None:
         monkeypatch.setattr(pytest, "skip", pytest.fail)
+        _check_peak_and_replay(call, images, plan)
+    else:
+        with pytest.raises(pytest.skip.Exception, match="No usable peak counters"):
+            _check_peak_and_replay(call, images, plan)
+
+
+@pytest.mark.parametrize("metric", ["requested", "allocated"])
+@pytest.mark.parametrize("phase", ["baseline", "release", "drift"])
+@pytest.mark.parametrize("alternative", [False, True])
+def test_missing_peak_counters_at_release(metric, phase, alternative, monkeypatch):
+    call, images, plan = _case("rgb", torch.float16, (4, 3, 4, 4))
+    metrics = ("requested", "allocated") if alternative else (metric,)
+    current = {f"{name}_bytes.all.current": 1024 for name in metrics}
+    single = {f"{name}_bytes.all.peak": 1024 + images.nbytes for name in metrics}
+    double = {f"{name}_bytes.all.peak": 1024 + 2 * images.nbytes for name in metrics}
+    baseline, release = current.copy(), current.copy()
+    key = f"{metric}_bytes.all.current"
+    if phase == "baseline":
+        del baseline[key]
+    elif phase == "release":
+        del release[key]
+    else:
+        release[key] += 1
+
+    # Bracket the operation with live readings, then calibrate one and two outputs separately.
+    readings = iter((baseline, current, single, release, current, single, current, double))
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: next(readings))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    if phase == "drift" or alternative:
+        monkeypatch.setattr(pytest, "skip", pytest.fail)
+    if phase == "drift":
+        with pytest.raises(AssertionError, match="live bytes"):
+            _check_peak_and_replay(call, images, plan)
+    elif alternative:
         _check_peak_and_replay(call, images, plan)
     else:
         with pytest.raises(pytest.skip.Exception, match="No usable peak counters"):

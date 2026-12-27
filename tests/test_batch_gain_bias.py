@@ -94,6 +94,14 @@ def _cuda_default_generator() -> torch.Generator:
     return torch.cuda.default_generators[index]
 
 
+def _cuda_alias(source: torch.Generator, method: str) -> torch.Generator:
+    if method == "get":
+        return source.graphsafe_get_state()
+    generator = _generator("cuda")
+    generator.graphsafe_set_state(source)
+    return generator
+
+
 def _draw(mode, generator, **changes):
     kwargs = dict(batch_size=9, generator=generator, device=generator.device, p=0.5)
     if mode == "rgb":
@@ -181,11 +189,7 @@ def test_cuda_global_generator_alias(
     with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
         torch.manual_seed(137)
         default = _cuda_default_generator()
-        if alias_method == "get":
-            generator = default.graphsafe_get_state()
-        else:
-            generator = _generator("cuda")
-            generator.graphsafe_set_state(default)
+        generator = _cuda_alias(default, alias_method)
         assert generator is not default
         initial = default.get_state()
         with pytest.raises(ValueError):
@@ -328,6 +332,53 @@ def test_validation_precedes_sampling(mode: str, device: str) -> None:
             batch.sample_multiplicative_noise(batch_size=1, channels=3, device=device, generator=None)
     assert torch.equal(_field(_draw(mode, rng)), _field(_draw(mode, reference)))
     assert torch.equal(rng.get_state(), reference.get_state())
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("p", [0, 0.5, 1])
+def test_validation_precedes_sampling_storage_limit(mode: str, p: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    generator = _generator("cpu")
+    # Image gains allocate one value per row even when the declared channel count is large.
+    row_width = {"rgb": 3, "image": 1, "channel": 5}[mode]
+    kwargs = {} if mode == "rgb" else {"channels": 2**63 - 1 if mode == "image" else row_width}
+    last = (2**63 - 1) // (row_width * (4 if p == 0 else 8))
+
+    def stop_allocation(*args, **kwargs):
+        raise torch.OutOfMemoryError("reached tensor allocation")
+
+    monkeypatch.setattr(torch, "full", stop_allocation)
+    monkeypatch.setattr(torch, "rand", stop_allocation)
+    with pytest.raises(ValueError):
+        _draw(mode, generator, batch_size=last + 1, p=p, **kwargs)
+    with pytest.raises(torch.OutOfMemoryError, match="reached tensor allocation"):
+        _draw(mode, generator, batch_size=last, p=p, **kwargs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["get", "set"])
+@pytest.mark.parametrize("p", [0, 0.5, 1])
+def test_validation_precedes_sampling_cuda_overflow(
+    mode: str, method: str, p: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _generator("cuda")
+    generator = _cuda_alias(source, method)
+    peer = source.clone_state()
+    invalid = {"batch_size": 2**32, "channels": 2**31} if mode == "channel" else {"batch_size": 2**62}
+
+    def unexpected_allocation(*args, **kwargs):
+        pytest.fail("unrepresentable controls reached tensor allocation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "rand", unexpected_allocation)
+        patch.setattr(torch, "full", unexpected_allocation)
+        with pytest.raises(ValueError):
+            _draw(mode, generator, p=p, **invalid)
+    # Equality immediately after rejection cannot distinguish an intact link from a detached copy.
+    assert torch.equal(torch.rand(1, device="cuda", generator=source), torch.rand(1, device="cuda", generator=peer))
+    assert torch.equal(generator.get_state(), peer.get_state())
+    assert torch.equal(_field(_draw(mode, generator)), _field(_draw(mode, peer)))
+    assert torch.equal(generator.get_state(), peer.get_state())
 
 
 @pytest.mark.parametrize("device", DEVICES)

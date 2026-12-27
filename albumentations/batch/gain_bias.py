@@ -111,6 +111,10 @@ def _sample(
         target.type == "cuda" and any(generator is default for default in torch.cuda.default_generators)
     ):
         raise ValueError("Sampling requires a private torch.Generator. Default generators are global.")
+    # Reject impossible storage before changing CUDA state. Identity plans need no float64 draw.
+    itemsize = torch.float32.itemsize if p == 0 else torch.float64.itemsize
+    if math.prod(shape) > _MAX_SIZE // itemsize:
+        raise ValueError("The requested control tensor exceeds the int64 storage limit.")
     identity = 0.0 if shift else 1.0
     if p == 0:
         return torch.full(shape, identity, device=target, dtype=torch.float32)

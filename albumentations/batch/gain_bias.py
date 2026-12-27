@@ -114,6 +114,10 @@ def _sample(
     identity = 0.0 if shift else 1.0
     if p == 0:
         return torch.full(shape, identity, device=target, dtype=torch.float32)
+    if target.type == "cuda":
+        # graphsafe_get_state() can return a different generator sharing the default generator's RNG state.
+        # Rebind only the supplied handle before either draw, preserving its seed and offset.
+        generator.graphsafe_set_state(generator.clone_state())
     # Scale before rounding. Narrow intervals can straddle a byte transition.
     draws = torch.rand(shape, device=target, generator=generator, dtype=torch.float64)
     columns = draws.unbind(1) if shift else (draws,)
@@ -143,8 +147,9 @@ def sample_rgb_shift(
     Args:
         batch_size (int): Positive number of images.
         device (torch.device | str): CPU or CUDA device of the images and generator.
-        generator (torch.Generator): Private generator for offsets and selection. Default generators,
-            including the one returned by torch.manual_seed, are rejected.
+        generator (torch.Generator): Generator for offsets and selection. Default generators, including the
+            one returned by torch.manual_seed, are rejected. For p > 0 a CUDA generator advances from a private
+            copy of its current state. Other generators sharing that state stop advancing with it.
         r_shift_range (_Bounds): Ordered red bounds as a tuple or list. Use normalized units in [-1, 1]
             unless either magnitude exceeds 1. Then both endpoints use pixel units in [-255, 255].
         g_shift_range (_Bounds): Green bounds follow the same rule. Each pair defaults to (-20, 20).
@@ -183,8 +188,9 @@ def sample_multiplicative_noise(
         batch_size (int): Positive number of images.
         channels (int): Positive number of channels per image.
         device (torch.device | str): CPU or CUDA device of the batch and generator.
-        generator (torch.Generator): Private generator for gains and selection. Default generators,
-            including the one returned by torch.manual_seed, are rejected.
+        generator (torch.Generator): Generator for gains and selection. Default generators, including the
+            one returned by torch.manual_seed, are rejected. For p > 0 a CUDA generator advances from a private
+            copy of its current state. Other generators sharing that state stop advancing with it.
         multiplier_range (_Bounds): Tuple or list of ordered, finite nonnegative bounds within float32
             range. Defaults to (0.9, 1.1).
         per_channel (bool): Draw a factor per channel if True, otherwise one per image. Defaults to False.

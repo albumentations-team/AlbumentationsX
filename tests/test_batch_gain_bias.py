@@ -89,6 +89,11 @@ def _generator(device: str) -> torch.Generator:
     return torch.Generator(device=device).manual_seed(137)
 
 
+def _cuda_default_generator() -> torch.Generator:
+    index = torch.cuda.current_device()
+    return torch.cuda.default_generators[index]
+
+
 def _draw(mode, generator, **changes):
     kwargs = dict(batch_size=9, generator=generator, device=generator.device, p=0.5)
     if mode == "rgb":
@@ -147,7 +152,7 @@ def test_reject_global_generator_and_retry(mode: str, device: str, p: float) -> 
     with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
         cpu_default = torch.manual_seed(137)
         assert cpu_default is torch.default_generator
-        default = cpu_default if device == "cpu" else torch.cuda.default_generators[torch.cuda.current_device()]
+        default = cpu_default if device == "cpu" else _cuda_default_generator()
         state = torch.get_rng_state()
         cuda_states = torch.cuda.get_rng_state_all()
         private, peer = _generator(device), _generator(device)
@@ -163,6 +168,72 @@ def test_reject_global_generator_and_retry(mode: str, device: str, p: float) -> 
         )
         assert torch.equal(torch.get_rng_state(), state)
         assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("p", [0, 0.5, 1])
+@pytest.mark.parametrize("alias_method", ["get", "set"])
+@pytest.mark.parametrize("fixed", [False, True])
+def test_cuda_global_generator_alias(
+    mode: str, p: float, alias_method: str, fixed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
+        torch.manual_seed(137)
+        default = _cuda_default_generator()
+        if alias_method == "get":
+            generator = default.graphsafe_get_state()
+        else:
+            generator = _generator("cuda")
+            generator.graphsafe_set_state(default)
+        assert generator is not default
+        initial = default.get_state()
+        with pytest.raises(ValueError):
+            _draw(mode, generator, device="cuda:256", p=p)
+        assert torch.equal(default.get_state(), initial)
+
+        # A rejected call must leave the handles linked. Start the valid call at a nonzero offset.
+        torch.rand(1, device="cuda")
+        assert generator.get_offset() == default.get_offset() > 0
+        cpu_state = torch.get_rng_state()
+        cuda_states = torch.cuda.get_rng_state_all()
+        before = default.get_state()
+        peer = default.clone_state()
+        next_global = default.clone_state()
+        rand = torch.rand
+        limits = {}
+        if fixed:
+            if mode == "rgb":
+                limits = dict(r_shift_range=(0.25, 0.25), g_shift_range=(0.5, 0.5), b_shift_range=(-0.25, -0.25))
+            else:
+                limits = dict(multiplier_range=(1.5, 1.5))
+
+        def checked_draw(*args, **kwargs):
+            result = rand(*args, **kwargs)
+            # Even a temporary advance followed by restoration can affect other consumers.
+            assert torch.equal(default.get_state(), before)
+            assert torch.equal(result, rand(*args, **(kwargs | {"generator": peer})))
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "rand", checked_draw)
+            plan = _draw(mode, generator, device=default.device if fixed else "cuda", p=p, **limits)
+        assert torch.equal(generator.get_state(), peer.get_state())
+        inputs = torch.full((9, 3, 1, 2), 0.25, device="cuda")
+        assert torch.equal(_apply(mode, inputs, plan), _apply(mode, inputs, plan))
+        assert torch.equal(generator.get_state(), peer.get_state())
+        assert torch.equal(generator.get_state(), before) == (p == 0)
+        assert torch.equal(torch.get_rng_state(), cpu_state)
+        assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
+        assert torch.equal(torch.rand(4, device="cuda"), torch.rand(4, device="cuda", generator=next_global))
+        if p == 0:
+            assert torch.equal(generator.get_state(), default.get_state())
+        else:
+            assert torch.equal(_field(_draw(mode, generator)), _field(_draw(mode, peer)))
+            assert torch.equal(
+                torch.rand(4, device="cuda", generator=generator), torch.rand(4, device="cuda", generator=peer)
+            )
+            assert torch.equal(default.get_state(), next_global.get_state())
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -655,8 +655,7 @@ class TestComplexPipelines:
     def test_nested_compose_telemetry(self):
         """Test telemetry behavior with nested compose structures.
 
-        Note: Both main and nested compose track telemetry because disable_check_args_private
-        is called after the nested compose's __init__ completes.
+        The child has already reported its construction when the parent marks it as nested.
         """
         # Enable telemetry
         settings.update(telemetry=True)

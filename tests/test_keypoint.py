@@ -19,6 +19,37 @@ from albumentations.core.transforms_interface import BasicTransform
 from tests.conftest import RECTANGULAR_UINT8_IMAGE
 
 
+@pytest.mark.parametrize("target", ["volume", "volumes"])
+@pytest.mark.parametrize("remove_invisible", [False, True])
+@pytest.mark.parametrize("probability", [0.0, 1.0])
+def test_xyz_input_uses_volume_width_and_height(target: str, remove_invisible: bool, probability: float) -> None:
+    volume = np.zeros((4, 8, 10, 1), np.uint8)
+    data = {target: volume if target == "volume" else volume[None]}
+    pipeline = A.Compose(
+        [A.NoOp(p=1)],
+        p=probability,
+        is_check_shapes=False,
+        keypoint_params=A.KeypointParams("xyz", remove_invisible=remove_invisible),
+    )
+    outside = np.array([[10, 5, 1]], np.float32)
+    large = np.zeros((16, 16, 1), np.uint8)
+    if remove_invisible:
+        with pytest.raises(ValueError, match="Expected x for keypoint"):
+            pipeline(image=large, keypoints=outside, **data)
+    else:
+        np.testing.assert_array_equal(pipeline(image=large, keypoints=outside, **data)["keypoints"], outside)
+
+    edge = np.array([[9.5, 7.5, 1]], np.float32)
+    result = pipeline(image=np.zeros((4, 4, 1), np.uint8), keypoints=edge, **data)
+    np.testing.assert_array_equal(result["keypoints"], edge, strict=True)
+
+
+def test_xyz_input_allows_depth_padding_before_visibility_filter() -> None:
+    pipeline = A.Compose([A.Pad3D(padding=(1, 0, 0), p=1)], keypoint_params=A.KeypointParams("xyz"))
+    result = pipeline(volume=np.zeros((4, 8, 10, 1), np.uint8), keypoints=np.array([[5, 5, 4]], np.float32))
+    np.testing.assert_array_equal(result["keypoints"], [[5, 5, 5]])
+
+
 @pytest.mark.parametrize(
     "input_angles, expected_angles",
     [
@@ -574,9 +605,9 @@ def test_keypoint_transform_format_xyas(aug: BasicTransform, keypoints, expected
     ["keypoint", "expected", "group_element"],
     [
         ((20, 30, 1, math.pi / 2, 0), (20, 30, 1, math.pi / 2, 0), "e"),
-        ((20, 30, 1, math.pi / 2, 0), (30, 179, 1, 0, 0), "r90"),
+        ((20, 30, 1, math.pi / 2, 0), (30, 179, 1, math.pi, 0), "r90"),
         ((20, 30, 1, math.pi / 2, 0), (179, 69, 1, 3 * math.pi / 2, 0), "r180"),
-        ((20, 30, 1, math.pi / 2, 0), (69, 20, 1, math.pi, 0), "r270"),
+        ((20, 30, 1, math.pi / 2, 0), (69, 20, 1, 0, 0), "r270"),
     ],
 )
 def test_keypoint_rotate90(keypoint, expected, group_element: str) -> None:
@@ -727,7 +758,7 @@ def test_keypoints_transpose_is_involution(angle: float) -> None:
     keypoints = np.array([[10, 20, 0, angle, 1]], dtype=np.float32)
 
     transposed = fgeometric.keypoints_transpose(keypoints)
-    np.testing.assert_allclose(transposed[0, 3], (np.pi / 2 - angle) % (2 * np.pi), atol=1e-6)
+    np.testing.assert_allclose(transposed[0, 3], (3 * np.pi / 2 - angle) % (2 * np.pi), atol=1e-6)
     np.testing.assert_allclose(fgeometric.keypoints_transpose(transposed), keypoints, atol=1e-6)
 
 
@@ -897,6 +928,23 @@ def test_remove_invisible_keypoints_false(transform, params):
 def test_perspective_keypoints(keypoints, image_shape, matrix, max_width, max_height, keep_size, expected):
     result = fgeometric.perspective_keypoints(keypoints, image_shape, matrix, max_width, max_height, keep_size)
     np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("angle", [-30, 30])
+def test_perspective_keypoint_angle_follows_counterclockwise_rotation(monkeypatch, angle: int) -> None:
+    image_shape = (64, 64)
+    rotation = cv2.getRotationMatrix2D((31.5, 31.5), angle, 1)
+    homography = np.vstack((rotation, [0, 0, 1]))
+    monkeypatch.setattr(fgeometric, "compute_perspective_params", lambda *_: (homography, 64, 64))
+    compose = A.Compose(
+        [A.Perspective(scale=(0, 0), p=1)],
+        keypoint_params=A.KeypointParams("xya"),
+    )
+
+    keypoints = np.array([[24, 26, 30], [40, 32, 80]], dtype=np.float32)
+    result = compose(image=np.zeros((*image_shape, 1), dtype=np.uint8), keypoints=keypoints)["keypoints"]
+
+    np.testing.assert_allclose(result[:, 2], (keypoints[:, 2] + angle) % 360, atol=1e-5, rtol=0)
 
 
 def test_perspective_keypoints_empty():

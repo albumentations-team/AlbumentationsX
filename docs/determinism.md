@@ -225,7 +225,21 @@ or a custom label object, is kept as is, and such a record needs `pickle`.
 
 Each repeated visit retains its own parameter payload. Dense sampled arrays therefore make record size grow with
 the number of visits. Replay traces use `skipped_replay` for direct leaf replay skips. Skipped `Compose` and
-`SelectiveChannelTransform` subtrees can use `skipped_probability`. Replay forces the root container.
+`SelectiveChannelTransform` subtrees can use `skipped_probability`.
+
+Both `replay` and `replay_with_trace` honor the root decision. When the root skips, the record has
+`applied=False` and `params["root_skipped"]=True`. Replay validates the new inputs and returns their original
+targets. When the root runs, including through `force_apply=True`, the record has `applied=True` even if
+every child skips. Annotation processors can then remove a box below `min_area` and its label.
+
+Older records can have `applied=False` in either case. If the root has `p < 1`, `applied=False` and no
+`root_skipped` marker, both replay methods issue a `UserWarning` and run the root as earlier versions did.
+This can filter annotations that the original call kept. Capture a new record for exact replay.
+An older record with `p=1` or `applied=True` runs without this warning.
+
+Upgrade replay readers before writing records with `root_skipped`. Older readers, including 2.7.6,
+can silently run a skipped root and filter out boxes and labels that the original call kept.
+If you roll back, keep records with this marker away from readers that do not honor it.
 
 Older records without `visits` remain readable with their original applied-child interpretation. A historical record
 that omitted repeated visits or random order cannot recover that missing information; capture a new record for an

@@ -243,6 +243,13 @@ def test_empty_dimensions(shape: tuple[int, ...]) -> None:
         {"gamma_range": (1, float("inf"))},
         {"gamma_range": (float("nan"), 100)},
         {"gamma_range": (1, 1e39)},
+        {"gamma_range": (np.array([80.0]), 120)},
+        {"gamma_range": (80, torch.tensor([120.0]))},
+        {"gamma_range": (np.array([[80.0]]), 120), "p": 0.0},
+        {"gamma_range": (80, torch.tensor([[120.0]])), "p": 0.0},
+        {"gamma_range": (80, np.array(120 + 1j))},
+        {"gamma_range": (torch.tensor(80.0, requires_grad=True), 120)},
+        {"gamma_range": (torch.tensor(2**53 + 1), torch.tensor(2**53))},
         {"p": -0.1},
         {"p": 1.1},
         {"p": float("nan")},
@@ -291,36 +298,67 @@ def test_gamma_global_generator(device: str, probability: float) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("method", ["get", "set"])
 @pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
-def test_gamma_global_generator_shared_state(method: str, probability: float) -> None:
-    # Distinct CUDA handles can share the same seed and offset storage.
+@pytest.mark.parametrize("private", [False, True])
+def test_gamma_global_generator_shared_state(method: str, probability: float, private: bool) -> None:
+    # AX #1078 review 02 F1. A private owner can also share its state with the supplied handle.
     index = torch.cuda.current_device()
     with torch.random.fork_rng(devices=[index]):
         default = torch.cuda.default_generators[index]
         default.manual_seed(137)
         torch.rand(4, device=default.device, generator=default)
-        if method == "get":
-            generator = default.graphsafe_get_state()
-        else:
-            generator = torch.Generator(device=default.device)
-            generator.graphsafe_set_state(default)
+        owner = default.clone_state() if private else default
+        generator = _linked_generator(owner, method)
         with pytest.raises(ValueError, match="Gamma"):
             sample_gamma(batch_size=4, device=default.device, generator=generator, p=-1.0)
         # Validation must leave the alias intact, even with a nonzero offset.
-        torch.rand(4, device=default.device, generator=default)
-        assert torch.equal(default.get_state(), generator.get_state())
-        peer = default.clone_state()
-        original = default.get_state()
+        torch.rand(4, device=default.device, generator=owner)
+        assert torch.equal(owner.get_state(), generator.get_state())
+        peer = owner.clone_state()
+        original, global_state = owner.get_state(), default.get_state()
         cpu_state = torch.get_rng_state()
         for _ in range(2):
             actual = sample_gamma(batch_size=4, device=default.device, generator=generator, p=probability)
             expected = sample_gamma(batch_size=4, device=default.device, generator=peer, p=probability)
             assert torch.equal(actual.exponents, expected.exponents)
             assert torch.equal(generator.get_state(), peer.get_state())
-            assert torch.equal(default.get_state(), original)
+            assert torch.equal(owner.get_state(), original)
+            assert torch.equal(default.get_state(), global_state)
             assert torch.equal(torch.get_rng_state(), cpu_state)
         if probability == 0:
             torch.rand(4, device=default.device, generator=generator)
-            assert torch.equal(generator.get_state(), default.get_state())
+            assert torch.equal(generator.get_state(), owner.get_state())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("method", ["get", "set"])
+@pytest.mark.parametrize("probability", [0.5, 1.0])
+def test_gamma_global_generator_competing_draw(method: str, probability: float) -> None:
+    # Interleave a real global draw just as the sampler starts drawing from its private state.
+    index = torch.cuda.current_device()
+    with torch.random.fork_rng(devices=[index]), ThreadPoolExecutor(max_workers=1) as worker:
+        default = torch.cuda.default_generators[index]
+        default.manual_seed(137)
+        device = default.device
+        torch.rand(4, device=device)
+        generator = _linked_generator(default, method)
+        peer, external = default.clone_state(), default.clone_state()
+        expected = sample_gamma(batch_size=4, device=device, generator=peer, p=probability)
+        first = torch.rand(4, device=device, generator=external)
+        uniform = torch.Tensor.uniform_
+
+        def interleave(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            other = worker.submit(torch.rand, 4, device=device).result(timeout=10)
+            assert torch.equal(other, first)
+            result = uniform(tensor, *args, **kwargs)
+            assert torch.equal(default.get_state(), external.get_state())
+            return result
+
+        with patch.object(torch.Tensor, "uniform_", interleave):
+            actual = sample_gamma(batch_size=4, device=device, generator=generator, p=probability)
+        assert torch.equal(actual.exponents, expected.exponents)
+        assert torch.equal(generator.get_state(), peer.get_state())
+        assert torch.equal(default.get_state(), external.get_state())
+        assert torch.equal(torch.rand(4, device=device), torch.rand(4, device=device, generator=external))
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -344,7 +382,7 @@ def test_gamma_rejects_incompatible_scalar_device(probability: float) -> None:
         _check_probability_rejection("cuda:1", invalid)
 
 
-def _check_probability_rejection(device: str, invalid: torch.Tensor) -> None:
+def _check_probability_rejection(device: str, invalid: object) -> None:
     # AX #1078 F2. A comparison can succeed before either draw and fail when building the final mask.
     generator = torch.Generator(device=device).manual_seed(137)
     fresh = torch.Generator(device=device).manual_seed(137)
@@ -411,6 +449,106 @@ def test_gamma_scalar_probability_draw_order(device: str, probability: float) ->
         plan = sample_gamma(batch_size=16, device=device, generator=generator, **kwargs)
         assert torch.equal(plan.exponents, expected)
         assert torch.equal(generator.get_state(), control.get_state())
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize(("endpoint", "toward"), [(0, -1), (0, 1), (1, 0), (1, 2)])
+def test_gamma_scalar_probability_neighbors(device: str, array: bool, endpoint: int, toward: int) -> None:
+    # AX #1078 review 02 F6. The branch depends on the original value even when the mask rounds it.
+    with np.errstate(under="ignore"):
+        value = np.nextafter(np.longdouble(endpoint), np.longdouble(toward))
+    if value == endpoint:
+        pytest.skip("No representable neighbor in this direction")
+    probability = np.asarray(value) if array else value
+    if not 0 <= value <= 1:
+        _check_probability_rejection(device, probability)
+        return
+    generator = torch.Generator(device=device).manual_seed(137)
+    control = generator.clone_state()
+    kwargs: dict[str, Any] = {"batch_size": 4, "device": device, "gamma_range": (125, 200)}
+    cpu_state, cuda_states = torch.get_rng_state(), torch.cuda.get_rng_state_all()
+    expected = torch.empty(4, device=device).uniform_(1.25, 2, generator=control)
+    expected[torch.rand(4, device=device, generator=control) >= float(value)] = 1
+    actual = sample_gamma(generator=generator, **(kwargs | {"p": probability}))
+    same_state = torch.equal(generator.get_state(), control.get_state())
+    following = sample_gamma(generator=generator, **kwargs)
+    reference = sample_gamma(generator=control, **kwargs)
+    assert torch.equal(actual.exponents, expected)
+    assert same_state and torch.equal(following.exponents, reference.exponents)
+    assert torch.equal(generator.get_state(), control.get_state())
+    assert torch.equal(torch.get_rng_state(), cpu_state)
+    assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_gamma_scalar_bounds(device: str) -> None:
+    for bounds in [(np.array(80.0), np.float32(120)), (torch.tensor(80.0), torch.tensor(120.0, device=device))]:
+        generator = torch.Generator(device=device).manual_seed(137)
+        peer = generator.clone_state()
+        kwargs: dict[str, Any] = {"batch_size": 4, "device": device}
+        actual = sample_gamma(generator=generator, **(kwargs | {"gamma_range": bounds}))
+        # Preserve the original dtype's division before uniform_ converts each bound.
+        expected = torch.empty(4, device=device).uniform_(bounds[0] / 100, bounds[1] / 100, generator=peer)
+        expected[torch.rand(4, device=device, generator=peer) >= 0.5] = 1
+        assert torch.equal(actual.exponents, expected)
+        assert torch.equal(generator.get_state(), peer.get_state())
+
+
+def _linked_generator(owner: torch.Generator, method: str) -> torch.Generator:
+    if method == "get":
+        return owner.graphsafe_get_state()
+    linked = torch.Generator(device=owner.device)
+    linked.graphsafe_set_state(owner)
+    return linked
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("method", ["get", "set"])
+@pytest.mark.parametrize("advance", [False, True])
+@pytest.mark.parametrize(
+    ("bounds", "probability"),
+    [
+        ((np.array([80.0]), 120), 0.5),
+        ((80, torch.tensor([120.0])), 1.0),
+        ((torch.tensor(80.0, requires_grad=True), 120), 0.5),
+        ((120, 80), 0.5),
+        ((80, 120), 0.0),
+    ],
+)
+def test_gamma_bad_arguments_preserve_link(
+    method: str, advance: bool, bounds: tuple[object, object], probability: float
+) -> None:
+    # AX #1078 review 02 F7. Equal bytes immediately after validation can hide a broken link.
+    index = torch.cuda.current_device()
+    with torch.random.fork_rng(devices=[index]):
+        default = torch.cuda.default_generators[index]
+        default.manual_seed(137)
+        torch.rand(4, device=default.device, generator=default)
+        owner = default.clone_state()
+        if advance:
+            torch.rand(4, device=owner.device, generator=owner)
+        linked = _linked_generator(owner, method)
+        before = owner.get_state()
+        cpu_state, cuda_state = torch.get_rng_state(), default.get_state()
+        kwargs: dict[str, Any] = {"batch_size": 4, "device": owner.device, "generator": linked}
+        with patch.object(torch.Tensor, "uniform_") as uniform, patch.object(torch, "rand") as select:
+            if probability:
+                with pytest.raises(ValueError, match="Gamma"):
+                    sample_gamma(**(kwargs | {"gamma_range": bounds, "p": probability}))
+            else:
+                assert torch.all(sample_gamma(p=0.0, **kwargs).exponents == 1)
+        uniform.assert_not_called()
+        select.assert_not_called()
+        assert torch.equal(linked.get_state(), before) and torch.equal(owner.get_state(), before)
+        torch.rand(4, device=owner.device, generator=owner)
+        peer = owner.clone_state()
+        assert torch.equal(linked.get_state(), peer.get_state())
+        retry = sample_gamma(**kwargs)
+        control = sample_gamma(**(kwargs | {"generator": peer}))
+        assert torch.equal(retry.exponents, control.exponents)
+        assert torch.equal(linked.get_state(), peer.get_state())
+        assert torch.equal(torch.get_rng_state(), cpu_state) and torch.equal(default.get_state(), cuda_state)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2524,6 +2662,15 @@ def _volume_peak_limits(values: torch.Tensor, workspace: int) -> dict[str, int]:
     return limits
 
 
+def _check_volume_release(before: dict[str, int], released: dict[str, int]) -> None:
+    # A retained allocation is visible even when the peak is missing or a different counter is selected.
+    for counter in ("requested", "allocated"):
+        key = f"{counter}_bytes.all.current"
+        start, end = before.get(key, 0), released.get(key, 0)
+        if start > 0 and end > 0:
+            assert end == start, f"{counter} drift"
+
+
 def _check_volume_cuda_peak(values: torch.Tensor, plan: GammaPlan, expected: torch.Tensor, workspace: int) -> bool:
     # Collect cycles from earlier tests before fixing the live allocation baseline.
     gc.collect()
@@ -2546,15 +2693,13 @@ def _check_volume_cuda_peak(values: torch.Tensor, plan: GammaPlan, expected: tor
         del output
         released = _volume_cuda_stats()
         assert torch.equal(values, original) and torch.equal(plan.exponents, exponents), "ownership"
+        _check_volume_release(before, released)
         for counter, budget in limits.items():
             delta = _volume_peak_delta(before, after, counter)
             if delta is None:
                 continue
             assert values.nbytes <= delta <= budget
-            key = f"{counter}_bytes.all.current"
-            current = released.get(key)
-            if current:
-                assert current == before[key], "drift"
+            if released.get(f"{counter}_bytes.all.current", 0) > 0:
                 break
         else:
             # Missing release data invalidates this measurement, never the remaining replay checks.
@@ -2633,6 +2778,35 @@ def test_gamma_volume_peak_incomplete_read(
     ):
         assert _run_volume_peak(4, "dense", torch.float32, monkeypatch) is alternate
     assert calls.call_count == 2 and stats.call_count == len(samples)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cycle", [0, 1])
+@pytest.mark.parametrize("counter", ["requested", "allocated"])
+@pytest.mark.parametrize("calibration", [False, True])
+@pytest.mark.parametrize("missing", [None, 0])
+@pytest.mark.parametrize("alternate", [False, True])
+def test_gamma_volume_peak_drift_with_incomplete_peaks(
+    cycle: int, counter: str, calibration: bool, missing: int | None, alternate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # AX #1078 review 02 F3. The other counter can be absent or yield a complete measurement.
+    samples = _volume_peak_samples()
+    if not alternate:
+        samples = [{key: value for key, value in sample.items() if key.startswith(counter)} for sample in samples]
+    read = 1 if calibration else 4 + 3 * cycle
+    peak = f"{counter}_bytes.all.peak"
+    if missing is None:
+        del samples[read][peak]
+    else:
+        samples[read][peak] = missing
+    samples[5 + 3 * cycle][f"{counter}_bytes.all.current"] += 256
+    with (
+        patch.object(torch.cuda, "memory_stats", side_effect=samples) as stats,
+        patch.object(gamma, "apply_gamma", wraps=gamma.apply_gamma) as calls,
+        pytest.raises(AssertionError, match="drift"),
+    ):
+        _run_volume_peak(4, "dense", torch.float32, monkeypatch)
+    assert calls.call_count == cycle + 1 and stats.call_count == 6 + 3 * cycle
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -57,7 +57,7 @@ def _sampling_default(device: torch.device | str, generator: torch.Generator) ->
     return torch.cuda.default_generators[index]
 
 
-def _scalar_probability(value: object, device: torch.device) -> float:
+def _scalar_probability(value: object, device: torch.device) -> float | np.longdouble:
     if isinstance(value, torch.Tensor):
         if value.device.type != "cpu" and (
             value.device.type != device.type or _cuda_index(value.device) != _cuda_index(device)
@@ -66,8 +66,30 @@ def _scalar_probability(value: object, device: torch.device) -> float:
         if value.ndim == 0 and not value.is_complex():
             return float(value.item())
     elif isinstance(value, (np.ndarray, np.generic)) and value.ndim == 0 and value.dtype.kind in "biuf":
-        return float(value)
+        # NumPy preserves longdouble here. Narrowing can turn an interior probability into an endpoint.
+        return value.item()
     raise ValueError("Gamma requires a real scalar probability.")
+
+
+def _bound_value(value: object) -> float | np.longdouble:
+    if isinstance(value, (float, int)):
+        return value
+    if isinstance(value, torch.Tensor):
+        if value.ndim == 0 and not value.is_complex() and not value.requires_grad:
+            scalar = value.item()
+            if isinstance(scalar, (int, float)):
+                return scalar
+    elif isinstance(value, (np.ndarray, np.generic)) and value.ndim == 0 and value.dtype.kind in "biuf":
+        return value.item()
+    raise ValueError("Gamma requires real scalar bounds without gradients.")
+
+
+def _scaled_bounds(bounds: tuple[float, float]) -> tuple[float, float]:
+    low, high = bounds
+    if not 1 <= _bound_value(low) <= _bound_value(high) <= _FLOAT32_MAX:
+        raise ValueError("Gamma requires 1 <= low <= high within float32 range.")
+    # Scale in the input dtype as before, then finish argument conversion before touching the generator.
+    return float(low / 100), float(high / 100)
 
 
 def sample_gamma(
@@ -85,10 +107,12 @@ def sample_gamma(
         batch_size (int): Number of images or volumes in the batch.
         device (torch.device | str): CPU or CUDA device of the batch and generator.
         generator (torch.Generator): Private generator for exponents and selection. The default generators,
-            including the one returned by torch.manual_seed, are rejected. A CUDA handle that may share the
-            default stream's state is isolated before drawing, advancing only the supplied handle.
+            including the one returned by torch.manual_seed, are rejected. Before drawing on CUDA, the
+            supplied generator takes a private copy of its current state. Other generators that shared
+            the state stop following it. Validation errors and p=0 leave these links intact.
         gamma_range (tuple[float, float]): Ordered bounds in the same units as RandomGamma. Divide by 100 for
-            the uniform exponent range. Both bounds must be at least 1 and fit in float32. Defaults to (80, 120).
+            the uniform exponent range. Both must be real scalars without gradients, at least 1
+            and within float32 range. Defaults to (80, 120).
         p (float): Scalar probability of adjusting each item, in [0, 1]. Scalar tensors must be on the CPU
             or the batch device. Zero consumes no random numbers. Defaults to 0.5.
 
@@ -113,26 +137,21 @@ def sample_gamma(
     default = _sampling_default(device, generator)
     if generator is default:
         raise ValueError("Gamma sampling requires a private torch.Generator.")
-    if not isinstance(p, (float, int)):
-        p = _scalar_probability(p, generator.device)
-    low, high = gamma_range
-    if not 1 <= low <= high <= _FLOAT32_MAX or not 0 <= p <= 1:
-        raise ValueError("Gamma requires 1 <= low <= high within float32 range and scalar 0 <= p <= 1.")
+    probability = p if isinstance(p, (float, int)) else _scalar_probability(p, generator.device)
+    if not 0 <= probability <= 1:
+        raise ValueError("Gamma requires a scalar probability in [0, 1].")
+    low, high = _scaled_bounds(gamma_range)
 
     exponents = torch.empty(batch_size, device=device, dtype=torch.float32)
-    if p == 0:
+    if probability == 0:
         return GammaPlan(exponents.fill_(1))
-    # CUDA graphsafe handles can share offset storage. Equal seed and offset alone cannot prove aliasing.
-    if (
-        default is not torch.default_generator
-        and generator.initial_seed() == default.initial_seed()
-        and generator.get_offset() == default.get_offset()
-    ):
+    if default is not torch.default_generator:
+        # CUDA graphsafe handles can share mutable state. Offset comparisons race with other draws.
         generator.graphsafe_set_state(generator.clone_state())
-    exponents.uniform_(low / 100, high / 100, generator=generator)
-    if p < 1:
+    exponents.uniform_(low, high, generator=generator)
+    if probability < 1:
         draws = torch.rand(batch_size, device=device, dtype=torch.float32, generator=generator)
-        exponents.masked_fill_(draws >= p, 1)
+        exponents.masked_fill_(draws >= float(probability), 1)
     return GammaPlan(exponents)
 
 

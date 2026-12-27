@@ -8,6 +8,7 @@ import logging
 import sys
 from contextlib import contextmanager
 from importlib import import_module
+from importlib.machinery import PathFinder
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -16,7 +17,7 @@ import torch
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
-    from types import ModuleType
+    from types import FrameType, ModuleType
 
 _THREADS = 256
 _BLOCK_BYTES = 4096
@@ -26,6 +27,25 @@ _ARGUMENT_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_u
 _LOGGER = logging.getLogger(__name__)
 _LOCK = Lock()
 _INTERNAL = "cuda.bindings._internal"
+_DYNAMIC_LIBS = "cuda.pathfinder._dynamic_libs"
+_PLATFORM_LOADER = "load_dl_windows" if sys.platform == "win32" else "load_dl_linux"
+_REQUIRED_SUBMODULES = {
+    ("cuda.bindings", "utils"),
+    (_DYNAMIC_LIBS, _PLATFORM_LOADER),
+    ("cuda.pathfinder._binaries", "supported_nvidia_binaries"),
+    ("cuda.pathfinder._binaries", "windows_nsight"),
+    ("cuda.pathfinder._utils", "windows_arch"),
+}
+_REQUIRED_SYMBOLS = {
+    ("cuda.bindings._version", "__version__"),
+    ("cuda.bindings.utils", "_add_cuda_native_handle_getter"),
+    ("cuda.pathfinder", "load_nvidia_dynamic_lib"),
+    (f"{_DYNAMIC_LIBS}.platform_loader", "LOADER"),
+    (f"{_DYNAMIC_LIBS}.load_dl_common", "DynamicLibNotFoundError"),
+    (f"{_DYNAMIC_LIBS}.search_steps", "derive_ctk_root"),
+    ("cuda.pathfinder._utils.windows_arch", "windows_machine_arch"),
+    ("cuda.pathfinder._binaries.supported_nvidia_binaries", "SUPPORTED_BINARIES"),
+}
 _REQUIRED_DRIVER_ATTRS = ("cuModuleLoadData", "cuModuleGetFunction", "cuLaunchKernel", "cuModuleUnload")
 _REQUIRED_NVRTC_ATTRS = (
     "nvrtcCreateProgram",
@@ -173,54 +193,59 @@ def _is_cuda_package(name: str) -> bool:
     )
 
 
-def _matches_cuda_module_path(name: str, path: Path) -> bool:
+def _cuda_module_paths(name: str, path: str | None) -> list[str]:
+    # A failed initializer can already have disappeared. Do not import it again to find its children.
     roots = getattr(sys.modules.get("cuda"), "__path__", ())
-    parts = name.split(".")[1:]
-    if not parts:
-        return any(path == Path(root) / "__init__.py" for root in roots)
-    for root in roots:
-        folder = Path(root, *parts)
-        if path.parent == folder and path.name == "__init__.py":
-            return True
-        if path.parent == folder.parent and path.name.partition(".")[0] == parts[-1]:
-            return True
-    return False
+    folders = [Path(root, *name.split(".")[1:]) for root in roots]
+    if path:
+        return [str(folder) for folder in folders if Path(path) in (folder / "__init__.py", folder.with_suffix(".py"))]
+    # Namespace packages have no file. Iterating a dynamic namespace can look up an already removed parent.
+    locations = getattr(sys.modules.get(name), "__path__", ())
+    known = getattr(locations, "_path", locations)
+    return [str(folder) for folder in folders if str(folder) in known]
 
 
 def _missing_cuda_symbol(error: ImportError) -> bool:
     parent = error.name or ""
-    if not _is_cuda_package(parent):
+    prefix, _, rest = str(error).partition("'")
+    symbol, _, source = rest.partition("' from ")
+    pair = (parent, symbol)
+    if prefix != "cannot import name " or (pair not in _REQUIRED_SUBMODULES and pair not in _REQUIRED_SYMBOLS):
         return False
-    message = str(error)
-    if not message.startswith("cannot import name '"):
+    origin = error.path or "unknown location"
+    if source not in (
+        f"'{parent}' ({origin})",
+        f"partially initialized module '{parent}' (most likely due to a circular import) ({origin})",
+    ):
         return False
-    expected_from = (f"' from '{parent}'", f"' from partially initialized module '{parent}'")
-    if not any(marker in message for marker in expected_from):
+    paths = _cuda_module_paths(parent, error.path)
+    if not paths:
         return False
-    if error.path:
-        return _matches_cuda_module_path(parent, Path(error.path))
-    return "cuda" in sys.modules and message.endswith(" (unknown location)")
+    module = sys.modules.get(parent)
+    if module is not None and symbol in vars(module):
+        return False
+    if pair in _REQUIRED_SUBMODULES:
+        return PathFinder.find_spec(symbol, paths) is None
+    return module is not None
 
 
-def _deepest_frame_module(error: BaseException) -> str:
+def _failure_frame(error: BaseException) -> FrameType | None:
     tb = error.__traceback__
     while tb is not None and tb.tb_next is not None:
         tb = tb.tb_next
-    if tb is None:
-        return ""
-    name = tb.tb_frame.f_globals.get("__name__")
-    return name if isinstance(name, str) else ""
+    return tb.tb_frame if tb is not None else None
 
 
 def _missing_cython_symbol(error: ImportError) -> bool:
     # Cython's __Pyx_ImportFrom raises ImportError("cannot import name <symbol>")
     # without populating name/path; identify the failing CUDA module from the frame.
-    message = str(error)
-    prefix = "cannot import name "
-    if not message.startswith(prefix):
+    frame = _failure_frame(error)
+    if frame is None or error.name is not None or error.path is not None:
         return False
-    symbol = message.removeprefix(prefix)
-    return symbol.isidentifier() and _is_cuda_package(_deepest_frame_module(error))
+    return (frame.f_globals.get("__name__"), str(error)) in {
+        ("cuda.bindings.driver", "cannot import name _add_cuda_native_handle_getter"),
+        ("cuda.bindings._internal.driver", "cannot import name load_nvidia_dynamic_lib"),
+    }
 
 
 def _binding_unavailable(module: str, error: ImportError, caller_error: BaseException | None) -> bool:
@@ -295,11 +320,33 @@ def _require_callables(module: ModuleType, names: tuple[str, ...]) -> None:
             raise _UnavailableError(f"{module.__name__} does not expose {name}")
 
 
+def _missing_loader_method(error: AttributeError, caller_error: BaseException | None) -> bool:
+    # A successful first lookup never needs the other methods. Only inspect the failed access.
+    if error.__cause__ is not None or (error.__context__ is not None and error.__context__ is not caller_error):
+        return False
+    frame = _failure_frame(error)
+    loader = sys.modules.get(f"{_DYNAMIC_LIBS}.{_PLATFORM_LOADER}")
+    return (
+        frame is not None
+        and frame.f_globals.get("__name__") == f"{_DYNAMIC_LIBS}.load_nvidia_dynamic_lib"
+        and frame.f_code.co_name in ("_load_lib_no_cache", "_load_driver_lib_no_cache")
+        and loader is not None
+        and frame.f_globals.get("LOADER") is error.obj is loader
+        and error.name in ("check_if_already_loaded_from_elsewhere", "load_with_abs_path", "load_with_system_search")
+        and error.name not in vars(loader)
+    )
+
+
 @contextmanager
 def _setup_calls(not_found: type[Exception]) -> Generator[None]:
     """Translate only optional component failures. Cleanup and execution are outside this scope."""
+    caller_error = sys.exception()
     try:
         yield
+    except AttributeError as error:
+        if not _missing_loader_method(error, caller_error):
+            raise
+        raise _UnavailableError(str(error)) from error
     except not_found as error:
         if error.__cause__ is not None:
             raise

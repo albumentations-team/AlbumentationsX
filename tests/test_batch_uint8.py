@@ -9,7 +9,7 @@ import sys
 from collections.abc import Iterator
 from importlib import import_module
 from pathlib import Path
-from types import FunctionType, SimpleNamespace
+from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -549,6 +549,8 @@ def cuda_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
         ("cuda.pathfinder._binaries", "supported_nvidia_binaries", "missing", True),
         ("cuda.pathfinder._binaries", "windows_nsight", "missing", True),
         ("cuda.pathfinder._utils", "windows_arch", "missing", True),
+        ("cuda.bindings", "unknown_attribute", "missing", False),
+        ("cuda.pathfinder._dynamic_libs", "utils", "missing", False),
         ("cuda.bindings_extra", "utils", "missing", False),
         ("cuda.pathfinder_extra", "load_dl_linux", "missing", False),
         ("cuda.unrelated", "utils", "missing", False),
@@ -571,6 +573,64 @@ def test_nvrtc_missing_from_import(
     target = "cuda.pathfinder" if package == "pathfinder" else "cuda.bindings.driver"
     _check_import_failure(loaders[target], caught.value, recover=recover)
     assert sys.modules["cuda"].attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("parent", "symbol"),
+    [
+        ("bindings.utils", "_add_cuda_native_handle_getter"),
+        ("pathfinder", "load_nvidia_dynamic_lib"),
+        ("bindings._version", "__version__"),
+        ("pathfinder._dynamic_libs.platform_loader", "LOADER"),
+        ("pathfinder._dynamic_libs.load_dl_common", "DynamicLibNotFoundError"),
+        ("pathfinder._dynamic_libs.search_steps", "derive_ctk_root"),
+        ("pathfinder._utils.windows_arch", "windows_machine_arch"),
+        ("pathfinder._binaries.supported_nvidia_binaries", "SUPPORTED_BINARIES"),
+    ],
+)
+@pytest.mark.parametrize("present", [False, True])
+def test_nvrtc_from_import_requires_missing_attribute(
+    loaders: dict[str, Mock], cuda_package: Path, parent: str, symbol: str, *, present: bool
+) -> None:
+    module = cuda_package.joinpath(*parent.split("."))
+    if parent in ("bindings.utils", "pathfinder"):
+        module.mkdir(parents=True)  # Namespace packages without __init__.py.
+    else:
+        module.parent.mkdir(parents=True)
+        module.with_suffix(".py").touch()
+    (cuda_package / "consumer.py").write_text(f"from cuda.{parent} import {symbol}")
+    with pytest.raises(ImportError) as caught:
+        import_module("cuda.consumer")
+    assert caught.value.name == f"cuda.{parent}"
+    if present:
+        # The same message is insufficient evidence if the module actually exports the name.
+        setattr(sys.modules[f"cuda.{parent}"], symbol, object())
+    target = "cuda.pathfinder" if parent.startswith("pathfinder") else "cuda.bindings.driver"
+    _check_import_failure(loaders[target], caught.value, recover=not present)
+
+
+def test_nvrtc_nested_import_retry(loaders: dict[str, Mock], cuda_package: Path) -> None:
+    package = cuda_package / "bindings" / "utils"
+    package.mkdir(parents=True)
+    init = package / "__init__.py"
+    counter = "import cuda\ncuda.attempts += 1\n"
+    init.write_text(counter + "from cuda.bindings.utils import unknown_attribute")
+    driver = loaders["cuda.bindings.driver"]
+
+    def load_driver() -> Mock:
+        import_module("cuda.bindings.utils")
+        return driver.return_value
+
+    driver.side_effect = load_driver
+    device = torch.device("cuda:0")
+    for attempt in (1, 2):
+        with pytest.raises(ImportError, match="unknown_attribute"):
+            cuda._kernel(device)
+        assert device not in cuda._KERNELS and sys.modules["cuda"].attempts == attempt
+    init.write_text(counter)
+    kernel = cuda._kernel(device)
+    assert kernel is not None and cuda._kernel(device) is kernel
+    assert sys.modules["cuda"].attempts == 3
 
 
 @pytest.mark.parametrize(
@@ -645,27 +705,27 @@ def test_nvrtc_from_import_in_exception_handler(
     loader.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", ["foreign", "memory", "io", "mismatched_parent"])
-def test_nvrtc_from_import_preserves_other_errors(
-    loaders: dict[str, Mock], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    package = tmp_path / "bindings"
+@pytest.mark.parametrize("failure", ["missing", "present", "foreign", "memory", "io", "mismatched_parent"])
+def test_nvrtc_from_import_preserves_other_errors(loaders: dict[str, Mock], cuda_package: Path, failure: str) -> None:
+    package = cuda_package / "bindings"
     package.mkdir()
     init = package / "__init__.py"
     init.touch()
-    monkeypatch.setitem(sys.modules, "cuda", SimpleNamespace(__path__=[str(tmp_path)]))
-    path = tmp_path / "other" / "__init__.py" if failure == "foreign" else init
+    import_module("cuda")
+    path = cuda_package / "other" / "__init__.py" if failure == "foreign" else init
     message = (
         "cannot import name 'utils' from 'other'"
         if failure == "mismatched_parent"
         else "cannot import name 'utils' from 'cuda.bindings'"
     )
-    error = ImportError(message, name="cuda.bindings", path=str(path))
-    if failure == "memory":
+    error = ImportError(f"{message} ({path})", name="cuda.bindings", path=str(path))
+    if failure == "present":
+        (package / "utils.py").write_text("raise ImportError('broken module')")
+    elif failure == "memory":
         error.__cause__ = MemoryError()
     elif failure == "io":
         error.__cause__ = OSError(errno.EIO, "read failed")
-    _check_import_failure(loaders["cuda.bindings.driver"], error, recover=False)
+    _check_import_failure(loaders["cuda.bindings.driver"], error, recover=failure == "missing")
 
 
 def test_nvrtc_broken_present_submodule_propagates(loaders: dict[str, Mock], cuda_package: Path) -> None:
@@ -682,7 +742,10 @@ def test_nvrtc_broken_present_submodule_propagates(loaders: dict[str, Mock], cud
     ("origin", "message", "recover"),
     [
         ("cuda.bindings.driver", "cannot import name _add_cuda_native_handle_getter", True),
-        ("cuda.bindings.nvrtc", "cannot import name _helper", True),
+        ("cuda.bindings._internal.driver", "cannot import name load_nvidia_dynamic_lib", True),
+        ("cuda.bindings.driver", "cannot import name load_nvidia_dynamic_lib", False),
+        ("cuda.bindings._internal.driver", "cannot import name _add_cuda_native_handle_getter", False),
+        ("cuda.bindings.nvrtc", "cannot import name _helper", False),
         ("cuda.bindings.driver", "broken module", False),
         ("cuda.bindings.driver", "cannot import name not an identifier", False),
         ("foreign.module", "cannot import name _add_cuda_native_handle_getter", False),
@@ -696,11 +759,9 @@ def test_nvrtc_cython_from_import_checks_origin_module(
         raise ImportError(text)
 
     bound = FunctionType(raise_import_error.__code__, {"__name__": origin, "ImportError": ImportError})
-    try:
+    with pytest.raises(ImportError) as caught:
         bound(message)
-    except ImportError as error:
-        caught = error
-    _check_import_failure(loaders["cuda.bindings.driver"], caught, recover=recover)
+    _check_import_failure(loaders["cuda.bindings.driver"], caught.value, recover=recover)
 
 
 @pytest.mark.parametrize(
@@ -787,6 +848,103 @@ def loaders() -> Iterator[dict[str, Mock]]:
 @pytest.fixture
 def bindings(loaders: dict[str, Mock]) -> tuple[Mock, Mock]:
     return loaders["cuda.bindings.nvrtc"].return_value, loaders["cuda.bindings.driver"].return_value
+
+
+@pytest.fixture
+def pathfinder(cuda_package: Path) -> ModuleType:
+    folder = cuda_package / "pathfinder" / "_dynamic_libs"
+    folder.mkdir(parents=True)
+    loader = "load_dl_windows" if sys.platform == "win32" else "load_dl_linux"
+    (folder / f"{loader}.py").touch()
+    # Real attribute lookups supply the owner, name and traceback Python attaches to AttributeError.
+    (folder / "load_nvidia_dynamic_lib.py").write_text(
+        f"from . import {loader} as LOADER\n"
+        "def _load_lib_no_cache():\n"
+        "    return LOADER.check_if_already_loaded_from_elsewhere() or LOADER.load_with_abs_path()\n"
+        "def _load_driver_lib_no_cache(method='load_with_system_search'):\n"
+        "    return getattr(LOADER, method)()\n"
+    )
+    return import_module("cuda.pathfinder._dynamic_libs.load_nvidia_dynamic_lib")
+
+
+@pytest.mark.parametrize("missing", ["empty", "check", "absolute", "system", "unused"])
+def test_nvrtc_pathfinder_loader_method(bindings: tuple[Mock, Mock], pathfinder: ModuleType, missing: str) -> None:
+    rtc, driver = bindings
+    loader = pathfinder.LOADER
+    if missing not in ("empty", "check"):
+        loader.check_if_already_loaded_from_elsewhere = Mock(return_value=missing == "unused")
+    if missing not in ("empty", "absolute", "unused"):
+        loader.load_with_abs_path = Mock()
+    if missing not in ("empty", "system", "unused"):
+        loader.load_with_system_search = Mock()
+    device = torch.device("cuda:0")
+    call = driver.cuModuleLoadData if missing == "system" else rtc.nvrtcCreateProgram
+    lookup = pathfinder._load_driver_lib_no_cache if missing == "system" else pathfinder._load_lib_no_cache
+
+    def prepare(*_args: object) -> Any:
+        lookup()
+        return call.return_value
+
+    call.side_effect = prepare
+    caller = LookupError("caller")
+    try:
+        raise caller
+    except LookupError:
+        first = cuda._kernel(device)
+        assert (first is not None) == (missing == "unused")
+        assert cuda._kernel(device) is first and cuda._KERNELS[device] is first
+        assert sys.exception() is caller
+    call.assert_called_once()
+    call.side_effect = None
+    assert cuda._kernel(torch.device("cuda:1")) is not None
+
+
+@pytest.mark.parametrize("failure", ["owner", "name", "frame", "body", "initializer", "cause", "memory", "io"])
+def test_nvrtc_pathfinder_loader_error_propagates(
+    bindings: tuple[Mock, Mock], pathfinder: ModuleType, cuda_package: Path, failure: str
+) -> None:
+    rtc, _ = bindings
+    device = torch.device("cuda:0")
+    loader = pathfinder.LOADER
+    lookup = pathfinder._load_driver_lib_no_cache
+    if failure == "owner":
+        vars(pathfinder)["LOADER"] = ModuleType(loader.__name__)
+    elif failure == "body":
+
+        def broken_loader() -> None:
+            loader.load_with_abs_path()
+
+        loader.load_with_system_search = broken_loader
+    elif failure == "initializer":
+        (cuda_package / "broken.py").write_text("raise AttributeError('initializer')")
+
+    def prepare(*_args: object) -> None:
+        if failure == "name":
+            lookup("unknown_method")
+        elif failure == "frame":
+            loader.load_with_system_search()
+        elif failure == "initializer":
+            import_module("cuda.broken")
+        elif failure in ("memory", "io"):
+            try:
+                raise MemoryError if failure == "memory" else OSError(errno.EIO, "read failed")
+            except (MemoryError, OSError):
+                lookup()
+        else:
+            try:
+                lookup()
+            except AttributeError as error:
+                if failure == "cause":
+                    raise error from MemoryError()
+                raise
+
+    rtc.nvrtcCreateProgram.side_effect = prepare
+    for _ in range(2):
+        with pytest.raises(AttributeError):
+            cuda._kernel(device)
+        assert device not in cuda._KERNELS
+    rtc.nvrtcCreateProgram.side_effect = None
+    assert cuda._kernel(device) is not None
 
 
 @pytest.mark.parametrize(

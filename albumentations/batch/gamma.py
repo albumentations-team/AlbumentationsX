@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from albucore import apply_uint8_lut
 from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
@@ -32,6 +33,43 @@ class GammaPlan:
     exponents: torch.Tensor
 
 
+def _sampling_default(device: torch.device | str, generator: torch.Generator) -> torch.Generator:
+    if not isinstance(generator, torch.Generator):
+        raise TypeError("Gamma sampling requires an explicit torch.Generator.")
+    actual = generator.device
+    if actual.type != "cuda":
+        if actual.type != "cpu" or torch.device(device).type != "cpu":
+            raise ValueError("Gamma requires a generator on the batch's CPU or CUDA device.")
+        return torch.default_generator
+    index = _cuda_index(actual)
+    if device != actual:
+        target = torch.device(device)
+        # torch.device can narrow an explicit ordinal, e.g. cuda:256 becomes cuda:0.
+        if (
+            target.type != "cuda"
+            or _cuda_index(target) != index
+            or (isinstance(device, str) and ":" in device and device != f"cuda:{index}")
+        ):
+            raise ValueError("Gamma generator and batch must use the same CUDA device.")
+    if not torch.cuda.default_generators:
+        # Creating a generator with an explicit ordinal need not initialize the Python defaults.
+        torch.cuda.init()
+    return torch.cuda.default_generators[index]
+
+
+def _scalar_probability(value: object, device: torch.device) -> float:
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "cpu" and (
+            value.device.type != device.type or _cuda_index(value.device) != _cuda_index(device)
+        ):
+            raise ValueError("Gamma requires a scalar probability on the CPU or the batch device.")
+        if value.ndim == 0 and not value.is_complex():
+            return float(value.item())
+    elif isinstance(value, (np.ndarray, np.generic)) and value.ndim == 0 and value.dtype.kind in "biuf":
+        return float(value)
+    raise ValueError("Gamma requires a real scalar probability.")
+
+
 def sample_gamma(
     *,
     batch_size: int,
@@ -46,16 +84,19 @@ def sample_gamma(
     Args:
         batch_size (int): Number of images or volumes in the batch.
         device (torch.device | str): CPU or CUDA device of the batch and generator.
-        generator (torch.Generator): Generator used for both selection and exponents.
+        generator (torch.Generator): Private generator for exponents and selection. The default generators,
+            including the one returned by torch.manual_seed, are rejected. A CUDA handle that may share the
+            default stream's state is isolated before drawing, advancing only the supplied handle.
         gamma_range (tuple[float, float]): Ordered bounds in the same units as RandomGamma. Divide by 100 for
             the uniform exponent range. Both bounds must be at least 1 and fit in float32. Defaults to (80, 120).
-        p (float): Scalar probability of adjusting each item, in [0, 1]. Defaults to 0.5.
+        p (float): Scalar probability of adjusting each item, in [0, 1]. Scalar tensors must be on the CPU
+            or the batch device. Zero consumes no random numbers. Defaults to 0.5.
 
     Returns:
         GammaPlan: Exponents on the requested device, with 1 for unselected items.
 
     Raises:
-        ValueError: If the batch size, range, probability or generator device is invalid.
+        ValueError: If the batch size, range, probability or generator device is invalid or the generator is global.
         TypeError: If the generator is missing or has the wrong type.
 
     Examples:
@@ -69,27 +110,28 @@ def sample_gamma(
     """
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
         raise ValueError("Gamma requires a positive batch size.")
+    default = _sampling_default(device, generator)
+    if generator is default:
+        raise ValueError("Gamma sampling requires a private torch.Generator.")
+    if not isinstance(p, (float, int)):
+        p = _scalar_probability(p, generator.device)
     low, high = gamma_range
-    # A one-element tensor can pass a truth check and later broadcast the selection mask.
-    if not 1 <= low <= high <= _FLOAT32_MAX or getattr(p, "ndim", 0) != 0 or not 0 <= p <= 1:
+    if not 1 <= low <= high <= _FLOAT32_MAX or not 0 <= p <= 1:
         raise ValueError("Gamma requires 1 <= low <= high within float32 range and scalar 0 <= p <= 1.")
-    if not isinstance(generator, torch.Generator):
-        raise TypeError("Gamma sampling requires an explicit torch.Generator.")
-    target = torch.device(device)
-    if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
-        raise ValueError("Gamma requires a generator on the batch's CPU or CUDA device.")
-    if target.type == "cuda":
-        index = _cuda_index(generator.device)
-        # torch.device can narrow an explicit ordinal, e.g. cuda:256 becomes cuda:0.
-        if _cuda_index(target) != index or (isinstance(device, str) and ":" in device and device != f"cuda:{index}"):
-            raise ValueError("Gamma generator and batch must use the same CUDA device.")
 
-    exponents = torch.empty(batch_size, device=target, dtype=torch.float32)
+    exponents = torch.empty(batch_size, device=device, dtype=torch.float32)
     if p == 0:
         return GammaPlan(exponents.fill_(1))
+    # CUDA graphsafe handles can share offset storage. Equal seed and offset alone cannot prove aliasing.
+    if (
+        default is not torch.default_generator
+        and generator.initial_seed() == default.initial_seed()
+        and generator.get_offset() == default.get_offset()
+    ):
+        generator.graphsafe_set_state(generator.clone_state())
     exponents.uniform_(low / 100, high / 100, generator=generator)
     if p < 1:
-        draws = torch.rand(batch_size, device=target, dtype=torch.float32, generator=generator)
+        draws = torch.rand(batch_size, device=device, dtype=torch.float32, generator=generator)
         exponents.masked_fill_(draws >= p, 1)
     return GammaPlan(exponents)
 

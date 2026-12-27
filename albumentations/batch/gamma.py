@@ -15,7 +15,8 @@ from torch.utils.dlpack import from_dlpack
 if TYPE_CHECKING:
     from types import ModuleType
 
-_BATCH_RANKS = (4, 5)
+_IMAGE_RANK = 4
+_BATCH_RANKS = (_IMAGE_RANK, 5)
 _IMAGE_DTYPES = (torch.uint8, torch.float16, torch.float32)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 
@@ -131,7 +132,8 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
     """
     dtype = values.dtype
     device = values.device
-    if values.ndim not in _BATCH_RANKS or dtype not in _IMAGE_DTYPES or device.type not in {"cpu", "cuda"}:
+    rank = values.ndim
+    if rank not in _BATCH_RANKS or dtype not in _IMAGE_DTYPES or device.type not in {"cpu", "cuda"}:
         raise ValueError("Gamma requires a uint8, float16 or float32 BCHW or BCDHW batch on CPU or CUDA.")
     exponents = plan.exponents
     if exponents.shape != (values.size(0),) or exponents.dtype != torch.float32 or exponents.device != device:
@@ -145,7 +147,7 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
         return _apply_uint8(values, exponents)
     if dtype == torch.float16 and device.type == "cpu":
         return _apply_cpu_half(values, exponents)
-    powers = exponents.view((values.size(0),) + (1,) * (values.ndim - 1))
+    powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
     if dtype == torch.float32:
         return values.pow(powers)
     # Let CUDA promote each element for pow without materializing an FP32 image batch.

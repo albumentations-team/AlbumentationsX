@@ -36,15 +36,113 @@ _REQUIRED_SUBMODULES = {
     ("cuda.pathfinder._binaries", "windows_nsight"),
     ("cuda.pathfinder._utils", "windows_arch"),
 }
-_REQUIRED_SYMBOLS = {
-    ("cuda.bindings._version", "__version__"),
-    ("cuda.bindings.utils", "_add_cuda_native_handle_getter"),
-    ("cuda.pathfinder", "load_nvidia_dynamic_lib"),
-    (f"{_DYNAMIC_LIBS}.platform_loader", "LOADER"),
-    (f"{_DYNAMIC_LIBS}.load_dl_common", "DynamicLibNotFoundError"),
-    (f"{_DYNAMIC_LIBS}.search_steps", "derive_ctk_root"),
-    ("cuda.pathfinder._utils.windows_arch", "windows_machine_arch"),
-    ("cuda.pathfinder._binaries.supported_nvidia_binaries", "SUPPORTED_BINARIES"),
+# Exact from-imports during initialization of bindings 13.5.1 and pathfinder 1.10.2.
+# Both packages eagerly import their public APIs, even when only the driver is needed.
+# An unrecognized name may be a bug in a working package and must remain retryable.
+_REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
+    "cuda.bindings._version": ("__version__",),
+    "cuda.bindings.utils": ("_add_cuda_native_handle_getter",),
+    "cuda.bindings.utils._envvar": ("envvar_bool",),
+    "cuda.bindings.utils._nvvm_utils": ("check_nvvm_compiler_options",),
+    "cuda.bindings.utils._ptx_utils": ("get_minimal_required_cuda_ver_from_ptx_ver", "get_ptx_ver"),
+    "cuda.bindings.utils._version_check": ("warn_if_cuda_major_version_mismatch",),
+    "cuda.pathfinder": ("load_nvidia_dynamic_lib",),
+    "cuda.pathfinder._binaries.find_nvidia_binary_utility": ("find_nvidia_binary_utility",),
+    "cuda.pathfinder._binaries.supported_nvidia_binaries": ("SUPPORTED_BINARIES",),
+    f"{_DYNAMIC_LIBS}.canary_probe": ("resolve_ctk_root_via_canary",),
+    f"{_DYNAMIC_LIBS}.descriptor_catalog": ("DESCRIPTOR_CATALOG", "DescriptorSpec", "LibRules"),
+    f"{_DYNAMIC_LIBS}.lib_descriptor": ("LIB_DESCRIPTORS", "LibDescriptor"),
+    f"{_DYNAMIC_LIBS}.load_dl_common": (
+        "DynamicLibNotAvailableError",
+        "DynamicLibNotFoundError",
+        "DynamicLibUnknownError",
+        "LoadedDL",
+        "load_dependencies",
+    ),
+    f"{_DYNAMIC_LIBS}.load_nvidia_dynamic_lib": ("load_nvidia_dynamic_lib",),
+    f"{_DYNAMIC_LIBS}.platform_loader": ("LOADER",),
+    f"{_DYNAMIC_LIBS}.search_platform": (
+        "FindResult",
+        "NotFound",
+        "SearchContext",
+        "find_lib_in_dir",
+        "find_lib_in_site_packages",
+        "search_context",
+    ),
+    f"{_DYNAMIC_LIBS}.search_steps": (
+        "EARLY_FIND_STEPS",
+        "FindResult",
+        "LATE_FIND_STEPS",
+        "NotFound",
+        "SearchContext",
+        "derive_ctk_root",
+        "find_via_ctk_root",
+        "first_hit",
+        "run_find_steps",
+    ),
+    f"{_DYNAMIC_LIBS}.subprocess_protocol": (
+        "DYNAMIC_LIB_SUBPROCESS_CWD",
+        "DynamicLibSubprocessPayload",
+        "MODE_CANARY",
+        "STATUS_OK",
+        "build_dynamic_lib_subprocess_command",
+        "parse_dynamic_lib_subprocess_payload",
+    ),
+    f"{_DYNAMIC_LIBS}.supported_nvidia_libs": ("ALL_AVAILABLE_LIBNAMES", "SUPPORTED_LIBNAMES"),
+    "cuda.pathfinder._headers.find_nvidia_headers": (
+        "LocatedHeaderDir",
+        "find_nvidia_header_directory",
+        "locate_nvidia_header_directory",
+    ),
+    "cuda.pathfinder._headers.header_descriptor": (
+        "HEADER_DESCRIPTORS",
+        "platform_include_subdirs",
+        "resolve_conda_anchor",
+        "system_install_dir_patterns",
+    ),
+    "cuda.pathfinder._headers.header_descriptor_catalog": ("HEADER_DESCRIPTOR_CATALOG", "HeaderDescriptorSpec"),
+    "cuda.pathfinder._headers.supported_nvidia_headers": ("SUPPORTED_HEADERS_CTK",),
+    "cuda.pathfinder._static_libs.find_bitcode_lib": (
+        "BitcodeLibNotFoundError",
+        "LocatedBitcodeLib",
+        "SUPPORTED_BITCODE_LIBS",
+        "find_bitcode_lib",
+        "locate_bitcode_lib",
+    ),
+    "cuda.pathfinder._static_libs.find_static_lib": (
+        "LocatedStaticLib",
+        "SUPPORTED_STATIC_LIBS",
+        "StaticLibNotFoundError",
+        "find_static_lib",
+        "locate_static_lib",
+    ),
+    "cuda.pathfinder._static_libs.locate_file": ("locate_file",),
+    "cuda.pathfinder._utils.ctk_root_canary": ("CTK_ROOT_CANARY_ANCHOR_LIBNAMES",),
+    "cuda.pathfinder._utils.env_vars": ("get_conda_prefix", "get_cuda_path_or_home"),
+    "cuda.pathfinder._utils.find_sub_dirs": ("find_sub_dirs_all_sitepackages",),
+    "cuda.pathfinder._utils.found_via": (
+        "FOUND_VIA_CONDA",
+        "FOUND_VIA_CUDA_PATH",
+        "FOUND_VIA_PROGRAM_FILES",
+        "FOUND_VIA_SITE_PACKAGES",
+        "FOUND_VIA_SUPPORTED_INSTALL_DIR",
+        "FOUND_VIA_SYSTEM_CTK_ROOT",
+        "FOUND_VIA_SYSTEM_SEARCH",
+        "FOUND_VIA_WAS_ALREADY_LOADED_FROM_ELSEWHERE",
+    ),
+    "cuda.pathfinder._utils.path_sort": ("numeric_aware_path_sort_key",),
+    "cuda.pathfinder._utils.platform_aware": (
+        "LINUX",
+        "OsName",
+        "Platform",
+        "WINDOWS_ARM64",
+        "WINDOWS_X64",
+        "WindowsArch",
+        "current_platform",
+    ),
+    "cuda.pathfinder._utils.resolve_path": ("resolve_path",),
+    "cuda.pathfinder._utils.windows_arch": ("UnsupportedArchError", "windows_machine_arch"),
+    "cuda.pathfinder._version": ("__version__",),
 }
 _REQUIRED_DRIVER_ATTRS = ("cuModuleLoadData", "cuModuleGetFunction", "cuLaunchKernel", "cuModuleUnload")
 _REQUIRED_NVRTC_ATTRS = (
@@ -210,7 +308,9 @@ def _missing_cuda_symbol(error: ImportError) -> bool:
     prefix, _, rest = str(error).partition("'")
     symbol, _, source = rest.partition("' from ")
     pair = (parent, symbol)
-    if prefix != "cannot import name " or (pair not in _REQUIRED_SUBMODULES and pair not in _REQUIRED_SYMBOLS):
+    if prefix != "cannot import name " or (
+        pair not in _REQUIRED_SUBMODULES and symbol not in _REQUIRED_SYMBOLS.get(parent, ())
+    ):
         return False
     origin = error.path or "unknown location"
     if source not in (
@@ -244,7 +344,10 @@ def _missing_cython_symbol(error: ImportError) -> bool:
         return False
     return (frame.f_globals.get("__name__"), str(error)) in {
         ("cuda.bindings.driver", "cannot import name _add_cuda_native_handle_getter"),
+        ("cuda.bindings.driver", "cannot import name FastEnum"),
+        ("cuda.bindings.nvrtc", "cannot import name FastEnum"),
         ("cuda.bindings._internal.driver", "cannot import name load_nvidia_dynamic_lib"),
+        ("cuda.bindings._internal.nvrtc", "cannot import name load_nvidia_dynamic_lib"),
     }
 
 

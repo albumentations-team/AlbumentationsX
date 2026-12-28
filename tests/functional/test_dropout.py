@@ -1317,6 +1317,37 @@ def test_dropout_visibility_large_integer_centers(start: int, dtype: type[np.gen
             np.testing.assert_array_equal(result, rows[rows[:, 2] == 11], strict=True)
 
 
+@pytest.mark.parametrize(("center", "dtype"), [(2**53, np.int64), (-(2**53 + 4), np.int64), (2**63, np.uint64)])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_inexact_integer_edges(center: int, dtype: type[np.generic], transpose: bool) -> None:
+    # The shared edge center + 1 rounds down to center in float64. The two rows use opposite sides of it.
+    neighbor = np.nextafter(np.float64(center), np.inf)
+    points = np.array([[center, 0, 0], [neighbor, 0, 1], [center, 1, 2], [neighbor, 1, 3], [0, 2, 4], [0.5, 2, 5]])
+    holes = np.array([[center, 0, center + 1, 1], [center + 1, 1, int(neighbor) + 1, 2], [0, 2, 1, 3]], dtype=dtype)
+    if transpose:
+        points = points[:, [1, 0, 2]]
+        holes = holes[:, [1, 0, 3, 2]]
+    points = np.tile(points, (6, 1))
+    points.flags.writeable = holes.flags.writeable = False
+
+    for rectangles, visible in ((holes[:1], [1, 2, 3, 4, 5]), (holes[1:2], [0, 1, 2, 4, 5]), (holes, [1, 2, 5])):
+        for rows in (points[:31], points[:32]):
+            result = fdropout.filter_keypoints_in_holes(rows, rectangles)
+            np.testing.assert_array_equal(result, rows[np.isin(rows[:, 2], visible)], strict=True)
+            assert not np.shares_memory(result, rows)
+
+
+@pytest.mark.skipif(np.finfo(np.longdouble).nmant <= 52, reason="Requires half pixels beyond float64 precision")
+def test_dropout_visibility_extended_precision_literal_edge() -> None:
+    center = 2**52
+    tie = np.longdouble(center) + np.longdouble(0.5)
+    points = np.tile(np.array([[center, 0], [tie, 0]], dtype=np.longdouble), (16, 1))
+    holes = np.array([[center, 0, center + 1, 1], [0, 1, 1, 2]], dtype=np.int64)
+    for rectangles in (holes[:1], holes):
+        result = fdropout.filter_keypoints_in_holes(points, rectangles)
+        np.testing.assert_array_equal(result, points[1::2], strict=True)
+
+
 @pytest.mark.parametrize(
     ("width", "stop", "survivors"),
     [

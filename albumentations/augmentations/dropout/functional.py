@@ -41,6 +41,10 @@ _MAX_INDIVIDUAL_DROPOUT_SLICES = 8
 _MAX_SPARSE_POINTS = 10
 _MAX_SPARSE_HOLES = 16
 _MAX_SPARSE_MASK_POINTS = 16
+# Correcting extreme integer bounds in bulk pays off only for longer point lists.
+_MIN_WIDE_HOLE_POINTS = 32
+# The half-pixel shift is exact for integer edges in (-2**52, 2**52].
+_MAX_FLOAT64_EDGE = 2**52
 # The half-pixel edges of larger frames need more than the float32 significand.
 _MAX_FLOAT32_FRAME = 2**23
 # Copying strided xy columns pays off only when reused across enough comparisons.
@@ -705,8 +709,16 @@ def _filter_single_hole(keypoints: np.ndarray, holes: np.ndarray, shape: tuple[i
 
     x, y = keypoints[:, :2].T
     # Explicit float64 scalars keep half pixels exact even with float16 coordinates.
-    x1, y1 = np.float64(left - 0.5), np.float64(top - 0.5)
-    x2, y2 = np.float64(right - 0.5), np.float64(bottom - 0.5)
+    if shape is None and holes.dtype.itemsize >= 8:
+        if keypoints.dtype.itemsize > 8 and (
+            min(left, top) <= -_MAX_FLOAT64_EDGE or max(right, bottom) > _MAX_FLOAT64_EDGE
+        ):
+            return _filter_sparse_keypoints(keypoints, holes, None)
+        x1, y1 = np.float64(_literal_edge(left)), np.float64(_literal_edge(top))
+        x2, y2 = np.float64(_literal_edge(right)), np.float64(_literal_edge(bottom))
+    else:
+        x1, y1 = np.float64(left - 0.5), np.float64(top - 0.5)
+        x2, y2 = np.float64(right - 0.5), np.float64(bottom - 0.5)
     inside = (x >= x1) & (y >= y1)
     inside &= x <= x2 if shape is not None and right == shape[1] else x < x2
     inside &= y <= y2 if shape is not None and bottom == shape[0] else y < y2
@@ -779,17 +791,32 @@ def _filter_hole_union(keypoints: np.ndarray, edges: np.ndarray) -> np.ndarray:
     return keypoints[covered]
 
 
+def _literal_edge(edge: int) -> float:
+    """Return the first float64 at or above the exact edge minus half a pixel."""
+    if -_MAX_FLOAT64_EDGE < edge <= _MAX_FLOAT64_EDGE:
+        return edge - 0.5
+    # At this scale the representable coordinates are all integral.
+    rounded = float(edge)
+    return math.nextafter(rounded, math.inf) if rounded < edge else rounded
+
+
 def _filter_literal_holes(keypoints: np.ndarray, holes: np.ndarray) -> np.ndarray:
     """Keep shape-free comparisons exact even beyond float64's consecutive integers."""
     if keypoints.dtype.kind in "iu":
         # Integer centers already are pixel indices.
         return _filter_hole_union(keypoints, holes)
-    if holes.dtype.itemsize >= 8 and (holes.min() <= -(2**52) or holes.max() > 2**52):
-        # At this magnitude a half-pixel shift can round back to an integer.
-        return _filter_sparse_keypoints(keypoints, holes, None)
     if len(holes) == 1:
         return _filter_single_hole(keypoints, holes, None)
-    return _filter_hole_union(keypoints, holes - 0.5)
+    if holes.dtype.itemsize < 8 or (holes.min() > -_MAX_FLOAT64_EDGE and holes.max() <= _MAX_FLOAT64_EDGE):
+        return _filter_hole_union(keypoints, holes - 0.5)
+    if len(keypoints) < _MIN_WIDE_HOLE_POINTS or keypoints.dtype.itemsize > 8:
+        return _filter_sparse_keypoints(keypoints, holes, None)
+
+    # Resolve only inexact bounds in Python, once per edge instead of once per point.
+    edges = holes - 0.5
+    extreme = (holes <= -_MAX_FLOAT64_EDGE) | (holes > _MAX_FLOAT64_EDGE)
+    edges[extreme] = [_literal_edge(edge) for edge in holes[extreme].tolist()]
+    return _filter_hole_union(keypoints, edges)
 
 
 def _filter_keypoints_in_holes(

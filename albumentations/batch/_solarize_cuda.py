@@ -12,6 +12,7 @@ from functools import lru_cache
 from importlib import import_module
 from importlib.machinery import PathFinder
 from pathlib import Path
+from struct import Struct
 from threading import Lock, local
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -32,15 +33,16 @@ _pre_dispatch = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", N
 _philox_state = getattr(torch.Generator, "philox_state", None)
 _SOLARIZE, _POSTERIZE, _INVERT, _SAMPLE, _THRESHOLDS, _INVERT_DRAW, _POSTERIZE_DRAW = range(7)
 _NAMES = (b"solarize", b"posterize", b"invert", b"sample_masks", b"thresholds", b"invert_draw", b"posterize_draw")
-_DRAW_TYPES = (
+_POSTERIZE_DRAW_TYPES = (
     ctypes.c_void_p,
     ctypes.c_void_p,
     ctypes.c_ulonglong,
     ctypes.c_float,
     ctypes.c_ulonglong,
     ctypes.c_ulonglong,
+    ctypes.c_uint,
 )
-_POSTERIZE_DRAW_TYPES = (*_DRAW_TYPES, ctypes.c_uint)
+_INVERT_VALUES = Struct("@QQQf4xQQ")
 _THRESHOLD_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_double)
 _PACKED_RANGES = 8
 _U64 = (1 << 64) - 1
@@ -772,34 +774,60 @@ def reserve_draw(
     return p, seed.item() & _U64, offset.item() & _U64
 
 
+def _invert_arguments() -> tuple[ctypes.Array[ctypes.c_uint64], ctypes.Array[ctypes.c_void_p], int]:
+    # cuLaunchKernel takes one pointer per argument. Each value occupies an
+    # eight-byte slot, with four bytes of padding after the float probability.
+    values = (ctypes.c_uint64 * 6)()
+    start = ctypes.addressof(values)
+    pointers = (ctypes.c_void_p * 6)(*(start + i * 8 for i in range(6)))
+    return values, pointers, ctypes.addressof(pointers)
+
+
 def mask_draw(
     values: torch.Tensor, device: torch.device, batch_size: int, draw: tuple[float, int, int], bit_range: int = 0
 ) -> torch.Tensor | None:
     p, seed, offset = draw
+    index = device.index
     if values.dtype is not torch.uint8 or values.ndim != 4 or values.layout is not torch.strided:
         raise ValueError("Expected a strided uint8 batch of shape [B, C, H, W] on CPU or CUDA.")
-    if not values.is_cuda or values.get_device() != device.index or values.size(0) != batch_size:
+    if not values.is_cuda or values.get_device() != index or values.size(0) != batch_size:
         raise ValueError("Expected one mask per image on the same device as the batch.")
     if type(values) is not torch.Tensor or not values.is_contiguous() or values.is_neg() or _tracing():
         return None
     size = values.numel() // batch_size
     blocks = (size + _BLOCK_BYTES - 1) // _BLOCK_BYTES
-    if not blocks or blocks > _MAX_GRID_X or _current_device is None or _current_device() != device.index:
+    if not blocks or blocks > _MAX_GRID_X or _current_device is None or _current_device() != index:
         return None
     kernel = _kernel(device)
     if kernel is None:
         return None
     output = torch.empty_like(values)
-    args = (values.data_ptr(), output.data_ptr(), size, p, seed, offset)
-    stream = _raw_stream(values.get_device()) if _raw_stream is not None else torch.cuda.current_stream().cuda_stream
-    params: tuple[tuple[int | float, ...], tuple[type, ...]]
+    stream = _raw_stream(index) if _raw_stream is not None else torch.cuda.current_stream().cuda_stream
     if bit_range:
-        function = kernel.functions[_POSTERIZE_DRAW]
-        params = ((*args, bit_range), _POSTERIZE_DRAW_TYPES)
+        args = (values.data_ptr(), output.data_ptr(), size, p, seed, offset, bit_range)
+        (status,) = kernel.launch(
+            kernel.functions[_POSTERIZE_DRAW],
+            blocks,
+            batch_size,
+            1,
+            _THREADS,
+            1,
+            1,
+            0,
+            stream,
+            (args, _POSTERIZE_DRAW_TYPES),
+            0,
+        )
     else:
-        function = kernel.functions[_INVERT_DRAW]
-        params = (args, _DRAW_TYPES)
-    (status,) = kernel.launch(function, blocks, batch_size, 1, _THREADS, 1, 1, 0, stream, params, 0)
+        # Keep both arrays alive and private to this call until the driver
+        # copies the arguments. A nested launch gets its own buffer.
+        context = vars(_CONTEXT)
+        slot = context.pop("invert", None) or _invert_arguments()
+        _INVERT_VALUES.pack_into(slot[0], 0, values.data_ptr(), output.data_ptr(), size, p, seed, offset)
+        (status,) = kernel.launch(
+            kernel.functions[_INVERT_DRAW], blocks, batch_size, 1, _THREADS, 1, 1, 0, stream, slot[2], 0
+        )
+        context["invert"] = slot
     _check(status)
     return output
 

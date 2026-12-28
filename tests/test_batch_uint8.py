@@ -340,6 +340,43 @@ def test_invert_cuda_reserved_draw_matches_bernoulli_and_replay(size: int) -> No
 
 
 @_NVIDIA
+def test_invert_cuda_nested_launch_and_retry() -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._philox_state is None or cuda._current_device is None:
+        pytest.skip("Requires NVRTC and CUDA Philox reservations")
+    generator = torch.Generator(device=device).manual_seed(137)
+    control = generator.clone_state()
+    images = torch.arange(8 * 4096, device=device, dtype=torch.uint8).view(8, 1, 64, 64)
+    other = ~images
+    outer = _sample("invert", generator, 8, p=0.25)
+    inner = _sample("invert", generator, 8, p=0.75)
+    first = torch.empty(8, device=device, dtype=torch.uint8).bernoulli_(0.25, generator=control).neg_()
+    second = torch.empty(8, device=device, dtype=torch.uint8).bernoulli_(0.75, generator=control).neg_()
+    expected = images ^ first[:, None, None, None]
+    nested: list[torch.Tensor] = []
+
+    def launch(*args: Any) -> tuple[Any]:
+        # The outer arguments are live until the driver has copied them.
+        with patch.dict(cuda._KERNELS, {device: kernel}):
+            nested.append(batch.apply_invert(other, inner))
+        return kernel.launch(*args)
+
+    with patch.dict(cuda._KERNELS, {device: kernel._replace(launch=launch)}):
+        actual = batch.apply_invert(images, outer)
+    assert torch.equal(nested[0], other ^ second[:, None, None, None])
+    assert torch.equal(actual, expected)
+    failed = Mock(side_effect=RuntimeError("launch interrupted"))
+    with (
+        patch.dict(cuda._KERNELS, {device: kernel._replace(launch=failed)}),
+        pytest.raises(RuntimeError, match="launch interrupted"),
+    ):
+        batch.apply_invert(images, outer)
+    assert torch.equal(batch.apply_invert(images, outer), expected)
+    assert torch.equal(generator.get_state(), control.get_state())
+
+
+@_NVIDIA
 @pytest.mark.parametrize("side", [64, 512])
 @pytest.mark.parametrize("first_read", ["transpose", "masks"])
 def test_invert_cuda_independent_consumers(side: int, first_read: str) -> None:

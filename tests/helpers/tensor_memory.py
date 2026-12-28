@@ -33,34 +33,17 @@ def measure_peak_tensor_bytes(operation: Callable[[], _Result], path: Path) -> t
     return result, peak
 
 
-def _cuda_budget(source: torch.Tensor, metric: str) -> tuple[int, int] | None:
-    device = source.device
-    stats = torch.cuda.memory_stats(device)
-    initial = stats.get(f"{metric}.current")
-    if initial is None or f"{metric}.peak" not in stats:
-        return None
-    if metric == "requested_bytes.all":
-        return (initial, source.nbytes) if initial else None
-
-    # cudaMallocAsync reports zero requested bytes. Measure rounding on one equivalent allocation.
-    torch.cuda.reset_peak_memory_stats(device)
-    probe = source.new_empty(source.shape)
-    torch.cuda.synchronize(device)
-    peak = torch.cuda.memory_stats(device).get(f"{metric}.peak")
-    del probe
-    torch.cuda.synchronize(device)
-    return (initial, peak - initial) if peak is not None and peak != initial else None
+_REQUESTED = "requested_bytes.all"
+_ALLOCATED = "allocated_bytes.all"
 
 
-def assert_cuda_output_only(
-    operation: Callable[[], torch.Tensor], source: torch.Tensor, expected: torch.Tensor
-) -> bool:
-    """Always check result, ownership and sync. Return whether the peak and release could also be checked."""
+def _cuda_peak_deltas(
+    operation: Callable[[], torch.Tensor], source: torch.Tensor, expected: torch.Tensor | None = None
+) -> dict[str, int]:
     device = source.device
     torch.cuda.synchronize(device)
-    metric = "requested_bytes.all" if torch.cuda.get_allocator_backend() == "native" else "allocated_bytes.all"
-    limits = _cuda_budget(source, metric)
-    if limits is not None:
+    before = torch.cuda.memory_stats(device)
+    if any(before.get(f"{metric}.current") for metric in (_REQUESTED, _ALLOCATED)):
         torch.cuda.reset_peak_memory_stats(device)
     previous = torch.cuda.get_sync_debug_mode()
     try:
@@ -69,22 +52,42 @@ def assert_cuda_output_only(
     finally:
         torch.cuda.set_sync_debug_mode(previous)
     torch.cuda.synchronize(device)
-    peak = torch.cuda.memory_stats(device).get(f"{metric}.peak") if limits is not None else None
-    assert result.dtype == source.dtype and result.device == device
-    assert result.data_ptr() != source.data_ptr()
-    assert torch.equal(result, expected)
+    held = torch.cuda.memory_stats(device)
+    if expected is not None:
+        assert result.dtype == source.dtype and result.device == device
+        assert result.data_ptr() != source.data_ptr()
+        assert torch.equal(result, expected)
     del result
     torch.cuda.synchronize(device)
-    if limits is None or peak is None:
+    after = torch.cuda.memory_stats(device)
+    deltas = {}
+    for metric in (_REQUESTED, _ALLOCATED):
+        initial = before.get(f"{metric}.current", 0)
+        released = after.get(f"{metric}.current", 0)
+        # The source is live throughout. Zero counters are unavailable on some allocators.
+        if initial and released:
+            assert released == initial, f"{metric} live bytes changed from {initial} to {released}"
+            peak = held.get(f"{metric}.peak", 0)
+            if peak > initial:
+                deltas[metric] = peak - initial
+    return deltas
+
+
+def assert_cuda_output_only(
+    operation: Callable[[], torch.Tensor], source: torch.Tensor, expected: torch.Tensor
+) -> bool:
+    """Always check result, ownership and sync. Return whether the peak and release could also be checked."""
+    # Calibrate allocator rounding before the call in case requested bytes disappear during it.
+    calibration = _cuda_peak_deltas(lambda: source.new_empty(source.shape), source)
+    measured = _cuda_peak_deltas(operation, source, expected)
+    if _REQUESTED in measured:
+        metric, budget = _REQUESTED, source.nbytes
+    elif _ALLOCATED in measured and _ALLOCATED in calibration:
+        metric, budget = _ALLOCATED, calibration[_ALLOCATED]
+    else:
         return False
-    initial, budget = limits
-    measured = peak - initial
     assert budget >= source.nbytes
-    assert measured == budget, f"{metric} peak grew by {measured} bytes, expected {budget}"
-    current = torch.cuda.memory_stats(device).get(f"{metric}.current")
-    if current is None:
-        return False
-    assert current == initial
+    assert measured[metric] == budget, f"{metric} peak grew by {measured[metric]} bytes, expected {budget}"
     return True
 
 

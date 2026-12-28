@@ -12,13 +12,15 @@ from albucore import apply_uint8_lut
 from albucore.tensor_bridge import tensor_to_numpy_storage
 from torch.utils.dlpack import from_dlpack
 
+from . import _solarize_cuda
+
 _IMAGE_RANK = 4
 _PAIR = 2
 _MAX_BITS = 7
 _SKIP_SOLARIZE = 256
+# A single PyTorch AND/XOR costs less than driver dispatch for small batches.
+_MIN_MASK_ELEMENTS = 2 * 1024 * 1024
 _MAX_UNIT_DRAW = math.nextafter(1.0, 0.0)
-# For smaller batches, launching three ATen operations costs less than dispatch through the CUDA driver.
-_MIN_CUDA_ELEMENTS = 6 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -42,6 +44,32 @@ class InvertPlan:
     masks: torch.Tensor
 
 
+class _ReservedInvertPlan(InvertPlan):
+    """Compact CUDA draw. Only readers of masks or the portable path need a tensor."""
+
+    draw: tuple[torch.device, int, float, int, int] | None = None
+
+    @classmethod
+    def from_draw(cls, draw: tuple[torch.device, int, float, int, int]) -> _ReservedInvertPlan:
+        plan = cls.__new__(cls)
+        object.__setattr__(plan, "draw", draw)
+        return plan
+
+    def __getattr__(self, name: str) -> torch.Tensor:
+        draw = self.draw
+        if name != "masks" or draw is None:
+            raise AttributeError(name)
+        device, batch_size, p, seed, offset = draw
+        # Reconstruct the reserved draw without retaining or advancing the caller's generator.
+        replay = torch.Generator(device=device).manual_seed(seed)
+        replay.set_offset(offset)
+        masks = torch.empty(batch_size, dtype=torch.uint8, device=device).bernoulli_(p, generator=replay).neg_()
+        object.__setattr__(self, "masks", masks)
+        # Subsequent applications must observe edits to the public tensor.
+        object.__setattr__(self, "draw", None)
+        return masks
+
+
 def _validate_sampling(
     batch_size: int, device: torch.device | str, generator: torch.Generator, p: float
 ) -> torch.device:
@@ -54,22 +82,25 @@ def _validate_sampling(
     if not isinstance(device, (str, torch.device)):
         raise TypeError("device must be a CPU or CUDA device.")
     target = generator.device
-    if target.type == "cpu" and str(device) in {"cpu", "cpu:0"}:
-        return target
     if target.type == "cuda":
-        # Compare strings before torch.device can narrow e.g. cuda:256 to cuda:0.
-        if device == target or device == str(target):
+        if target.index is None:
+            target = torch.device("cuda", torch.cuda.current_device())
+        if device == target:
             return target
-        if str(device) == "cuda" and torch.cuda.current_device() == target.index:
+        # Resolve both spellings of the current device. Compare the original
+        # string before torch.device can narrow an ordinal like cuda:256.
+        if device == str(target) or (str(device) == "cuda" and torch.cuda.current_device() == target.index):
             return target
+    elif target.type == "cpu" and str(device) in {"cpu", "cpu:0"}:
+        return target
     raise ValueError("The generator must be on the requested CPU or CUDA device.")
 
 
 def _mask_skipped(parameters: torch.Tensor, p: float, identity: int, generator: torch.Generator) -> None:
     if p < 1:
-        draws = torch.rand(len(parameters), device=parameters.device, dtype=torch.float32, generator=generator)
+        draws = torch.rand(parameters.size(0), device=parameters.device, dtype=torch.float32, generator=generator)
         skipped = draws >= p
-        parameters.masked_fill_(skipped if parameters.ndim == 1 else skipped[:, None], identity)
+        parameters.masked_fill_(skipped if parameters.ndim == 1 else skipped.view(-1, 1), identity)
 
 
 def sample_solarize(
@@ -113,6 +144,10 @@ def sample_solarize(
         raise ValueError("threshold_range must satisfy 0 <= low <= high <= 1.")
     if p == 0:
         return SolarizePlan(torch.full((batch_size,), _SKIP_SOLARIZE, dtype=torch.int16, device=target))
+    if target.type == "cuda" and torch.version.cuda is not None and (low != high or p < 1):
+        thresholds = _solarize_cuda.sample_thresholds(batch_size, target, generator, low, high, p)
+        if thresholds is not None:
+            return SolarizePlan(thresholds)
     # Match the CPU comparison before narrowing. Even the next float above 0.2 must leave code 51 intact.
     if low == high:
         thresholds = torch.full((batch_size,), math.ceil(low * 255), dtype=torch.int16, device=target)
@@ -188,6 +223,16 @@ def sample_posterize(
     shape = (batch_size,) if shared else (batch_size, len(pairs))
     if p == 0:
         return PosterizePlan(torch.full(shape, 255, dtype=torch.uint8, device=target))
+    fixed = shared and pairs[0][0] == pairs[0][1]
+    if target.type == "cuda" and torch.version.cuda is not None and not (fixed and p == 1):
+        accelerated = _solarize_cuda.sample_masks(batch_size, pairs, shared, p, generator)
+        if accelerated is not None:
+            return PosterizePlan(accelerated)
+    if fixed:
+        mask = (255 << (8 - pairs[0][0])) & 255
+        masks = torch.full(shape, mask, dtype=torch.uint8, device=target)
+        _mask_skipped(masks, p, 255, generator)
+        return PosterizePlan(masks)
     # Draw the number of discarded bits directly, then shift all masks in one pass.
     shifts = torch.empty(shape, dtype=torch.uint8, device=target)
     columns = (shifts,) if shared else shifts.unbind(1)
@@ -229,21 +274,28 @@ def sample_invert(
 
     """
     target = _validate_sampling(batch_size, device, generator, p)
-    masks = torch.empty(batch_size, dtype=torch.uint8, device=target)
     if p in {0, 1}:
-        return InvertPlan(masks.fill_(255 if p else 0))
+        return InvertPlan(torch.full((batch_size,), 255 if p else 0, dtype=torch.uint8, device=target))
+    if target.type == "cuda" and torch.version.cuda is not None:
+        draw = _solarize_cuda.reserve_invert(batch_size, target, generator, p)
+        if draw is not None:
+            return _ReservedInvertPlan.from_draw(draw)
+    masks = torch.empty(batch_size, dtype=torch.uint8, device=target)
     return InvertPlan(masks.bernoulli_(p, generator=generator).neg_())
 
 
 def _validate_batch(values: torch.Tensor, parameters: torch.Tensor, dtype: torch.dtype) -> None:
     if (
         values.ndim != _IMAGE_RANK
-        or values.dtype != torch.uint8
-        or values.device.type not in {"cpu", "cuda"}
-        or values.layout != torch.strided
+        or values.dtype is not torch.uint8
+        or not (values.is_cuda or values.is_cpu)
+        or values.layout is not torch.strided
     ):
         raise ValueError("Expected a strided uint8 batch of shape [B, C, H, W] on CPU or CUDA.")
-    if parameters.dtype != dtype or parameters.device != values.device or parameters.layout != torch.strided:
+    same_device = (
+        parameters.is_cuda and parameters.get_device() == values.get_device() if values.is_cuda else parameters.is_cpu
+    )
+    if parameters.dtype is not dtype or not same_device or parameters.layout is not torch.strided:
         raise ValueError(f"Expected a strided {dtype} plan on the same device as the batch.")
 
 
@@ -271,7 +323,7 @@ def apply_solarize(values: torch.Tensor, plan: SolarizePlan) -> torch.Tensor:
         raise TypeError("Solarize requires a SolarizePlan.")
     thresholds = plan.thresholds
     _validate_batch(values, thresholds, torch.int16)
-    if thresholds.shape != (len(values),):
+    if thresholds.ndim != 1 or thresholds.size(0) != values.size(0):
         raise ValueError("Solarize requires one threshold per image.")
     if values.numel() == 0:
         return values.clone()
@@ -281,14 +333,11 @@ def apply_solarize(values: torch.Tensor, plan: SolarizePlan) -> torch.Tensor:
         # Only the temporary DLPack storage wrapper loses resizability when Albucore exports to NumPy.
         pixels = from_dlpack(values.resolve_neg().__dlpack__())
         return apply_uint8_lut(pixels, tensor_to_numpy_storage(tables))
-    if values.numel() >= _MIN_CUDA_ELEMENTS and torch.version.cuda is not None:
-        from . import _solarize_cuda
-
-        if (result := _solarize_cuda.solarize(values, thresholds)) is not None:
-            return result
+    if torch.version.cuda is not None and (result := _solarize_cuda.solarize(values, thresholds)) is not None:
+        return result
     # Reuse the output as a 0/255 mask instead of allocating an inverted batch and a boolean condition.
     output = torch.empty_like(values)
-    torch.ge(values, thresholds.view(len(values), 1, 1, 1), out=output)
+    torch.ge(values, thresholds.view(-1, 1, 1, 1), out=output)
     return output.neg_().bitwise_xor_(values)
 
 
@@ -315,11 +364,21 @@ def apply_posterize(values: torch.Tensor, plan: PosterizePlan) -> torch.Tensor:
         raise TypeError("Posterize requires a PosterizePlan.")
     masks = plan.masks
     _validate_batch(values, masks, torch.uint8)
-    if masks.shape == (len(values),):
-        return values & masks.view(len(values), 1, 1, 1)
-    if masks.shape == values.shape[:2]:
-        return values & masks.view(*masks.shape, 1, 1)
-    raise ValueError("Posterize requires one mask per image or one per image and channel.")
+    batch_size = values.size(0)
+    if masks.ndim == 1 and masks.size(0) == batch_size:
+        channels = 1
+    elif masks.ndim == _PAIR and masks.size(0) == batch_size and masks.size(1) == values.size(1):
+        channels = values.size(1)
+    else:
+        raise ValueError("Posterize requires one mask per image or one per image and channel.")
+    if (
+        values.is_cuda
+        and values.numel() >= _MIN_MASK_ELEMENTS
+        and torch.version.cuda is not None
+        and (result := _solarize_cuda.posterize(values, masks)) is not None
+    ):
+        return result
+    return values & masks.view(batch_size, channels, 1, 1)
 
 
 def apply_invert(values: torch.Tensor, plan: InvertPlan) -> torch.Tensor:
@@ -343,11 +402,23 @@ def apply_invert(values: torch.Tensor, plan: InvertPlan) -> torch.Tensor:
     """
     if not isinstance(plan, InvertPlan):
         raise TypeError("Invert requires an InvertPlan.")
+    if type(plan) is _ReservedInvertPlan and plan.draw is not None:
+        result = _solarize_cuda.invert_draw(values, plan.draw)
+        if result is not None:
+            return result
     masks = plan.masks
     _validate_batch(values, masks, torch.uint8)
-    if masks.shape != (len(values),):
+    batch_size = values.size(0)
+    if masks.ndim != 1 or masks.size(0) != batch_size:
         raise ValueError("Invert requires one mask per image.")
-    return values ^ masks.view(len(values), 1, 1, 1)
+    if (
+        values.is_cuda
+        and values.numel() >= _MIN_MASK_ELEMENTS
+        and torch.version.cuda is not None
+        and (result := _solarize_cuda.invert(values, masks)) is not None
+    ):
+        return result
+    return values ^ masks.view(batch_size, 1, 1, 1)
 
 
 __all__ = [

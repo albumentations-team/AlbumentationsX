@@ -7,7 +7,9 @@ import math
 import random
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
+from importlib.util import spec_from_file_location
 from pathlib import Path
 from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any
@@ -20,7 +22,6 @@ import torch
 import albumentations as A
 from albumentations import batch
 from albumentations.batch import _solarize_cuda as cuda
-from albumentations.batch import uint8 as byte_ops
 from tests.helpers.tensor_memory import assert_cuda_output_only, report_cuda_peak
 
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -138,9 +139,9 @@ def test_bad_sampling_arguments_leave_rng_untouched(name: str, device: torch.dev
             ]
         )
         invalid.extend([{"num_bits": [(1, 3)], "channels": 3}, {"channels": 0}, {"channels": True}])
-    devices = ["cpu"] if device.type == "cuda" else ["cuda", "cpu:256"]
-    devices.extend(["meta", "cuda:1", "cuda:255", "cuda:256", "cuda:512"])
-    invalid.extend({"device": other} for other in devices if str(generator.device) != other)
+    devices = ["cpu"] if device.type == "cuda" else ["cuda", "cpu:256", "cuda:1", "cuda:256"]
+    devices.extend(["meta", "cuda:255", "cuda:512"])
+    invalid.extend({"device": other} for other in devices)
     for arguments in invalid:
         with pytest.raises(ValueError):
             sample(**({"batch_size": 8, "device": device, "generator": generator} | arguments))
@@ -152,6 +153,41 @@ def test_bad_sampling_arguments_leave_rng_untouched(name: str, device: torch.dev
     field = "thresholds" if name == "solarize" else "masks"
     assert torch.equal(getattr(retried, field), getattr(control, field))
     assert torch.equal(generator.get_state(), fresh.get_state())
+
+
+@_CUDA
+@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize(
+    ("name", "parameters"),
+    [
+        ("solarize", {"threshold_range": (0.2, 0.8)}),
+        ("posterize", {"num_bits": (4, 4)}),
+        ("posterize", {"num_bits": (1, 7)}),
+        ("posterize", {"num_bits": [(1, 7), (4, 4), (2, 5)]}),
+        ("invert", {}),
+    ],
+)
+def test_cuda_sampling_accepts_current_device_aliases(name: str, parameters: dict[str, Any], p: float) -> None:
+    images = torch.empty((8, 3, 1, 1), dtype=torch.uint8, device="cuda")
+    index = torch.cuda.current_device()
+    sample = getattr(batch, f"sample_{name}")
+    field = "thresholds" if name == "solarize" else "masks"
+    kwargs = {"batch_size": len(images), "p": p, **parameters}
+    for source in ("cuda", str(images.device)):
+        generator = torch.Generator(device=source).manual_seed(137)
+        fresh = torch.Generator(device=images.device).manual_seed(137)
+        for ordinal in (index + 1, index + 256):
+            with pytest.raises(ValueError):
+                sample(device=f"cuda:{ordinal}", generator=generator, **kwargs)
+            assert torch.equal(generator.get_state(), fresh.get_state())
+        for target in (images.device, str(images.device), "cuda"):
+            plan = sample(device=target, generator=generator, **kwargs)
+            control = sample(device=images.device, generator=fresh, **kwargs)
+            assert getattr(plan, field).device == images.device
+            assert torch.equal(getattr(plan, field), getattr(control, field))
+            assert torch.equal(generator.get_state(), fresh.get_state())
+        next_draw = torch.rand(4, device=images.device, generator=generator)
+        assert torch.equal(next_draw, torch.rand(4, device=images.device, generator=fresh))
 
 
 def test_independent_selection_and_conditional_parameter_laws(device: torch.device) -> None:
@@ -239,6 +275,150 @@ def test_apply_validates_batch_and_plan_before_dispatch(name: str, device: torch
             apply(values, type(plan)(parameters))
 
 
+@_NVIDIA
+@pytest.mark.parametrize("size", [1, 16, 256, 257])
+@pytest.mark.parametrize("bounds", [(0.5, 0.5), (0.05, 0.95), (0.2, math.nextafter(0.2, 1.0))])
+def test_solarize_cuda_codes_match_portable_draws(size: int, bounds: tuple[float, float]) -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._current_device is None:
+        pytest.skip("Requires NVRTC")
+    generator = torch.Generator(device=device).manual_seed(137)
+    control = generator.clone_state()
+    for p in (0.0, 0.125, 0.5, 1.0):
+        launch = Mock(wraps=kernel.launch)
+        with patch.dict(cuda._KERNELS, {device: kernel._replace(launch=launch)}):
+            plan = _sample("solarize", generator, size, threshold_range=bounds, p=p)
+        with patch.dict(cuda._KERNELS, {device: None}):
+            reference = _sample("solarize", control, size, threshold_range=bounds, p=p)
+        assert torch.equal(plan.thresholds, reference.thresholds)
+        assert torch.equal(generator.get_state(), control.get_state())
+        if size <= 256 and p and (bounds == (0.05, 0.95) or (bounds[0] == bounds[1] and p < 1)):
+            launch.assert_called_once()
+            assert launch.call_args.args[0] == kernel.functions[cuda._THRESHOLDS]
+        else:
+            launch.assert_not_called()
+
+
+@_NVIDIA
+@pytest.mark.parametrize("size", [1, 4, 16, 256, 257])
+def test_invert_cuda_reserved_draw_matches_bernoulli_and_replay(size: int) -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._philox_state is None or cuda._current_device is None:
+        pytest.skip("Requires NVRTC and CUDA Philox reservations")
+    generator = torch.Generator(device=device).manual_seed(2**64 - 137)
+    generator.set_offset(2**63 + 48)
+    control = generator.clone_state()
+    images = torch.arange(size * 4096, device=device, dtype=torch.uint8).view(size, 1, 64, 64)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for p in (0.125, 0.5, 0.999, math.nextafter(1.0, 0.0)):
+            plan = _sample("invert", generator, size, p=p)
+            masks = torch.empty(size, device=device, dtype=torch.uint8).bernoulli_(p, generator=control).neg_()
+            assert torch.equal(generator.get_state(), control.get_state())
+            assert torch.equal(
+                torch.rand(7, device=device, generator=generator), torch.rand(7, device=device, generator=control)
+            )
+            launch = Mock(wraps=kernel.launch)
+            with patch.dict(cuda._KERNELS, {device: kernel._replace(launch=launch)}):
+                for values in (images, images[:, :, :5].contiguous()):
+                    expected = values ^ masks.view(-1, 1, 1, 1)
+                    result = batch.apply_invert(values, plan)
+                    assert torch.equal(result, expected)
+                    assert result.data_ptr() != values.data_ptr()
+            assert launch.call_count == (2 if size <= 256 else 0)
+            for call in launch.call_args_list:
+                assert call.args[0] == kernel.functions[cuda._INVERT_DRAW]
+                assert call.args[8] == stream.cuda_stream
+            assert torch.equal(plan.masks, masks)
+            plan.masks.fill_(255)
+            assert torch.equal(batch.apply_invert(images, plan), ~images)
+            assert torch.equal(generator.get_state(), control.get_state())
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@_NVIDIA
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+@pytest.mark.parametrize("name", _OPERATIONS)
+def test_cuda_trace_replays_changed_plan(name: str, *, pre_dispatch: bool) -> None:
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    apply = getattr(batch, f"apply_{name}")
+    plan_type = getattr(batch, f"{name.title()}Plan")
+    values = torch.full((2, 1, 1024, 1024), 51, dtype=torch.uint8, device="cuda")
+    dtype = torch.int16 if name == "solarize" else torch.uint8
+    identity = {"solarize": 256, "invert": 0, "posterize": 255}[name]
+    controls = torch.full((2,), identity, dtype=dtype, device="cuda")
+    with patch.object(cuda, "_kernel", side_effect=AssertionError("unrecorded driver call")):
+        graph = make_fx(lambda x, y: apply(x, plan_type(y)), pre_dispatch=pre_dispatch)(values, controls)
+    controls[0] = {"solarize": 51, "invert": 255, "posterize": 128}[name]
+    output = graph(values, controls)
+    assert torch.equal(output[1], values[1])
+    assert torch.equal(output[0], torch.full_like(values[0], 0 if name == "posterize" else 204))
+
+
+@_NVIDIA
+@pytest.mark.parametrize(("size", "channels"), [(1, 1), (16, 3), (256, 8), (257, 3), (16, 9)])
+def test_posterize_cuda_sampling_matches_portable_stream(size: int, channels: int) -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._philox_state is None or cuda._current_device is None:
+        pytest.skip("Requires NVRTC and CUDA Philox reservations")
+    generator = torch.Generator(device=device).manual_seed(2**64 - 137)
+    generator.set_offset(2**36 + 4)
+    control = generator.clone_state()
+    ranges = [(1, 7), (2, 2), (3, 5), (1, 4), (1, 6), (2, 3), (1, 5), (7, 7), (5, 6)][:channels]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    launch = Mock(wraps=kernel.launch)
+    with torch.cuda.stream(stream):
+        for probability in (0.0, 0.5, 1.0, 0.125, math.nextafter(1.0, 0.0)):
+            with patch.dict(cuda._KERNELS, {device: kernel._replace(launch=launch)}):
+                plan = batch.sample_posterize(
+                    batch_size=size, device=device, generator=generator, p=probability, num_bits=ranges
+                )
+            with patch.dict(cuda._KERNELS, {device: None}):
+                reference = batch.sample_posterize(
+                    batch_size=size, device=device, generator=control, p=probability, num_bits=ranges
+                )
+            assert torch.equal(plan.masks, reference.masks)
+            assert torch.equal(generator.get_state(), control.get_state())
+    torch.cuda.current_stream().wait_stream(stream)
+    assert launch.call_count == (4 if size <= 256 and channels <= 8 else 0)
+    for call in launch.call_args_list:
+        assert call.args[0] == kernel.functions[cuda._SAMPLE]
+        assert call.args[8] == stream.cuda_stream
+
+
+@_NVIDIA
+@pytest.mark.parametrize("name", ["cuda", "cuda:0"])
+def test_posterize_rng_reservation_on_cuda_failure(name: str) -> None:
+    if cuda._philox_state is None or cuda._current_device is None:
+        pytest.skip("Requires CUDA Philox reservations")
+    if name == "cuda" and torch.cuda.device_count() != 1:
+        pytest.skip("Resolving an implicit index requires a single CUDA device")
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=name).manual_seed(137)
+    control = generator.clone_state()
+    ranges = [(1, 3), (5, 5), (2, 7)]
+    with patch.object(cuda, "_kernel", side_effect=RuntimeError("setup")), pytest.raises(RuntimeError, match="setup"):
+        _sample("posterize", generator, 8, num_bits=ranges)
+    assert torch.equal(generator.get_state(), control.get_state())
+    launch = Mock(return_value=(SimpleNamespace(name="CUDA_ERROR_NOT_FOUND"),))
+    kernel = cuda._Kernel(None, cuda._NAMES, launch)
+    with (
+        patch.dict(cuda._KERNELS, {device: kernel}),
+        pytest.raises(RuntimeError, match="CUDA_ERROR_NOT_FOUND"),
+    ):
+        _sample("posterize", generator, 8, num_bits=ranges)
+    launch.assert_called_once()
+    with patch.dict(cuda._KERNELS, {device: None}):
+        _sample("posterize", control, 8, num_bits=ranges)
+    assert torch.equal(generator.get_state(), control.get_state())
+
+
 @_CUDA
 def test_cuda_apply_has_no_host_synchronization() -> None:
     images = torch.arange(256, dtype=torch.uint8, device="cuda").repeat(8, 1).view(8, 1, 16, 16)
@@ -289,14 +469,31 @@ def test_cpu_lut_leaves_storage_resizable(layout: str) -> None:
 
 
 @_NVIDIA
+@pytest.mark.parametrize(
+    ("name", "per_channel"), [("solarize", False), ("posterize", False), ("posterize", True), ("invert", False)]
+)
 @pytest.mark.parametrize("offset", [0, 1])
-def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
-    # 256 images exceed the dispatch threshold. The odd image size varies alignment across the batch.
-    size = 32769
-    owner = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(size + 1)
-    images = owner[offset : offset + size * 256].view(256, 1, 1, size)
-    plan = batch.SolarizePlan(torch.arange(256, dtype=torch.int16, device="cuda"))
-    expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
+def test_cuda_packed_words_and_tail(
+    name: str, offset: int, monkeypatch: pytest.MonkeyPatch, *, per_channel: bool
+) -> None:
+    # An odd plane size varies alignment across groups and leaves a partial tile.
+    codes = torch.arange(256, device="cuda", dtype=torch.uint8)
+    size = 4097
+    owner = codes.repeat(3 * size + 1)
+    images = owner[offset : offset + 256 * 3 * size].view(256, 3, 1, size)
+    plan: batch.SolarizePlan | batch.PosterizePlan | batch.InvertPlan
+    if name == "solarize":
+        plan = batch.SolarizePlan(codes.short())
+        expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
+    elif name == "posterize":
+        masks = torch.tensor([128, 192, 240, 255], dtype=torch.uint8, device="cuda").repeat(64)
+        if per_channel:
+            masks = torch.stack((masks, masks.roll(1), masks.roll(2)), dim=1)
+        plan = batch.PosterizePlan(masks)
+        expected = images & masks.view(256, -1, 1, 1)
+    else:
+        plan = batch.InvertPlan((codes % 2) * 255)
+        expected = images ^ plan.masks.view(-1, 1, 1, 1)
     with torch.cuda.device(images.device):
         kernel = cuda._kernel(images.device)
     if kernel is None:
@@ -304,12 +501,74 @@ def test_cuda_solarize_packed_words_and_tail(offset: int) -> None:
     launch = Mock(wraps=kernel.launch)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
+    if offset:
+        monkeypatch.setattr(cuda, "_raw_stream", None)
+        monkeypatch.setattr(cuda, "_current_device", None)
     with torch.cuda.stream(stream), patch.dict(cuda._KERNELS, {images.device: kernel._replace(launch=launch)}):
-        result = batch.apply_solarize(images, plan)
+        result = getattr(batch, f"apply_{name}")(images, plan)
     torch.cuda.current_stream().wait_stream(stream)
     launch.assert_called_once()
     assert launch.call_args.args[8] == stream.cuda_stream
+    assert result.data_ptr() != images.data_ptr()
     assert torch.equal(result, expected)
+
+
+@_NVIDIA
+def test_cuda_new_host_thread_initializes_context_once() -> None:
+    images = torch.full((4, 3, 512, 512), 137, device="cuda:0", dtype=torch.uint8)
+    plan = batch.InvertPlan(torch.full((4,), 255, device=images.device, dtype=torch.uint8))
+    torch.cuda.synchronize()
+    with (
+        patch.object(torch.cuda, "set_device", wraps=torch.cuda.set_device) as select,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        first = pool.submit(batch.apply_invert, images, plan).result()
+        second = pool.submit(batch.apply_invert, images, plan).result()
+    select.assert_called_once_with(images.device)
+    assert torch.equal(first, 255 - images)
+    assert torch.equal(first, second)
+
+
+@_NVIDIA
+@pytest.mark.parametrize("view", ["transpose", "negative_image", "negative_mask", "strided_mask"])
+def test_cuda_posterize_logical_views_use_pytorch(view: str) -> None:
+    images = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(8192).view(2, 2, 512, 1024)
+    masks = torch.tensor([[128, 224], [240, 255]], dtype=torch.uint8, device="cuda")
+    if view == "transpose":
+        images = images.transpose(2, 3)
+    elif view == "negative_image":
+        images = torch._neg_view(images)
+    elif view == "negative_mask":
+        masks = torch._neg_view(masks)
+    else:
+        masks = masks.transpose(0, 1)
+    with patch.object(cuda, "_kernel") as lookup:
+        result = batch.apply_posterize(images, batch.PosterizePlan(masks))
+    lookup.assert_not_called()
+    assert torch.equal(result, images & masks[:, :, None, None])
+
+
+@_NVIDIA
+@pytest.mark.parametrize("name", _OPERATIONS)
+@pytest.mark.parametrize("size", [2**21 - 1, 2**21])
+def test_cuda_dispatch_by_batch_size(name: str, size: int) -> None:
+    images = torch.full((1, 1, 1, size), 137, dtype=torch.uint8, device="cuda")
+    plan = _sample(name, torch.Generator(device="cuda"), 1, p=1)
+    with patch.object(cuda, "_kernel", return_value=None) as lookup:
+        result = getattr(batch, f"apply_{name}")(images, plan)
+    assert lookup.call_count == int(name == "solarize" or size >= 2**21)
+    assert torch.equal(result, torch.full_like(images, 128 if name == "posterize" else 118))
+
+
+@_NVIDIA
+@pytest.mark.parametrize("channels", [65535, 65536])
+def test_cuda_posterize_grid_limit_counts_channel_planes(channels: int) -> None:
+    images = torch.full((1, channels, 1, 64), 137, dtype=torch.uint8, device="cuda")
+    masks = torch.full((1, channels), 240, dtype=torch.uint8, device="cuda")
+    with patch.object(cuda, "_kernel", return_value=None) as lookup:
+        result = batch.apply_posterize(images, batch.PosterizePlan(masks))
+    assert lookup.call_count == int(channels == 65535)
+    assert torch.equal(result, images & 240)
 
 
 @_CUDA
@@ -329,10 +588,7 @@ def test_cuda_result_checked_on_retry_without_statistics(stats: dict[str, int]) 
     expected = torch.full_like(values, 204)
     operation = Mock(side_effect=[expected.clone(), values.clone()])
     previous = torch.cuda.get_sync_debug_mode()
-    with (
-        patch.object(torch.cuda, "get_allocator_backend", return_value="unknown"),
-        patch.object(torch.cuda, "memory_stats", return_value=stats),
-    ):
+    with patch.object(torch.cuda, "memory_stats", return_value=stats):
         assert not assert_cuda_output_only(operation, values, expected)
         with pytest.raises(AssertionError):
             assert_cuda_output_only(operation, values, expected)
@@ -341,17 +597,76 @@ def test_cuda_result_checked_on_retry_without_statistics(stats: dict[str, int]) 
 
 
 @_CUDA
+@pytest.mark.parametrize(("phase", "field"), [(0, "current"), (1, "peak"), (2, "current")])
+@pytest.mark.parametrize("zero", [False, True])
+def test_cuda_peak_uses_complete_counters(phase: int, field: str, *, zero: bool) -> None:
+    images = torch.full((2, 1, 4, 4), 137, dtype=torch.uint8, device="cuda")
+    # Each cycle records the baseline, held output and release. Only allocated bytes include rounding.
+    snapshots = [
+        {"requested_bytes.all.current": 64, "allocated_bytes.all.current": 1024},
+        {"requested_bytes.all.peak": 96, "allocated_bytes.all.peak": 1536},
+        {"requested_bytes.all.current": 64, "allocated_bytes.all.current": 1024},
+    ]
+    calibration = [row.copy() for row in snapshots]
+    # First lose the exact measurement, then also lose the calibrated alternative.
+    for cycle, metric, available in ((snapshots, "requested_bytes", True), (calibration, "allocated_bytes", False)):
+        key = f"{metric}.all.{field}"
+        if zero:
+            cycle[phase][key] = 0
+        else:
+            del cycle[phase][key]
+        with patch.object(torch.cuda, "memory_stats", side_effect=calibration + snapshots):
+            measured = assert_cuda_output_only(images.clone, images, images)
+        assert measured is available
+
+
+@_CUDA
+@pytest.mark.parametrize("release", [2, 5], ids=["calibration", "operation"])
+@pytest.mark.parametrize("metric", ["requested_bytes", "allocated_bytes"])
+def test_cuda_peak_checks_live_bytes_even_without_peak(release: int, metric: str) -> None:
+    images = torch.full((2, 1, 4, 4), 137, dtype=torch.uint8, device="cuda")
+    snapshots = [{"requested_bytes.all.current": 64, "allocated_bytes.all.current": 1024} for _ in range(6)]
+    snapshots[release][f"{metric}.all.current"] += 256
+    with (
+        patch.object(torch.cuda, "memory_stats", side_effect=snapshots),
+        pytest.raises(AssertionError, match="live bytes changed"),
+    ):
+        assert_cuda_output_only(images.clone, images, images)
+
+
+@_CUDA
 @pytest.mark.parametrize("size", [4, 16])
 @pytest.mark.parametrize("fallback", [pytest.param(False, marks=_NVIDIA), True])
-def test_solarize_cuda_peak_and_no_sync(size: int, subtests: pytest.Subtests, *, fallback: bool) -> None:
+@pytest.mark.parametrize(
+    ("name", "per_channel"), [("solarize", False), ("posterize", False), ("posterize", True), ("invert", False)]
+)
+def test_cuda_peak_and_no_sync(
+    size: int, name: str, subtests: pytest.Subtests, *, fallback: bool, per_channel: bool
+) -> None:
     images = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(size, 8192).view(size, 2, 1024, 1024)
-    plan = batch.SolarizePlan(torch.tensor([51, 256] * (size // 2), device="cuda", dtype=torch.int16))
-    expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
-    batch.apply_solarize(images, plan)
-    if not fallback and cuda._KERNELS.get(images.device) is None:
+    plan: batch.SolarizePlan | batch.PosterizePlan | batch.InvertPlan
+    if name == "solarize":
+        plan = batch.SolarizePlan(torch.tensor([51, 256] * (size // 2), device="cuda", dtype=torch.int16))
+        expected = torch.where(images >= plan.thresholds.view(-1, 1, 1, 1), 255 - images, images)
+    elif name == "posterize":
+        masks = torch.tensor([240, 255] * (size // 2), device="cuda", dtype=torch.uint8)
+        if per_channel:
+            masks = torch.stack((masks, masks.roll(1)), dim=1)
+        plan = batch.PosterizePlan(masks)
+        expected = images & masks.view(size, -1, 1, 1)
+    else:
+        plan = batch.InvertPlan(torch.tensor([255, 0] * (size // 2), device="cuda", dtype=torch.uint8))
+        expected = images ^ plan.masks.view(size, 1, 1, 1)
+    apply = getattr(batch, f"apply_{name}")
+    kernel = None if fallback else cuda._kernel(images.device)
+    if not fallback and kernel is None:
         pytest.skip("Requires the optional NVRTC backend")
-    with patch.dict(cuda._KERNELS, {images.device: None} if fallback else {}):
-        measured = assert_cuda_output_only(lambda: batch.apply_solarize(images, plan), images, expected)
+    launch = Mock(wraps=kernel.launch if kernel is not None else None)
+    with patch.dict(cuda._KERNELS, {images.device: kernel._replace(launch=launch) if kernel is not None else None}):
+        apply(images, plan)
+        launch.reset_mock()
+        measured = assert_cuda_output_only(lambda: apply(images, plan), images, expected)
+    assert launch.call_count == int(not fallback)
     report_cuda_peak(subtests, measured=measured)
 
 
@@ -372,6 +687,12 @@ def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) 
     assert cuda._kernel(device) is not None
 
 
+@pytest.fixture
+def binary_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(__path__=[str(Path("/cuda"))]))
+
+
+@pytest.mark.usefixtures("binary_package")
 @pytest.mark.parametrize(
     ("target", "error", "recover"),
     [
@@ -414,7 +735,7 @@ def _check_import_failure(loader: Mock, error: BaseException, *, recover: bool) 
             ImportError(
                 "DLL load failed while importing nvrtc: The specified module could not be found.",
                 name="nvrtc",
-                path="/nvrtc.pyd",
+                path="/cuda/nvrtc.pyd",
             ),
             True,
         ),
@@ -447,6 +768,7 @@ _BINARY_FAILURES = (
 )
 
 
+@pytest.mark.usefixtures("binary_package")
 @pytest.mark.parametrize("binding", ["driver", "nvrtc"])
 @pytest.mark.parametrize(
     ("name", "reason", "recover"),
@@ -477,6 +799,7 @@ def test_nvrtc_binary_import_is_scoped_to_requested_binding(
     _check_import_failure(loaders[target], error, recover=recover)
 
 
+@pytest.mark.usefixtures("binary_package")
 @pytest.mark.parametrize(
     ("binding", "reported", "filename", "recover"),
     [
@@ -494,6 +817,24 @@ def test_nvrtc_import_checks_binary_dependency(
     path = f"/cuda/{filename}"
     error = ImportError(f"{path}: invalid ELF header", name=reported, path=path)
     _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=recover)
+
+
+@pytest.mark.parametrize("binding", ["driver", "nvrtc"])
+@pytest.mark.parametrize("origin", ["cuda.bindings", "foreign"])
+def test_nvrtc_redirected_companion_requires_cython_initializer(
+    loaders: dict[str, Mock], binding: str, origin: str
+) -> None:
+    def fail(error: ImportError) -> None:
+        raise error
+
+    # Cython's import of its paired extension leaves only this initializer frame.
+    module = f"{origin}.{binding}"
+    initializer = FunctionType(fail.__code__.replace(co_name=f"init {module}"), {"__name__": module})
+    name = f"cy{binding}"
+    path = f"/redirect/{name}.so"
+    with pytest.raises(ImportError) as caught:
+        initializer(ImportError(f"{path}: file too short", name=name, path=path))
+    _check_import_failure(loaders[f"cuda.bindings.{binding}"], caught.value, recover=origin == "cuda.bindings")
 
 
 @pytest.mark.parametrize("binding", ["driver", "nvrtc"])
@@ -532,6 +873,42 @@ def cuda_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Pa
             if name == "cuda" or name.startswith("cuda."):
                 del sys.modules[name]
         yield root
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Real ELF extension load error")
+@pytest.mark.parametrize("name", ["driver", "nvrtc", "cydriver", "cynvrtc"])
+@pytest.mark.parametrize("redirect", [False, True])
+def test_nvrtc_binary_origin(loaders: dict[str, Mock], cuda_package: Path, name: str, *, redirect: bool) -> None:
+    foreign = cuda_package.parent / "foreign"
+    foreign.mkdir()
+    (foreign / "__init__.py").touch()
+    path = foreign / f"{name}.so"
+    path.touch()
+    package = cuda_package / "bindings"
+    package.mkdir()
+    (package / "__init__.py").write_text("" if redirect else f"import foreign.{name}")
+    target = f"cuda.bindings.{name}"
+    loader = loaders[f"cuda.bindings.{name.removeprefix('cy')}"]
+    loader.side_effect = lambda: import_module(target)
+    finder = Mock()
+    finder.find_spec.side_effect = lambda fullname, *_: (
+        spec_from_file_location(fullname, path) if redirect and fullname == target else None
+    )
+    device = torch.device("cuda:0")
+    with patch.object(sys, "meta_path", [finder, *sys.meta_path]):
+        for _ in range(2):
+            if redirect:
+                assert cuda._kernel(device) is None
+            else:
+                with pytest.raises(ImportError) as caught:
+                    cuda._kernel(device)
+                assert caught.value.path == str(path)
+                assert device not in cuda._KERNELS
+    assert loader.call_count == (1 if redirect else 2)
+    loader.side_effect = None
+    if not redirect:
+        kernel = cuda._kernel(device)
+        assert kernel is not None and cuda._kernel(device) is kernel
 
 
 @pytest.mark.parametrize(
@@ -790,6 +1167,70 @@ def test_nvrtc_from_import_in_exception_handler(
     loader.assert_called_once()
 
 
+@pytest.mark.parametrize("stage", ["finder", "driver", "create", "load", "lookup"])
+@pytest.mark.parametrize("failure", ["caller", "memory", "io"])
+def test_nvrtc_missing_library_preserves_nested_failures(loaders: dict[str, Mock], stage: str, failure: str) -> None:
+    class NotFoundError(RuntimeError):
+        pass
+
+    finder = loaders["cuda.pathfinder"]
+    finder.return_value.DynamicLibNotFoundError = NotFoundError
+    driver = loaders["cuda.bindings.driver"].return_value
+    method = {
+        "finder": finder,
+        "driver": loaders["cuda.bindings.driver"],
+        "create": loaders["cuda.bindings.nvrtc"].return_value.nvrtcCreateProgram,
+        "load": driver.cuModuleLoadData,
+        "lookup": driver.cuModuleGetFunction,
+    }[stage]
+    inner = OSError(errno.EIO, "read failed") if failure == "io" else MemoryError()
+    device = torch.device("cuda:0")
+
+    def missing_library() -> None:
+        raise FileNotFoundError(errno.ENOENT, "missing library")
+
+    def missing() -> None:
+        if stage == "load":
+            raise NotFoundError
+        try:
+            missing_library()
+        except FileNotFoundError as error:
+            if stage == "lookup":
+                raise RuntimeError("Failed to dlopen /libnvrtc.so: missing") from error
+            raise
+
+    def fail(*_args: object) -> None:
+        if failure == "caller":
+            missing()
+        else:
+            try:
+                raise inner
+            except (MemoryError, OSError):
+                missing()
+
+    def check_calls(caller: BaseException) -> None:
+        for _ in range(2):
+            if failure == "caller":
+                assert cuda._kernel(device) is None
+            else:
+                with pytest.raises((FileNotFoundError, RuntimeError)) as caught:
+                    cuda._kernel(device)
+                assert (caught.value.__cause__ or caught.value).__context__ is inner
+                assert device not in cuda._KERNELS
+            assert sys.exception() is caller
+
+    method.side_effect = fail
+    try:
+        raise type(inner)("caller")
+    except (MemoryError, OSError) as caller:
+        check_calls(caller)
+    assert method.call_count == (1 if failure == "caller" else 2)
+    assert driver.cuModuleUnload.call_count == (method.call_count if stage == "lookup" else 0)
+    if failure != "caller":
+        method.side_effect = None
+        assert cuda._kernel(device) is not None
+
+
 @pytest.mark.parametrize("failure", ["missing", "present", "foreign", "memory", "io", "mismatched_parent"])
 def test_nvrtc_from_import_preserves_other_errors(loaders: dict[str, Mock], cuda_package: Path, failure: str) -> None:
     package = cuda_package / "bindings"
@@ -879,6 +1320,7 @@ def test_nvrtc_internal_extension_requires_its_package(
     _check_import_failure(loaders["cuda.bindings.driver"], error, recover=recover)
 
 
+@pytest.mark.usefixtures("binary_package")
 @pytest.mark.parametrize("binding", ["driver", "nvrtc"])
 @pytest.mark.parametrize(
     ("reason", "recover"),
@@ -933,6 +1375,8 @@ def loaders() -> Iterator[dict[str, Mock]]:
     }
     with (
         patch.object(torch.cuda, "get_device_capability", return_value=(8, 9)),
+        patch.object(torch.cuda, "set_device"),
+        patch.object(cuda, "_CONTEXT", SimpleNamespace()),
         patch.object(cuda, "import_module", side_effect=lambda name: imports[name]()),
         patch.object(cuda, "_KERNELS", {}),
     ):
@@ -1216,15 +1660,24 @@ def test_nvrtc_preparation_releases_resources(
     driver.cuLaunchKernel.assert_not_called()
 
 
+@pytest.mark.parametrize("position", range(2, len(cuda._NAMES) + 1))
+def test_nvrtc_late_lookup_unloads_incomplete_module(bindings: tuple[Mock, Mock], position: int) -> None:
+    rtc, driver = bindings
+    device = torch.device("cuda:0")
+    missing = SimpleNamespace(name="CUDA_ERROR_NOT_FOUND")
+    driver.cuModuleGetFunction.side_effect = [(0, "function")] * (position - 1) + [(missing, None)]
+    assert cuda._kernel(device) is None
+    assert cuda._kernel(device) is None
+    rtc.nvrtcCompileProgram.assert_called_once()
+    driver.cuModuleUnload.assert_called_once_with("module")
+    driver.cuLaunchKernel.assert_not_called()
+
+
 @_CUDA
 def test_solarize_without_nvidia_build_skips_nvrtc() -> None:
     values = torch.full((2, 1, 4, 4), 51, dtype=torch.uint8, device="cuda")
     plan = batch.SolarizePlan(torch.tensor([51, 256], device="cuda", dtype=torch.int16))
-    with (
-        patch.object(byte_ops, "_MIN_CUDA_ELEMENTS", 1),
-        patch.object(torch.version, "cuda", None),
-        patch.object(cuda, "solarize") as accelerated,
-    ):
+    with patch.object(torch.version, "cuda", None), patch.object(cuda, "solarize") as accelerated:
         result = batch.apply_solarize(values, plan)
     accelerated.assert_not_called()
     assert torch.equal(result[0], 255 - values[0])
@@ -1232,20 +1685,24 @@ def test_solarize_without_nvidia_build_skips_nvrtc() -> None:
 
 
 @_NVIDIA
+@pytest.mark.parametrize("name", _OPERATIONS)
 @pytest.mark.parametrize("status", ["CUDA_ERROR_NOT_FOUND", "CUDA_ERROR_OUT_OF_MEMORY"])
-def test_launch_failure_never_falls_back(status: str) -> None:
-    values = torch.zeros((2, 1, 4, 4), dtype=torch.uint8, device="cuda")
-    plan = batch.SolarizePlan(torch.tensor([0, 256], device="cuda", dtype=torch.int16))
+def test_launch_failure_never_falls_back(name: str, status: str) -> None:
+    values = torch.zeros((2, 1, 1024, 1024), dtype=torch.uint8, device="cuda")
+    plan = _sample(name, torch.Generator(device="cuda"), 2)
     launch = Mock(return_value=(SimpleNamespace(name=status),))
-    kernel = cuda._Kernel(None, None, launch)
+    kernel = cuda._Kernel(None, cuda._NAMES, launch)
     expected = torch.cuda.OutOfMemoryError if "MEMORY" in status else RuntimeError
     with (
-        patch.object(byte_ops, "_MIN_CUDA_ELEMENTS", 1),
+        patch.object(torch, "empty_like", wraps=torch.empty_like) as allocate,
         patch.dict(cuda._KERNELS, {values.device: kernel}),
         pytest.raises(expected, match=status),
     ):
-        batch.apply_solarize(values, plan)
+        getattr(batch, f"apply_{name}")(values, plan)
+    allocate.assert_called_once_with(values)
     launch.assert_called_once()
+    expected_kernel = b"invert_draw" if name == "invert" and getattr(plan, "draw", None) is not None else name.encode()
+    assert launch.call_args.args[0] == expected_kernel
 
 
 @_NVIDIA

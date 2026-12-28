@@ -140,8 +140,10 @@ dropped. In these three border modes, `SafeRotate` evaluates free keypoints at f
 that round onto the closed boundary. If a free keypoint's coordinates are non-finite or overflow float32,
 `SafeRotate` warns and drops only the unrepresentable row while keeping finite copies and labels.
 With NumPy's `over="raise"`, converting unlabelled float64 coordinates can fail before any transform runs.
-For a tiled `SafeRotate` first in the pipeline with `p=1` (or recorded as applied on replay), the input processor
-can already discard those rows with a warning. Other pipelines retain NumPy's overflow policy at input conversion.
+With `remove_invisible=False`, a tiled `SafeRotate` first in the pipeline with `p=1` (or recorded as applied on
+replay) lets the input processor discard those rows with a warning. With `remove_invisible=True` and `SafeRotate` first,
+an unlabelled coordinate that is both outside the frame and too large for float32 raises `ValueError` from input
+validation instead, for every `p` and `border_mode`. Other pipelines retain NumPy's overflow policy at input conversion.
 When `instance_binding` includes boxes, [every copy is a separate instance](design/instance_binding.md#border-copies).
 Each surviving box keeps its bound keypoints even when they fall outside the frame.
 With keypoints bound to masks alone, `SafeRotate` warns and keeps a point at its original position if its projected

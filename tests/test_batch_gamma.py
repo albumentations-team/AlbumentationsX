@@ -270,7 +270,7 @@ def test_bad_arguments_do_not_consume_draws(invalid: dict[str, Any]) -> None:
 def test_gamma_global_generator(probability: float) -> None:
     device = "cpu"
     # AX #1078 F1. torch.manual_seed returns the CPU default, even in a CUDA process.
-    with torch.random.fork_rng(devices=[]):
+    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
         default = torch.manual_seed(137)
         assert default is torch.default_generator
         private, peer = default.clone_state(), default.clone_state()

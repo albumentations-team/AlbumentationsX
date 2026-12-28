@@ -9,6 +9,8 @@ from hypothesis import strategies as st
 
 import albumentations as A
 from albumentations.core.bbox_utils import BboxProcessor
+from albumentations.core.invocation import SamplingContext
+from albumentations.core.transform_params import SampledParams, TargetSet
 
 
 def _make_image(height: int = 100, width: int = 100) -> np.ndarray:
@@ -3162,6 +3164,164 @@ def _l_shaped_instances() -> list[dict[str, Any]]:
         }
         for mask, bbox, keypoints, label in rows
     ]
+
+
+class _ExplicitRotate(A.SafeRotate):
+    def apply_to_keypoints(
+        self,
+        keypoints: np.ndarray,
+        matrix: np.ndarray,
+        scale: dict[str, float],
+        shape: tuple[int, int],
+        output_shape: tuple[int, int],
+        **params: Any,
+    ) -> np.ndarray:
+        return super().apply_to_keypoints(keypoints.copy(), matrix, scale, shape, output_shape)
+
+
+class _StrideRotate(A.SafeRotate):
+    def sample_parameters(
+        self,
+        params: dict[str, Any],
+        data: dict[str, Any],
+        targets: TargetSet,
+        sampling: SamplingContext,
+    ) -> SampledParams:
+        sample = super().sample_parameters(params, data, targets, sampling)
+        return SampledParams(params={**sample.params, "stride": 2})
+
+
+@pytest.mark.parametrize("rotate", [A.SafeRotate, _ExplicitRotate, _StrideRotate])
+@pytest.mark.parametrize(("border_mode", "expected_count"), [(cv2.BORDER_REFLECT, 5), (cv2.BORDER_WRAP, 4)])
+def test_safe_rotate_bound_border_copies_keep_keypoints(
+    border_mode: int, expected_count: int, rotate: type[A.SafeRotate]
+) -> None:
+    # At 15 degrees the second tile above this frame can retain a clipped box
+    # even though its keypoint lands outside the image. No mask should cull it.
+    image = _make_image(16, 64)
+    box = np.array([0, 12, 16, 16], dtype=np.float32)
+    point = np.array([[8, 14]], dtype=np.float32)
+    transform = rotate(angle_range=(15, 15), border_mode=border_mode, p=1)
+    boxes = A.Compose([transform], bbox_params=A.BboxParams("pascal_voc"))(image=image, bboxes=box[None])["bboxes"]
+    bound = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams("pascal_voc"),
+        keypoint_params=A.KeypointParams("xy", label_fields=["name"]),
+        instance_binding=["bboxes", "keypoints"],
+    )
+    instance = {"bbox": box, "keypoints": point, "keypoint_labels": {"name": ["tip"]}}
+
+    copies = bound(image=image, instances=[instance])["instances"]
+
+    assert len(copies) == len(boxes) == expected_count
+    assert copies[0]["bbox"][3] < 1
+    # Rotate (8, 14 - 2 * 16) about (31.5, 7.5), then scale the offsets by 64/65 and 16/32.
+    np.testing.assert_allclose(copies[0]["keypoints"], [[2.651613, -1.774431]], rtol=0, atol=1e-5)
+    for copy, expected_box in zip(copies, boxes, strict=True):
+        np.testing.assert_allclose(copy["bbox"], expected_box)
+        assert copy["keypoints"].shape == (1, 2)
+        assert list(copy["keypoint_labels"]["name"]) == ["tip"]
+
+
+@pytest.mark.parametrize("rotate", [A.SafeRotate, _ExplicitRotate, _StrideRotate])
+@pytest.mark.parametrize("angle", [0, 1e-7, 1.55e-7, -1.55e-7, 2e-7])
+def test_safe_rotate_bound_copies_near_identity(angle: float, rotate: type[A.SafeRotate]) -> None:
+    # For ±1.55e-7 only the pixel matrix falls within the identity tolerance.
+    transform = A.Compose(
+        [rotate(angle_range=(angle, angle), border_mode=cv2.BORDER_REFLECT_101, p=1)],
+        bbox_params=A.BboxParams("pascal_voc"),
+        keypoint_params=A.KeypointParams("xy"),
+        instance_binding=["bboxes", "keypoints"],
+    )
+    instance = {"bbox": np.array([0, 2, 2, 5], np.float32), "keypoints": np.array([[0, 3]], np.float32)}
+
+    copies = transform(image=_make_image(8, 8), instances=[instance])["instances"]
+
+    # The left reflection shares pixel zero with the original.
+    expected_boxes = [[0, 2, 2, 5]] if abs(angle) <= 1e-7 else [[0, 2, 1, 5], [0, 2, 2, 5]]
+    np.testing.assert_allclose([copy["bbox"] for copy in copies], expected_boxes, rtol=0, atol=1e-6)
+    for copy in copies:
+        np.testing.assert_allclose(copy["keypoints"], [[0, 3]], rtol=0, atol=1e-6)
+
+
+def test_safe_rotate_bound_quarter_turn_keeps_shared_edge_point() -> None:
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(-90, -90), border_mode=cv2.BORDER_REFLECT_101, p=1)],
+        bbox_params=A.BboxParams("pascal_voc"),
+        keypoint_params=A.KeypointParams("xy"),
+        instance_binding=["bboxes", "keypoints"],
+    )
+    instance = {"bbox": np.array([0, 2, 5, 7], np.float32), "keypoints": np.array([[0, 3]], np.float32)}
+
+    copies = transform(image=_make_image(10, 100), instances=[instance])["instances"]
+
+    assert len(copies) == 2
+    for copy in copies:
+        np.testing.assert_allclose(copy["keypoints"], [[64.5, -0.45]], rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("mask_target", ["mask", "masks"])
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+@pytest.mark.parametrize("rotation", [A.SafeRotate, _ExplicitRotate])
+def test_safe_rotate_mask_bound_keypoints_and_free_alias(
+    mask_target: str, border_mode: int, rotation: type[A.SafeRotate]
+) -> None:
+    image = _make_image(8, 64)
+    points = np.array([[0, 1e38], [1, 1]], np.float32)
+    instance = {"mask": _make_mask(8, 64, (0, 6, 0, 8)), "keypoints": points.copy()}
+    rotate = rotation(angle_range=(90, 90), border_mode=border_mode, p=1)
+    free = A.Compose([rotate], keypoint_params=A.KeypointParams("xy", remove_invisible=False))
+    bound = A.Compose(
+        [rotate],
+        keypoint_params=A.KeypointParams("xy"),
+        instance_binding=[mask_target, "keypoints"],
+        additional_targets={"spare": "keypoints"},
+    )
+
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        expected = free(image=image, keypoints=points.copy())["keypoints"]
+        result = bound(image=image, instances=[instance], spare=points.copy())
+
+    np.testing.assert_array_equal(result["spare"], expected)
+    # Border copies stay in the same mask. Only its original row needs the fallback.
+    (survivor,) = result["instances"]
+    retained = survivor["keypoints"]
+    original = retained[:, 1] == points[0, 1]
+    np.testing.assert_array_equal(retained[original], points[:1])
+    np.testing.assert_array_equal(retained[~original], expected)
+
+
+@pytest.mark.parametrize("mask_target", ["mask", "masks"])
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+def test_safe_rotate_preserves_mask_bound_keypoints_after_overflow(mask_target: str, border_mode: int) -> None:
+    image = _make_image(8, 64)
+    points = np.array([[0, 1e38], [1, 1]], np.float32)
+    instance = {
+        "mask": _make_mask(8, 64, (0, 6, 0, 8)),
+        "keypoints": points.copy(),
+        "keypoint_labels": {"name": ["far", "near"]},
+    }
+    pipeline = A.ReplayCompose(
+        [
+            A.SafeRotate(angle_range=(90, 90), border_mode=cv2.BORDER_CONSTANT, p=1),
+            A.SafeRotate(angle_range=(0, 0), border_mode=border_mode, p=1),
+        ],
+        keypoint_params=A.KeypointParams("xy", label_fields=["name"]),
+        instance_binding=[mask_target, "keypoints"],
+    )
+
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result = pipeline(image=image, instances=[instance])
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        replay = A.ReplayCompose.replay(result["replay"], image=image.copy(), instances=[instance])
+
+    for output in (result, replay):
+        (survivor,) = output["instances"]
+        assert list(survivor["keypoint_labels"]["name"]) == ["far", "near"]
+        # Keep the original when the quarter turn cannot represent its position. Transform its neighbor normally.
+        np.testing.assert_array_equal(survivor["keypoints"][0], points[0])
+        np.testing.assert_array_equal(survivor["keypoints"][1], [11.5, 7.3125])
+    np.testing.assert_array_equal(instance["keypoints"], points)
 
 
 @pytest.mark.parametrize("mask_target", ["mask", "masks"])

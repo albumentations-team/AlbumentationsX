@@ -6,7 +6,7 @@ import copy
 import os
 import random
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from types import TracebackType
@@ -557,6 +557,8 @@ class InvocationContext:
     vector_fields_validated: bool = False
     frame_state: FrameBinding | None = None
     copy_id_strides: tuple[int, int] = (0, 0)  # (boxes, keypoints) while a border copies bound instances
+    keypoints_bound_to_masks: bool = False  # instance binding without boxes
+    handling_mask_keypoints: bool = False  # only the canonical target, never an independent alias
     _py_random: random.Random | None = None
     _random_generator: np.random.Generator | None = None
     _reserved_random_streams: _ReservedRandomStreams | None = None
@@ -578,6 +580,17 @@ class InvocationContext:
     replay_params: dict[object, dict[str, Any]] | None = None
     replay_plans: dict[object, dict[str, Any]] | None = None
     _activation_token: Token[InvocationContext | None] | None = None
+
+    def apply_mask_bound_target(
+        self, key: str, handler: Callable[..., Any], value: Any, params: Mapping[str, Any]
+    ) -> Any:
+        """Distinguish the canonical keypoints from aliases even when a handler copies or delegates."""
+        outer = self.handling_mask_keypoints
+        self.handling_mask_keypoints = key == "keypoints"
+        try:
+            return handler(value, **params)
+        finally:
+            self.handling_mask_keypoints = outer
 
     def _random_streams(self) -> _ReservedRandomStreams:
         """Keep root-only probability checks free of sampling-state allocation."""

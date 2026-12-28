@@ -327,9 +327,9 @@ def create_motion_kernel(
         y += shift_y
 
     # Round coordinates and clip to kernel bounds
-    x = np.round(x).clip(0, kernel_size - 1).astype(int)
-    y = np.round(y).clip(0, kernel_size - 1).astype(int)
-    kernel[y, x] = 1
+    columns = np.round(x).clip(0, kernel_size - 1).astype(int)
+    rows = np.round(y).clip(0, kernel_size - 1).astype(int)
+    kernel[rows, columns] = 1
 
     return kernel
 

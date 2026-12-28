@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from albucore import apply_uint8_lut
 from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
-from torch.autograd.forward_ad import unpack_dual
+from torch.autograd import forward_ad
 from torch.utils.dlpack import from_dlpack
 
 if TYPE_CHECKING:
@@ -20,6 +20,9 @@ _IMAGE_RANK = 4
 _BATCH_RANKS = (_IMAGE_RANK, 5)
 _IMAGE_DTYPES = (torch.uint8, torch.float16, torch.float32)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
+_PLAIN_NUMBERS = (float, int)
+# Below a 3 MiB input the half kernel can cost more to launch than the broadcast power.
+_HALF_MIN_ELEMENTS = 3 * 1024 * 1024 // 2
 
 
 def _cuda_index(device: torch.device) -> int:
@@ -86,6 +89,8 @@ def _bound_value(value: object) -> float | np.longdouble:
 
 def _scaled_bounds(bounds: tuple[float, float]) -> tuple[float, float]:
     low, high = bounds
+    if type(low) in _PLAIN_NUMBERS and type(high) in _PLAIN_NUMBERS and 1 <= low <= high <= _FLOAT32_MAX:
+        return low / 100, high / 100
     if not 1 <= _bound_value(low) <= _bound_value(high) <= _FLOAT32_MAX:
         raise ValueError("Gamma requires 1 <= low <= high within float32 range.")
     # Scale in the input dtype as before, then finish argument conversion before touching the generator.
@@ -134,7 +139,18 @@ def sample_gamma(
     """
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
         raise ValueError("Gamma requires a positive batch size.")
-    default = _sampling_default(device, generator)
+    # A matching explicit device needs neither parsing nor a current-device query.
+    if (
+        type(device) is torch.device
+        and device.type == "cuda"
+        and device.index is not None
+        and type(generator) is torch.Generator
+        and generator.device == device
+        and torch.cuda.default_generators
+    ):
+        default = torch.cuda.default_generators[device.index]
+    else:
+        default = _sampling_default(device, generator)
     if generator is default:
         raise ValueError("Gamma sampling requires a private torch.Generator.")
     probability = p if isinstance(p, (float, int)) else _scalar_probability(p, generator.device)
@@ -151,13 +167,16 @@ def sample_gamma(
     exponents.uniform_(low, high, generator=generator)
     if probability < 1:
         draws = torch.rand(batch_size, device=device, dtype=torch.float32, generator=generator)
-        exponents.masked_fill_(draws >= float(probability), 1)
+        threshold = float(probability)
+        module = _cuda_module(exponents.device) if exponents.is_cuda else None
+        if module is None or not module.select_exponents(exponents, draws, threshold):
+            exponents.masked_fill_(draws >= threshold, 1)
     return GammaPlan(exponents)
 
 
 def _primal(tensor: torch.Tensor) -> torch.Tensor:
     # A forward derivative can exist without reverse gradients. Outside a dual level, reuse the tensor.
-    return tensor.detach() if tensor.requires_grad else unpack_dual(tensor).primal
+    return tensor.detach() if tensor.requires_grad else forward_ad.unpack_dual(tensor).primal
 
 
 def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
@@ -192,27 +211,43 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
 
     """
     dtype = values.dtype
-    device = values.device
     rank = values.ndim
-    if rank not in _BATCH_RANKS or dtype not in _IMAGE_DTYPES or device.type not in {"cpu", "cuda"}:
+    is_cuda = values.is_cuda
+    if rank not in _BATCH_RANKS or dtype not in _IMAGE_DTYPES or not (is_cuda or values.device.type == "cpu"):
         raise ValueError("Gamma requires a uint8, float16 or float32 BCHW or BCDHW batch on CPU or CUDA.")
     exponents = plan.exponents
-    if exponents.shape != (values.size(0),) or exponents.dtype != torch.float32 or exponents.device != device:
+    if (
+        exponents.ndim != 1
+        or exponents.size(0) != values.size(0)
+        or exponents.dtype != torch.float32
+        or exponents.device != values.device
+    ):
         raise ValueError("Gamma requires one float32 exponent per batch item on the batch device.")
-    if dtype != torch.uint8:
+    # Follow unpack_dual's default level. Fall back to the public API if Torch changes this signal.
+    if values.requires_grad or exponents.requires_grad or getattr(forward_ad, "_current_level", None) != -1:
         values = _primal(values)
-    exponents = _primal(exponents)
-    if values.numel() == 0:
+        exponents = _primal(exponents)
+    elements = values.numel()
+    if not elements:
         return values.clone()
     if dtype == torch.uint8:
         return _apply_uint8(values, exponents)
-    if dtype == torch.float16 and device.type == "cpu":
-        return _apply_cpu_half(values, exponents)
+    if dtype == torch.float16:
+        if not is_cuda:
+            return _apply_cpu_half(values, exponents)
+        if elements >= _HALF_MIN_ELEMENTS and (output := _try_cuda_half(values, exponents)) is not None:
+            return output
     powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
     if dtype == torch.float32:
         return values.pow(powers)
-    # Let CUDA promote each element for pow without materializing an FP32 image batch.
     return torch.pow(values, powers, out=torch.empty_like(values))
+
+
+def _try_cuda_half(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor | None:
+    if not values.is_contiguous() or not exponents.is_contiguous() or values.is_neg() or exponents.is_neg():
+        return None
+    module = _cuda_module(values.device)
+    return None if module is None else module.apply_half(values, exponents)
 
 
 def _apply_cpu_half(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:

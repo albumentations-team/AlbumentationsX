@@ -1998,7 +1998,9 @@ def test_cuda_fallback_warning_does_not_retain_tensors(cuda_gamma: ModuleType, b
         logger.setLevel(previous_level)
 
 
-@pytest.mark.parametrize("failing_point", ["build_gamma_tables", "map_gamma_lut", "cache_insert"])
+@pytest.mark.parametrize(
+    "failing_point", ["build_gamma_tables", "map_gamma_lut", "select_exponents", "apply_half", "cache_insert"]
+)
 def test_cuda_load_exception_unloads_module_and_retries(
     cuda_gamma: ModuleType, failing_point: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2564,14 +2566,18 @@ def test_gamma_volume_grid_boundary(blocks: int) -> None:
     class Metadata:
         device = torch.device("cuda:0")
 
-        def __len__(self) -> int:
+        def size(self, dim: int) -> int:
+            assert dim == 0
             return 1
 
         def numel(self) -> int:
             return blocks * 4096
 
     values: Any = Metadata()
-    with patch.object(_gamma_cuda, "get_runtime", return_value=None) as lookup:
+    with (
+        patch.object(_gamma_cuda, "_KERNELS", {}),
+        patch.object(_gamma_cuda, "get_runtime", return_value=None) as lookup,
+    ):
         assert _gamma_cuda.apply_tables(values, torch.ones(1)) is None
     if blocks == 2**31 - 1:
         lookup.assert_called_once_with(values.device)

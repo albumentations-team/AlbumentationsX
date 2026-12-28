@@ -31,6 +31,7 @@ from albumentations.core.type_definitions import (
     CV2_BORDER_CONSTANT,
     CV2_INTER_LINEAR,
     CV2_INTER_NEAREST,
+    TILED_BORDER_MODES,
     BorderModeType,
     InterpolationType,
     VolumeType,
@@ -39,6 +40,7 @@ from albumentations.core.type_definitions import (
 
 from . import functional as fgeometric
 from ._border_copies import BorderCopyInstances, bbox_copy_id_stride, keypoint_copy_id_stride
+from ._functional_keypoints import keypoints_safe_rotate
 from ._functional_vector_fields import transform_vector_field_symmetry
 
 __all__ = ["RandomRotate90", "Rotate", "SafeRotate"]
@@ -737,6 +739,27 @@ class SafeRotate(Affine):
             p=p,
         )
         self.angle_range = angle_range
+
+    def apply_to_keypoints(
+        self,
+        keypoints: np.ndarray,
+        matrix: np.ndarray,
+        scale: dict[str, float],
+        shape: tuple[int, int],
+        output_shape: tuple[int, int],
+        **params: Any,
+    ) -> np.ndarray:
+        if self.border_mode not in TILED_BORDER_MODES:
+            return super().apply_to_keypoints(keypoints, matrix, scale, shape, output_shape)
+        return keypoints_safe_rotate(
+            keypoints,
+            matrix,
+            shape,
+            scale,
+            self.border_mode,
+            copy_id_stride=keypoint_copy_id_stride(),
+            visible_window=(0, 0, output_shape[1], output_shape[0]),
+        )
 
     def _create_safe_rotate_matrix(
         self,

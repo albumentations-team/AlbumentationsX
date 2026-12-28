@@ -713,7 +713,13 @@ def convert_keypoints_to_albumentations(
 
     for i, idx in enumerate(indices):
         if idx is not None:
-            processed_keypoints[:, i] = keypoints[:, idx]
+            try:
+                processed_keypoints[:, i] = keypoints[:, idx]
+            except FloatingPointError:
+                if i >= 3:
+                    raise
+                with np.errstate(over="ignore"):
+                    processed_keypoints[:, i] = keypoints[:, idx]
 
     if indices[3] is not None:  # angle is now at index 3
         if angle_in_degrees:

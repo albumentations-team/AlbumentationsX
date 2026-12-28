@@ -1,6 +1,8 @@
 """Boxes and keypoints of border copies must land on the pixels that the border mode copies."""
 
 import contextlib
+import json
+from collections import Counter
 from typing import Any
 
 import cv2
@@ -60,6 +62,435 @@ def test_border_copies_follow_the_pixels(
 
     markers = sorted(np.argwhere(output == 255)[:, ::-1].tolist())
     np.testing.assert_allclose(sorted(result["keypoints"].tolist()), markers, atol=1e-3)
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_CONSTANT, cv2.BORDER_REPLICATE, *_MODES])
+def test_safe_rotate_zero_preserves_corner_labels_without_border_copies(border_mode: int) -> None:
+    corners = np.array([[0, 0], [31, 0], [31, 31], [0, 31]], dtype=np.float32)
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(0, 0), border_mode=border_mode, p=1)],
+        keypoint_params=A.KeypointParams("xy", label_fields=["ids"]),
+    )
+
+    result = transform(image=np.zeros((32, 32, 3), dtype=np.uint8), keypoints=corners.copy(), ids=[0, 1, 2, 3])
+
+    np.testing.assert_array_equal(result["ids"], [0, 1, 2, 3])
+    np.testing.assert_array_equal(result["keypoints"], corners)
+
+
+@pytest.mark.parametrize("remove_invisible", [True, False])
+@pytest.mark.parametrize("y", [6.9, 7.0])
+def test_safe_rotate_keeps_visible_keypoints_from_second_reflection(y: float, remove_invisible: bool) -> None:
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(30.5, 30.5), border_mode=cv2.BORDER_REFLECT_101, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=remove_invisible, label_fields=["tags"]),
+    )
+    result = transform(
+        image=np.zeros((8, 16, 3), np.uint8),
+        keypoints=np.array([[4, y]], np.float32),
+        tags=["tip"],
+    )
+
+    # REFLECT_101 shares rows 0 and 7. Both copies at each shared edge count, even when they coincide.
+    source_y = np.array([y - 14, -y, y, 14 - y])
+    angle = np.deg2rad(30.5)
+    cosine, sine = np.cos(angle), np.sin(angle)
+    dx, dy = 4 - 7.5, source_y - 3.5
+    expected_x = 7.5 + (16 / 17) * (cosine * dx + sine * dy)
+    expected_y = 3.5 + (8 / 15) * (-sine * dx + cosine * dy)
+    np.testing.assert_allclose(result["keypoints"], np.column_stack((expected_x, expected_y)), rtol=0, atol=1e-5)
+    assert list(result["tags"]) == ["tip"] * 4
+
+
+@pytest.mark.parametrize("border_mode", [cv2.BORDER_WRAP, cv2.BORDER_REFLECT])
+@pytest.mark.parametrize(("remove_invisible", "check_each_transform"), [(True, False), (False, True), (True, True)])
+def test_safe_rotate_copies_keypoints_outside_a_previous_crop(
+    border_mode: int, remove_invisible: bool, check_each_transform: bool
+) -> None:
+    transform = A.Compose(
+        [
+            A.Crop(x_min=0, y_min=1, x_max=64, y_max=17, p=1),
+            A.SafeRotate(angle_range=(15, 15), border_mode=border_mode, p=1),
+        ],
+        keypoint_params=A.KeypointParams(
+            "xy", remove_invisible=remove_invisible, check_each_transform=check_each_transform, label_fields=["tags"]
+        ),
+    )
+    result = transform(image=np.zeros((17, 64, 3), np.uint8), keypoints=np.array([[58.5, 0]], np.float32), tags=["tip"])
+
+    if remove_invisible and check_each_transform:
+        assert result["keypoints"].shape == (0, 2)
+        assert len(result["tags"]) == 0
+        return
+
+    # Crop leaves y = -1. Two tiles below, y = 31 rotates back into view in both modes.
+    source_y = [-1, 15, 31] if border_mode == cv2.BORDER_WRAP else [0, -1, 31]
+    dx, dy = 58.5 - 31.5, np.array(source_y) - 7.5
+    cosine, sine = np.cos(np.deg2rad(15)), np.sin(np.deg2rad(15))
+    expected_x = 31.5 + (64 / 65) * (cosine * dx + sine * dy)
+    expected_y = 7.5 + (16 / 32) * (-sine * dx + cosine * dy)
+    np.testing.assert_allclose(result["keypoints"], np.column_stack((expected_x, expected_y)), rtol=0, atol=1e-5)
+    assert list(result["tags"]) == ["tip"] * 3
+
+
+@pytest.mark.parametrize("remove_invisible", [True, False])
+def test_safe_rotate_rounds_reflections_only_after_projection(remove_invisible: bool) -> None:
+    angle = np.rad2deg(np.arctan2(3, 4))
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(angle, angle), border_mode=cv2.BORDER_REFLECT_101, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=remove_invisible, label_fields=["tags"]),
+    )
+    # The upper reflection maps to Y = 4 + (9/16) * (-0.6 * (x - 7) + 0.8 * (-y - 4)).
+    # The first two land exactly on -0.5. The third is just outside, even at float32 precision.
+    delta = 2**-20
+    points = np.array([[7, 6], [7 + 12 * delta, 6 - 9 * delta], [7 + 10 * delta, 6 - 7 * delta]], np.float32)
+    tags = ["control", "edge", "outside"]
+    result = transform(image=np.zeros((9, 15, 3), np.uint8), keypoints=points, tags=tags)
+
+    assert list(result["tags"]) == ["control", "edge", *tags, *tags]
+    np.testing.assert_array_equal(result["keypoints"][:2, 1], [-0.5, -0.5])
+    np.testing.assert_allclose(result["keypoints"][:2, 0], [1.7058824, 1.705895], rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("border_mode", _MODES)
+def test_safe_rotate_orders_distant_border_copies_and_originals(border_mode: int) -> None:
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(180, 180), border_mode=border_mode, p=1)],
+        keypoint_params=A.KeypointParams("xyas", remove_invisible=False, label_fields=["tags"]),
+    )
+    period_x, period_y = (10, 6) if border_mode == cv2.BORDER_REFLECT_101 else (11, 7)
+    dx, dy = 10001 * period_x, 10001 * period_y
+    points = np.array([[3 + dx, 1 + dy, 30, 2], [5, 3, 60, 1]], np.float32)
+    result = transform(image=np.zeros((7, 11, 3), np.uint8), keypoints=points, tags=["far", "center"])
+
+    # The distant copy comes from a negative tile for wrap and a positive odd tile for reflection.
+    originals = [[7 - dx, 5 - dy, 210, 2], [5, 3, 240, 1]]
+    if border_mode == cv2.BORDER_WRAP:
+        expected = [[7, 5, 210, 2], *originals]
+        tags = ["far", "far", "center"]
+    else:
+        # Mirroring both axes cancels the half turn.
+        expected = [*originals, [3, 1, 30, 2]]
+        tags = ["far", "center", "far"]
+    np.testing.assert_allclose(result["keypoints"], expected, rtol=0, atol=3e-5)
+    assert list(result["tags"]) == tags
+
+
+@pytest.mark.parametrize(
+    ("border_mode", "count"), [(cv2.BORDER_WRAP, 3), (cv2.BORDER_REFLECT, 4), (cv2.BORDER_REFLECT_101, 6)]
+)
+def test_safe_rotate_corner_copy_is_independent_of_other_keypoints(border_mode: int, count: int) -> None:
+    transform = A.Compose(
+        [
+            A.Crop(x_min=0, y_min=1, x_max=5, y_max=3, p=1),
+            A.SafeRotate(angle_range=(30.900868, 30.900868), border_mode=border_mode, p=1),
+        ],
+        keypoint_params=A.KeypointParams("xy", check_each_transform=False, label_fields=["tags"]),
+    )
+    image = np.zeros((3, 5, 3), np.uint8)
+    points = np.array([[3.1180344, 0.5], [1, 0]], np.float32)
+    alone = transform(image=image, keypoints=points[:1], tags=["edge"])
+    together = transform(image=image, keypoints=points, tags=["edge", "outside"])
+
+    # After cropping, y = -0.5. The outer tile projects just above (4.5, 1.5) and rounds onto that corner.
+    assert list(alone["tags"]) == ["edge"] * count
+    np.testing.assert_array_equal(alone["keypoints"], together["keypoints"][np.equal(together["tags"], "edge")])
+    corners = 2 if border_mode == cv2.BORDER_REFLECT else 1
+    np.testing.assert_array_equal(alone["keypoints"][-corners:], [[4.5, 1.5]] * corners)
+
+
+def test_safe_rotate_distant_original_does_not_replace_the_last_corner_copy() -> None:
+    angle = np.rad2deg(np.arctan2(3, 4) - 2.14e-7)
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(angle, angle), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False),
+    )
+    points = np.array([[25 + 3 * 2**-19, -0.5 - 3 * 19]], np.float32)
+    result = transform(image=np.zeros((19, 40, 3), np.uint8), keypoints=points)["keypoints"]
+
+    assert result.shape == (4, 2)
+    assert result[0, 1] < -0.5
+    np.testing.assert_array_equal(result[-1], [39.5, 18.5])
+
+
+@pytest.mark.parametrize("x", [2**62 - 2**38, 2**62, 2**62 + 2**39, -(2**62), 2**79])
+def test_safe_rotate_reflection_at_large_tile_indices(x: int) -> None:
+    # The first three inputs are adjacent float32 values at the switch from int64 to Python integers.
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(180, 180), border_mode=cv2.BORDER_REFLECT, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False, label_fields=["tags"]),
+    )
+    points = np.array([[x, 1], [5, 3]], np.float32)
+    result = transform(image=np.zeros((7, 11, 3), np.uint8), keypoints=points, tags=["far", "center"])
+
+    quotient, remainder = divmod(x, 11)
+    # A mirror reverses x before the half turn and lies at +quotient instead of -quotient.
+    mirrored = quotient % 2 != 0
+    copy_first = (quotient if mirrored else -quotient) < 0
+    assert list(result["tags"]) == (["far", "far", "center"] if copy_first else ["far", "center", "far"])
+    out = result["keypoints"]
+    assert np.isfinite(out).all()
+    np.testing.assert_array_equal(out[0 if copy_first else -1], [remainder if mirrored else 10 - remainder, 5])
+    np.testing.assert_array_equal(out[2 if copy_first else 1], [5, 3])
+    assert out[1 if copy_first else 0, 0] == -x
+
+
+@pytest.mark.parametrize("border_mode", _MODES)
+def test_safe_rotate_overflow_keeps_visible_copies_and_other_points_on_replay(border_mode: int) -> None:
+    transform = A.ReplayCompose(
+        [A.SafeRotate(angle_range=(a, a), border_mode=border_mode, p=1) for a in (90, 180)],
+        keypoint_params=A.KeypointParams("xy", label_fields=["tags"], remove_invisible=False),
+    )
+    image = np.zeros((8, 64, 3), np.uint8)
+    points = np.array([[0, 1e38], [1, 1]], np.float32)
+    tags = ["far", "keep"]
+    # The quarter turn scales y by 8 into x. Only the distant original exceeds float32.
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result = transform(image=image, keypoints=points, tags=tags)
+    record = json.loads(json.dumps(A.ReplayCompose.to_json_ready(result["replay"]), allow_nan=False))
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        replay = A.ReplayCompose.replay(record, image=image.copy(), keypoints=points.copy(), tags=list(tags))
+
+    expected = [[59.5, -0.4375], [51.5, -0.3125]]
+    if border_mode == cv2.BORDER_REFLECT_101:
+        # Two coincident copies at x = 0, followed by a reflection across the last row.
+        expected = [[43.5, -0.4375]] * 2 + [[51.5, -0.3125]] + [[43.5, 0.4375]] * 2 + [[51.5, 0.3125]]
+        tags = ["far", "far", "keep"] * 2
+    for output in (result, replay):
+        assert output["keypoints"].dtype == np.float32
+        np.testing.assert_array_equal(output["keypoints"], expected)
+        assert list(output["tags"]) == tags
+
+
+@pytest.mark.parametrize("angle", [0, 1e-10, 180])
+@pytest.mark.parametrize("count", [1, 2])
+def test_safe_rotate_skips_nonfinite_intermediate_coordinates_before_tiling(angle: float, count: int) -> None:
+    # A preceding transform can produce an infinite pixel position after Compose validated the inputs.
+    points = np.array([[np.inf, 1, 0, 0, 1, 7], [5, 3, 0, 0, 1, 8]], np.float32)[:count]
+    transform = A.SafeRotate(angle_range=(angle, angle), border_mode=cv2.BORDER_WRAP, p=1)
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        out = transform(image=np.zeros((7, 11, 3), np.uint8), keypoints=points)["keypoints"]
+
+    assert out.shape == (count - 1, 6)
+    np.testing.assert_array_equal(out[:, [0, 1, 5]], points[1:, [0, 1, 5]])
+
+
+@pytest.mark.parametrize("angle", [0, 1e-10])
+def test_safe_rotate_identity_drops_overflowed_previous_step_with_warning(angle: float) -> None:
+    pipeline = A.Compose(
+        [
+            A.SafeRotate(angle_range=(90, 90), border_mode=cv2.BORDER_CONSTANT, p=1),
+            A.SafeRotate(angle_range=(angle, angle), border_mode=cv2.BORDER_WRAP, p=1),
+        ],
+        keypoint_params=A.KeypointParams("xy", label_fields=["tags"], remove_invisible=False),
+    )
+    image = np.zeros((8, 64, 3), np.uint8)
+    points = np.array([[0, 1e38], [1, 1]], np.float32)
+    standalone = pipeline(image=image, keypoints=points[1:], tags=["keep"])
+    with pytest.warns(UserWarning, match="SafeRotate"):
+        result = pipeline(image=image, keypoints=points, tags=["far", "keep"])
+
+    assert result["keypoints"].dtype == np.float32
+    assert np.isfinite(result["keypoints"]).all()
+    np.testing.assert_array_equal(result["keypoints"], standalone["keypoints"])
+    assert list(result["tags"]) == ["keep"]
+
+
+@pytest.mark.parametrize("use_labels", [False, True])
+def test_safe_rotate_drops_float64_coordinates_beyond_float32_without_error(use_labels: bool) -> None:
+    keypoint_params = (
+        A.KeypointParams("xy", remove_invisible=False, label_fields=["tags"])
+        if use_labels
+        else A.KeypointParams("xy", remove_invisible=False)
+    )
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(90, 90), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=keypoint_params,
+    )
+    image = np.zeros((8, 64, 3), np.uint8)
+    labels = {"tags": ["far", "keep"]} if use_labels else {}
+
+    # y = 1e38 fits in float32 but overflows after the 90-degree scaling factor of 8.
+    points_scaled = np.array([[0, 1e38], [1, 1]], np.float64)
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result_scaled = transform(image=image, keypoints=points_scaled, **labels)
+    assert result_scaled["keypoints"].dtype == np.float64
+    assert np.isfinite(result_scaled["keypoints"]).all()
+    np.testing.assert_array_equal(result_scaled["keypoints"], [[3.5, 7.4375], [11.5, 7.3125]])
+    if use_labels:
+        assert list(result_scaled["tags"]) == ["far", "keep"]
+
+    # y = 1e39 exceeds float32 on entry; strict errstate must recover both with and without labels.
+    points_overflow = np.array([[0, 1e39], [1, 1]], np.float64)
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result_overflow = transform(image=image, keypoints=points_overflow, **labels)
+    assert result_overflow["keypoints"].dtype == np.float64
+    assert np.isfinite(result_overflow["keypoints"]).all()
+    np.testing.assert_array_equal(result_overflow["keypoints"], [[11.5, 7.3125]])
+    if use_labels:
+        assert list(result_overflow["tags"]) == ["keep"]
+
+
+@pytest.mark.parametrize("coord_format", ["xy", "yx", "xya", "xys", "xyas", "xysa", "xyz"])
+@pytest.mark.parametrize("border_mode", _MODES)
+@pytest.mark.parametrize("angle", [0, 90])
+def test_safe_rotate_float64_overflow_without_labels_across_formats(
+    coord_format: str, border_mode: int, angle: float
+) -> None:
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(angle, angle), border_mode=border_mode, p=1)],
+        keypoint_params=A.KeypointParams(coord_format, remove_invisible=False),
+    )
+    image = np.zeros((8, 64, 3), np.uint8)
+    width = len(coord_format)
+    points = np.ones((2, width), np.float64)
+    # Place 1e39 in the y coordinate column (0 for yx, 1 for all xy* formats) and 0 in x.
+    y_col = 0 if coord_format == "yx" else 1
+    x_col = 1 - y_col
+    points[0, x_col] = 0.0
+    points[0, y_col] = 1e39
+    standalone = transform(image=image, keypoints=points[1:])
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result = transform(image=image, keypoints=points)
+
+    assert result["keypoints"].dtype == np.float64
+    assert np.isfinite(result["keypoints"]).all()
+    np.testing.assert_array_equal(result["keypoints"], standalone["keypoints"])
+
+
+@pytest.mark.parametrize("target_kind", ["image", "volume"])
+@pytest.mark.parametrize("border_mode", _MODES)
+@pytest.mark.parametrize("angle", [0, 1e-10, 30.5, 180])
+@pytest.mark.parametrize("z_value", [-1e39, 1e39])
+@pytest.mark.parametrize("use_labels", [False, True])
+def test_safe_rotate_xyz_overflow(
+    target_kind: str, border_mode: int, angle: float, z_value: float, use_labels: bool
+) -> None:
+    params = (
+        A.KeypointParams("xyz", remove_invisible=False, label_fields=["tags"])
+        if use_labels
+        else A.KeypointParams("xyz", remove_invisible=False)
+    )
+    transform = A.ReplayCompose(
+        [A.SafeRotate(angle_range=(angle, angle), border_mode=border_mode, p=1)],
+        keypoint_params=params,
+    )
+    spatial = (
+        {"volume": np.zeros((5, 8, 64, 1), np.uint8)}
+        if target_kind == "volume"
+        else {"image": np.zeros((8, 64, 3), np.uint8)}
+    )
+    points = np.array([[1, 1, z_value], [2, 2, 3]], np.float64)
+    labels = {"tags": ["far", "ok"]} if use_labels else {}
+    standalone = transform(**spatial, keypoints=points[1:], **({"tags": ["ok"]} if use_labels else {}))
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result = transform(**spatial, keypoints=points, **labels)
+
+    record = json.loads(json.dumps(A.ReplayCompose.to_json_ready(result["replay"]), allow_nan=False))
+    fresh_spatial = {key: value.copy() for key, value in spatial.items()}
+    fresh_labels = {"tags": list(labels["tags"])} if use_labels else {}
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        replay = A.ReplayCompose.replay(record, **fresh_spatial, keypoints=points.copy(), **fresh_labels)
+
+    for output in (result, replay):
+        assert output["keypoints"].dtype == np.float64
+        assert np.isfinite(output["keypoints"]).all()
+        np.testing.assert_array_equal(output["keypoints"], standalone["keypoints"])
+        if use_labels:
+            assert list(output["tags"]) == list(standalone["tags"])
+    followup = {key: result[key] for key in (*spatial, "keypoints", *labels)}
+    A.Compose([A.NoOp(p=1)], keypoint_params=params)(**followup)
+
+
+def test_safe_rotate_xyz_overflow_empty_and_controls() -> None:
+    params = A.KeypointParams("xyz", remove_invisible=False, label_fields=["tags"])
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=params,
+    )
+    volume = np.zeros((5, 8, 64, 1), np.uint8)
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        empty = transform(volume=volume, keypoints=np.array([[1, 1, 1e39]], np.float64), tags=["far"])
+    assert empty["keypoints"].shape == (0, 3)
+    assert list(empty["tags"]) == []
+
+    max_float32 = float(np.finfo(np.float32).max)
+    with np.errstate(over="raise", invalid="raise"):
+        retained = transform(volume=volume, keypoints=np.array([[1, 1, max_float32]], np.float64), tags=["max"])
+    np.testing.assert_array_equal(retained["keypoints"], [[1, 1, max_float32]])
+    assert list(retained["tags"]) == ["max"]
+
+    # An arbitrary extra metadata column in xy must not drop a row with finite spatial coordinates.
+    xy_transform = A.Compose(
+        [A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False),
+    )
+    extra_point = np.array([[1, 1, 1e39]], np.float64)
+    with np.errstate(over="raise", invalid="raise"):
+        kept = xy_transform(image=np.zeros((8, 64, 3), np.uint8), keypoints=extra_point)["keypoints"]
+    assert kept.shape == (1, 3)
+    np.testing.assert_array_equal(kept[:, :2], [[1, 1]])
+
+
+def test_safe_rotate_large_float64_neighbor_keeps_pixel_rounding() -> None:
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(30.900868, 30.900868), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False, label_fields=["tags"]),
+    )
+    points = np.array([[3.1180344, -0.5], [1, 1e39]], np.float64)
+    image = np.zeros((2, 5, 3), np.uint8)
+    alone = transform(image=image, keypoints=points[:1], tags=["edge"])
+    with pytest.warns(UserWarning, match="SafeRotate"):
+        together = transform(image=image, keypoints=points, tags=["edge", "far"])
+
+    assert together["keypoints"].dtype == np.float64
+    assert np.isfinite(together["keypoints"]).all()
+    np.testing.assert_array_equal(alone["keypoints"][-1], [4.5, 1.5])
+    np.testing.assert_array_equal(together["keypoints"][np.equal(together["tags"], "edge")], alone["keypoints"])
+
+
+@pytest.mark.parametrize("border_mode", _MODES)
+def test_safe_rotate_crop_is_independent_of_distant_float64_neighbor_without_labels(border_mode: int) -> None:
+    pipeline = A.Compose(
+        [
+            A.Crop(x_min=4, y_min=0, x_max=6, y_max=3, p=1),
+            A.SafeRotate(angle_range=(180, 180), border_mode=border_mode, p=1),
+        ],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False),
+    )
+    image = np.zeros((3, 6, 3), np.uint8)
+    points = np.array([[3.5000001, 1], [1, 2**62]], np.float64)
+
+    def keypoint_rows(values: np.ndarray) -> tuple[np.dtype[Any], Counter[tuple[float, ...]]]:
+        out = pipeline(image=image, keypoints=values.copy())["keypoints"]
+        return out.dtype, Counter(map(tuple, out))
+
+    dtype_together, rows_together = keypoint_rows(points)
+    _, rows_first = keypoint_rows(points[:1])
+    _, rows_second = keypoint_rows(points[1:])
+    assert dtype_together == np.float64
+    assert rows_together == rows_first + rows_second
+
+
+@pytest.mark.parametrize("remove_invisible", [True, False])
+def test_safe_rotate_pad_is_independent_of_extra_column_magnitude(remove_invisible: bool) -> None:
+    pipeline = A.Compose(
+        [
+            A.SafeRotate(angle_range=(180, 180), border_mode=cv2.BORDER_WRAP, p=1),
+            A.Pad(padding=(1, 0, 0, 0), border_mode=cv2.BORDER_WRAP, p=1),
+        ],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=remove_invisible),
+    )
+    image = np.zeros((3, 5, 3), np.uint8)
+    outputs = []
+    for extra_value in (0, 2**62):
+        point = np.array([[0.5 + 2**-22, 1, extra_value]], np.float64)
+        out = pipeline(image=image, keypoints=point)["keypoints"]
+        assert out.dtype == np.float64
+        outputs.append(out[:, :2])
+
+    np.testing.assert_array_equal(outputs[0], [[-0.5, 1.0], [4.5, 1.0]])
+    np.testing.assert_array_equal(outputs[1], outputs[0])
 
 
 @pytest.mark.parametrize("border_mode", _MODES)

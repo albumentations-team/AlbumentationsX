@@ -1083,3 +1083,18 @@ def test_near_identity_geometry_keeps_the_whole_image(transform, image_shape: tu
     result = A.Compose([transform], seed=137, strict=True)(image=image)["image"]
 
     np.testing.assert_allclose(result, image, atol=1)
+
+
+@pytest.mark.parametrize("keep_size", [True, False])
+def test_perspective_maps_the_sampled_quadrilateral_onto_the_output_corners(keep_size: bool) -> None:
+    height, width = 200, 300
+    points = np.array([[26, 38], [274, 22], [272, 191], [25, 190]], dtype=np.float32)
+
+    matrix, max_width, max_height = fgeometric.compute_perspective_params(points.copy())
+    if keep_size:
+        matrix = np.diag((width / max_width, height / max_height, 1)) @ matrix
+        max_width, max_height = width, height
+
+    corners = cv2.perspectiveTransform(points[None], matrix)[0]
+    expected = [[0, 0], [max_width, 0], [max_width, max_height], [0, max_height]]
+    np.testing.assert_allclose(corners, expected, atol=1e-3)

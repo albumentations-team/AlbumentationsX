@@ -359,24 +359,21 @@ def compose_perspective_output_scale(
 
 def compute_perspective_params(
     points: np.ndarray,
-    image_shape: tuple[int, int],
 ) -> tuple[np.ndarray, int, int]:
-    """Compute perspective params from four points and image_shape. Returns
-    (matrix, max_width, max_height). Adjusts dims so transformed image keeps size.
+    """Compute perspective params from four points. Returns (matrix, max_width, max_height).
+    The matrix maps the quadrilateral onto a max_width by max_height canvas.
 
     Computes the perspective transformation matrix and output dimensions for a given
     set of four corner points; call from Perspective or similar transforms.
 
     Args:
         points (np.ndarray): The points to compute the perspective transformation parameters for.
-        image_shape (tuple[int, int]): The shape of the image.
 
     Returns:
         tuple[np.ndarray, int, int]: The perspective transformation parameters and the maximum
             dimensions of the transformed image.
 
     """
-    height, width = image_shape
     top_left, top_right, bottom_right, bottom_left = points
 
     def adjust_dimension(
@@ -403,11 +400,13 @@ def compute_perspective_params(
         adjust_dimension(bottom_left, top_left),
     )
 
-    dst = np.array([[0, 0], [width, 0], [width, height], [0, height]], dtype=np.float32)
+    # A side that is a whole number up to float error must not lose a pixel.
+    max_width, max_height = int(max_width + 1e-3), int(max_height + 1e-3)
+    # The quadrilateral fills the output canvas exactly, so both use the same size.
+    dst = np.array([[0, 0], [max_width, 0], [max_width, max_height], [0, max_height]], dtype=np.float32)
     matrix = cv2.getPerspectiveTransform(points, dst)
 
-    # A side that is a whole number up to float error must not lose a pixel.
-    return matrix, int(max_width + 1e-3), int(max_height + 1e-3)
+    return matrix, max_width, max_height
 
 
 def expand_transform(

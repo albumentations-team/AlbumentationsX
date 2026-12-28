@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
@@ -21,6 +22,7 @@ _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
 _CUDA_DEVICES: dict[int, torch.device] = {}
+_CUDA_SAMPLE_LOCK = threading.Lock()
 # Below 2 MiB of input elements, direct broadcast pow is competitive with launching the custom half kernel.
 _HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
 
@@ -124,6 +126,22 @@ def _mask_exponents(
     exponents.masked_fill_(draws >= threshold, 1)
 
 
+def _sample_cuda_draws(
+    exponents: torch.Tensor,
+    low: float,
+    high: float,
+    probability: float | np.longdouble,
+    generator: torch.Generator,
+) -> torch.Tensor | None:
+    # Serialize CUDA state cloning/rebind and draws so concurrent callers sharing a handle cannot roll back RNG.
+    with _CUDA_SAMPLE_LOCK:
+        generator.graphsafe_set_state(generator.clone_state())
+        exponents.uniform_(low, high, generator=generator)
+        if probability < 1:
+            return torch.rand(exponents.size(0), device=exponents.device, dtype=torch.float32, generator=generator)
+    return None
+
+
 def sample_gamma(
     *,
     batch_size: int,
@@ -189,12 +207,14 @@ def sample_gamma(
     if probability == 0:
         return GammaPlan(exponents.fill_(1))
     if default is not torch.default_generator:
-        # CUDA graphsafe handles can share mutable state. Offset comparisons race with other draws.
-        generator.graphsafe_set_state(generator.clone_state())
+        draws = _sample_cuda_draws(exponents, low, high, probability, generator)
+        if draws is not None:
+            _mask_exponents(exponents, draws, float(probability), device, True)
+        return GammaPlan(exponents)
     exponents.uniform_(low, high, generator=generator)
     if probability < 1:
         draws = torch.rand(batch_size, device=device, dtype=torch.float32, generator=generator)
-        _mask_exponents(exponents, draws, float(probability), device, default is not torch.default_generator)
+        exponents.masked_fill_(draws >= float(probability), 1)
     return GammaPlan(exponents)
 
 
@@ -214,7 +234,9 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
         values (torch.Tensor): CPU or CUDA images [B, C, H, W] or volumes [B, C, D, H, W].
             Use uint8 in [0, 255] or float16/float32 in [0, 1].
         plan (GammaPlan): One positive float32 exponent per batch item on the same device.
-            All channels and depth slices of an item share its exponent.
+            All channels and depth slices of an item share its exponent. Manually constructed plans
+            must supply finite, strictly positive exponents; apply_gamma validates only metadata
+            to avoid CUDA host-device synchronization.
 
     Returns:
         torch.Tensor: A new tensor outside autograd with the input shape, dtype and device.

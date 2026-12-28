@@ -13,6 +13,7 @@ import py_compile
 import random
 import subprocess
 import sys
+import threading
 import weakref
 import zipfile
 import zipimport
@@ -2663,12 +2664,13 @@ def _volume_peak_delta(before: dict[str, int], after: dict[str, int], counter: s
     return peak - start
 
 
-def _volume_peak_limits(values: torch.Tensor, workspace: int) -> dict[str, int]:
-    # Calibrate allocator rounding on the same device. A second live output must exceed this limit.
+def _volume_peak_limits(values: torch.Tensor, workspace: tuple[int, ...]) -> dict[str, int]:
+    # Calibrate allocator rounding on the same device using separate scratch allocations.
+    # A second live output must exceed this limit.
     before = _volume_cuda_stats()
     torch.cuda.reset_peak_memory_stats()
     output = torch.empty_like(values)
-    scratch = torch.empty(workspace, dtype=torch.uint8, device=values.device)
+    scratch = [torch.empty(size, dtype=torch.uint8, device=values.device) for size in workspace]
     allowed = _volume_cuda_stats()
     extra = torch.empty_like(values)
     over = _volume_cuda_stats()
@@ -2680,7 +2682,7 @@ def _volume_peak_limits(values: torch.Tensor, workspace: int) -> dict[str, int]:
         if limit is not None and excess is not None:
             assert excess > limit
             if counter == "requested":
-                assert limit == values.nbytes + workspace
+                assert limit == values.nbytes + sum(workspace)
             limits[counter] = limit
     return limits
 
@@ -2694,7 +2696,9 @@ def _check_volume_release(before: dict[str, int], released: dict[str, int]) -> N
             assert end == start, f"{counter} drift"
 
 
-def _check_volume_cuda_peak(values: torch.Tensor, plan: GammaPlan, expected: torch.Tensor, workspace: int) -> bool:
+def _check_volume_cuda_peak(
+    values: torch.Tensor, plan: GammaPlan, expected: torch.Tensor, workspace: tuple[int, ...]
+) -> bool:
     # Collect cycles from earlier tests before fixing the live allocation baseline.
     gc.collect()
     limits = _volume_peak_limits(values, workspace)
@@ -2717,14 +2721,15 @@ def _check_volume_cuda_peak(values: torch.Tensor, plan: GammaPlan, expected: tor
         released = _volume_cuda_stats()
         assert torch.equal(values, original) and torch.equal(plan.exponents, exponents), "ownership"
         _check_volume_release(before, released)
+        pass_measured = False
         for counter, budget in limits.items():
             delta = _volume_peak_delta(before, after, counter)
             if delta is None:
                 continue
             assert values.nbytes <= delta <= budget
             if released.get(f"{counter}_bytes.all.current", 0) > 0:
-                break
-        else:
+                pass_measured = True
+        if not pass_measured:
             # Missing release data invalidates this measurement, never the remaining replay checks.
             measured = False
     assert torch.equal(torch.get_rng_state(), cpu_state), "cpu rng"
@@ -2758,9 +2763,10 @@ def _run_volume_peak(batch_size: int, layout: str, dtype: torch.dtype, monkeypat
     plan = GammaPlan(torch.full((batch_size,), 2.0, device="cuda"))
     expected = torch.full_like(values, 64 if byte else 0.25)
     fallback = byte and layout != "dense"
-    workspace = 65536
+    workspace: tuple[int, ...] = (65536,)
     if fallback:
-        workspace += values[0].numel() * (4 + int(layout == "transposed"))
+        item = values[0].numel()
+        workspace = (65536, item * 4, item) if layout == "transposed" else (65536, item * 4)
     assert torch.equal(apply_gamma(values, plan), expected)
     with patch.object(gamma, "_apply_uint8_portable", wraps=gamma._apply_uint8_portable) as portable:
         measured = _check_volume_cuda_peak(values, plan, expected, workspace)
@@ -2801,6 +2807,54 @@ def test_gamma_volume_peak_incomplete_read(
     ):
         assert _run_volume_peak(4, "dense", torch.float32, monkeypatch) is alternate
     assert calls.call_count == 2 and stats.call_count == len(samples)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gamma_volume_peak_checks_allocated_when_requested_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    size = 4 * 3 * 8 * 128 * 128 * torch.float32.itemsize
+    samples = _volume_peak_samples()
+    # Keep requested bytes inside budget while allocated bytes exceed the 64 KiB workspace allowance.
+    samples[4]["requested_bytes.all.peak"] = 1024 + size + 256
+    samples[4]["allocated_bytes.all.peak"] = 1024 + size + 131072
+    with (
+        patch.object(torch.cuda, "memory_stats", side_effect=samples),
+        pytest.raises(AssertionError),
+    ):
+        _run_volume_peak(4, "dense", torch.float32, monkeypatch)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("p", [1.0, 0.5])
+def test_gamma_cuda_concurrent_shared_generator(p: float) -> None:
+    shared = torch.Generator(device="cuda").manual_seed(137)
+    control = shared.clone_state()
+    rounds = 32
+    expected = sorted(
+        tuple(
+            sample_gamma(batch_size=8, device="cuda", generator=control, gamma_range=(50, 150), p=p).exponents.tolist()
+        )
+        for _ in range(2 * rounds)
+    )
+    results: list[tuple[float, ...]] = []
+    results_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def worker() -> None:
+        local: list[tuple[float, ...]] = []
+        for _ in range(rounds):
+            barrier.wait()
+            plan = sample_gamma(batch_size=8, device="cuda", generator=shared, gamma_range=(50, 150), p=p)
+            local.append(tuple(plan.exponents.tolist()))
+        with results_lock:
+            results.extend(local)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert torch.equal(shared.get_state(), control.get_state())
+    assert sorted(results) == expected
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2878,12 +2932,12 @@ def test_gamma_volume_peak_missing_counters(stats: dict[str, int]) -> None:
     expected[1].fill_(0.25)
     counters = {f"{name}_bytes.all.{key}": value for name in ("allocated", "requested") for key, value in stats.items()}
     with patch.object(torch.cuda, "memory_stats", return_value=counters):
-        assert not _check_volume_cuda_peak(values, plan, expected, 65536)
+        assert not _check_volume_cuda_peak(values, plan, expected, (65536,))
         with (
             patch.object(gamma, "apply_gamma", side_effect=[expected.clone(), values.clone()]) as calls,
             pytest.raises(AssertionError, match="incorrect volume result"),
         ):
-            _check_volume_cuda_peak(values, plan, expected, 65536)
+            _check_volume_cuda_peak(values, plan, expected, (65536,))
         assert calls.call_count == 2
 
 

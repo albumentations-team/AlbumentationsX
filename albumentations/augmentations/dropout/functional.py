@@ -600,6 +600,23 @@ def cutout_on_volume(
     return fill_volume_holes_with_value(volume, holes, fill_array)
 
 
+def _dropout_pixel_index(value: float, size: int | None) -> int:
+    """Select the nearest pixel for one coordinate, including a known outer edge.
+
+    Args:
+        value (float): Coordinate along one axis.
+        size (int | None): Length of this axis, if known.
+
+    Returns:
+        int: Pixel index, possibly outside the frame.
+
+    """
+    if size is not None and value == size - 0.5:
+        return size - 1
+    lower = math.floor(value)
+    return lower + int(value - lower >= 0.5)
+
+
 def _dropout_pixel_cells(xy: np.ndarray, shape: tuple[int, ...] | None) -> np.ndarray:
     """Map pixel centers to half-open cells, including the outer edge of a known frame.
 
@@ -611,15 +628,20 @@ def _dropout_pixel_cells(xy: np.ndarray, shape: tuple[int, ...] | None) -> np.nd
         np.ndarray: Integral xy cells, kept floating until bounded for array indexing.
 
     """
-    # Keep the half-pixel edges precise and each coordinate column contiguous.
-    xy = np.asarray(xy, dtype=np.float64, order="F")
-    # Adding 0.5 first can round the float immediately below 0.5 up to the next cell.
-    cells = np.floor(xy)
-    cells += xy >= cells + 0.5
+    # Widen float32 before adding the half pixel. Adding it at the input precision
+    # would round the immediate predecessor of 0.5 up to 1.
+    if xy.dtype == np.float32:
+        coords = np.asarray(xy, dtype=np.float64, order="F")
+        cells = np.floor(coords + 0.5)
+    else:
+        coords = np.asarray(xy, dtype=np.promote_types(xy.dtype, np.float64), order="F")
+        cells = np.floor(coords)
+        # A large integer center can equal its rounded midpoint.
+        cells += (coords > cells) & (coords >= cells + 0.5)
     if shape is not None:
         height, width = shape[:2]
-        cells[:, 0] -= xy[:, 0] == width - 0.5
-        cells[:, 1] -= xy[:, 1] == height - 0.5
+        cells[:, 0] -= coords[:, 0] == width - 0.5
+        cells[:, 1] -= coords[:, 1] == height - 0.5
     return cells
 
 
@@ -661,19 +683,40 @@ def _filter_keypoints_in_holes(
         np.ndarray: Original rows whose pixels are outside the holes.
 
     """
-    cells = _dropout_pixel_cells(keypoints[:, :2], shape)
-    x, y = cells[:, :1], cells[:, 1:]
-    if shape is not None:
-        # Cropped boxes can extend beyond the frame. Match the slices used by cutout,
-        # where negative starts and stops count from the far edge before clipping.
-        height, width = shape[:2]
-        limits = np.array([width, height, width, height])
-        holes = np.minimum(holes, limits)
-        if holes.min(initial=0) < 0:
-            holes = np.where(holes < 0, np.maximum(holes + limits, 0), holes)
-    x1, y1, x2, y2 = holes.T
+    if len(holes) == 1:
+        # A single slice needs neither a bounds array nor a reduction.
+        x1, y1, x2, y2 = holes[0].tolist()
+        if shape is not None:
+            x1, x2, _ = slice(x1, x2).indices(shape[1])
+            y1, y2, _ = slice(y1, y2).indices(shape[0])
+    else:
+        if shape is not None:
+            # Cropped boxes may extend beyond the frame. Resolve negative slice
+            # bounds from the far edge, then clip without changing sampled holes.
+            height, width = shape[:2]
+            limits = np.array([width, height, width, height])
+            holes = np.minimum(holes, limits)
+            if holes.min(initial=0) < 0:
+                holes = np.where(holes < 0, np.maximum(holes + limits, 0), holes)
+        # Keep points on the contiguous axis when broadcasting over holes.
+        x1, y1, x2, y2 = holes.T[:, :, None]
+
+    if len(keypoints) == 1:
+        px, py = keypoints[0, :2].tolist()
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return keypoints.copy()
+        col = _dropout_pixel_index(px, shape[1] if shape is not None else None)
+        row = _dropout_pixel_index(py, shape[0] if shape is not None else None)
+        hidden = (col >= x1) & (col < x2) & (row >= y1) & (row < y2)
+        if len(holes) != 1:
+            hidden = hidden.any()
+        return keypoints[:0].copy() if hidden else keypoints.copy()
+
+    x, y = _dropout_pixel_cells(keypoints[:, :2], shape).T
     inside = (x >= x1) & (x < x2) & (y >= y1) & (y < y2)
-    return keypoints[~inside.any(axis=1)]
+    if len(holes) != 1:
+        inside = inside.any(axis=0)
+    return keypoints[~inside]
 
 
 @handle_empty_array("bboxes")
@@ -998,6 +1041,14 @@ def mask_dropout_keypoints(
 
     """
     height, width = dropout_mask.shape
+    if len(keypoints) == 1:
+        # Avoid constructing index arrays for a single lookup.
+        px, py = keypoints[0, :2].tolist()
+        if not (width and height and -0.5 <= px <= width - 0.5 and -0.5 <= py <= height - 0.5):
+            return keypoints[:0].copy()
+        hidden = dropout_mask[_dropout_pixel_index(py, height), _dropout_pixel_index(px, width)]
+        return keypoints[:0].copy() if hidden else keypoints.copy()
+
     x, y = _dropout_pixel_cells(keypoints[:, :2], dropout_mask.shape).T
     visible = (x >= 0) & (x < width) & (y >= 0) & (y < height)
     rows = y[visible].astype(np.intp)

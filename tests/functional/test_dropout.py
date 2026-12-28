@@ -1252,3 +1252,47 @@ def test_dropout_visibility_slice_union() -> None:
     np.testing.assert_array_equal(result, expected)
     # Without a frame the same negative bounds remain literal coordinates.
     np.testing.assert_array_equal(fdropout.filter_keypoints_in_holes(outside, holes), outside[2:])
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.longdouble])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_scalar_and_vector(dtype: type[np.floating], transpose: bool) -> None:
+    # Check each point alone as well as in a group, with one slice and with overlapping slices.
+    before = np.nextafter(dtype(0.5), dtype(0))
+    after = np.nextafter(dtype(2.5), dtype(3))
+    xs = [-0.5, before, 0.5, 1.25, 2.5, after, -1, 10000]
+    points = np.zeros((len(xs), 6), dtype=dtype)[:, ::2]
+    points[:, 0] = xs
+    points[:, 2] = np.arange(len(xs))
+    mask = np.array([[0, 1, 1]], dtype=np.uint8)
+    holes = np.array([[-2, 0, 4, 1], [2, 0, 3, 1]], dtype=np.int32)
+    literal = np.array([[1, 0, 3, 1]], dtype=np.int32)
+    if transpose:
+        points[:, :2] = points[:, 1::-1]
+        mask = mask.T
+        holes = holes[:, [1, 0, 3, 2]]
+        literal = literal[:, [1, 0, 3, 2]]
+    points.flags.writeable = mask.flags.writeable = holes.flags.writeable = False
+
+    for rows in (points, points[:2], *(points[i : i + 1] for i in range(len(points)))):
+        visible = fdropout.mask_dropout_keypoints(rows, mask)
+        np.testing.assert_array_equal(visible, rows[rows[:, 2] < 2], strict=True)
+        assert not np.shares_memory(rows, visible)
+        assert fdropout.mask_dropout_keypoints(rows, mask[:0]).shape == (0, 3)
+        direct = fdropout.filter_keypoints_in_holes(rows, literal)
+        np.testing.assert_array_equal(direct, rows[~np.isin(rows[:, 2], [2, 3])], strict=True)
+        for rectangles in (holes[:1], holes):
+            outside = fdropout._filter_keypoints_in_holes(rows, rectangles, shape=mask.shape)
+            np.testing.assert_array_equal(outside, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)
+            assert not np.shares_memory(rows, outside)
+
+
+def test_dropout_visibility_large_integer_centers() -> None:
+    # At this scale the float64 midpoint rounds down to the first center.
+    start = 2**52
+    points = np.array([[start, 0], [start + 1, 0]], dtype=np.float64)
+    hole = np.array([[start, 0, start + 1, 1]], dtype=np.int64)
+
+    np.testing.assert_array_equal(fdropout.filter_keypoints_in_holes(points, hole), points[1:])
+    np.testing.assert_array_equal(fdropout.filter_keypoints_in_holes(points[:1], hole), points[:0])
+    np.testing.assert_array_equal(fdropout.filter_keypoints_in_holes(points[1:], hole), points[1:])

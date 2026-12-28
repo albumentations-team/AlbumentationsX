@@ -414,6 +414,46 @@ def test_deferred_constant_validates_and_honors_edits(name: str, p: int) -> None
 
 
 @_NVIDIA
+@pytest.mark.parametrize("bits", [1, 4, 7])
+@pytest.mark.parametrize("per_channel", [False, True])
+@pytest.mark.parametrize("width", [511, 512, 513])
+def test_deferred_fixed_posterize_keeps_mask_editable(bits: int, width: int, *, per_channel: bool) -> None:
+    generator = torch.Generator(device="cuda:0").manual_seed(137)
+    before = generator.get_state()
+    values = torch.arange(8 * 512 * width, dtype=torch.uint8, device="cuda").view(8, 1, 512, width)
+    step = 1 << (8 - bits)
+    expected = values.div(step, rounding_mode="floor").mul_(step)
+    pair = (bits, bits)
+    with (
+        patch.object(torch, "full", wraps=torch.full) as fill,
+        patch.object(torch, "empty", wraps=torch.empty) as allocate,
+        patch.object(cuda, "_kernel", wraps=cuda._kernel) as lookup,
+    ):
+        plan = _sample("posterize", generator, 8, p=1, num_bits=[pair] if per_channel else pair)
+        if per_channel:
+            with pytest.raises(ValueError):
+                batch.apply_posterize(values.expand(-1, 2, -1, -1), plan)
+        result = batch.apply_posterize(values, plan)
+        assert result.data_ptr() != values.data_ptr()
+        assert torch.equal(result, expected)
+        assert torch.equal(batch.apply_posterize(values.mT, plan), expected.mT)
+        fill.assert_not_called()
+        allocate.assert_not_called()
+        lookup.assert_not_called()
+    reader = torch.cuda.Stream()
+    with torch.cuda.stream(reader), torch.inference_mode():
+        masks = plan.masks
+    assert masks.shape == ((8, 1) if per_channel else (8,))
+    assert plan.masks is masks
+    assert torch.equal(masks, torch.full_like(masks, 256 - step))
+    masks[0] = 255
+    expected[0] = values[0]
+    assert torch.equal(batch.apply_posterize(values, plan), expected)
+    assert torch.equal(batch.apply_posterize(values.mT, plan), expected.mT)
+    assert torch.equal(generator.get_state(), before)
+
+
+@_NVIDIA
 def test_deferred_invert_cancel_and_concurrent_first_read() -> None:
     generator = torch.Generator(device="cuda:0").manual_seed(137)
     plan = _sample("invert", generator, 4, p=0.5)
@@ -487,6 +527,64 @@ def test_posterize_cuda_sampling_matches_portable_stream(size: int, channels: in
     for call in launch.call_args_list:
         assert call.args[0] == kernel.functions[cuda._SAMPLE]
         assert call.args[8] == stream.cuda_stream
+
+
+def _posterize_reference(generator: torch.Generator, size: int, bits: Any, p: float) -> torch.Tensor:
+    pairs = bits if isinstance(bits, list) else [bits]
+    masks = torch.full((size, len(pairs)), 255, device=generator.device, dtype=torch.uint8)
+    if p:
+        for channel, (low, high) in enumerate(pairs):
+            shift = torch.empty(size, dtype=torch.uint8, device=generator.device)
+            if low == high:
+                shift.fill_(8 - low)
+            else:
+                shift.random_(8 - high, 9 - low, generator=generator)
+            masks[:, channel] <<= shift
+        if p < 1:
+            skip = torch.rand(size, dtype=torch.float32, device=generator.device, generator=generator) >= p
+            masks.masked_fill_(skip[:, None], 255)
+    return masks if isinstance(bits, list) else masks[:, 0]
+
+
+@_NVIDIA
+@pytest.mark.parametrize("size", [8, 256, 257])
+@pytest.mark.parametrize("bits", [(1, 7), (4, 4), [(1, 7)], [(4, 4)], [(1, 7), (4, 4), (2, 6)]])
+def test_posterize_cuda_probability_preserves_draws(size: int, bits: Any) -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._philox_state is None or cuda._current_device is None:
+        pytest.skip("Requires NVRTC and CUDA Philox reservations")
+    pairs = bits if isinstance(bits, list) else [bits]
+    values = torch.arange(256, device=device, dtype=torch.uint8).repeat(size, len(pairs), 1).view(size, -1, 16, 16)
+    for p in (0.0, 0.5, 1.0):
+        control = torch.Generator(device=device).manual_seed(137)
+        control.set_offset(128)
+        expected = _posterize_reference(control, size, bits, p)
+        draws = sum(low != high for low, high in pairs) + (p < 1) if p else 0
+        assert control.get_offset() == 128 + 4 * draws
+        for probability in (p, np.float64(p)):
+            generator = torch.Generator(device=device).manual_seed(137)
+            generator.set_offset(128)
+            launch = Mock(wraps=kernel.launch)
+            with patch.dict(cuda._KERNELS, {device: kernel._replace(launch=launch)}):
+                plan = _sample("posterize", generator, size, num_bits=bits, p=probability)
+                assert torch.equal(generator.get_state(), control.get_state())
+                result = batch.apply_posterize(values, plan)
+            functions = [call.args[0] for call in launch.call_args_list]
+            op = cuda._SAMPLE if len(pairs) > 1 else cuda._POSTERIZE_DRAW
+            assert functions == ([kernel.functions[op]] if draws and size <= 256 else [])
+            reference = values & expected.view(size, -1, 1, 1)
+            assert torch.equal(result, reference)
+            assert torch.equal(batch.apply_posterize(values.mT, plan), reference.mT)
+            assert torch.equal(plan.masks, expected)
+            plan.masks.fill_(255)
+            assert torch.equal(batch.apply_posterize(values, plan), values)
+            peer = control.clone_state()
+            tail = torch.rand(7, generator=generator, device=device)
+            assert torch.equal(tail, torch.rand(7, generator=peer, device=device))
+            next_masks = torch.empty(size, dtype=torch.uint8, device=device).bernoulli_(0.5, generator=peer).neg_()
+            assert torch.equal(_sample("invert", generator, size).masks, next_masks)
+            assert torch.equal(generator.get_state(), peer.get_state())
 
 
 @_NVIDIA
@@ -679,6 +777,8 @@ def test_cuda_dispatch_by_batch_size(name: str, size: int) -> None:
     if name == "invert":
         # This threshold applies to materialized masks. Constant plans bypass dispatch.
         plan = batch.InvertPlan(plan.masks)
+    elif name == "posterize":
+        plan = batch.PosterizePlan(plan.masks)
     with patch.object(cuda, "_kernel", return_value=None) as lookup:
         result = getattr(batch, f"apply_{name}")(images, plan)
     assert lookup.call_count == int(name == "solarize" or size >= 2**21)

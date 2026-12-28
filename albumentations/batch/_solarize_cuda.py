@@ -8,6 +8,7 @@ import logging
 import math
 import sys
 from contextlib import contextmanager
+from functools import lru_cache
 from importlib import import_module
 from importlib.machinery import PathFinder
 from pathlib import Path
@@ -839,6 +840,16 @@ def sample_thresholds(
     return output
 
 
+@lru_cache(maxsize=128)
+def _pack_ranges(pairs: tuple[tuple[int, int], ...]) -> tuple[int, int]:
+    """Pack validated bit ranges once per configuration. Draws and masks stay local to the call."""
+    ranges = draws = 0
+    for channel, (low, high) in enumerate(pairs):
+        ranges |= ((8 - high) | ((high - low + 1) << 3)) << (channel * 8)
+        draws += low != high
+    return ranges, draws
+
+
 def sample_masks(
     batch_size: int,
     pairs: tuple[tuple[int, int], ...],
@@ -863,10 +874,7 @@ def sample_masks(
     if kernel is None:
         return None
     channels = len(pairs)
-    ranges = draws = 0
-    for channel, (low, high) in enumerate(pairs):
-        ranges |= ((8 - high) | ((high - low + 1) << 3)) << (channel * 8)
-        draws += low != high
+    ranges, draws = _pack_ranges(pairs)
     masks = torch.empty((batch_size, channels), dtype=torch.uint8, device=device)
     stream = _raw_stream(index) if _raw_stream is not None else torch.cuda.current_stream().cuda_stream
     # For one block per draw, PyTorch advances four positions per variable

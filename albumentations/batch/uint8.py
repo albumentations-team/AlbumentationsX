@@ -79,7 +79,7 @@ def _materialize(spec: _Spec) -> torch.Tensor:
     return result
 
 
-def _constant_result(spec: _Spec, values: torch.Tensor, *, invert: bool = False) -> torch.Tensor:
+def _validate_constant(spec: _Spec, values: torch.Tensor) -> None:
     device, shape, _, _ = spec
     if values.dtype is not torch.uint8 or values.ndim != _IMAGE_RANK or values.layout is not torch.strided:
         raise ValueError("Expected a strided uint8 batch of shape [B, C, H, W] on CPU or CUDA.")
@@ -87,7 +87,6 @@ def _constant_result(spec: _Spec, values: torch.Tensor, *, invert: bool = False)
         raise ValueError("Expected one parameter per image on the same CUDA device as the batch.")
     if len(shape) == _PAIR and values.size(1) != shape[1]:
         raise ValueError("Posterize requires one mask per image and channel.")
-    return ~values if invert else values.clone()
 
 
 class _DeferredPlan:
@@ -268,7 +267,9 @@ def _cuda_posterize_plan(
     if len(pairs) == 1:
         low, high = pairs[0]
         draws = (low != high) + (p < 1)
-        if draws and (draw := _solarize_cuda.reserve_draw(shape[0], target, generator, p, draws)) is not None:
+        if not draws:
+            return _DeferredPosterize.defer((target, shape, (255 << (8 - low)) & 255, None))
+        if (draw := _solarize_cuda.reserve_draw(shape[0], target, generator, p, draws)) is not None:
             # Low three bits give the first shift. The next three give the number of possible shifts.
             bit_range = (8 - high) | ((high - low + 1) << 3)
             return _DeferredPosterize.defer((target, shape, bit_range, draw))
@@ -314,15 +315,16 @@ def sample_posterize(
 
     """
     target = _validate_sampling(batch_size, device, generator, p)
-    if not isinstance(num_bits, Sequence) or not num_bits:
+    if not isinstance(num_bits, (tuple, list, Sequence)) or not num_bits:
         raise ValueError("num_bits must be a pair of integers or one pair per channel.")
     shared = isinstance(num_bits, tuple) and isinstance(num_bits[0], int)
-    pairs = (_bit_range(num_bits),) if shared else tuple(_bit_range(pair) for pair in num_bits)
+    pairs = (_bit_range(num_bits),) if shared else tuple(map(_bit_range, num_bits))
     if channels is not None and (type(channels) is not int or channels < 1 or (not shared and len(pairs) != channels)):
         raise ValueError("channels must be positive and match the number of per-channel ranges.")
     shape = (batch_size,) if shared else (batch_size, len(pairs))
     if target.type == "cuda" and torch.version.cuda is not None:
-        accelerated = _cuda_posterize_plan(shape, pairs, target, generator, p)
+        # NumPy scalar comparisons can turn the sum of two draw counts into a boolean.
+        accelerated = _cuda_posterize_plan(shape, pairs, target, generator, float(p))
         if accelerated is not None:
             return accelerated
     if p == 0:
@@ -423,7 +425,8 @@ def apply_solarize(values: torch.Tensor, plan: SolarizePlan) -> torch.Tensor:
     if not isinstance(plan, SolarizePlan):
         raise TypeError("Solarize requires a SolarizePlan.")
     if type(plan) is _SkippedSolarize and type(spec := plan.state) is tuple:
-        return _constant_result(spec, values)
+        _validate_constant(spec, values)
+        return values.clone()
     thresholds = plan.thresholds
     _validate_batch(values, thresholds, torch.int16)
     if thresholds.ndim != 1 or thresholds.size(0) != values.size(0):
@@ -468,7 +471,8 @@ def apply_posterize(values: torch.Tensor, plan: PosterizePlan) -> torch.Tensor:
     if type(plan) is _DeferredPosterize and type(spec := plan.state) is tuple:
         device, shape, code, draw = spec
         if draw is None:
-            return _constant_result(spec, values)
+            _validate_constant(spec, values)
+            return values.clone() if code == 255 else values & code
         if len(shape) == _PAIR and (values.ndim != _IMAGE_RANK or values.size(1) != shape[1]):
             raise ValueError("Posterize requires one mask per image and channel.")
         result = _solarize_cuda.mask_draw(values, device, shape[0], draw, code)
@@ -517,7 +521,8 @@ def apply_invert(values: torch.Tensor, plan: InvertPlan) -> torch.Tensor:
     if type(plan) is _DeferredInvert and type(spec := plan.state) is tuple:
         device, shape, code, draw = spec
         if draw is None:
-            return _constant_result(spec, values, invert=bool(code))
+            _validate_constant(spec, values)
+            return ~values if code else values.clone()
         result = _solarize_cuda.mask_draw(values, device, shape[0], draw)
         if result is not None:
             return result

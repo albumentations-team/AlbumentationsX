@@ -380,6 +380,63 @@ def test_safe_rotate_drops_float64_coordinates_beyond_float32_without_error(use_
         assert list(result_overflow["tags"]) == ["keep"]
 
 
+@pytest.mark.parametrize("coord_format", ["xy", "yx"])
+@pytest.mark.parametrize("use_labels", [False, True])
+@pytest.mark.parametrize("over_mode", ["warn", "raise"])
+def test_safe_rotate_float64_overflow_respects_remove_invisible_validation(
+    coord_format: str, use_labels: bool, over_mode: str
+) -> None:
+    params = (
+        A.KeypointParams(coord_format, remove_invisible=True, label_fields=["tags"])
+        if use_labels
+        else A.KeypointParams(coord_format, remove_invisible=True)
+    )
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(90, 90), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=params,
+    )
+    points = (
+        np.array([[1e39, 0], [1, 1]], np.float64) if coord_format == "yx" else np.array([[0, 1e39], [1, 1]], np.float64)
+    )
+    labels = {"tags": ["far", "keep"]} if use_labels else {}
+    with np.errstate(over=over_mode, invalid=over_mode), pytest.raises(ValueError):
+        transform(image=np.zeros((8, 64, 3), np.uint8), keypoints=points, **labels)
+
+
+def test_safe_rotate_xyz_in_bounds_z_overflow_recovers_with_remove_invisible_true() -> None:
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=A.KeypointParams("xyz", remove_invisible=True),
+    )
+    points = np.array([[1, 1, 1e39], [2, 2, 3]], np.float64)
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        out = transform(volume=np.zeros((5, 8, 64, 1), np.uint8), keypoints=points)["keypoints"]
+    assert out.dtype == np.float64
+    np.testing.assert_array_equal(out, [[2, 2, 3]])
+
+
+@pytest.mark.parametrize("use_labels", [False, True])
+def test_safe_rotate_float64_overflow_recovers_under_default_errstate(use_labels: bool) -> None:
+    params = (
+        A.KeypointParams("xy", remove_invisible=False, label_fields=["tags"])
+        if use_labels
+        else A.KeypointParams("xy", remove_invisible=False)
+    )
+    transform = A.Compose(
+        [A.SafeRotate(angle_range=(90, 90), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=params,
+    )
+    points = np.array([[0, 1e39], [1, 1]], np.float64)
+    labels = {"tags": ["far", "keep"]} if use_labels else {}
+    with np.errstate(over="warn", invalid="warn"), pytest.warns(UserWarning, match="SafeRotate"):
+        out = transform(image=np.zeros((8, 64, 3), np.uint8), keypoints=points, **labels)
+    assert out["keypoints"].dtype == np.float64
+    assert np.isfinite(out["keypoints"]).all()
+    np.testing.assert_array_equal(out["keypoints"], [[11.5, 7.3125]])
+    if use_labels:
+        assert list(out["tags"]) == ["keep"]
+
+
 @pytest.mark.parametrize("coord_format", ["xy", "yx", "xya", "xys", "xyas", "xysa", "xyz"])
 @pytest.mark.parametrize("border_mode", _MODES)
 @pytest.mark.parametrize("angle", [0, 90])

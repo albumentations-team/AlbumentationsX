@@ -496,6 +496,11 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         except FloatingPointError:
             if self._recover_overflow is None or data.shape[1] != len(params.coord_format):
                 raise
+            if params.remove_invisible:
+                check_keypoints(
+                    data[:, [1, 0]] if params.coord_format == "yx" else data[:, :2],
+                    shape[-2:],
+                )
             recovered = self._recover_overflow(data, 3 if params.coord_format == "xyz" else 2)
             if recovered is None:
                 raise

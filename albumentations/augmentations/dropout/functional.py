@@ -747,8 +747,8 @@ def _dropout_hole_edges(holes: np.ndarray, shape: tuple[int, ...], dtype: np.dty
 
 def _covered_by_holes(x: np.ndarray, y: np.ndarray, edges: np.ndarray) -> np.ndarray:
     """Reduce a block of rectangles to a single coverage flag per point."""
-    # Put the longer dimension last for NumPy's inner loop.
-    if len(x) < len(edges):
+    # Transposing pays off when rectangles substantially outnumber points.
+    if len(x) * 2 < len(edges):
         x1, y1, x2, y2 = edges.T
         x, y = x[:, None], y[:, None]
         axis = 1
@@ -768,6 +768,8 @@ def _filter_hole_union(keypoints: np.ndarray, edges: np.ndarray) -> np.ndarray:
     if edges.dtype == np.float32:
         xy = np.ascontiguousarray(xy)
     x, y = xy
+    if len(edges) * len(keypoints) <= _TARGET_HOLE_COMPARISONS:
+        return keypoints[~_covered_by_holes(x, y, edges)]
     # Process at least 64 holes at once to amortize the reduction on dense inputs.
     block_size = max(_HOLE_BLOCK_SIZE, _TARGET_HOLE_COMPARISONS // len(keypoints))
     covered = _covered_by_holes(x, y, edges[:block_size])
@@ -822,7 +824,7 @@ def _filter_keypoints_in_holes(
     if len(holes) == 1:
         return _filter_single_hole(keypoints, holes, shape)
 
-    dtype = np.promote_types(keypoints.dtype, np.float64)
+    dtype = np.dtype(np.float64) if keypoints.dtype.itemsize <= 8 else np.dtype(keypoints.dtype.type)
     if (
         count * len(holes) >= _MIN_FLOAT32_COMPARISONS
         and keypoints.dtype == np.float32

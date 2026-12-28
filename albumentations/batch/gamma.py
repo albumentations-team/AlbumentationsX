@@ -21,8 +21,8 @@ _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
 _CUDA_DEVICES: dict[int, torch.device] = {}
-# Below a 1 MiB input the half kernel can lose the C5 win margin against direct broadcast pow.
-_HALF_MIN_ELEMENTS = 1024 * 1024 // 2
+# Below a 2 MiB input the half kernel can lose the C5 win margin against direct broadcast pow.
+_HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
 
 
 def _cuda_device(index: int) -> torch.device:
@@ -264,9 +264,6 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
         return _apply_uint8(values, exponents, device_index if is_cuda else None)
     if dtype is torch.float16:
         return _apply_half(values, exponents, rank, is_cuda, device_index, elements)
-    if rank != _IMAGE_RANK and values.is_contiguous():
-        batch = values.size(0)
-        return values.view(batch, -1).pow(exponents.view(batch, 1)).view_as(values)
     powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
     return values.pow(powers)
 

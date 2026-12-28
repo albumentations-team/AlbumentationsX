@@ -111,7 +111,7 @@ def test_gamma_half_tiles_on_current_stream(cuda_kernels: ModuleType, shape: tup
 
 
 @pytest.mark.parametrize(
-    ("batch", "width", "eligible"), [(1, 2**19 - 1, False), (1, 2**19, True), (65535, 9, True), (65536, 9, False)]
+    ("batch", "width", "eligible"), [(1, 2**20 - 1, False), (1, 2**20, True), (65535, 17, True), (65536, 17, False)]
 )
 def test_gamma_half_dispatch_boundaries(cuda_kernels: ModuleType, batch: int, width: int, eligible: bool) -> None:
     values = torch.full((batch, 1, 1, width), 0.25, dtype=torch.float16, device="cuda")
@@ -264,8 +264,8 @@ def test_gamma_uint8_map_grid_y_fallback_large_batch(cuda_kernels: ModuleType) -
 
 
 def test_gamma_local_initialized_tracks_device_mismatch(cuda_kernels: ModuleType) -> None:
-    values = torch.full((2, 1, 512, 512), 0.25, device="cuda", dtype=torch.float16)
-    powers = torch.full((2,), 0.5, device="cuda", dtype=torch.float32)
+    values = torch.full((4, 1, 512, 512), 0.25, device="cuda", dtype=torch.float16)
+    powers = torch.full((4,), 0.5, device="cuda", dtype=torch.float32)
     index = values.get_device()
     cuda_kernels._LOCAL.initialized.add(index)
     # Simulate another device being current on this thread: the guard must enter and restore context.

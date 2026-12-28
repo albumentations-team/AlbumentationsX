@@ -406,7 +406,8 @@ def compute_perspective_params(
     dst = np.array([[0, 0], [width, 0], [width, height], [0, height]], dtype=np.float32)
     matrix = cv2.getPerspectiveTransform(points, dst)
 
-    return matrix, int(max_width), int(max_height)
+    # A side that is a whole number up to float error must not lose a pixel.
+    return matrix, int(max_width + 1e-3), int(max_height + 1e-3)
 
 
 def expand_transform(

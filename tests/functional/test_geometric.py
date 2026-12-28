@@ -1065,3 +1065,21 @@ def test_perspective_large_mask_stack_matches_single_masks(mask_shape, keep_size
     for index, mask in enumerate(masks):
         single = make_transform()(image=image, mask=mask)["mask"]
         np.testing.assert_array_equal(stacked[index], single)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (100, 100)])
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Rotate(angle_range=(1e-7, 1e-7), crop_border=True, p=1),
+        A.Perspective(scale=(1e-7, 1e-7), p=1),
+        A.Perspective(scale=(1e-7, 1e-7), keep_size=False, p=1),
+    ],
+    ids=["rotate-crop-border", "perspective", "perspective-own-size"],
+)
+def test_near_identity_geometry_keeps_the_whole_image(transform, image_shape: tuple[int, int]) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (*image_shape, 3), dtype=np.uint8)
+
+    result = A.Compose([transform], seed=137, strict=True)(image=image)["image"]
+
+    np.testing.assert_allclose(result, image, atol=1)

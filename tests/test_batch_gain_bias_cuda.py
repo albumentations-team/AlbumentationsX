@@ -57,8 +57,9 @@ def _expected(images: torch.Tensor, plan: _Plan) -> torch.Tensor:
 
 def _read_stats() -> dict[tuple[str, str], int | None]:
     stats = torch.cuda.memory_stats()
+    # Nonempty CUDA fixtures stay live through release and calibration, so zero means unavailable.
     return {
-        (name, measure): stats.get(f"{name}_bytes.all.{measure}")
+        (name, measure): stats.get(f"{name}_bytes.all.{measure}") or None
         for name in ("requested", "allocated")
         for measure in ("current", "peak")
     }
@@ -74,7 +75,7 @@ def _peak(operation: Callable[[], _Result]) -> tuple[_Result, _Peaks]:
     delta: _Peaks = {}
     for name in ("requested", "allocated"):
         current, peak = initial[name, "current"], after[name, "peak"]
-        delta[name] = peak - current if current is not None and peak and peak > current else None
+        delta[name] = peak - current if current is not None and peak is not None and peak > current else None
     return value, delta
 
 
@@ -139,7 +140,7 @@ def _check_peak_and_replay(call: _Apply, images: torch.Tensor, plan: _Plan) -> N
         if name == "requested" and torch.cuda.get_allocator_backend() == "native":
             assert single_bytes == images.nbytes
         assert double_bytes > single_bytes >= images.nbytes
-        assert single_bytes <= measured <= single_bytes + budget
+        assert single_bytes <= measured <= single_bytes + budget, f"{name} peak outside portable budget"
         compared = True
     if not compared:
         pytest.skip("No usable peak counters. Both calls, routing and replay verified.")
@@ -180,29 +181,50 @@ def test_missing_peak_counters_still_check_second_result(
         _check_peak_and_replay(lambda *_: expected.clone(), images, plan)
 
 
-@pytest.mark.parametrize("backend", ["native", "cudaMallocAsync"])
-@pytest.mark.parametrize("missing", ["operation", "calibration", "double", None])
+# Each entry is a separate memory_stats() call. Only the indicated reading contributes to that step.
+_PEAK_SAMPLES = {
+    "baseline": ("current", 0),
+    "operation_start": ("current", 0),
+    "operation_peak": ("peak", 1),
+    "release": ("current", 0),
+    "single_start": ("current", 0),
+    "single_peak": ("peak", 1),
+    "double_start": ("current", 0),
+    "double_peak": ("peak", 2),
+}
+
+
+def _mock_peak_counters(
+    monkeypatch: pytest.MonkeyPatch, metrics: tuple[str, ...], output_bytes: int
+) -> dict[str, dict[str, int]]:
+    readings = {
+        phase: {f"{name}_bytes.all.{measure}": 1024 + count * output_bytes for name in metrics}
+        for phase, (measure, count) in _PEAK_SAMPLES.items()
+    }
+    samples = iter(readings.values())
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: next(samples))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    return readings
+
+
+@pytest.mark.parametrize("metric", ["requested", "allocated"])
+@pytest.mark.parametrize("phase", _PEAK_SAMPLES)
+@pytest.mark.parametrize("zero", [False, True], ids=["absent", "zero"])
+@pytest.mark.parametrize("alternative", [False, True])
 def test_missing_peak_counters_require_matching_calibration(
-    monkeypatch: pytest.MonkeyPatch, missing: str | None, backend: str
+    metric: str, phase: str, zero: bool, alternative: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    call, images, plan = _case("rgb", torch.float16, (4, 3, 128, 128))
-    stages = iter(("operation", "calibration", "double"))
-    stage = "initial"
+    call, images, plan = _case("rgb", torch.float16, (4, 3, 4, 4))
+    metrics = ("requested", "allocated") if alternative else (metric,)
+    readings = _mock_peak_counters(monkeypatch, metrics, images.nbytes)
+    measure, _ = _PEAK_SAMPLES[phase]
+    key = f"{metric}_bytes.all.{measure}"
+    if zero:
+        readings[phase][key] = 0
+    else:
+        del readings[phase][key]
 
-    def reset() -> None:
-        nonlocal stage
-        stage = next(stages)
-
-    def stats() -> dict[str, int]:
-        readings = {"allocated_bytes.all.current": 0}
-        if stage != missing:
-            readings["allocated_bytes.all.peak"] = images.nbytes * (2 if stage == "double" else 1)
-        return readings
-
-    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: backend)
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
-    monkeypatch.setattr(torch.cuda, "memory_stats", stats)
-    if missing is None:
+    if alternative:
         monkeypatch.setattr(pytest, "skip", pytest.fail)
         _check_peak_and_replay(call, images, plan)
     else:
@@ -211,39 +233,30 @@ def test_missing_peak_counters_require_matching_calibration(
 
 
 @pytest.mark.parametrize("metric", ["requested", "allocated"])
-@pytest.mark.parametrize("phase", ["baseline", "release", "drift"])
 @pytest.mark.parametrize("alternative", [False, True])
-def test_missing_peak_counters_at_release(
-    metric: str, phase: str, alternative: bool, monkeypatch: pytest.MonkeyPatch
+def test_missing_peak_counters_detect_release_drift(
+    metric: str, alternative: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     call, images, plan = _case("rgb", torch.float16, (4, 3, 4, 4))
     metrics = ("requested", "allocated") if alternative else (metric,)
-    current = {f"{name}_bytes.all.current": 1024 for name in metrics}
-    single = {f"{name}_bytes.all.peak": 1024 + images.nbytes for name in metrics}
-    double = {f"{name}_bytes.all.peak": 1024 + 2 * images.nbytes for name in metrics}
-    baseline, release = current.copy(), current.copy()
-    key = f"{metric}_bytes.all.current"
-    if phase == "baseline":
-        del baseline[key]
-    elif phase == "release":
-        del release[key]
-    else:
-        release[key] += 1
-
-    # Bracket the operation with live readings, then calibrate one and two outputs separately.
-    readings = iter((baseline, current, single, release, current, single, current, double))
-    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: next(readings))
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
-    if phase == "drift" or alternative:
-        monkeypatch.setattr(pytest, "skip", pytest.fail)
-    if phase == "drift":
-        with pytest.raises(AssertionError, match="live bytes"):
-            _check_peak_and_replay(call, images, plan)
-    elif alternative:
+    readings = _mock_peak_counters(monkeypatch, metrics, images.nbytes)
+    readings["release"][f"{metric}_bytes.all.current"] += 1
+    monkeypatch.setattr(pytest, "skip", pytest.fail)
+    with pytest.raises(AssertionError, match="live bytes"):
         _check_peak_and_replay(call, images, plan)
-    else:
-        with pytest.raises(pytest.skip.Exception, match="No usable peak counters"):
-            _check_peak_and_replay(call, images, plan)
+
+
+@pytest.mark.parametrize(("missing", "valid"), [("requested", "allocated"), ("allocated", "requested")])
+def test_missing_peak_counters_still_enforce_other_budget(
+    missing: str, valid: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call, images, plan = _case("rgb", torch.float16, (4, 3, 4, 4))
+    readings = _mock_peak_counters(monkeypatch, (missing, valid), images.nbytes)
+    readings["release"][f"{missing}_bytes.all.current"] = 0
+    readings["operation_peak"][f"{valid}_bytes.all.peak"] += 1 << 20
+    monkeypatch.setattr(pytest, "skip", pytest.fail)
+    with pytest.raises(AssertionError, match=f"{valid} peak"):
+        _check_peak_and_replay(call, images, plan)
 
 
 @pytest.mark.parametrize("mode", MODES)

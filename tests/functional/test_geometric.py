@@ -1065,3 +1065,21 @@ def test_perspective_large_mask_stack_matches_single_masks(mask_shape, keep_size
     for index, mask in enumerate(masks):
         single = make_transform()(image=image, mask=mask)["mask"]
         np.testing.assert_array_equal(stacked[index], single)
+
+
+@pytest.mark.parametrize("remap_keypoints", [fgeometric.remap_keypoints, fgeometric.remap_keypoints_via_mask])
+def test_remapped_keypoints_land_where_the_maps_sample_them(remap_keypoints) -> None:
+    height, width = 64, 80
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    map_x = x + 3 * np.sin(y / 9) + 0.002 * (x - 40) ** 2
+    map_y = y + 2 * np.cos(x / 11)
+    keypoints = np.array([(20.3, 15.6), (60.0, 45.0), (40.7, 32.2), (62.0, 14.0)], dtype=np.float32)
+
+    result = remap_keypoints(keypoints, map_x, map_y, (height, width))
+
+    col, row = np.floor(result[:, 0]).astype(int), np.floor(result[:, 1]).astype(int)
+    fx, fy = result[:, 0] - col, result[:, 1] - row
+    for coordinate_map, source in ((map_x, keypoints[:, 0]), (map_y, keypoints[:, 1])):
+        top = coordinate_map[row, col] * (1 - fx) + coordinate_map[row, col + 1] * fx
+        bottom = coordinate_map[row + 1, col] * (1 - fx) + coordinate_map[row + 1, col + 1] * fx
+        np.testing.assert_allclose(top * (1 - fy) + bottom * fy, source, atol=1e-3)

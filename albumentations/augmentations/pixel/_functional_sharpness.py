@@ -7,6 +7,7 @@ from typing import Literal, cast
 import albucore
 from numpy.typing import NDArray
 
+from albumentations.augmentations.geometric.functional import center
 from albumentations.core.utils import call_with_channel_axis
 
 from ._functional_shared import (
@@ -195,8 +196,7 @@ def _channel_maps(height: int, width: int, primary: float, secondary: float) -> 
     camera_mat = np.eye(3, dtype=np.float32)
     camera_mat[0, 0] = width
     camera_mat[1, 1] = height
-    camera_mat[0, 2] = width / 2.0
-    camera_mat[1, 2] = height / 2.0
+    camera_mat[0, 2], camera_mat[1, 2] = center((height, width))
     return cv2.initUndistortRectifyMap(
         cameraMatrix=camera_mat,
         distCoeffs=np.array([primary, secondary, 0, 0], dtype=np.float32),

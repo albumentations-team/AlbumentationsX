@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import logging
 import sys
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cache
 from threading import Lock, local
@@ -21,10 +20,13 @@ if TYPE_CHECKING:
 _THREADS_PER_BLOCK = 256
 _PIXELS_PER_THREAD = 16
 _PIXELS_PER_BLOCK = _THREADS_PER_BLOCK * _PIXELS_PER_THREAD
+_MAP_PIXELS_PER_BLOCK = _THREADS_PER_BLOCK * 64
 _MAX_GRID_X = 2**31 - 1
 _MAX_GRID_Y = 65535
 _RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)  # noqa: SLF001 - optional PyTorch fast path
+_CURRENT_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)  # noqa: SLF001 - avoid lazy_init
 _TRANSFORMS_ACTIVE = getattr(torch._C, "_are_functorch_transforms_active", None)  # noqa: SLF001 - vmap storage
+_IS_COMPILING = torch.compiler.is_compiling
 _COMPILE_LOCK = Lock()
 _LOGGER = logging.getLogger(__name__)
 
@@ -133,6 +135,13 @@ extern "C" __global__ void build_gamma_tables(
     tables[(unsigned long long)row * 256ULL + (unsigned long long)code] = (unsigned char)mapped;
 }
 
+__device__ __forceinline__ unsigned int map_word(const unsigned char* __restrict__ lut, unsigned int word) {
+    return (unsigned int)lut[word & 255U]
+        | ((unsigned int)lut[(word >> 8) & 255U] << 8)
+        | ((unsigned int)lut[(word >> 16) & 255U] << 16)
+        | ((unsigned int)lut[(word >> 24) & 255U] << 24);
+}
+
 extern "C" __global__ void map_gamma_lut(
     const unsigned char* __restrict__ values,
     const unsigned char* __restrict__ tables,
@@ -140,32 +149,61 @@ extern "C" __global__ void map_gamma_lut(
     unsigned long long sample_size,
     unsigned long long blocks_per_image
 ) {
-    unsigned long long block = (unsigned long long)blockIdx.x;
-    unsigned long long row = block / blocks_per_image;
-    unsigned long long block_offset = (block % blocks_per_image) * 4096ULL;
+    unsigned long long row;
+    unsigned long long block_offset;
+    if (gridDim.y > 1U) {
+        row = (unsigned long long)blockIdx.y;
+        block_offset = (unsigned long long)blockIdx.x * 16384ULL;
+    } else if (blocks_per_image == (unsigned long long)gridDim.x) {
+        row = 0ULL;
+        block_offset = (unsigned long long)blockIdx.x * 16384ULL;
+    } else {
+        unsigned long long block = (unsigned long long)blockIdx.x;
+        row = block / blocks_per_image;
+        block_offset = (block % blocks_per_image) * 16384ULL;
+    }
     const unsigned char* __restrict__ lut = tables + row * 256ULL;
-    const unsigned char* src = values + row * sample_size;
-    unsigned char* dst = output + row * sample_size;
-    bool aligned4 = ((((unsigned long long)src | (unsigned long long)dst) & 3ULL) == 0ULL);
-    if (aligned4 && block_offset + 4096ULL <= sample_size) {
-        const unsigned int* src4 = (const unsigned int*)(src + block_offset);
-        unsigned int* dst4 = (unsigned int*)(dst + block_offset);
+    const unsigned char* src = values + row * sample_size + block_offset;
+    unsigned char* dst = output + row * sample_size + block_offset;
+    bool full_tile = (block_offset + 16384ULL <= sample_size);
+    unsigned long long align_bits = (unsigned long long)src | (unsigned long long)dst;
+    if (full_tile && (align_bits & 15ULL) == 0ULL) {
+        const unsigned int* src4 = reinterpret_cast<const unsigned int*>(src);
+        unsigned int* dst4 = reinterpret_cast<unsigned int*>(dst);
         #pragma unroll
-        for (unsigned int step = 0; step < 4U; ++step) {
+        for (unsigned int step = 0U; step < 4U; ++step) {
+            unsigned int idx = (step * 256U + threadIdx.x) * 4U;
+            unsigned int w0;
+            unsigned int w1;
+            unsigned int w2;
+            unsigned int w3;
+            asm(
+                "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
+                : "l"(src4 + idx)
+            );
+            w0 = map_word(lut, w0);
+            w1 = map_word(lut, w1);
+            w2 = map_word(lut, w2);
+            w3 = map_word(lut, w3);
+            asm volatile(
+                "st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                :: "l"(dst4 + idx), "r"(w0), "r"(w1), "r"(w2), "r"(w3)
+            );
+        }
+    } else if (full_tile && (align_bits & 3ULL) == 0ULL) {
+        const unsigned int* src4 = reinterpret_cast<const unsigned int*>(src);
+        unsigned int* dst4 = reinterpret_cast<unsigned int*>(dst);
+        #pragma unroll
+        for (unsigned int step = 0U; step < 16U; ++step) {
             unsigned int idx4 = step * 256U + threadIdx.x;
-            unsigned int packed = src4[idx4];
-            unsigned int mapped = (unsigned int)lut[packed & 255U]
-                | ((unsigned int)lut[(packed >> 8) & 255U] << 8)
-                | ((unsigned int)lut[(packed >> 16) & 255U] << 16)
-                | ((unsigned int)lut[(packed >> 24) & 255U] << 24);
-            dst4[idx4] = mapped;
+            dst4[idx4] = map_word(lut, src4[idx4]);
         }
     } else {
-        #pragma unroll
-        for (unsigned int step = 0; step < 16U; ++step) {
-            unsigned long long index =
-                block_offset + (unsigned long long)step * 256ULL + (unsigned long long)threadIdx.x;
-            if (index < sample_size) {
+        #pragma unroll 4
+        for (unsigned int step = 0U; step < 64U; ++step) {
+            unsigned long long index = (unsigned long long)step * 256ULL + (unsigned long long)threadIdx.x;
+            if (block_offset + index < sample_size) {
                 dst[index] = lut[src[index]];
             }
         }
@@ -518,8 +556,11 @@ def _load_into_cache(device: torch.device, runtime: _Runtime) -> _Kernels:
 
 
 def _get_kernels(device: torch.device) -> _Kernels | None:
+    kernels = _KERNELS.get(device)
+    if kernels is not None:
+        return kernels
     if device in _KERNELS:
-        return _KERNELS[device]
+        return None
     runtime = get_runtime(device)
     if runtime is None:
         return None
@@ -531,7 +572,7 @@ def _get_kernels(device: torch.device) -> _Kernels | None:
                 with torch.cuda.device(device):
                     # A device guard alone can leave the default device without a current driver context.
                     torch.cuda.set_device(device)
-                    kernels: _Kernels | None = _load_into_cache(device, runtime)
+                    kernels = _load_into_cache(device, runtime)
             except _RtcSetupError as error:
                 failure_reason = str(error)
                 _KERNELS[device] = None
@@ -554,6 +595,7 @@ class _Arguments:
         self.source = ctypes.c_void_p()
         self.second = ctypes.c_void_p()
         self.output = ctypes.c_void_p()
+        self.stream = ctypes.c_void_p()
         self.size = ctypes.c_uint64()
         self.blocks = ctypes.c_uint64()
         self.batch = ctypes.c_uint32()
@@ -572,7 +614,7 @@ class _Arguments:
 class _LaunchState(local):
     def __init__(self) -> None:
         self.pool: list[_Arguments] = []
-        self.device: int | None = None
+        self.initialized: set[int] = set()
 
 
 _LOCAL = _LaunchState()
@@ -584,19 +626,20 @@ def _arguments() -> _Arguments:
     return pool.pop() if pool else _Arguments()
 
 
-def _stream(index: int) -> ctypes.c_void_p:
-    if _LOCAL.device != index:
+def _raw_stream(index: int) -> int:
+    if index not in _LOCAL.initialized:
         # A worker can receive CUDA tensors and already compiled kernels from another thread.
         torch.cuda.set_device(index)
-        _LOCAL.device = index
-    stream = _RAW_STREAM(index) if _RAW_STREAM is not None else torch.cuda.current_stream(index).cuda_stream
-    return ctypes.c_void_p(stream)
+        _LOCAL.initialized.add(index)
+    stream: int = _RAW_STREAM(index) if _RAW_STREAM is not None else torch.cuda.current_stream(index).cuda_stream
+    return stream
 
 
-def _device_context(index: int) -> torch.cuda.device | nullcontext[None]:
-    if _LOCAL.device != index or torch.cuda.current_device() != index:
-        return torch.cuda.device(index)
-    return nullcontext()
+def _stream_handle(args: _Arguments, stream: int | ctypes.c_void_p) -> ctypes.c_void_p:
+    if isinstance(stream, int):
+        args.stream.value = stream
+        return args.stream
+    return stream
 
 
 def _launch_build(
@@ -606,7 +649,7 @@ def _launch_build(
     tables: Tensor,
     batch_size: int,
     negative_pixels: bool,
-    stream: ctypes.c_void_p,
+    stream: int | ctypes.c_void_p,
 ) -> None:
     args = _arguments()
     try:
@@ -614,7 +657,9 @@ def _launch_build(
         args.second.value = tables.data_ptr()
         args.batch.value = batch_size
         args.negative.value = negative_pixels
-        status = launch(function, batch_size, 1, 1, _THREADS_PER_BLOCK, 1, 1, 0, stream, args.build, None)
+        status = launch(
+            function, batch_size, 1, 1, _THREADS_PER_BLOCK, 1, 1, 0, _stream_handle(args, stream), args.build, None
+        )
         _check_cuda_launch(status, "build kernel launch")
     finally:
         _LOCAL.pool.append(args)
@@ -629,7 +674,8 @@ def _launch_map(
     sample_size: int,
     blocks_per_image: int,
     total_blocks: int,
-    stream: ctypes.c_void_p,
+    stream: int | ctypes.c_void_p,
+    grid_y: int = 1,
 ) -> None:
     args = _arguments()
     try:
@@ -638,7 +684,19 @@ def _launch_map(
         args.output.value = output.data_ptr()
         args.size.value = sample_size
         args.blocks.value = blocks_per_image
-        status = launch(function, total_blocks, 1, 1, _THREADS_PER_BLOCK, 1, 1, 0, stream, args.mapping, None)
+        status = launch(
+            function,
+            total_blocks,
+            grid_y,
+            1,
+            _THREADS_PER_BLOCK,
+            1,
+            1,
+            0,
+            _stream_handle(args, stream),
+            args.mapping,
+            None,
+        )
         _check_cuda_launch(status, "map kernel launch")
     finally:
         _LOCAL.pool.append(args)
@@ -651,15 +709,18 @@ def _launch_select(
     draws: Tensor,
     threshold: float,
     blocks: int,
-    stream: ctypes.c_void_p,
+    stream: int | ctypes.c_void_p,
+    size: int | None = None,
 ) -> None:
     args = _arguments()
     try:
         args.source.value = exponents.data_ptr()
         args.second.value = draws.data_ptr()
         args.threshold.value = threshold
-        args.size.value = exponents.numel()
-        status = launch(function, blocks, 1, 1, _THREADS_PER_BLOCK, 1, 1, 0, stream, args.select, None)
+        args.size.value = exponents.numel() if size is None else size
+        status = launch(
+            function, blocks, 1, 1, _THREADS_PER_BLOCK, 1, 1, 0, _stream_handle(args, stream), args.select, None
+        )
         _check_cuda_launch(status, "selection kernel launch")
     finally:
         _LOCAL.pool.append(args)
@@ -672,16 +733,20 @@ def _launch_half(
     exponents: Tensor,
     output: Tensor,
     blocks: int,
-    stream: ctypes.c_void_p,
+    stream: int | ctypes.c_void_p,
+    batch: int | None = None,
+    sample_size: int | None = None,
 ) -> None:
     args = _arguments()
     try:
-        batch = values.size(0)
+        grid_y = values.size(0) if batch is None else batch
         args.source.value = values.data_ptr()
         args.second.value = exponents.data_ptr()
         args.output.value = output.data_ptr()
-        args.size.value = values.numel() // batch
-        status = launch(function, blocks, batch, 1, _THREADS_PER_BLOCK, 1, 1, 0, stream, args.half, None)
+        args.size.value = values.numel() // grid_y if sample_size is None else sample_size
+        status = launch(
+            function, blocks, grid_y, 1, _THREADS_PER_BLOCK, 1, 1, 0, _stream_handle(args, stream), args.half, None
+        )
         _check_cuda_launch(status, "half kernel launch")
     finally:
         _LOCAL.pool.append(args)
@@ -691,51 +756,136 @@ def _can_launch(first: Tensor, second: Tensor) -> bool:
     return (
         type(first) is torch.Tensor
         and type(second) is torch.Tensor
-        and not torch.compiler.is_compiling()
+        and not _IS_COMPILING()
         and _TRANSFORMS_ACTIVE is not None
         and not _TRANSFORMS_ACTIVE()
     )
 
 
-def select_exponents(exponents: Tensor, draws: Tensor, threshold: float) -> bool:
+def _run_tables(
+    kernels: _Kernels,
+    values: Tensor,
+    exponents: Tensor,
+    tables: Tensor,
+    output: Tensor,
+    batch_size: int,
+    sample_size: int,
+    blocks_per_image: int,
+    grid_x: int,
+    grid_y: int,
+    index: int,
+) -> None:
+    stream = _raw_stream(index)
+    _launch_build(kernels.launch, kernels.build, exponents, tables, batch_size, values.is_neg(), stream)
+    _launch_map(
+        kernels.launch,
+        kernels.mapping,
+        values,
+        tables,
+        output,
+        sample_size,
+        blocks_per_image,
+        grid_x,
+        stream,
+        grid_y,
+    )
+
+
+def select_exponents(
+    exponents: Tensor,
+    draws: Tensor,
+    threshold: float,
+    *,
+    device: torch.device | None = None,
+    index: int | None = None,
+) -> bool:
     """Set skipped entries of a fresh plan to one without materializing a boolean mask."""
-    blocks = (exponents.numel() + _THREADS_PER_BLOCK - 1) // _THREADS_PER_BLOCK
+    size = exponents.numel()
+    blocks = (size + _THREADS_PER_BLOCK - 1) // _THREADS_PER_BLOCK
     if blocks > _MAX_GRID_X or not _can_launch(exponents, draws):
         return False
-    kernels = _get_kernels(exponents.device)
+    if device is None:
+        device = exponents.device
+    kernels = _get_kernels(device)
     if kernels is None:
         return False
-    index = exponents.get_device()
-    with _device_context(index):
-        _launch_select(kernels.launch, kernels.select, exponents, draws, threshold, blocks, _stream(index))
+    dev_index = exponents.get_device() if index is None else index
+    if dev_index in _LOCAL.initialized and _CURRENT_DEVICE() == dev_index:
+        _launch_select(
+            kernels.launch, kernels.select, exponents, draws, threshold, blocks, _raw_stream(dev_index), size
+        )
+    else:
+        with torch.cuda.device(dev_index):
+            _launch_select(
+                kernels.launch, kernels.select, exponents, draws, threshold, blocks, _raw_stream(dev_index), size
+            )
     return True
 
 
-def apply_half(values: Tensor, exponents: Tensor) -> Tensor | None:
+def apply_half(
+    values: Tensor,
+    exponents: Tensor,
+    *,
+    device: torch.device | None = None,
+    index: int | None = None,
+    elements: int | None = None,
+) -> Tensor | None:
     """Apply a power per contiguous CUDA half sample, or defer unsupported launches to PyTorch."""
     batch = values.size(0)
-    blocks = (values.numel() // batch + _PIXELS_PER_BLOCK - 1) // _PIXELS_PER_BLOCK
+    sample_size = (values.numel() if elements is None else elements) // batch
+    blocks = (sample_size + _PIXELS_PER_BLOCK - 1) // _PIXELS_PER_BLOCK
     if batch > _MAX_GRID_Y or blocks > _MAX_GRID_X or not _can_launch(values, exponents):
         return None
-    kernels = _get_kernels(values.device)
+    if device is None:
+        device = values.device
+    kernels = _get_kernels(device)
     if kernels is None:
         return None
-    index = values.get_device()
-    with _device_context(index):
+    dev_index = values.get_device() if index is None else index
+    if dev_index in _LOCAL.initialized and _CURRENT_DEVICE() == dev_index:
         output = torch.empty_like(values)
-        _launch_half(kernels.launch, kernels.half, values, exponents, output, blocks, _stream(index))
+        _launch_half(
+            kernels.launch, kernels.half, values, exponents, output, blocks, _raw_stream(dev_index), batch, sample_size
+        )
+    else:
+        with torch.cuda.device(dev_index):
+            output = torch.empty_like(values)
+            _launch_half(
+                kernels.launch,
+                kernels.half,
+                values,
+                exponents,
+                output,
+                blocks,
+                _raw_stream(dev_index),
+                batch,
+                sample_size,
+            )
     return output
 
 
-def apply_tables(values: Tensor, exponents: Tensor) -> Tensor | None:
+def apply_tables(
+    values: Tensor,
+    exponents: Tensor,
+    *,
+    device: torch.device | None = None,
+    index: int | None = None,
+) -> Tensor | None:
     """Apply a 256-byte LUT per image on CUDA, or return None when NVRTC compilation is unavailable."""
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
-    blocks_per_image = (sample_size + _PIXELS_PER_BLOCK - 1) // _PIXELS_PER_BLOCK
-    total_blocks = blocks_per_image * batch_size
-    if total_blocks > _MAX_GRID_X:
-        return None
-    device = values.device
+    blocks_per_image = (sample_size + _MAP_PIXELS_PER_BLOCK - 1) // _MAP_PIXELS_PER_BLOCK
+    if batch_size <= _MAX_GRID_Y:
+        if blocks_per_image > _MAX_GRID_X:
+            return None
+        grid_x, grid_y = blocks_per_image, batch_size
+    else:
+        total_blocks = blocks_per_image * batch_size
+        if batch_size > _MAX_GRID_X or total_blocks > _MAX_GRID_X:
+            return None
+        grid_x, grid_y = total_blocks, 1
+    if device is None:
+        device = values.device
     kernels = _get_kernels(device)
     if kernels is None:
         return None
@@ -746,11 +896,34 @@ def apply_tables(values: Tensor, exponents: Tensor) -> Tensor | None:
         exponents = exponents.contiguous()
     tables = torch.empty((batch_size, 256), dtype=torch.uint8, device=device)
     output = torch.empty_like(values)
-    index = values.get_device()
-    with _device_context(index):
-        stream = _stream(index)
-        _launch_build(kernels.launch, kernels.build, exponents, tables, batch_size, values.is_neg(), stream)
-        _launch_map(
-            kernels.launch, kernels.mapping, values, tables, output, sample_size, blocks_per_image, total_blocks, stream
+    dev_index = values.get_device() if index is None else index
+    if dev_index in _LOCAL.initialized and _CURRENT_DEVICE() == dev_index:
+        _run_tables(
+            kernels,
+            values,
+            exponents,
+            tables,
+            output,
+            batch_size,
+            sample_size,
+            blocks_per_image,
+            grid_x,
+            grid_y,
+            dev_index,
         )
+    else:
+        with torch.cuda.device(dev_index):
+            _run_tables(
+                kernels,
+                values,
+                exponents,
+                tables,
+                output,
+                batch_size,
+                sample_size,
+                blocks_per_image,
+                grid_x,
+                grid_y,
+                dev_index,
+            )
     return output

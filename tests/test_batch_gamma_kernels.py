@@ -80,7 +80,7 @@ def test_gamma_select_tail_on_current_stream(cuda_kernels: ModuleType) -> None:
         expected = torch.where(draws < probability, powers, 1.0)
     stream.synchronize()
     launch.assert_called_once()
-    assert launch.call_args.args[-1].value == stream.cuda_stream
+    assert launch.call_args.args[-2] == stream.cuda_stream
     assert torch.equal(plan.exponents, expected)
     assert torch.equal(generator.get_state(), peer.get_state())
 
@@ -98,7 +98,7 @@ def test_gamma_half_tiles_on_current_stream(cuda_kernels: ModuleType, shape: tup
             result = apply_gamma(values.requires_grad_(), GammaPlan(powers))
     stream.synchronize()
     launch.assert_called_once()
-    assert launch.call_args.args[-1].value == stream.cuda_stream
+    assert launch.call_args.args[-3] == stream.cuda_stream
     assert result.shape == values.shape and result.device == values.device and result.dtype == torch.float16
     assert not result.requires_grad and result.data_ptr() != values.data_ptr()
     assert torch.equal(before, values)
@@ -111,7 +111,7 @@ def test_gamma_half_tiles_on_current_stream(cuda_kernels: ModuleType, shape: tup
 
 
 @pytest.mark.parametrize(
-    ("batch", "width", "eligible"), [(1, 3 * 2**19 - 1, False), (65535, 25, True), (65536, 25, False)]
+    ("batch", "width", "eligible"), [(1, 2**19 - 1, False), (1, 2**19, True), (65535, 9, True), (65536, 9, False)]
 )
 def test_gamma_half_dispatch_boundaries(cuda_kernels: ModuleType, batch: int, width: int, eligible: bool) -> None:
     values = torch.full((batch, 1, 1, width), 0.25, dtype=torch.float16, device="cuda")
@@ -229,3 +229,51 @@ def test_gamma_cuda_launch_error_and_retry(
         retry.assert_called_once()
     assert torch.equal(generator.get_state(), peer.get_state())
     assert torch.all(result == torch.where(selected, 0.25, 0.5).view(-1, 1, 1, 1))
+
+
+@pytest.mark.parametrize("offset", [0, 4, 1])
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("width", [16384, 16384 + 137])
+@pytest.mark.parametrize("negative", [False, True])
+def test_gamma_uint8_map_alignment_and_tail(
+    cuda_kernels: ModuleType, offset: int, batch: int, width: int, negative: bool
+) -> None:
+    ramp = torch.arange(batch * width + offset, device="cuda", dtype=torch.int64).remainder_(256).to(torch.uint8)
+    values = ramp[offset:].view(batch, 1, 1, width)
+    if negative:
+        values = torch.ops.aten._neg_view.default(values)
+    powers = torch.tensor([1.0, 2.0, 0.5][:batch], device="cuda", dtype=torch.float32)
+    expected = gamma._apply_uint8_portable(values, powers)
+    with patch.object(cuda_kernels, "_launch_map", wraps=cuda_kernels._launch_map) as mapping:
+        result = apply_gamma(values, GammaPlan(powers))
+    mapping.assert_called_once()
+    assert mapping.call_args.args[-1] == batch
+    assert torch.equal(result, expected)
+
+
+def test_gamma_uint8_map_grid_y_fallback_large_batch(cuda_kernels: ModuleType) -> None:
+    batch = 65536
+    values = torch.arange(batch, device="cuda", dtype=torch.int64).remainder_(256).to(torch.uint8).view(batch, 1, 1, 1)
+    powers = torch.where(torch.arange(batch, device="cuda") % 2 == 0, 1.0, 2.0).to(torch.float32)
+    expected = gamma._apply_uint8_portable(values, powers)
+    with patch.object(cuda_kernels, "_launch_map", wraps=cuda_kernels._launch_map) as mapping:
+        result = apply_gamma(values, GammaPlan(powers))
+    mapping.assert_called_once()
+    assert mapping.call_args.args[-1] == 1
+    assert torch.equal(result, expected)
+
+
+def test_gamma_local_initialized_tracks_device_mismatch(cuda_kernels: ModuleType) -> None:
+    values = torch.full((2, 1, 512, 512), 0.25, device="cuda", dtype=torch.float16)
+    powers = torch.full((2,), 0.5, device="cuda", dtype=torch.float32)
+    index = values.get_device()
+    cuda_kernels._LOCAL.initialized.add(index)
+    # Simulate another device being current on this thread: the guard must enter and restore context.
+    with (
+        patch.object(cuda_kernels, "_CURRENT_DEVICE", return_value=index + 1),
+        patch.object(torch.cuda, "device", wraps=torch.cuda.device) as guard,
+    ):
+        result = apply_gamma(values, GammaPlan(powers))
+    guard.assert_called_once_with(index)
+    assert index in cuda_kernels._LOCAL.initialized
+    assert torch.all(result == 0.5)

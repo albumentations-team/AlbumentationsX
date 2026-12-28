@@ -18,11 +18,19 @@ if TYPE_CHECKING:
 
 _IMAGE_RANK = 4
 _BATCH_RANKS = (_IMAGE_RANK, 5)
-_IMAGE_DTYPES = (torch.uint8, torch.float16, torch.float32)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
-# Below a 3 MiB input the half kernel can cost more to launch than the broadcast power.
-_HALF_MIN_ELEMENTS = 3 * 1024 * 1024 // 2
+_CUDA_DEVICES: dict[int, torch.device] = {}
+# Below a 1 MiB input the half kernel can lose the C5 win margin against direct broadcast pow.
+_HALF_MIN_ELEMENTS = 1024 * 1024 // 2
+
+
+def _cuda_device(index: int) -> torch.device:
+    device = _CUDA_DEVICES.get(index)
+    if device is None:
+        device = torch.device("cuda", index)
+        _CUDA_DEVICES[index] = device
+    return device
 
 
 def _cuda_index(device: torch.device) -> int:
@@ -97,6 +105,23 @@ def _scaled_bounds(bounds: tuple[float, float]) -> tuple[float, float]:
     return float(low / 100), float(high / 100)
 
 
+def _mask_exponents(
+    exponents: torch.Tensor, draws: torch.Tensor, threshold: float, device: torch.device | str, is_cuda: bool
+) -> None:
+    if is_cuda:
+        if type(device) is torch.device and device.index is not None:
+            cuda_index, cuda_dev = device.index, device
+        else:
+            cuda_index = exponents.get_device()
+            cuda_dev = _cuda_device(cuda_index)
+        module = _cuda_module(cuda_dev)
+        if module is not None and module.select_exponents(
+            exponents, draws, threshold, device=cuda_dev, index=cuda_index
+        ):
+            return
+    exponents.masked_fill_(draws >= threshold, 1)
+
+
 def sample_gamma(
     *,
     batch_size: int,
@@ -167,10 +192,7 @@ def sample_gamma(
     exponents.uniform_(low, high, generator=generator)
     if probability < 1:
         draws = torch.rand(batch_size, device=device, dtype=torch.float32, generator=generator)
-        threshold = float(probability)
-        module = _cuda_module(exponents.device) if exponents.is_cuda else None
-        if module is None or not module.select_exponents(exponents, draws, threshold):
-            exponents.masked_fill_(draws >= threshold, 1)
+        _mask_exponents(exponents, draws, float(probability), device, default is not torch.default_generator)
     return GammaPlan(exponents)
 
 
@@ -213,14 +235,22 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
     dtype = values.dtype
     rank = values.ndim
     is_cuda = values.is_cuda
-    if rank not in _BATCH_RANKS or dtype not in _IMAGE_DTYPES or not (is_cuda or values.device.type == "cpu"):
+    if (
+        rank not in _BATCH_RANKS
+        or (dtype is not torch.float32 and dtype is not torch.float16 and dtype is not torch.uint8)
+        or not (is_cuda or values.device.type == "cpu")
+    ):
         raise ValueError("Gamma requires a uint8, float16 or float32 BCHW or BCDHW batch on CPU or CUDA.")
     exponents = plan.exponents
+    device_index = values.get_device() if is_cuda else -1
+    compatible_device = (
+        exponents.is_cuda and exponents.get_device() == device_index if is_cuda else exponents.device == values.device
+    )
     if (
         exponents.ndim != 1
         or exponents.size(0) != values.size(0)
-        or exponents.dtype != torch.float32
-        or exponents.device != values.device
+        or exponents.dtype is not torch.float32
+        or not compatible_device
     ):
         raise ValueError("Gamma requires one float32 exponent per batch item on the batch device.")
     # Follow unpack_dual's default level. Fall back to the public API if Torch changes this signal.
@@ -230,24 +260,39 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
     elements = values.numel()
     if not elements:
         return values.clone()
-    if dtype == torch.uint8:
-        return _apply_uint8(values, exponents)
-    if dtype == torch.float16:
-        if not is_cuda:
-            return _apply_cpu_half(values, exponents)
-        if elements >= _HALF_MIN_ELEMENTS and (output := _try_cuda_half(values, exponents)) is not None:
+    if dtype is torch.uint8:
+        return _apply_uint8(values, exponents, device_index if is_cuda else None)
+    if dtype is torch.float16:
+        return _apply_half(values, exponents, rank, is_cuda, device_index, elements)
+    if rank != _IMAGE_RANK and values.is_contiguous():
+        batch = values.size(0)
+        return values.view(batch, -1).pow(exponents.view(batch, 1)).view_as(values)
+    powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
+    return values.pow(powers)
+
+
+def _apply_half(
+    values: torch.Tensor, exponents: torch.Tensor, rank: int, is_cuda: bool, device_index: int, elements: int
+) -> torch.Tensor:
+    if not is_cuda:
+        return _apply_cpu_half(values, exponents)
+    if (
+        elements >= _HALF_MIN_ELEMENTS
+        and values.is_contiguous()
+        and exponents.is_contiguous()
+        and not values.is_neg()
+        and not exponents.is_neg()
+    ):
+        cuda_dev = _cuda_device(device_index)
+        module = _cuda_module(cuda_dev)
+        if (
+            module is not None
+            and (output := module.apply_half(values, exponents, device=cuda_dev, index=device_index, elements=elements))
+            is not None
+        ):
             return output
     powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
-    if dtype == torch.float32:
-        return values.pow(powers)
     return torch.pow(values, powers, out=torch.empty_like(values))
-
-
-def _try_cuda_half(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor | None:
-    if not values.is_contiguous() or not exponents.is_contiguous() or values.is_neg() or exponents.is_neg():
-        return None
-    module = _cuda_module(values.device)
-    return None if module is None else module.apply_half(values, exponents)
 
 
 def _apply_cpu_half(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
@@ -267,10 +312,15 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
     return _gamma_cuda if _gamma_cuda.get_runtime(device) is not None else None
 
 
-def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: int | None = None) -> torch.Tensor:
     if values.is_cuda and values.is_contiguous():
-        module = _cuda_module(values.device)
-        if module is not None and (output := module.apply_tables(values, exponents)) is not None:
+        idx = values.get_device() if device_index is None else device_index
+        cuda_dev = _cuda_device(idx)
+        module = _cuda_module(cuda_dev)
+        if (
+            module is not None
+            and (output := module.apply_tables(values, exponents, device=cuda_dev, index=idx)) is not None
+        ):
             return output
     return _apply_uint8_portable(values, exponents)
 

@@ -2495,10 +2495,10 @@ def test_cuda_nvrtc_independent_of_triton_async_compile_mode(cuda_gamma: ModuleT
         portable.assert_not_called()
 
 
-@pytest.mark.parametrize(("depth", "width"), [(5, 819), (8, 512), (17, 241)])
+@pytest.mark.parametrize(("depth", "width"), [(5, 819), (8, 512), (17, 241), (16, 1024), (16, 1025)])
 @pytest.mark.parametrize("offset", [0, 1])
 def test_gamma_volume_cuda_blocks(cuda_gamma: ModuleType, depth: int, width: int, offset: int) -> None:
-    # Distinguish adjacent volume rows even at the exact 4096-byte block boundary.
+    # Distinguish adjacent volume rows even at the exact 16384-byte block boundary.
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         storage = torch.arange(3 * depth * width + offset, device="cuda").byte()
@@ -2516,9 +2516,10 @@ def test_gamma_volume_cuda_blocks(cuda_gamma: ModuleType, depth: int, width: int
         build.assert_called_once()
         mapping.assert_called_once()
         portable.assert_not_called()
-        blocks = (depth * width + 4095) // 4096
-        assert mapping.call_args.args[5:8] == (depth * width, blocks, 3 * blocks)
-        assert mapping.call_args.args[-1].value == stream.cuda_stream
+        blocks = (depth * width + 16383) // 16384
+        assert mapping.call_args.args[5:8] == (depth * width, blocks, blocks)
+        assert mapping.call_args.args[8] == stream.cuda_stream
+        assert mapping.call_args.args[9] == 3
     stream.synchronize()
     _check_volume_reference(values, plan, result)
 
@@ -2546,7 +2547,7 @@ def test_gamma_volume_launch_arguments() -> None:
     from albumentations.batch import _gamma_cuda
 
     sample_size = 2**32 + 1
-    blocks = (sample_size + 4095) // 4096
+    blocks = (sample_size + 16383) // 16384
     seen: list[int] = []
 
     def record(*args: Any) -> int:
@@ -2571,7 +2572,7 @@ def test_gamma_volume_grid_boundary(blocks: int) -> None:
             return 1
 
         def numel(self) -> int:
-            return blocks * 4096
+            return blocks * 16384
 
     values: Any = Metadata()
     with (
@@ -2885,7 +2886,7 @@ def test_cuda_nvrtc_runs_without_host_sync(cuda_gamma: ModuleType) -> None:
     assert torch.equal(result, expected)
 
 
-@pytest.mark.parametrize(("batch_size", "width"), [(3, 1025), (3, 4097), (65535, 1), (65536, 1)])
+@pytest.mark.parametrize(("batch_size", "width"), [(3, 1025), (3, 4097), (3, 16385), (65535, 1), (65536, 1)])
 def test_cuda_table_kernel_handles_tails_and_large_batches(cuda_gamma: ModuleType, batch_size: int, width: int) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     images = torch.full((batch_size, 1, 1, width), 128, dtype=torch.uint8, device=device)

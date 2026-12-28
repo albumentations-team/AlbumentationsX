@@ -36,6 +36,8 @@ from ._functional_shared import (
 )
 
 CV2_DISTANCE_MAP_MAX_KEYPOINTS = 32
+# Reserve one bit of headroom for adding signed border offsets to integer pixel positions.
+_KEYPOINT_INT64_LIMIT = 2**62
 
 
 @handle_empty_array("keypoints")
@@ -215,19 +217,238 @@ def keypoints_affine(
     if is_identity_matrix(matrix):
         return keypoints
 
-    grid_dimensions = None
+    grid = None
     if border_mode in TILED_BORDER_MODES:
-        pad_left, pad_right, pad_top, pad_bottom = calculate_affine_transform_padding(
+        left, right, top, bottom = calculate_affine_transform_padding(matrix, image_shape)
+        grid = get_pad_grid_dimensions(top, bottom, left, right, border_tile_period(image_shape, border_mode))
+    return _apply_keypoint_affine(
+        keypoints, matrix, image_shape, scale, border_mode, copy_id_stride, visible_window, grid
+    )
+
+
+def _safe_rotate_keypoint_grid(
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    border_mode: int,
+    *,
+    bound: bool,
+) -> dict[str, tuple[int, int]]:
+    """Cover every tile that can contribute a visible point or a surviving bound box."""
+    height, width = image_shape[:2]
+    period_y, period_x = border_tile_period(image_shape, border_mode)
+    # Both SafeRotate matrices fix their frame center and share the same linear part.
+    linear = matrix[:2, :2]
+    half_size = np.array([width / 2, height / 2])
+    if bound:
+        # Box padding covers both the output and the transformed input. Compose keeps only surviving tile IDs.
+        window = np.maximum(half_size, np.abs(linear) @ half_size)
+    else:
+        # Search one float32 step farther for copies that round onto the closed pixel boundary.
+        window = np.nextafter(half_size.astype(np.float32), np.float32(np.inf))
+    radius_x, radius_y = np.abs(np.linalg.inv(linear)) @ window
+    # The pixel window is closed. A tile touches it when its center is at most one more half-frame away.
+    # Count in keypoint precision so rounding an exact multiple down cannot discard the last tile.
+    cols = int(np.float32((radius_x + width / 2) / period_x))
+    rows = int(np.float32((radius_y + height / 2) / period_y))
+    return {"grid_shape": (2 * rows + 1, 2 * cols + 1), "original_position": (rows, cols)}
+
+
+def recover_safe_rotate_input(data: np.ndarray, spatial_columns: int) -> np.ndarray | None:
+    """Retry only spatial narrowing, before the processor has packed unlabelled keypoints."""
+    with np.errstate(over="ignore"):
+        coordinates = data[:, :spatial_columns].astype(np.float32)
+    finite = np.isfinite(coordinates).all(axis=1)
+    if finite.all():
+        return None
+    warn("SafeRotate dropped keypoints with non-finite coordinates.", UserWarning, stacklevel=3)
+    return data[finite]
+
+
+@handle_empty_array("keypoints")
+@angle_2pi_range
+def keypoints_safe_rotate(
+    keypoints: np.ndarray,
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    scale: dict[str, float],
+    border_mode: int,
+    copy_id_stride: int,
+    visible_window: tuple[int, int, int, int],
+    *,
+    keep_originals: bool = False,
+) -> np.ndarray:
+    """Select SafeRotate border copies, then transform their coordinates at pixel centers."""
+    source = keypoints
+    if keypoints.dtype == np.float32:
+        keypoints = keypoints.astype(np.float32, order="C")
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            keypoints = keypoints.astype(np.float32, order="C")
+    if not copy_id_stride and not keep_originals:
+        # An earlier transform or float32 narrowing may already have overflowed.
+        # Drop non-finite rows before the identity fast path so 0-degree calls recover too.
+        keypoints = _finite_safe_rotate_keypoints(keypoints)
+        if not len(keypoints):
+            return keypoints
+    if is_identity_matrix(matrix):
+        if not copy_id_stride or matrix[0, 1] == 0:
+            return keypoints
+        # Near zero the box translation can exceed the identity tolerance while the pixel translation does not.
+        # Use the half-pixel shift only for this tolerance check, never to round the padding to whole tiles.
+        edges = matrix.copy()
+        edges[:2, 2] -= (matrix[:2, :2].sum(axis=1) - 1) * 0.5
+        if is_identity_matrix(edges):
+            return keypoints
+    if border_mode not in TILED_BORDER_MODES:
+        return _apply_keypoint_affine(keypoints, matrix, image_shape, scale, border_mode, 0, None, None, source)
+    grid = _safe_rotate_keypoint_grid(matrix, image_shape, border_mode, bound=bool(copy_id_stride))
+    if not copy_id_stride:
+        return _safe_rotate_free_keypoints(
+            keypoints,
             matrix,
             image_shape,
+            scale,
+            border_mode,
+            visible_window,
+            grid["original_position"],
+            keep_originals,
         )
-        grid_dimensions = get_pad_grid_dimensions(
-            pad_top,
-            pad_bottom,
-            pad_left,
-            pad_right,
-            border_tile_period(image_shape, border_mode),
-        )
+    return _apply_keypoint_affine(
+        keypoints, matrix, image_shape, scale, border_mode, copy_id_stride, visible_window, grid
+    )
+
+
+def _safe_rotate_axis(
+    values: np.ndarray, size: int, period: int, radius: int, *, reflect: bool
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Return source positions, signed tile indices and whether the indices were recentered."""
+    # One extra tile covers a point just outside a previous crop, in natural tile order.
+    low, high = values.min(), values.max()
+    excess = max(-0.5 - low, high - (size - 0.5))
+    if excess > 0:
+        radius += 1
+    offsets = np.arange(-radius, radius + 1)[:, None]
+    if excess <= period:
+        local = np.where(offsets % 2 != 0, size - 1 - values, values) if reflect else values
+        positions = local + offsets * period
+        # The same column of tile indices applies to every point until we recenter.
+        return positions, offsets, False
+
+    # Write a distant input as q * period + a position in [-0.5, period - 0.5].
+    # The original radius now suffices, regardless of the distance from the frame.
+    whole = np.floor(values + 0.5)
+    if low <= -_KEYPOINT_INT64_LIMIT or high >= _KEYPOINT_INT64_LIMIT:
+        # A finite position can require a tile index larger than int64.
+        quotient, remainder = np.array([divmod(int(value), period) for value in whole], dtype=object).T
+    else:
+        quotient, remainder = np.divmod(whole.astype(np.int64), period)
+    local = remainder.astype(np.float64) + (values - whole)
+    indices = offsets - quotient
+    if reflect:
+        # An ordinary tile shifts by -q, a mirror by +q. Both have the same parity.
+        mirrored = indices % 2 != 0
+        indices = np.where(mirrored, offsets + quotient, indices)
+        local = np.where(mirrored, size - 1 - local, local)
+    positions = local + offsets * period
+    # When the grid no longer contains tile zero, use the spare outer slot for the original.
+    missing = np.abs(quotient) > radius
+    positions[-1, missing] = values[missing]
+    indices[-1, missing] = 0
+    return positions, indices, True
+
+
+def _finite_safe_rotate_keypoints(keypoints: np.ndarray) -> np.ndarray:
+    """Exclude unrepresentable originals without losing visible copies or unrelated points."""
+    finite = np.isfinite(keypoints[:, :3])
+    if finite.all():
+        return keypoints
+    warn("SafeRotate dropped keypoints with non-finite coordinates.", UserWarning, stacklevel=3)
+    return keypoints[finite.all(axis=1)]
+
+
+def _restore_bound_originals(
+    result: np.ndarray, source: np.ndarray, point_index: np.ndarray | None = None
+) -> np.ndarray:
+    """Keep a mask's original rows and labels even when their new positions do not fit float32."""
+    finite = np.isfinite(result[:, :3])
+    if not finite.all():
+        invalid = ~finite.all(axis=1)
+        warn("SafeRotate kept the original positions of unrepresentable bound keypoints.", UserWarning, stacklevel=3)
+        result[invalid] = source[invalid if point_index is None else point_index[invalid]]
+    return result
+
+
+def _safe_rotate_free_keypoints(
+    keypoints: np.ndarray,
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    scale: dict[str, float],
+    border_mode: int,
+    visible_window: tuple[int, int, int, int],
+    radius: tuple[int, int],
+    keep_originals: bool,
+) -> np.ndarray:
+    """Project free copies in tile order, keeping the original rows even when they land outside the frame."""
+    height, width = image_shape[:2]
+    period_y, period_x = border_tile_period(image_shape, border_mode)
+    reflect = border_mode != cv2.BORDER_WRAP
+    # Keep the reflection, tile offset and matrix product in float64 until the final pixel coordinates.
+    x, y = keypoints[:, :2].astype(np.float64).T
+    invalid = None
+    if keep_originals and not (finite := np.isfinite(keypoints[:, :3])).all():
+        # Invalid intermediates cannot be recentered. Reserve their original rows but never tile them.
+        invalid = ~finite.all(axis=1)
+        x[invalid] = y[invalid] = 0
+    xs, cols, shifted_x = _safe_rotate_axis(x, width, period_x, radius[1], reflect=reflect)
+    ys, rows, shifted_y = _safe_rotate_axis(y, height, period_y, radius[0], reflect=reflect)
+    # Anisotropic scaling can overflow a distant original even when the input and its copies are finite.
+    with np.errstate(over="ignore", invalid="ignore"):
+        u = (matrix[0, 0] * xs + matrix[0, 1] * ys[:, None] + matrix[0, 2]).astype(np.float32)
+        v = (matrix[1, 0] * xs + matrix[1, 1] * ys[:, None] + matrix[1, 2]).astype(np.float32)
+    left, top, right, bottom = visible_window
+    keep = (u >= left - 0.5) & (u <= right - 0.5) & (v >= top - 0.5) & (v <= bottom - 0.5)
+    if invalid is not None:
+        keep[:, :, invalid] = False
+        u[:, :, invalid] = keypoints[invalid, 0]
+        v[:, :, invalid] = keypoints[invalid, 1]
+    if shifted_x or shifted_y:
+        keep |= (rows[:, None] == 0) & (cols == 0)
+    else:
+        keep[len(ys) // 2, len(xs) // 2] = True
+    row_slot, col_slot, point_index = np.nonzero(keep)
+    result = keypoints[point_index]
+    result[:, 0] = u[row_slot, col_slot, point_index]
+    result[:, 1] = v[row_slot, col_slot, point_index]
+    tile_row = rows[row_slot, point_index if shifted_y else 0]
+    tile_col = cols[col_slot, point_index if shifted_x else 0]
+    if reflect:
+        horizontal = tile_col % 2 != 0
+        vertical = tile_row % 2 != 0
+        result[horizontal, 3] = np.pi - result[horizontal, 3]
+        result[vertical, 3] *= -1
+
+    result[:, 3] = result[:, 3] + rotation2d_matrix_to_euler_angles(matrix[:2, :2], y_up=False)
+    result[:, 4] *= max(scale["x"], scale["y"])
+    if keep_originals:
+        _restore_bound_originals(result, keypoints, point_index)
+    if shifted_x or shifted_y:
+        ordered = result[np.lexsort((point_index, tile_col, tile_row))]
+        return ordered if keep_originals else _finite_safe_rotate_keypoints(ordered)
+    return result
+
+
+def _apply_keypoint_affine(
+    keypoints: np.ndarray,
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    scale: dict[str, float],
+    border_mode: int,
+    copy_id_stride: int,
+    visible_window: tuple[int, int, int, int] | None,
+    grid_dimensions: dict[str, tuple[int, int]] | None,
+    bound_source: np.ndarray | None = None,
+) -> np.ndarray:
+    if grid_dimensions is not None:
         keypoints = generate_reflected_keypoints(
             keypoints,
             grid_dimensions,
@@ -253,6 +474,11 @@ def keypoints_affine(
     keypoints[:, 4] *= max_scale
 
     # Update x, y coordinates and preserve z
+    if bound_source is not None:
+        # Recover only the projection cast. Angle and scale still follow the caller's NumPy policy.
+        with np.errstate(over="ignore"):
+            keypoints[:, :2] = xy_transformed
+        return _restore_bound_originals(keypoints, bound_source)
     keypoints[:, :2] = xy_transformed
 
     if grid_dimensions is not None and not copy_id_stride:

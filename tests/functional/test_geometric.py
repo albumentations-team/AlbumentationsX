@@ -139,15 +139,12 @@ def test_to_distance_maps_many_keypoints_matches_float32_reference(inverted: boo
 @pytest.mark.parametrize(("image_shape", "k"), [((24, 32), -0.2), ((33, 25), 0.3)])
 def test_fisheye_distortion_maps_match_radial_model(image_shape: tuple[int, int], k: float) -> None:
     height, width = image_shape
-    center_x, center_y = width / 2, height / 2
+    center_x, center_y = (width - 1) / 2, (height - 1) / 2
     y_coordinates, x_coordinates = np.mgrid[:height, :width].astype(np.float32)
     x_coordinates -= center_x
     y_coordinates -= center_y
     radius = np.sqrt(x_coordinates * x_coordinates + y_coordinates * y_coordinates)
-    max_radius = np.hypot(
-        max(center_x, width - center_x),
-        max(center_y, height - center_y),
-    )
+    max_radius = np.hypot(width / 2, height / 2)
     distorted_radius = radius * (1 + k * (radius / max_radius) ** 2)
     angle = np.arctan2(y_coordinates, x_coordinates)
     expected_x = distorted_radius * np.cos(angle) + center_x
@@ -1065,3 +1062,93 @@ def test_perspective_large_mask_stack_matches_single_masks(mask_shape, keep_size
     for index, mask in enumerate(masks):
         single = make_transform()(image=image, mask=mask)["mask"]
         np.testing.assert_array_equal(stacked[index], single)
+
+
+@pytest.mark.parametrize("mode", ["camera", "fisheye"])
+def test_near_zero_optical_distortion_keeps_every_pixel(mode: str) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (48, 65, 3), dtype=np.uint8)
+    transform = A.Compose([A.OpticalDistortion(distort_range=(1e-7, 1e-7), mode=mode, p=1)], strict=True)
+
+    np.testing.assert_array_equal(transform(image=image)["image"], image)
+
+
+@pytest.mark.parametrize("image_shape", [(48, 64), (33, 65)])
+@pytest.mark.parametrize("k", [-0.3, 0.3])
+@pytest.mark.parametrize(
+    "maps",
+    [fgeometric.get_camera_matrix_distortion_maps, fgeometric.get_fisheye_distortion_maps],
+)
+def test_optical_distortion_maps_are_mirror_symmetric(maps, image_shape: tuple[int, int], k: float) -> None:
+    height, width = image_shape
+
+    map_x, map_y = maps(image_shape, k)
+
+    np.testing.assert_allclose(map_x[:, ::-1], width - 1 - map_x, atol=1e-4)
+    np.testing.assert_allclose(map_y[::-1], height - 1 - map_y, atol=1e-4)
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_chromatic_aberration_is_mirror_symmetric(axis: int) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (48, 65, 3), dtype=np.uint8)
+    transform = A.Compose(
+        [
+            A.ChromaticAberration(
+                primary_distortion_range=(0.3, 0.3),
+                secondary_distortion_range=(0, 0),
+                mode="red_blue",
+                interpolation=cv2.INTER_NEAREST,
+                p=1,
+            ),
+        ],
+        seed=137,
+        strict=True,
+    )
+
+    mirrored_first = transform(image=np.ascontiguousarray(np.flip(image, axis)))["image"]
+    mirrored_last = np.flip(transform(image=image)["image"], axis)
+
+    assert np.mean(mirrored_first != mirrored_last) < 0.01
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (100, 100), (7, 3)])
+def test_near_zero_grid_distortion_keeps_every_pixel(image_shape: tuple[int, int], normalized: bool) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (*image_shape, 3), dtype=np.uint8)
+    # A range of exactly zero takes a shortcut that skips the grid.
+    transform = A.Compose(
+        [A.GridDistortion(distort_range=(1e-7, 1e-7), normalized=normalized, p=1)],
+        seed=137,
+        strict=True,
+    )
+
+    np.testing.assert_array_equal(transform(image=image)["image"], image)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67)])
+def test_normalized_grid_maps_are_monotonic_and_keep_the_borders(image_shape: tuple[int, int]) -> None:
+    height, width = image_shape
+    steps = fgeometric.normalize_grid_distortion_steps(
+        image_shape,
+        5,
+        [1.3, 0.7, 1.2, 0.8, 1.1, 0.9],
+        [0.7, 1.3, 0.8, 1.2, 0.9, 1.1],
+    )
+
+    map_x, map_y = fgeometric.generate_grid(image_shape, steps["steps_x"], steps["steps_y"], 5)
+
+    np.testing.assert_allclose(map_x[:, [0, -1]], [[0, width - 1]] * height, atol=1e-4)
+    np.testing.assert_allclose(map_y[[0, -1]], [[0] * width, [height - 1] * width], atol=1e-4)
+    assert np.all(np.diff(map_x, axis=1) > 0)
+    assert np.all(np.diff(map_y, axis=0) > 0)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (7, 3)])
+def test_unit_grid_steps_give_identity_maps(image_shape: tuple[int, int]) -> None:
+    height, width = image_shape
+    normalized = fgeometric.normalize_grid_distortion_steps(image_shape, 5, [1.0] * 6, [1.0] * 6)
+
+    for steps_x, steps_y in (([1.0] * 6, [1.0] * 6), (normalized["steps_x"], normalized["steps_y"])):
+        map_x, map_y = fgeometric.generate_grid(image_shape, steps_x, steps_y, 5)
+
+        np.testing.assert_allclose(map_x, np.tile(np.arange(width), (height, 1)), atol=1e-4)
+        np.testing.assert_allclose(map_y, np.tile(np.arange(height)[:, None], (1, width)), atol=1e-4)

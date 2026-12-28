@@ -29,8 +29,8 @@ _dispatch_depth = getattr(torch._C, "_len_torch_dispatch_stack", None)  # noqa: 
 _included = getattr(torch._C, "_dispatch_tls_is_dispatch_key_included", None)  # noqa: SLF001
 _pre_dispatch = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)  # noqa: SLF001
 _philox_state = getattr(torch.Generator, "philox_state", None)
-_SOLARIZE, _POSTERIZE, _INVERT, _SAMPLE, _THRESHOLDS, _INVERT_DRAW = range(6)
-_NAMES = (b"solarize", b"posterize", b"invert", b"sample_masks", b"thresholds", b"invert_draw")
+_SOLARIZE, _POSTERIZE, _INVERT, _SAMPLE, _THRESHOLDS, _INVERT_DRAW, _POSTERIZE_DRAW = range(7)
+_NAMES = (b"solarize", b"posterize", b"invert", b"sample_masks", b"thresholds", b"invert_draw", b"posterize_draw")
 _DRAW_TYPES = (
     ctypes.c_void_p,
     ctypes.c_void_p,
@@ -39,6 +39,7 @@ _DRAW_TYPES = (
     ctypes.c_ulonglong,
     ctypes.c_ulonglong,
 )
+_POSTERIZE_DRAW_TYPES = (*_DRAW_TYPES, ctypes.c_uint)
 _THRESHOLD_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_double)
 _PACKED_RANGES = 8
 _U64 = (1 << 64) - 1
@@ -272,6 +273,25 @@ extern "C" __global__ void invert_draw(const Byte* x, Byte* y, Size n, float p, 
     transform<2>(x, mask, y, n);
 }
 
+// A single bit range needs at most two words per image: depth, then selection.
+extern "C" __global__ void posterize_draw(
+    const Byte* x, Byte* y, Size n, float p, Size seed, Size offset, unsigned range
+) {
+    const unsigned row = blockIdx.y;
+    unsigned shift = range & 7;
+    const unsigned width = range >> 3;
+    if (width > 1) {
+        shift += word_at(seed, offset, row) % width;
+        offset += 4;
+    }
+    int mask = Byte(255u << shift);
+    if (p < 1.0f) {
+        const float draw = uniform_at(seed, offset, row);
+        if ((draw == 1.0f ? 0.0f : draw) >= p) mask = 255;
+    }
+    transform<1>(x, mask, y, n);
+}
+
 extern "C" __global__ void sample_masks(
     Byte* dst, unsigned channels, Size ranges, float p, Size seed, Size offset
 ) {
@@ -368,8 +388,13 @@ def _new_context(error: BaseException, caller_error: BaseException | None) -> bo
 def _missing_library(error: ImportError | OSError) -> bool:
     if error.__cause__ is not None:
         return False
-    if isinstance(error, OSError) and error.errno is not None:
-        return error.errno == errno.ENOENT
+    # A named file can belong to unrelated I/O in an initializer. Only the
+    # dlopen wrapper below identifies which file the loader was opening.
+    if isinstance(error, OSError):
+        if error.filename is not None:
+            return False
+        if error.errno is not None:
+            return error.errno == errno.ENOENT
     message = str(error).casefold()
     return (
         isinstance(error, FileNotFoundError)
@@ -397,7 +422,7 @@ def _unavailable_library(error: RuntimeError, caller_error: BaseException | None
     if not message.startswith("Failed to dlopen ") or not isinstance(cause, OSError) or cause.__cause__ is not None:
         return False
     path = message.removeprefix("Failed to dlopen ").partition(": ")[0]
-    if cause.errno == errno.ENOEXEC:
+    if cause.errno in (errno.ENOENT, errno.ENOEXEC):
         return cause.filename is None or cause.filename == path
     return _missing_library(cause) or (cause.errno is None and _incompatible_binary(path, str(cause)))
 
@@ -592,12 +617,12 @@ def _setup_calls(not_found: type[Exception]) -> Generator[None]:
         if not _missing_loader_method(error, caller_error):
             raise
         raise _UnavailableError(str(error)) from error
-    except not_found as error:
-        if error.__cause__ is not None or _new_context(error, caller_error):
-            raise
-        raise _UnavailableError(str(error)) from error
     except OSError as error:
         if _new_context(error, caller_error) or not _missing_library(error):
+            raise
+        raise _UnavailableError(str(error)) from error
+    except not_found as error:
+        if error.__cause__ is not None or _new_context(error, caller_error):
             raise
         raise _UnavailableError(str(error)) from error
     except RuntimeError as error:
@@ -732,26 +757,28 @@ def _apply(values: torch.Tensor, params: torch.Tensor, op: int) -> torch.Tensor 
         return _launch(values, params, op, groups, blocks, size)
 
 
-def reserve_invert(
-    batch_size: int, device: torch.device, generator: torch.Generator, p: float
-) -> tuple[torch.device, int, float, int, int] | None:
-    """Reserve exactly the one Philox block used by a small CUDA Bernoulli draw."""
+def reserve_draw(
+    batch_size: int, device: torch.device, generator: torch.Generator, p: float, draws: int = 1
+) -> tuple[float, int, int] | None:
+    """Reserve one Philox block per small CUDA draw, only after successful setup."""
     if _philox_state is None or batch_size > _THREADS or _current_device is None or _tracing():
         return None
     if device.index != _current_device() or torch.cuda.is_current_stream_capturing():
         return None
     if _KERNELS.get(device) is None and _kernel(device) is None:
         return None
-    seed, offset, _ = _philox_state(generator, 4)
-    return device, batch_size, p, seed.item() & _U64, offset.item() & _U64
+    seed, offset, _ = _philox_state(generator, 4 * draws)
+    return p, seed.item() & _U64, offset.item() & _U64
 
 
-def invert_draw(values: torch.Tensor, draw: tuple[torch.device, int, float, int, int]) -> torch.Tensor | None:
-    device, batch_size, p, seed, offset = draw
+def mask_draw(
+    values: torch.Tensor, device: torch.device, batch_size: int, draw: tuple[float, int, int], bit_range: int = 0
+) -> torch.Tensor | None:
+    p, seed, offset = draw
     if values.dtype is not torch.uint8 or values.ndim != 4 or values.layout is not torch.strided:
         raise ValueError("Expected a strided uint8 batch of shape [B, C, H, W] on CPU or CUDA.")
     if not values.is_cuda or values.get_device() != device.index or values.size(0) != batch_size:
-        raise ValueError("Invert requires one mask per image on the same device as the batch.")
+        raise ValueError("Expected one mask per image on the same device as the batch.")
     if type(values) is not torch.Tensor or not values.is_contiguous() or values.is_neg() or _tracing():
         return None
     size = values.numel() // batch_size
@@ -764,9 +791,14 @@ def invert_draw(values: torch.Tensor, draw: tuple[torch.device, int, float, int,
     output = torch.empty_like(values)
     args = (values.data_ptr(), output.data_ptr(), size, p, seed, offset)
     stream = _raw_stream(values.get_device()) if _raw_stream is not None else torch.cuda.current_stream().cuda_stream
-    (status,) = kernel.launch(
-        kernel.functions[_INVERT_DRAW], blocks, batch_size, 1, _THREADS, 1, 1, 0, stream, (args, _DRAW_TYPES), 0
-    )
+    params: tuple[tuple[int | float, ...], tuple[type, ...]]
+    if bit_range:
+        function = kernel.functions[_POSTERIZE_DRAW]
+        params = ((*args, bit_range), _POSTERIZE_DRAW_TYPES)
+    else:
+        function = kernel.functions[_INVERT_DRAW]
+        params = (args, _DRAW_TYPES)
+    (status,) = kernel.launch(function, blocks, batch_size, 1, _THREADS, 1, 1, 0, stream, params, 0)
     _check(status)
     return output
 
@@ -810,7 +842,6 @@ def sample_thresholds(
 def sample_masks(
     batch_size: int,
     pairs: tuple[tuple[int, int], ...],
-    shared: bool,
     p: float,
     generator: torch.Generator,
 ) -> torch.Tensor | None:
@@ -836,8 +867,7 @@ def sample_masks(
     for channel, (low, high) in enumerate(pairs):
         ranges |= ((8 - high) | ((high - low + 1) << 3)) << (channel * 8)
         draws += low != high
-    shape = (batch_size,) if shared else (batch_size, channels)
-    masks = torch.empty(shape, dtype=torch.uint8, device=device)
+    masks = torch.empty((batch_size, channels), dtype=torch.uint8, device=device)
     stream = _raw_stream(index) if _raw_stream is not None else torch.cuda.current_stream().cuda_stream
     # For one block per draw, PyTorch advances four positions per variable
     # column, then four for the common selection. Reserve only after setup.

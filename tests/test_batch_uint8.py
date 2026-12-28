@@ -340,6 +340,103 @@ def test_invert_cuda_reserved_draw_matches_bernoulli_and_replay(size: int) -> No
 
 
 @_NVIDIA
+@pytest.mark.parametrize("side", [64, 512])
+@pytest.mark.parametrize("first_read", ["transpose", "masks"])
+def test_invert_cuda_independent_consumers(side: int, first_read: str) -> None:
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=device).manual_seed(137)
+    reference = generator.clone_state()
+    images = torch.full((8, 1, side, side), 51, device=device, dtype=torch.uint8)
+    plan = _sample("invert", generator, 8, p=0.5)
+    masks = torch.empty(8, device=device, dtype=torch.uint8).bernoulli_(0.5, generator=reference).neg_()
+    expected = images ^ masks[:, None, None, None]
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    source = torch.cuda.current_stream()
+    first.wait_stream(source)
+    second.wait_stream(source)
+    with torch.cuda.stream(first):
+        # Leave the producer queued while the other consumer starts. Both waited for sampling.
+        torch.cuda._sleep(100_000_000)
+        view = images.transpose(2, 3)
+        left = batch.apply_invert(view, plan) if first_read == "transpose" else view ^ plan.masks[:, None, None, None]
+    with torch.cuda.stream(second):
+        right = batch.apply_invert(images, plan)
+    source.wait_stream(first)
+    source.wait_stream(second)
+    assert torch.equal(left, expected.transpose(2, 3))
+    assert torch.equal(right, expected), (right != expected).sum().item()
+    assert torch.equal(plan.masks, masks)
+    assert torch.equal(generator.get_state(), reference.get_state())
+
+
+@_NVIDIA
+@pytest.mark.parametrize("first_read", ["transpose", "masks"])
+def test_invert_cuda_first_read_in_inference_mode(first_read: str) -> None:
+    generator = torch.Generator(device="cuda:0").manual_seed(137)
+    images = torch.full((4, 1, 32, 32), 51, device="cuda", dtype=torch.uint8)
+    plan = _sample("invert", generator, 4, p=0.5)
+    state = generator.get_state()
+    with torch.inference_mode():
+        if first_read == "transpose":
+            batch.apply_invert(images.transpose(2, 3), plan)
+        else:
+            assert plan.masks.size(0) == 4
+    plan.masks.fill_(255)
+    assert torch.equal(batch.apply_invert(images, plan), ~images)
+    assert torch.equal(generator.get_state(), state)
+
+
+@_NVIDIA
+@pytest.mark.parametrize(("name", "p"), [("solarize", 0), ("posterize", 0), ("invert", 0), ("invert", 1)])
+def test_deferred_constant_validates_and_honors_edits(name: str, p: int) -> None:
+    generator = torch.Generator(device="cuda:0").manual_seed(137)
+    before = generator.get_state()
+    images = torch.full((4, 2, 32, 32), 137, device="cuda", dtype=torch.uint8)
+    kwargs = {"num_bits": [(1, 4), (1, 7)]} if name == "posterize" else {}
+    plan = _sample(name, generator, 4, p=p, **kwargs)
+    apply = getattr(batch, f"apply_{name}")
+    for invalid in (images[:2], images.float(), images.cpu()):
+        with pytest.raises(ValueError):
+            apply(invalid, plan)
+    if name == "posterize":
+        with pytest.raises(ValueError):
+            apply(images[:, :1], plan)
+    with patch.object(cuda, "_kernel", side_effect=AssertionError("unnecessary kernel")):
+        result = apply(images, plan)
+        assert torch.equal(result, ~images if p else images)
+        assert result.data_ptr() != images.data_ptr()
+    with torch.inference_mode():
+        params = plan.thresholds if name == "solarize" else plan.masks
+    params.fill_({"solarize": 137, "posterize": 128, "invert": 0 if p else 255}[name])
+    expected = images & 128 if name == "posterize" else (images if p else ~images)
+    assert torch.equal(apply(images, plan), expected)
+    assert torch.equal(generator.get_state(), before)
+
+
+@_NVIDIA
+def test_deferred_invert_cancel_and_concurrent_first_read() -> None:
+    generator = torch.Generator(device="cuda:0").manual_seed(137)
+    plan = _sample("invert", generator, 4, p=0.5)
+    if not isinstance(plan, batch.uint8._DeferredInvert):
+        pytest.skip("Requires CUDA Philox reservations")
+    state = generator.get_state()
+    with (
+        patch.object(torch.cuda.Stream, "record_event", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        _ = plan.masks
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        readers = [pool.submit(getattr, plan, "masks") for _ in range(2)]
+        masks = readers[0].result()
+        assert readers[1].result() is masks
+    masks.bitwise_not_()
+    images = torch.full((4, 1, 32, 32), 51, device="cuda", dtype=torch.uint8)
+    for values in (images, images.transpose(2, 3)):
+        assert torch.equal(batch.apply_invert(values, plan), values ^ masks[:, None, None, None])
+    assert torch.equal(generator.get_state(), state)
+
+
+@_NVIDIA
 @pytest.mark.parametrize("pre_dispatch", [False, True])
 @pytest.mark.parametrize("name", _OPERATIONS)
 def test_cuda_trace_replays_changed_plan(name: str, *, pre_dispatch: bool) -> None:
@@ -386,10 +483,35 @@ def test_posterize_cuda_sampling_matches_portable_stream(size: int, channels: in
             assert torch.equal(plan.masks, reference.masks)
             assert torch.equal(generator.get_state(), control.get_state())
     torch.cuda.current_stream().wait_stream(stream)
-    assert launch.call_count == (4 if size <= 256 and channels <= 8 else 0)
+    assert launch.call_count == (4 if size <= 256 and 1 < channels <= 8 else 0)
     for call in launch.call_args_list:
         assert call.args[0] == kernel.functions[cuda._SAMPLE]
         assert call.args[8] == stream.cuda_stream
+
+
+@_NVIDIA
+@pytest.mark.parametrize("size", [1, 16, 256, 257])
+@pytest.mark.parametrize("bits", [(1, 7), (4, 4), [(2, 6)]])
+def test_deferred_posterize_draw_and_edits(size: int, bits: Any) -> None:
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=device).manual_seed(2**64 - 137)
+    generator.set_offset(2**36 + 4)
+    peer = generator.clone_state()
+    values = torch.arange(256, device=device, dtype=torch.uint8).repeat(size, 17).view(size, 1, 16, 272)
+    for p in (0.125, 0.5, 1.0):
+        plan = _sample("posterize", generator, size, num_bits=bits, p=p)
+        with patch.dict(cuda._KERNELS, {device: None}):
+            ref = _sample("posterize", peer, size, num_bits=bits, p=p)
+        if isinstance(bits, list):
+            with pytest.raises(ValueError):
+                batch.apply_posterize(values.expand(-1, 3, -1, -1), plan)
+        expected = values & ref.masks.view(size, 1, 1, 1)
+        assert torch.equal(batch.apply_posterize(values, plan), expected)
+        assert torch.equal(batch.apply_posterize(values.mT, plan), expected.mT)
+        assert torch.equal(plan.masks, ref.masks)
+        plan.masks.fill_(255)
+        assert torch.equal(batch.apply_posterize(values, plan), values)
+        assert torch.equal(generator.get_state(), peer.get_state())
 
 
 @_NVIDIA
@@ -554,6 +676,9 @@ def test_cuda_posterize_logical_views_use_pytorch(view: str) -> None:
 def test_cuda_dispatch_by_batch_size(name: str, size: int) -> None:
     images = torch.full((1, 1, 1, size), 137, dtype=torch.uint8, device="cuda")
     plan = _sample(name, torch.Generator(device="cuda"), 1, p=1)
+    if name == "invert":
+        # This threshold applies to materialized masks. Constant plans bypass dispatch.
+        plan = batch.InvertPlan(plan.masks)
     with patch.object(cuda, "_kernel", return_value=None) as lookup:
         result = getattr(batch, f"apply_{name}")(images, plan)
     assert lookup.call_count == int(name == "solarize" or size >= 2**21)
@@ -709,11 +834,12 @@ def binary_package(monkeypatch: pytest.MonkeyPatch) -> None:
             ImportError("DLL load failed while importing nvrtc: The specified module could not be found."),
             True,
         ),
-        ("cuda.bindings.nvrtc", ImportError("/other.so: file too short", name="nvrtc", path="/nvrtc.so"), False),
+        ("cuda.bindings.nvrtc", ImportError("/other.so: file too short", name="nvrtc", path="/cuda/nvrtc.so"), False),
         ("cuda.bindings.driver", ImportError("/driver.so: file too short", name="driver"), False),
         ("cuda.bindings.nvrtc", ImportError("libnvrtc.so: cannot allocate memory"), False),
         ("cuda.bindings.driver", ImportError("unrelated import error"), False),
         ("cuda.pathfinder", FileNotFoundError(errno.ENOENT, "missing library"), True),
+        ("cuda.bindings.driver", FileNotFoundError(errno.ENOENT, "missing", "/foreign/config.json"), False),
         ("cuda.bindings.driver", OSError(errno.ENOMEM, "cannot allocate memory"), False),
         ("cuda.bindings.nvrtc", OSError("dlopen(libnvrtc.dylib, 0x0006): no such file"), True),
         (
@@ -1167,8 +1293,12 @@ def test_nvrtc_from_import_in_exception_handler(
     loader.assert_called_once()
 
 
+def _raise_missing_library() -> None:
+    raise FileNotFoundError(errno.ENOENT, "missing library")
+
+
 @pytest.mark.parametrize("stage", ["finder", "driver", "create", "load", "lookup"])
-@pytest.mark.parametrize("failure", ["caller", "memory", "io"])
+@pytest.mark.parametrize("failure", ["caller", "memory", "io", "foreign"])
 def test_nvrtc_missing_library_preserves_nested_failures(loaders: dict[str, Mock], stage: str, failure: str) -> None:
     class NotFoundError(RuntimeError):
         pass
@@ -1184,22 +1314,22 @@ def test_nvrtc_missing_library_preserves_nested_failures(loaders: dict[str, Mock
         "lookup": driver.cuModuleGetFunction,
     }[stage]
     inner = OSError(errno.EIO, "read failed") if failure == "io" else MemoryError()
+    foreign = FileNotFoundError(errno.ENOENT, "No such file or directory", "/foreign/config.json")
     device = torch.device("cuda:0")
-
-    def missing_library() -> None:
-        raise FileNotFoundError(errno.ENOENT, "missing library")
 
     def missing() -> None:
         if stage == "load":
             raise NotFoundError
         try:
-            missing_library()
+            _raise_missing_library()
         except FileNotFoundError as error:
             if stage == "lookup":
                 raise RuntimeError("Failed to dlopen /libnvrtc.so: missing") from error
             raise
 
     def fail(*_args: object) -> None:
+        if failure == "foreign":
+            raise foreign
         if failure == "caller":
             missing()
         else:
@@ -1215,7 +1345,10 @@ def test_nvrtc_missing_library_preserves_nested_failures(loaders: dict[str, Mock
             else:
                 with pytest.raises((FileNotFoundError, RuntimeError)) as caught:
                     cuda._kernel(device)
-                assert (caught.value.__cause__ or caught.value).__context__ is inner
+                if failure == "foreign":
+                    assert caught.value is foreign
+                else:
+                    assert (caught.value.__cause__ or caught.value).__context__ is inner
                 assert device not in cuda._KERNELS
             assert sys.exception() is caller
 
@@ -1341,11 +1474,12 @@ def test_nvrtc_extension_dependency_error(
     _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=recover)
 
 
-@pytest.mark.parametrize("cause", [MemoryError(), OSError(errno.ENOMEM, "out of memory")])
-def test_nvrtc_binary_import_preserves_memory_failure(loaders: dict[str, Mock], cause: Exception) -> None:
-    error = ImportError("/nvrtc.so: file too short", name="nvrtc", path="/nvrtc.so")
+@pytest.mark.usefixtures("binary_package")
+@pytest.mark.parametrize("cause", [None, MemoryError(), OSError(errno.ENOMEM, "out of memory")])
+def test_nvrtc_binary_import_preserves_memory_failure(loaders: dict[str, Mock], cause: Exception | None) -> None:
+    error = ImportError("/cuda/nvrtc.so: file too short", name="nvrtc", path="/cuda/nvrtc.so")
     error.__cause__ = cause
-    _check_import_failure(loaders["cuda.bindings.nvrtc"], error, recover=False)
+    _check_import_failure(loaders["cuda.bindings.nvrtc"], error, recover=cause is None)
 
 
 @pytest.mark.parametrize("entry", ["nvrtc", "unrelated"])
@@ -1489,6 +1623,8 @@ def test_nvrtc_pathfinder_loader_error_propagates(
     ("message", "cause", "recover"),
     [
         ("Failed to dlopen /libnvrtc.so: missing", OSError("dep.so: No such file or directory"), True),
+        ("Failed to dlopen /libnvrtc.so: missing", OSError(errno.ENOENT, "missing", "/libnvrtc.so"), True),
+        ("Failed to dlopen /libnvrtc.so: missing", OSError(errno.ENOENT, "missing", "/other.so"), False),
         ("Failed to dlopen /libnvrtc.so: allocation failed", OSError(errno.ENOMEM, "out of memory"), False),
         ("Failed to load DLL at nvrtc.dll: Windows error 126", None, True),
         ("Failed to load DLL at nvrtc.dll: Windows error 8", None, False),
@@ -1701,7 +1837,8 @@ def test_launch_failure_never_falls_back(name: str, status: str) -> None:
         getattr(batch, f"apply_{name}")(values, plan)
     allocate.assert_called_once_with(values)
     launch.assert_called_once()
-    expected_kernel = b"invert_draw" if name == "invert" and getattr(plan, "draw", None) is not None else name.encode()
+    deferred = isinstance(plan, (batch.uint8._DeferredInvert, batch.uint8._DeferredPosterize))
+    expected_kernel = f"{name}_draw".encode() if deferred else name.encode()
     assert launch.call_args.args[0] == expected_kernel
 
 

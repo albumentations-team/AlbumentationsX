@@ -1065,3 +1065,30 @@ def test_perspective_large_mask_stack_matches_single_masks(mask_shape, keep_size
     for index, mask in enumerate(masks):
         single = make_transform()(image=image, mask=mask)["mask"]
         np.testing.assert_array_equal(stacked[index], single)
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (100, 100), (7, 3)])
+def test_near_zero_grid_distortion_keeps_every_pixel(image_shape: tuple[int, int], normalized: bool) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (*image_shape, 3), dtype=np.uint8)
+    transform = A.Compose([A.GridDistortion(distort_range=(0, 0), normalized=normalized, p=1)], seed=137, strict=True)
+
+    np.testing.assert_array_equal(transform(image=image)["image"], image)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67)])
+def test_normalized_grid_maps_are_monotonic_and_keep_the_borders(image_shape: tuple[int, int]) -> None:
+    height, width = image_shape
+    steps = fgeometric.normalize_grid_distortion_steps(
+        image_shape,
+        5,
+        [1.3, 0.7, 1.2, 0.8, 1.1, 0.9],
+        [0.7, 1.3, 0.8, 1.2, 0.9, 1.1],
+    )
+
+    map_x, map_y = fgeometric.generate_grid(image_shape, steps["steps_x"], steps["steps_y"], 5)
+
+    np.testing.assert_allclose(map_x[:, [0, -1]], [[0, width - 1]] * height, atol=1e-4)
+    np.testing.assert_allclose(map_y[[0, -1]], [[0] * width, [height - 1] * width], atol=1e-4)
+    assert np.all(np.diff(map_x, axis=1) > 0)
+    assert np.all(np.diff(map_y, axis=0) > 0)

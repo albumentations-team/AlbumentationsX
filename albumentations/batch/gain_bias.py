@@ -38,7 +38,9 @@ class MultiplicativeNoisePlan:
 
 
 def _positive_size(value: int) -> None:
-    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= _MAX_SIZE:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("Batch size and channel count must be integers.")
+    if not 1 <= value <= _MAX_SIZE:
         raise ValueError("Batch size and channel count must be positive int64 dimensions.")
 
 

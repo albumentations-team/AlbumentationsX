@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 import torch
 from torch.autograd import forward_ad
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import albumentations as A
 from albumentations import batch
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+    from typing import Any, Never
+
+    _Plan = batch.RGBShiftPlan | batch.MultiplicativeNoisePlan
 
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
 DTYPES = (torch.uint8, torch.float16, torch.float32)
@@ -36,7 +42,8 @@ def _cpu(transform: A.BasicTransform, image: torch.Tensor) -> torch.Tensor:
 
 def _cpu_row(mode: str, image: torch.Tensor, field: torch.Tensor) -> torch.Tensor:
     if mode == "rgb":
-        return _cpu(A.RGBShift(*[(shift, shift) for shift in field.tolist()], p=1), image)
+        red, green, blue = field.tolist()
+        return _cpu(A.RGBShift((red, red), (green, green), (blue, blue), p=1), image)
     if mode == "image":
         gain = field.item()
         return _cpu(A.MultiplicativeNoise(multiplier=(gain, gain), per_channel=False, p=1), image)
@@ -102,26 +109,27 @@ def _cuda_alias(source: torch.Generator, method: str) -> torch.Generator:
     return generator
 
 
-def _draw(mode, generator, **changes):
-    kwargs = dict(batch_size=9, generator=generator, device=generator.device, p=0.5)
+def _draw(mode: str, rng: torch.Generator, **changes: Any) -> _Plan:
+    kwargs: dict[str, Any] = dict(batch_size=9, generator=rng, device=rng.device, p=0.5)
     if mode == "rgb":
         return batch.sample_rgb_shift(**(kwargs | changes))
     kwargs.update(channels=3, per_channel=mode == "channel")
     return batch.sample_multiplicative_noise(**(kwargs | changes))
 
 
-def _field(plan):
+def _field(plan: _Plan) -> torch.Tensor:
     return plan.shifts if isinstance(plan, batch.RGBShiftPlan) else plan.multipliers
 
 
-def _plan(mode, control):
+def _plan(mode: str, control: torch.Tensor) -> _Plan:
     return batch.RGBShiftPlan(control) if mode == "rgb" else batch.MultiplicativeNoisePlan(control)
 
 
-def _apply(mode, values, plan):
+def _apply(mode: str, values: torch.Tensor, plan: _Plan) -> torch.Tensor:
+    # Select by mode even when a negative test supplies the wrong plan.
     if mode == "rgb":
-        return batch.apply_rgb_shift(values, plan)
-    return batch.apply_multiplicative_noise(values, plan)
+        return batch.apply_rgb_shift(values, cast("batch.RGBShiftPlan", plan))
+    return batch.apply_multiplicative_noise(values, cast("batch.MultiplicativeNoisePlan", plan))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -192,6 +200,9 @@ def test_cuda_global_generator_alias(
         generator = _cuda_alias(default, alias_method)
         assert generator is not default
         initial = default.get_state()
+        invalid_size = {"batch_size": True} if mode == "rgb" else {"channels": False}
+        with pytest.raises(TypeError):
+            _draw(mode, generator, p=p, **invalid_size)
         with pytest.raises(ValueError):
             _draw(mode, generator, device="cuda:256", p=p)
         assert torch.equal(default.get_state(), initial)
@@ -212,7 +223,7 @@ def test_cuda_global_generator_alias(
             else:
                 limits = dict(multiplier_range=(1.5, 1.5))
 
-        def checked_draw(*args, **kwargs):
+        def checked_draw(*args: Any, **kwargs: Any) -> torch.Tensor:
             result = rand(*args, **kwargs)
             # Even a temporary advance followed by restoration can affect other consumers.
             assert torch.equal(default.get_state(), before)
@@ -276,10 +287,14 @@ def test_private_draw_order_replay_and_selection(mode: str, device: str, p: floa
 def test_validation_precedes_sampling(mode: str, device: str) -> None:
     rng, reference = _generator(device), _generator(device)
     name = "b_shift_range" if mode == "rgb" else "multiplier_range"
-    invalid = [
-        ({"batch_size": True}, ValueError),
+    invalid: list[tuple[dict[str, Any], type[Exception]]] = [
+        ({"batch_size": True}, TypeError),
+        ({"batch_size": 1.5}, TypeError),
+        ({"batch_size": "4", "p": 0}, TypeError),
+        ({"batch_size": -1}, ValueError),
         ({"batch_size": 0}, ValueError),
         ({"batch_size": 2**63}, ValueError),
+        ({"generator": None}, TypeError),
         ({"p": True}, TypeError),
         ({"p": [0.5]}, TypeError),
         ({"p": torch.tensor(0.5)}, TypeError),
@@ -306,7 +321,10 @@ def test_validation_precedes_sampling(mode: str, device: str) -> None:
     if mode != "rgb":
         invalid.extend(
             [
-                ({"channels": False}, ValueError),
+                ({"channels": False}, TypeError),
+                ({"channels": 1.5}, TypeError),
+                ({"channels": "4", "p": 0}, TypeError),
+                ({"channels": -1}, ValueError),
                 ({"channels": 0}, ValueError),
                 ({"channels": 2**63}, ValueError),
                 ({"per_channel": 1}, TypeError),
@@ -324,12 +342,6 @@ def test_validation_precedes_sampling(mode: str, device: str) -> None:
         with pytest.raises(exception):
             _draw(mode, rng, **changes)
         assert torch.equal(rng.get_state(), reference.get_state())
-    if mode == "rgb":
-        with pytest.raises(TypeError):
-            batch.sample_rgb_shift(batch_size=1, device=device, generator=None)
-    else:
-        with pytest.raises(TypeError):
-            batch.sample_multiplicative_noise(batch_size=1, channels=3, device=device, generator=None)
     assert torch.equal(_field(_draw(mode, rng)), _field(_draw(mode, reference)))
     assert torch.equal(rng.get_state(), reference.get_state())
 
@@ -343,7 +355,7 @@ def test_validation_precedes_sampling_storage_limit(mode: str, p: float, monkeyp
     kwargs = {} if mode == "rgb" else {"channels": 2**63 - 1 if mode == "image" else row_width}
     last = (2**63 - 1) // (row_width * (4 if p == 0 else 8))
 
-    def stop_allocation(*args, **kwargs):
+    def stop_allocation(*args: object, **kwargs: object) -> Never:
         raise torch.OutOfMemoryError("reached tensor allocation")
 
     monkeypatch.setattr(torch, "full", stop_allocation)
@@ -366,7 +378,7 @@ def test_validation_precedes_sampling_cuda_overflow(
     peer = source.clone_state()
     invalid = {"batch_size": 2**32, "channels": 2**31} if mode == "channel" else {"batch_size": 2**62}
 
-    def unexpected_allocation(*args, **kwargs):
+    def unexpected_allocation(*args: object, **kwargs: object) -> Never:
         pytest.fail("unrepresentable controls reached tensor allocation")
 
     with monkeypatch.context() as patch:
@@ -427,7 +439,8 @@ def test_reject_bad_tensor_metadata_even_when_empty(mode: str) -> None:
     for values in (images[0], images.double(), images.to_sparse(), images[:, :0], images.to("meta")):
         with pytest.raises(ValueError):
             _apply(mode, values, plan)
-    for values, invalid in [(images, None), (images, _plan(mode, None)), (None, plan)]:
+    missing: Any = None
+    for values, invalid in [(images, missing), (images, _plan(mode, missing)), (missing, plan)]:
         with pytest.raises(TypeError):
             _apply(mode, values, invalid)
     if mode == "rgb":
@@ -444,7 +457,7 @@ def test_reject_bad_tensor_metadata_even_when_empty(mode: str) -> None:
     + [(torch.float16, "dual_image"), (torch.float32, "dual_image")],
 )
 @pytest.mark.parametrize("identity", [False, True])
-def test_training_and_duals(mode, device, dtype, source, identity):
+def test_training_and_duals(mode: str, device: str, dtype: torch.dtype, source: str, identity: bool) -> None:
     scalar = 0.0 if mode == "rgb" else 1.0
     active = 0.25 if mode == "rgb" else 2.0
     size = (2,) if mode == "image" else (2, 3)
@@ -465,7 +478,7 @@ def test_training_and_duals(mode, device, dtype, source, identity):
             assert torch.equal(output, target)
             weight = torch.ones_like(output, dtype=torch.float32, requires_grad=True)
             (weight * output).sum().backward()
-            assert torch.equal(weight.grad, output.float())
+            assert weight.grad is not None and torch.equal(weight.grad, output.float())
     assert images.grad is None and controls.grad is None
 
 
@@ -501,7 +514,7 @@ def test_inference_context(mode: str, device: str, dtype: torch.dtype, identity:
         assert torch.equal(second, expected)
         weight = torch.ones_like(second, dtype=torch.float32, requires_grad=True)
         (weight * second).sum().backward()
-        assert torch.equal(weight.grad, expected.float())
+        assert weight.grad is not None and torch.equal(weight.grad, expected.float())
     assert torch.equal(images, original) and torch.all(field == factor)
     assert images.grad is None and field.grad is None
 
@@ -511,7 +524,7 @@ def test_inference_context_restored_after_allocation_failure(device: str, monkey
     images = torch.ones(2, 3, 1, 1, device=device)
     plan = batch.RGBShiftPlan(torch.zeros(2, 3, device=device))
 
-    def fail_allocation(*args, **kwargs):
+    def fail_allocation(*args: object, **kwargs: object) -> Never:
         assert not torch.is_inference_mode_enabled()
         raise torch.OutOfMemoryError("output allocation")
 
@@ -528,7 +541,7 @@ def test_inference_context_restored_after_allocation_failure(device: str, monkey
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_logical_views_and_ownership(mode, device, dtype):
+def test_logical_views_and_ownership(mode: str, device: str, dtype: torch.dtype) -> None:
     controls = torch.full((3, 4), -0.25 if mode == "rgb" else -2.0, device=device)
     original = controls.clone()
     fields = torch._neg_view(controls.T)
@@ -568,6 +581,81 @@ def test_logical_views_and_ownership(mode, device, dtype):
     assert torch.all(backing == value)
 
 
+def _padded_view(source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    storage = source.new_full((source.numel() + 2,), 11)
+    view = storage[1:-1].view_as(source)
+    view.copy_(source)
+    return storage, view
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_cpu_odd_storage_offsets(mode: str, dtype: torch.dtype) -> None:
+    pattern = _images(dtype)
+    images = torch.stack([pattern, pattern.flip(-1)])
+    controls = {
+        "rgb": torch.tensor([[0.25, 0, -0.25], [0, 0, 0]]),
+        "image": torch.tensor([1.5, 1.0]),
+        "channel": torch.tensor([[0.5, 1, 2], [1, 1, 1]]),
+    }[mode]
+    expected = torch.stack([_cpu_row(mode, images[0], controls[0]), images[1]])
+    pixels, values = _padded_view(images)
+    parameters, field = _padded_view(controls)
+    before_pixels, before_parameters = pixels.clone(), parameters.clone()
+    plan = _plan(mode, field)
+    for view, reference in ((values, expected), (values.transpose(2, 3), expected.transpose(2, 3))):
+        assert view.storage_offset() == field.storage_offset() == 1
+        first = _apply(mode, view, plan)
+        second = _apply(mode, view, plan)
+        _compare(first, reference)
+        first.zero_()
+        _compare(second, reference)
+        assert torch.equal(second[1], view[1])
+        assert torch.equal(pixels, before_pixels)
+        assert torch.equal(parameters, before_parameters)
+
+
+class _CheckPromotion(TorchDispatchMode):
+    def __init__(self, images: torch.Tensor) -> None:
+        super().__init__()
+        # Even a batch of one must split a non-scalar image.
+        self.limit = min(images[0].numel(), images.numel() - 1)
+
+    def __torch_dispatch__(
+        self,
+        func: Callable[..., object],
+        types: tuple[type, ...],
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> object:
+        result = func(*args, **(kwargs or {}))
+        for tensor in result if isinstance(result, (tuple, list)) else (result,):
+            if isinstance(tensor, torch.Tensor) and tensor.dtype in (torch.float32, torch.int32):
+                # Broadcast controls have BCHW shape but only B or BC elements in storage.
+                elements = tensor.untyped_storage().nbytes() // tensor.element_size()
+                assert elements <= self.limit, (func, tensor.shape, tensor.dtype, elements)
+        return result
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
+def test_bounded_promotion(mode: str, device: str, dtype: torch.dtype) -> None:
+    shapes = [(size, 3, side, side) for size in (4, 16) for side in (128, 512)]
+    shapes.append((1, 3, 5, 7))
+    if mode != "rgb":
+        shapes.extend([(1, 1, 5, 7), (1, 1, 1, 7)])
+    for shape in shapes:
+        size, channels = shape[:2]
+        values = torch.full(shape, 64 if dtype == torch.uint8 else 0.25, device=device, dtype=dtype)
+        field_shape = (size,) if mode == "image" else (size, channels)
+        plan = _plan(mode, torch.full(field_shape, 0.25 if mode == "rgb" else 2.0, device=device))
+        for view in (values, values.transpose(2, 3)):
+            with _CheckPromotion(view):
+                result = _apply(mode, view, plan)
+            assert result.shape == view.shape and result.dtype == dtype
+
+
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("size", [4, 16])
 @pytest.mark.parametrize("side", [128, 512])
@@ -576,7 +664,7 @@ def test_cpu_peak(mode: str, size: int, side: int, dtype: torch.dtype, tmp_path:
     values = torch.full((size, 3, side, side), 64 if dtype == torch.uint8 else 0.25, dtype=dtype)
     plan = _plan(mode, torch.full((size,) if mode == "image" else (size, 3), 0.25 if mode == "rgb" else 2.0))
     for view in (values, values.transpose(2, 3)):
-        result, peak = measure_peak_tensor_bytes(lambda view=view: _apply(mode, view, plan), tmp_path / "trace.json")
+        result, peak = measure_peak_tensor_bytes(partial(_apply, mode, view, plan), tmp_path / "trace.json")
         expected_code = 127 if mode == "rgb" else 128
         assert torch.all(result == (expected_code if dtype == torch.uint8 else 0.5))
         assert result.nbytes <= peak <= result.nbytes + 8 * view[0].numel() + 64 * size * 3 + 4096
@@ -646,8 +734,10 @@ def test_interleaved_modes(device: str) -> None:
         assert torch.equal(_field(actual), _field(_draw(mode, replay)))
         assert torch.equal(_field(_draw(mode, other)), _field(_draw(mode, _generator(device))))
     assert torch.equal(rng.get_state(), replay.get_state())
-    assert not torch.equal(interleaved[1].multipliers, interleaved[2].multipliers[:, 0])
+    rgb, image, channel = interleaved
+    assert isinstance(image, batch.MultiplicativeNoisePlan) and isinstance(channel, batch.MultiplicativeNoisePlan)
+    assert not torch.equal(image.multipliers, channel.multipliers[:, 0])
     with pytest.raises(TypeError):
-        batch.apply_rgb_shift(torch.zeros(9, 3, 1, 1, device=device), interleaved[2])
+        _apply("rgb", torch.zeros(9, 3, 1, 1, device=device), channel)
     with pytest.raises(TypeError):
-        batch.apply_multiplicative_noise(torch.zeros(9, 3, 1, 1, device=device), interleaved[0])
+        _apply("image", torch.zeros(9, 3, 1, 1, device=device), rgb)

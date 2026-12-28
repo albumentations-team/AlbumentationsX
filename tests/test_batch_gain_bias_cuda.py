@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+from typing import TYPE_CHECKING, TypeVar
 from unittest.mock import patch
 
 import pytest
@@ -11,12 +12,24 @@ import torch
 from albumentations import batch
 from albumentations.batch import gain_bias
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import Any
+
+    _Plan = batch.RGBShiftPlan | batch.MultiplicativeNoisePlan
+    _Apply = Callable[[torch.Tensor, Any], torch.Tensor]
+    _Peaks = dict[str, int | None]
+
+_Result = TypeVar("_Result")
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 MODES = ("rgb", "image", "channel")
 DTYPES = (torch.uint8, torch.float16, torch.float32)
 
 
-def _case(mode, dtype, shape=(4, 3, 257, 259)):
+def _case(
+    mode: str, dtype: torch.dtype, shape: tuple[int, int, int, int] = (4, 3, 257, 259)
+) -> tuple[_Apply, torch.Tensor, _Plan]:
     size, channels, height, width = shape
     values = torch.arange(size * channels * height * width, device="cuda", dtype=torch.int32).byte().reshape(shape)
     if dtype != torch.uint8:
@@ -27,12 +40,12 @@ def _case(mode, dtype, shape=(4, 3, 257, 259)):
         )
         plan = batch.RGBShiftPlan(control.repeat((size + 3) // 4, 1)[:size])
         return batch.apply_rgb_shift, values, plan
-    shape = (size,) if mode == "image" else (size, channels)
-    gains = torch.arange(1, 1 + size * (channels if mode == "channel" else 1), device="cuda").float().view(shape)
+    field_shape = (size,) if mode == "image" else (size, channels)
+    gains = torch.arange(1, 1 + size * (channels if mode == "channel" else 1), device="cuda").float().view(field_shape)
     return batch.apply_multiplicative_noise, values, batch.MultiplicativeNoisePlan(gains.remainder_(7).mul_(0.5))
 
 
-def _expected(images, plan):
+def _expected(images: torch.Tensor, plan: _Plan) -> torch.Tensor:
     byte = images.dtype == torch.uint8
     if isinstance(plan, batch.RGBShiftPlan):
         offsets = (plan.shifts * 255).trunc() if byte else plan.shifts
@@ -42,7 +55,7 @@ def _expected(images, plan):
     return result.clamp_(0, 255 if byte else 1).to(images.dtype)
 
 
-def _read_stats():
+def _read_stats() -> dict[tuple[str, str], int | None]:
     stats = torch.cuda.memory_stats()
     return {
         (name, measure): stats.get(f"{name}_bytes.all.{measure}")
@@ -51,21 +64,21 @@ def _read_stats():
     }
 
 
-def _peak(operation):
+def _peak(operation: Callable[[], _Result]) -> tuple[_Result, _Peaks]:
     torch.cuda.synchronize()
     initial = _read_stats()
     torch.cuda.reset_peak_memory_stats()
     value = operation()
     torch.cuda.synchronize()
     after = _read_stats()
-    delta = {}
+    delta: _Peaks = {}
     for name in ("requested", "allocated"):
         current, peak = initial[name, "current"], after[name, "peak"]
         delta[name] = peak - current if current is not None and peak and peak > current else None
     return value, delta
 
 
-def _check_twice(call, images, plan, expected):
+def _check_twice(call: _Apply, images: torch.Tensor, plan: _Plan, expected: torch.Tensor) -> _Peaks:
     # Discard tensors held by unrelated mock/traceback cycles before sampling the baseline.
     gc.collect()
     torch.cuda.synchronize()
@@ -98,14 +111,14 @@ def _check_twice(call, images, plan, expected):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("size", [4, 16])
 @pytest.mark.parametrize(("side", "transpose"), [(128, False), (512, False), (512, True)])
-def test_cuda_peak_and_replay(mode, dtype, size, side, transpose):
+def test_cuda_peak_and_replay(mode: str, dtype: torch.dtype, size: int, side: int, transpose: bool) -> None:
     call, images, plan = _case(mode, dtype, (size, 3, side, side))
     if transpose:
         images = images.transpose(2, 3)
     _check_peak_and_replay(call, images, plan)
 
 
-def _check_peak_and_replay(call, images, plan):
+def _check_peak_and_replay(call: _Apply, images: torch.Tensor, plan: _Plan) -> None:
     expected = _expected(images, plan)
     before = images.clone()
     assert torch.equal(call(images, plan), expected)
@@ -120,12 +133,13 @@ def _check_peak_and_replay(call, images, plan):
     budget = 8 * images[0].numel() + 64 * images.size(0) * images.size(1) + 4096
     compared = False
     for name, measured in peaks.items():
-        if measured is None or calibration[name] is None or control[name] is None:
+        single_bytes, double_bytes = calibration[name], control[name]
+        if measured is None or single_bytes is None or double_bytes is None:
             continue
         if name == "requested" and torch.cuda.get_allocator_backend() == "native":
-            assert calibration[name] == images.nbytes
-        assert control[name] > calibration[name] >= images.nbytes
-        assert calibration[name] <= measured <= calibration[name] + budget
+            assert single_bytes == images.nbytes
+        assert double_bytes > single_bytes >= images.nbytes
+        assert single_bytes <= measured <= single_bytes + budget
         compared = True
     if not compared:
         pytest.skip("No usable peak counters. Both calls, routing and replay verified.")
@@ -140,7 +154,9 @@ def _check_peak_and_replay(call, images, plan):
         {"allocated_bytes.all.current": 0, "allocated_bytes.all.peak": 0},
     ],
 )
-def test_missing_peak_counters_still_check_second_result(monkeypatch, stats):
+def test_missing_peak_counters_still_check_second_result(
+    monkeypatch: pytest.MonkeyPatch, stats: dict[str, int]
+) -> None:
     call, images, plan = _case("rgb", torch.float16, (4, 3, 128, 128))
     expected = _expected(images, plan)
     monkeypatch.setattr(torch.cuda, "memory_stats", lambda *args, **kwargs: stats)
@@ -150,7 +166,7 @@ def test_missing_peak_counters_still_check_second_result(monkeypatch, stats):
     monkeypatch.setattr(pytest, "skip", pytest.fail)
     attempts = 0
 
-    def corrupt(values, parameters):
+    def corrupt(values: torch.Tensor, parameters: _Plan) -> torch.Tensor:
         nonlocal attempts
         result = call(values, parameters)
         attempts += 1
@@ -166,16 +182,18 @@ def test_missing_peak_counters_still_check_second_result(monkeypatch, stats):
 
 @pytest.mark.parametrize("backend", ["native", "cudaMallocAsync"])
 @pytest.mark.parametrize("missing", ["operation", "calibration", "double", None])
-def test_missing_peak_counters_require_matching_calibration(monkeypatch, missing, backend):
+def test_missing_peak_counters_require_matching_calibration(
+    monkeypatch: pytest.MonkeyPatch, missing: str | None, backend: str
+) -> None:
     call, images, plan = _case("rgb", torch.float16, (4, 3, 128, 128))
     stages = iter(("operation", "calibration", "double"))
     stage = "initial"
 
-    def reset():
+    def reset() -> None:
         nonlocal stage
         stage = next(stages)
 
-    def stats():
+    def stats() -> dict[str, int]:
         readings = {"allocated_bytes.all.current": 0}
         if stage != missing:
             readings["allocated_bytes.all.peak"] = images.nbytes * (2 if stage == "double" else 1)
@@ -195,7 +213,9 @@ def test_missing_peak_counters_require_matching_calibration(monkeypatch, missing
 @pytest.mark.parametrize("metric", ["requested", "allocated"])
 @pytest.mark.parametrize("phase", ["baseline", "release", "drift"])
 @pytest.mark.parametrize("alternative", [False, True])
-def test_missing_peak_counters_at_release(metric, phase, alternative, monkeypatch):
+def test_missing_peak_counters_at_release(
+    metric: str, phase: str, alternative: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     call, images, plan = _case("rgb", torch.float16, (4, 3, 4, 4))
     metrics = ("requested", "allocated") if alternative else (metric,)
     current = {f"{name}_bytes.all.current": 1024 for name in metrics}
@@ -228,11 +248,11 @@ def test_missing_peak_counters_at_release(metric, phase, alternative, monkeypatc
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_cuda_offset_tail_and_stream(mode, dtype):
+def test_cuda_offset_tail_and_stream(mode: str, dtype: torch.dtype) -> None:
     call, images, plan = _case(mode, dtype)
     backing = torch.empty(images.numel() + 1, device="cuda", dtype=dtype)
     offset = backing[1:].view_as(images)
-    control = plan.shifts if mode == "rgb" else plan.multipliers
+    control = plan.shifts if isinstance(plan, batch.RGBShiftPlan) else plan.multipliers
     storage = torch.empty(control.numel() + 1, device="cuda")
     shifted = storage[1:].view_as(control)
     shifted.copy_(control)
@@ -253,9 +273,9 @@ def test_cuda_offset_tail_and_stream(mode, dtype):
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_cuda_logical_contiguous_views(mode):
+def test_cuda_logical_contiguous_views(mode: str) -> None:
     call, images, plan = _case(mode, torch.float16)
-    field = plan.shifts if mode == "rgb" else plan.multipliers
+    field = plan.shifts if isinstance(plan, batch.RGBShiftPlan) else plan.multipliers
     expected = _expected(images, plan)
     with patch.object(gain_bias, "_portable", wraps=gain_bias._portable) as portable:
         assert torch.equal(call(torch._neg_view(-images), plan), expected)

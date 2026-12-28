@@ -11,6 +11,7 @@ import pytest
 
 import albumentations as A
 from albumentations.augmentations.geometric import functional as fgeometric
+from albumentations.core.keypoints_utils import convert_keypoints_to_albumentations
 
 _MODES = [cv2.BORDER_REFLECT_101, cv2.BORDER_REFLECT, cv2.BORDER_WRAP]
 # Every case maps pixels onto pixels, so labels and pixels can be compared exactly. Pads and shifts span several tiles.
@@ -294,6 +295,54 @@ def test_safe_rotate_identity_drops_overflowed_previous_step_with_warning(angle:
     assert np.isfinite(result["keypoints"]).all()
     np.testing.assert_array_equal(result["keypoints"], standalone["keypoints"])
     assert list(result["tags"]) == ["keep"]
+
+
+@pytest.mark.parametrize(
+    ("coord_format", "point"),
+    [("xy", [0, 1e39]), ("yx", [1e39, 0]), ("xyz", [1, 1, 1e39])],
+)
+def test_keypoint_conversion_respects_numpy_overflow_policy(coord_format: str, point: list[float]) -> None:
+    points = np.array([point], np.float64)
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+        convert_keypoints_to_albumentations(points, coord_format, (8, 64))
+
+
+@pytest.mark.parametrize(
+    "transforms",
+    [
+        [A.NoOp(p=1)],
+        [A.NoOp(p=1), A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_WRAP, p=1)],
+        [A.SafeRotate(border_mode=cv2.BORDER_WRAP, p=0)],
+        [A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_CONSTANT, p=1)],
+        [A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_REPLICATE, p=1)],
+    ],
+)
+@pytest.mark.parametrize(("coord_format", "point"), [("xy", [0, 1e39]), ("xyz", [1, 1, 1e39])])
+def test_unrelated_transforms_respect_keypoint_overflow_policy(
+    transforms: list[A.DualTransform], coord_format: str, point: list[float]
+) -> None:
+    params = A.KeypointParams(coord_format, remove_invisible=coord_format == "xyz")
+    pipe = A.Compose(transforms, keypoint_params=params, seed=137)
+    image = np.zeros((8, 64, 3), np.uint8)
+    points = np.array([point], np.float64)
+    with np.errstate(over="raise"):
+        with pytest.raises(FloatingPointError):
+            pipe(image=image, keypoints=points)
+        # A failed conversion must leave the processor ready for the next sample.
+        valid = points / 10
+        result = pipe(image=image, keypoints=valid)
+        np.testing.assert_array_equal(result["keypoints"], valid.astype(np.float32))
+        np.testing.assert_array_equal(points, [point])
+
+
+@pytest.mark.parametrize("coord_format", ["xya", "xys"])
+def test_safe_rotate_preserves_nonspatial_overflow_policy(coord_format: str) -> None:
+    pipe = A.Compose(
+        [A.SafeRotate(angle_range=(0, 0), border_mode=cv2.BORDER_WRAP, p=1)],
+        keypoint_params=A.KeypointParams(coord_format, remove_invisible=False),
+    )
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+        pipe(image=np.zeros((8, 64, 3), np.uint8), keypoints=np.array([[1, 1, 1e39]], np.float64))
 
 
 @pytest.mark.parametrize("use_labels", [False, True])

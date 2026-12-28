@@ -253,6 +253,17 @@ def _safe_rotate_keypoint_grid(
     return {"grid_shape": (2 * rows + 1, 2 * cols + 1), "original_position": (rows, cols)}
 
 
+def recover_safe_rotate_input(data: np.ndarray, spatial_columns: int) -> np.ndarray | None:
+    """Retry only spatial narrowing, before the processor has packed unlabelled keypoints."""
+    with np.errstate(over="ignore"):
+        coordinates = data[:, :spatial_columns].astype(np.float32)
+    finite = np.isfinite(coordinates).all(axis=1)
+    if finite.all():
+        return None
+    warn("SafeRotate dropped keypoints with non-finite coordinates.", UserWarning, stacklevel=3)
+    return data[finite]
+
+
 @handle_empty_array("keypoints")
 @angle_2pi_range
 def keypoints_safe_rotate(
@@ -263,14 +274,17 @@ def keypoints_safe_rotate(
     border_mode: int,
     copy_id_stride: int,
     visible_window: tuple[int, int, int, int],
+    *,
+    keep_originals: bool = False,
 ) -> np.ndarray:
     """Select SafeRotate border copies, then transform their coordinates at pixel centers."""
+    source = keypoints
     if keypoints.dtype == np.float32:
         keypoints = keypoints.astype(np.float32, order="C")
     else:
         with np.errstate(over="ignore", invalid="ignore"):
             keypoints = keypoints.astype(np.float32, order="C")
-    if not copy_id_stride:
+    if not copy_id_stride and not keep_originals:
         # An earlier transform or float32 narrowing may already have overflowed.
         # Drop non-finite rows before the identity fast path so 0-degree calls recover too.
         keypoints = _finite_safe_rotate_keypoints(keypoints)
@@ -285,10 +299,19 @@ def keypoints_safe_rotate(
         edges[:2, 2] -= (matrix[:2, :2].sum(axis=1) - 1) * 0.5
         if is_identity_matrix(edges):
             return keypoints
+    if border_mode not in TILED_BORDER_MODES:
+        return _apply_keypoint_affine(keypoints, matrix, image_shape, scale, border_mode, 0, None, None, source)
     grid = _safe_rotate_keypoint_grid(matrix, image_shape, border_mode, bound=bool(copy_id_stride))
     if not copy_id_stride:
         return _safe_rotate_free_keypoints(
-            keypoints, matrix, image_shape, scale, border_mode, visible_window, grid["original_position"]
+            keypoints,
+            matrix,
+            image_shape,
+            scale,
+            border_mode,
+            visible_window,
+            grid["original_position"],
+            keep_originals,
         )
     return _apply_keypoint_affine(
         keypoints, matrix, image_shape, scale, border_mode, copy_id_stride, visible_window, grid
@@ -343,6 +366,18 @@ def _finite_safe_rotate_keypoints(keypoints: np.ndarray) -> np.ndarray:
     return keypoints[finite.all(axis=1)]
 
 
+def _restore_bound_originals(
+    result: np.ndarray, source: np.ndarray, point_index: np.ndarray | None = None
+) -> np.ndarray:
+    """Keep a mask's original rows and labels even when their new positions do not fit float32."""
+    finite = np.isfinite(result[:, :3])
+    if not finite.all():
+        invalid = ~finite.all(axis=1)
+        warn("SafeRotate kept the original positions of unrepresentable bound keypoints.", UserWarning, stacklevel=3)
+        result[invalid] = source[invalid if point_index is None else point_index[invalid]]
+    return result
+
+
 def _safe_rotate_free_keypoints(
     keypoints: np.ndarray,
     matrix: np.ndarray,
@@ -351,6 +386,7 @@ def _safe_rotate_free_keypoints(
     border_mode: int,
     visible_window: tuple[int, int, int, int],
     radius: tuple[int, int],
+    keep_originals: bool,
 ) -> np.ndarray:
     """Project free copies in tile order, keeping the original rows even when they land outside the frame."""
     height, width = image_shape[:2]
@@ -358,6 +394,11 @@ def _safe_rotate_free_keypoints(
     reflect = border_mode != cv2.BORDER_WRAP
     # Keep the reflection, tile offset and matrix product in float64 until the final pixel coordinates.
     x, y = keypoints[:, :2].astype(np.float64).T
+    invalid = None
+    if keep_originals and not (finite := np.isfinite(keypoints[:, :3])).all():
+        # Invalid intermediates cannot be recentered. Reserve their original rows but never tile them.
+        invalid = ~finite.all(axis=1)
+        x[invalid] = y[invalid] = 0
     xs, cols, shifted_x = _safe_rotate_axis(x, width, period_x, radius[1], reflect=reflect)
     ys, rows, shifted_y = _safe_rotate_axis(y, height, period_y, radius[0], reflect=reflect)
     # Anisotropic scaling can overflow a distant original even when the input and its copies are finite.
@@ -366,6 +407,10 @@ def _safe_rotate_free_keypoints(
         v = (matrix[1, 0] * xs + matrix[1, 1] * ys[:, None] + matrix[1, 2]).astype(np.float32)
     left, top, right, bottom = visible_window
     keep = (u >= left - 0.5) & (u <= right - 0.5) & (v >= top - 0.5) & (v <= bottom - 0.5)
+    if invalid is not None:
+        keep[:, :, invalid] = False
+        u[:, :, invalid] = keypoints[invalid, 0]
+        v[:, :, invalid] = keypoints[invalid, 1]
     if shifted_x or shifted_y:
         keep |= (rows[:, None] == 0) & (cols == 0)
     else:
@@ -384,8 +429,11 @@ def _safe_rotate_free_keypoints(
 
     result[:, 3] = result[:, 3] + rotation2d_matrix_to_euler_angles(matrix[:2, :2], y_up=False)
     result[:, 4] *= max(scale["x"], scale["y"])
+    if keep_originals:
+        _restore_bound_originals(result, keypoints, point_index)
     if shifted_x or shifted_y:
-        return _finite_safe_rotate_keypoints(result[np.lexsort((point_index, tile_col, tile_row))])
+        ordered = result[np.lexsort((point_index, tile_col, tile_row))]
+        return ordered if keep_originals else _finite_safe_rotate_keypoints(ordered)
     return result
 
 
@@ -398,6 +446,7 @@ def _apply_keypoint_affine(
     copy_id_stride: int,
     visible_window: tuple[int, int, int, int] | None,
     grid_dimensions: dict[str, tuple[int, int]] | None,
+    bound_source: np.ndarray | None = None,
 ) -> np.ndarray:
     if grid_dimensions is not None:
         keypoints = generate_reflected_keypoints(
@@ -425,6 +474,11 @@ def _apply_keypoint_affine(
     keypoints[:, 4] *= max_scale
 
     # Update x, y coordinates and preserve z
+    if bound_source is not None:
+        # Recover only the projection cast. Angle and scale still follow the caller's NumPy policy.
+        with np.errstate(over="ignore"):
+            keypoints[:, :2] = xy_transformed
+        return _restore_bound_originals(keypoints, bound_source)
     keypoints[:, :2] = xy_transformed
 
     if grid_dimensions is not None and not copy_id_stride:

@@ -3262,6 +3262,70 @@ def test_safe_rotate_bound_quarter_turn_keeps_shared_edge_point() -> None:
 
 @pytest.mark.parametrize("mask_target", ["mask", "masks"])
 @pytest.mark.parametrize("border_mode", _TILED_MODES)
+@pytest.mark.parametrize("rotation", [A.SafeRotate, _ExplicitRotate])
+def test_safe_rotate_mask_bound_keypoints_and_free_alias(
+    mask_target: str, border_mode: int, rotation: type[A.SafeRotate]
+) -> None:
+    image = _make_image(8, 64)
+    points = np.array([[0, 1e38], [1, 1]], np.float32)
+    instance = {"mask": _make_mask(8, 64, (0, 6, 0, 8)), "keypoints": points.copy()}
+    rotate = rotation(angle_range=(90, 90), border_mode=border_mode, p=1)
+    free = A.Compose([rotate], keypoint_params=A.KeypointParams("xy", remove_invisible=False))
+    bound = A.Compose(
+        [rotate],
+        keypoint_params=A.KeypointParams("xy"),
+        instance_binding=[mask_target, "keypoints"],
+        additional_targets={"spare": "keypoints"},
+    )
+
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        expected = free(image=image, keypoints=points.copy())["keypoints"]
+        result = bound(image=image, instances=[instance], spare=points.copy())
+
+    np.testing.assert_array_equal(result["spare"], expected)
+    # Border copies stay in the same mask. Only its original row needs the fallback.
+    (survivor,) = result["instances"]
+    retained = survivor["keypoints"]
+    original = retained[:, 1] == points[0, 1]
+    np.testing.assert_array_equal(retained[original], points[:1])
+    np.testing.assert_array_equal(retained[~original], expected)
+
+
+@pytest.mark.parametrize("mask_target", ["mask", "masks"])
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
+def test_safe_rotate_preserves_mask_bound_keypoints_after_overflow(mask_target: str, border_mode: int) -> None:
+    image = _make_image(8, 64)
+    points = np.array([[0, 1e38], [1, 1]], np.float32)
+    instance = {
+        "mask": _make_mask(8, 64, (0, 6, 0, 8)),
+        "keypoints": points.copy(),
+        "keypoint_labels": {"name": ["far", "near"]},
+    }
+    pipeline = A.ReplayCompose(
+        [
+            A.SafeRotate(angle_range=(90, 90), border_mode=cv2.BORDER_CONSTANT, p=1),
+            A.SafeRotate(angle_range=(0, 0), border_mode=border_mode, p=1),
+        ],
+        keypoint_params=A.KeypointParams("xy", label_fields=["name"]),
+        instance_binding=[mask_target, "keypoints"],
+    )
+
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        result = pipeline(image=image, instances=[instance])
+    with np.errstate(over="raise", invalid="raise"), pytest.warns(UserWarning, match="SafeRotate"):
+        replay = A.ReplayCompose.replay(result["replay"], image=image.copy(), instances=[instance])
+
+    for output in (result, replay):
+        (survivor,) = output["instances"]
+        assert list(survivor["keypoint_labels"]["name"]) == ["far", "near"]
+        # Keep the original when the quarter turn cannot represent its position. Transform its neighbor normally.
+        np.testing.assert_array_equal(survivor["keypoints"][0], points[0])
+        np.testing.assert_array_equal(survivor["keypoints"][1], [11.5, 7.3125])
+    np.testing.assert_array_equal(instance["keypoints"], points)
+
+
+@pytest.mark.parametrize("mask_target", ["mask", "masks"])
+@pytest.mark.parametrize("border_mode", _TILED_MODES)
 @pytest.mark.parametrize(("transform_class", "kwargs"), _BORDER_COPY_TRANSFORMS)
 def test_border_copies_become_separate_instances(
     transform_class: type[A.DualTransform],

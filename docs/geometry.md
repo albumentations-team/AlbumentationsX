@@ -139,8 +139,13 @@ closer, so an annotation on that pixel appears once from each side. With
 dropped. In these three border modes, `SafeRotate` evaluates free keypoints at float32 pixel precision, including copies
 that round onto the closed boundary. If a free keypoint's coordinates are non-finite or overflow float32,
 `SafeRotate` warns and drops only the unrepresentable row while keeping finite copies and labels.
+With NumPy's `over="raise"`, converting unlabelled float64 coordinates can fail before any transform runs.
+For a tiled `SafeRotate` first in the pipeline with `p=1` (or recorded as applied on replay), the input processor
+can already discard those rows with a warning. Other pipelines retain NumPy's overflow policy at input conversion.
 When `instance_binding` includes boxes, [every copy is a separate instance](design/instance_binding.md#border-copies).
 Each surviving box keeps its bound keypoints even when they fall outside the frame.
+With keypoints bound to masks alone, `SafeRotate` warns and keeps a point at its original position if its projected
+coordinates overflow float32. Other points and representable border copies still follow the transform.
 `CropAndPad` crops first, so its copies follow the cropped image. Other annotation paths follow the family's coordinate
 or mask policy, so a raster border mode alone gives no guarantee of copied annotations. [Pad and reflection tests](../tests/test_bbox.py) ·
 [Border copy alignment](../tests/test_border_copy_alignment.py) ·

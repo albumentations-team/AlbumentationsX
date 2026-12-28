@@ -9,7 +9,7 @@ xy, yx, and those with additional angle or size information.
 import math
 import warnings
 from array import array
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from numbers import Real
 from typing import Any, Literal, cast
@@ -299,6 +299,8 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
 
     """
 
+    _recover_overflow: Callable[[np.ndarray, int], np.ndarray | None] | None = None
+
     def __init__(self, params: KeypointParams, additional_targets: dict[str, str] | None = None):
         super().__init__(params, additional_targets)
         # Filled during preprocessing, per keypoint target: with frame binding the targets hold different labels,
@@ -306,6 +308,10 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         self.encoded_label_mappings: dict[str, dict[str, dict[str, dict[int, int]]]] = {}
         # Per keypoint target and label field: codes that stand for the same value as another code.
         self.equal_label_codes: dict[str, dict[str, dict[int, int]]] = {}
+
+    def ensure_transforms_valid(self, transforms: Sequence[object]) -> None:
+        # Only the first consumer can recover a failed input cast before any other transform sees the rows.
+        self._recover_overflow = getattr(transforms[0], "_recover_keypoint_overflow", None) if transforms else None
 
     @property
     def default_data_name(self) -> str:
@@ -482,13 +488,20 @@ class KeypointsProcessor(DataProcessor[KeypointParams]):
         if not data.size:
             return data
         params = self.params
-        return convert_keypoints_to_albumentations(
-            data,
-            params.coord_format,
-            shape[-2:],  # Validate x and y on input. Depth visibility is checked after transforms.
-            check_validity=params.remove_invisible,
-            angle_in_degrees=params.angle_in_degrees,
-        )
+        # Validate x and y on input. Depth visibility is checked after transforms.
+        try:
+            return convert_keypoints_to_albumentations(
+                data, params.coord_format, shape[-2:], params.remove_invisible, params.angle_in_degrees
+            )
+        except FloatingPointError:
+            if self._recover_overflow is None or data.shape[1] != len(params.coord_format):
+                raise
+            recovered = self._recover_overflow(data, 3 if params.coord_format == "xyz" else 2)
+            if recovered is None:
+                raise
+            return convert_keypoints_to_albumentations(
+                recovered, params.coord_format, shape[-2:], params.remove_invisible, params.angle_in_degrees
+            )
 
 
 def check_keypoints(keypoints: np.ndarray, shape: tuple[int, int] | tuple[int, int, int]) -> None:
@@ -713,13 +726,7 @@ def convert_keypoints_to_albumentations(
 
     for i, idx in enumerate(indices):
         if idx is not None:
-            try:
-                processed_keypoints[:, i] = keypoints[:, idx]
-            except FloatingPointError:
-                if i >= 3:
-                    raise
-                with np.errstate(over="ignore"):
-                    processed_keypoints[:, i] = keypoints[:, idx]
+            processed_keypoints[:, i] = keypoints[:, idx]
 
     if indices[3] is not None:  # angle is now at index 3
         if angle_in_degrees:

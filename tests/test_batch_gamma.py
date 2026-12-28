@@ -2836,15 +2836,22 @@ def test_gamma_cuda_concurrent_shared_generator(p: float) -> None:
         for _ in range(2 * rounds)
     )
     results: list[tuple[float, ...]] = []
+    errors: list[BaseException] = []
     results_lock = threading.Lock()
     barrier = threading.Barrier(2)
 
     def worker() -> None:
         local: list[tuple[float, ...]] = []
-        for _ in range(rounds):
-            barrier.wait()
-            plan = sample_gamma(batch_size=8, device="cuda", generator=shared, gamma_range=(50, 150), p=p)
-            local.append(tuple(plan.exponents.tolist()))
+        try:
+            for _ in range(rounds):
+                barrier.wait(timeout=30.0)
+                plan = sample_gamma(batch_size=8, device="cuda", generator=shared, gamma_range=(50, 150), p=p)
+                local.append(tuple(plan.exponents.tolist()))
+        except BaseException as exc:
+            with results_lock:
+                errors.append(exc)
+            barrier.abort()
+            return
         with results_lock:
             results.extend(local)
 
@@ -2852,7 +2859,10 @@ def test_gamma_cuda_concurrent_shared_generator(p: float) -> None:
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=30.0)
+        assert not thread.is_alive(), "concurrent gamma worker timed out"
+    if errors:
+        raise errors[0]
     assert torch.equal(shared.get_state(), control.get_state())
     assert sorted(results) == expected
 

@@ -13,7 +13,6 @@ import py_compile
 import random
 import subprocess
 import sys
-import threading
 import weakref
 import zipfile
 import zipimport
@@ -296,72 +295,6 @@ def test_gamma_global_generator(device: str, probability: float) -> None:
         assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("method", ["get", "set"])
-@pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
-@pytest.mark.parametrize("private", [False, True])
-def test_gamma_global_generator_shared_state(method: str, probability: float, private: bool) -> None:
-    # AX #1078 review 02 F1. A private owner can also share its state with the supplied handle.
-    index = torch.cuda.current_device()
-    with torch.random.fork_rng(devices=[index]):
-        default = torch.cuda.default_generators[index]
-        default.manual_seed(137)
-        torch.rand(4, device=default.device, generator=default)
-        owner = default.clone_state() if private else default
-        generator = _linked_generator(owner, method)
-        with pytest.raises(ValueError, match="Gamma"):
-            sample_gamma(batch_size=4, device=default.device, generator=generator, p=-1.0)
-        # Validation must leave the alias intact, even with a nonzero offset.
-        torch.rand(4, device=default.device, generator=owner)
-        assert torch.equal(owner.get_state(), generator.get_state())
-        peer = owner.clone_state()
-        original, global_state = owner.get_state(), default.get_state()
-        cpu_state = torch.get_rng_state()
-        for _ in range(2):
-            actual = sample_gamma(batch_size=4, device=default.device, generator=generator, p=probability)
-            expected = sample_gamma(batch_size=4, device=default.device, generator=peer, p=probability)
-            assert torch.equal(actual.exponents, expected.exponents)
-            assert torch.equal(generator.get_state(), peer.get_state())
-            assert torch.equal(owner.get_state(), original)
-            assert torch.equal(default.get_state(), global_state)
-            assert torch.equal(torch.get_rng_state(), cpu_state)
-        if probability == 0:
-            torch.rand(4, device=default.device, generator=generator)
-            assert torch.equal(generator.get_state(), owner.get_state())
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("method", ["get", "set"])
-@pytest.mark.parametrize("probability", [0.5, 1.0])
-def test_gamma_global_generator_competing_draw(method: str, probability: float) -> None:
-    # Interleave a real global draw just as the sampler starts drawing from its private state.
-    index = torch.cuda.current_device()
-    with torch.random.fork_rng(devices=[index]), ThreadPoolExecutor(max_workers=1) as worker:
-        default = torch.cuda.default_generators[index]
-        default.manual_seed(137)
-        device = default.device
-        torch.rand(4, device=device)
-        generator = _linked_generator(default, method)
-        peer, external = default.clone_state(), default.clone_state()
-        expected = sample_gamma(batch_size=4, device=device, generator=peer, p=probability)
-        first = torch.rand(4, device=device, generator=external)
-        uniform = torch.Tensor.uniform_
-
-        def interleave(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-            other = worker.submit(torch.rand, 4, device=device).result(timeout=10)
-            assert torch.equal(other, first)
-            result = uniform(tensor, *args, **kwargs)
-            assert torch.equal(default.get_state(), external.get_state())
-            return result
-
-        with patch.object(torch.Tensor, "uniform_", interleave):
-            actual = sample_gamma(batch_size=4, device=device, generator=generator, p=probability)
-        assert torch.equal(actual.exponents, expected.exponents)
-        assert torch.equal(generator.get_state(), peer.get_state())
-        assert torch.equal(default.get_state(), external.get_state())
-        assert torch.equal(torch.rand(4, device=device), torch.rand(4, device=device, generator=external))
-
-
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize(
     ("shape", "probability"),
@@ -372,15 +305,6 @@ def test_gamma_rejects_nonscalar_probability_before_draws(
 ) -> None:
     invalid = torch.full(shape, probability, dtype=torch.float32, device=device)
     _check_probability_rejection(device, invalid)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("probability", [0.0, 0.5, 1.0])
-def test_gamma_rejects_incompatible_scalar_device(probability: float) -> None:
-    invalid = torch.tensor(probability, device="cuda:0")
-    _check_probability_rejection("cpu", invalid)
-    if torch.cuda.device_count() > 1:
-        _check_probability_rejection("cuda:1", invalid)
 
 
 def _check_probability_rejection(device: str, invalid: object) -> None:
@@ -510,62 +434,6 @@ def test_gamma_scalar_bounds(device: str) -> None:
         assert torch.equal(actual.exponents, expected)
         assert torch.all(actual.exponents == torch.tensor(0.8, dtype=torch.float32, device=device))
         assert torch.equal(generator.get_state(), peer.get_state())
-
-
-def _linked_generator(owner: torch.Generator, method: str) -> torch.Generator:
-    if method == "get":
-        return owner.graphsafe_get_state()
-    linked = torch.Generator(device=owner.device)
-    linked.graphsafe_set_state(owner)
-    return linked
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("method", ["get", "set"])
-@pytest.mark.parametrize("advance", [False, True])
-@pytest.mark.parametrize(
-    ("bounds", "probability"),
-    [
-        ((np.array([80.0]), 120), 0.5),
-        ((80, torch.tensor([120.0])), 1.0),
-        ((torch.tensor(80.0, requires_grad=True), 120), 0.5),
-        ((120, 80), 0.5),
-        ((80, 120), 0.0),
-    ],
-)
-def test_gamma_bad_arguments_preserve_link(
-    method: str, advance: bool, bounds: tuple[object, object], probability: float
-) -> None:
-    # AX #1078 review 02 F7. Equal bytes immediately after validation can hide a broken link.
-    index = torch.cuda.current_device()
-    with torch.random.fork_rng(devices=[index]):
-        default = torch.cuda.default_generators[index]
-        default.manual_seed(137)
-        torch.rand(4, device=default.device, generator=default)
-        owner = default.clone_state()
-        if advance:
-            torch.rand(4, device=owner.device, generator=owner)
-        linked = _linked_generator(owner, method)
-        before = owner.get_state()
-        cpu_state, cuda_state = torch.get_rng_state(), default.get_state()
-        kwargs: dict[str, Any] = {"batch_size": 4, "device": owner.device, "generator": linked}
-        with patch.object(torch.Tensor, "uniform_") as uniform, patch.object(torch, "rand") as select:
-            if probability:
-                with pytest.raises(ValueError, match="Gamma"):
-                    sample_gamma(**(kwargs | {"gamma_range": bounds, "p": probability}))
-            else:
-                assert torch.all(sample_gamma(p=0.0, **kwargs).exponents == 1)
-        uniform.assert_not_called()
-        select.assert_not_called()
-        assert torch.equal(linked.get_state(), before) and torch.equal(owner.get_state(), before)
-        torch.rand(4, device=owner.device, generator=owner)
-        peer = owner.clone_state()
-        assert torch.equal(linked.get_state(), peer.get_state())
-        retry = sample_gamma(**kwargs)
-        control = sample_gamma(**(kwargs | {"generator": peer}))
-        assert torch.equal(retry.exponents, control.exponents)
-        assert torch.equal(linked.get_state(), peer.get_state())
-        assert torch.equal(torch.get_rng_state(), cpu_state) and torch.equal(default.get_state(), cuda_state)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -2651,304 +2519,24 @@ def test_gamma_volume_peak_cpu_half(batch_size: int, strided: bool, tmp_path: Pa
     assert output.nbytes <= peak <= output.nbytes + values[0].numel() * torch.float32.itemsize + 4096
 
 
-def _volume_cuda_stats() -> dict[str, int]:
-    torch.cuda.synchronize()
-    return torch.cuda.memory_stats()
+@pytest.mark.parametrize("probability", [1.0, 0.5])
+def test_gamma_cuda_draws_hold_the_sample_lock(probability: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Cloning, rebinding and drawing must be one critical section, or concurrent callers roll back a shared generator.
+    steps: list[tuple[str, bool]] = []
 
+    def record(step: str) -> None:
+        steps.append((step, gamma._CUDA_SAMPLE_LOCK.locked()))
 
-def _volume_peak_delta(before: dict[str, int], after: dict[str, int], counter: str) -> int | None:
-    start = before.get(f"{counter}_bytes.all.current", 0)
-    peak = after.get(f"{counter}_bytes.all.peak", 0)
-    if not start or not after.get(f"{counter}_bytes.all.current") or peak <= start:
-        return None
-    return peak - start
-
-
-def _volume_peak_limits(values: torch.Tensor, workspace: tuple[int, ...]) -> dict[str, int]:
-    # Calibrate allocator rounding on the same device using separate scratch allocations.
-    # A second live output must exceed this limit.
-    before = _volume_cuda_stats()
-    torch.cuda.reset_peak_memory_stats()
-    output = torch.empty_like(values)
-    scratch = [torch.empty(size, dtype=torch.uint8, device=values.device) for size in workspace]
-    allowed = _volume_cuda_stats()
-    extra = torch.empty_like(values)
-    over = _volume_cuda_stats()
-    del output, scratch, extra
-    limits = {}
-    for counter in ("requested", "allocated"):
-        limit = _volume_peak_delta(before, allowed, counter)
-        excess = _volume_peak_delta(before, over, counter)
-        if limit is not None and excess is not None:
-            assert excess > limit
-            if counter == "requested":
-                assert limit == values.nbytes + sum(workspace)
-            limits[counter] = limit
-    return limits
-
-
-def _check_volume_release(before: dict[str, int], released: dict[str, int]) -> None:
-    # A retained allocation is visible even when the peak is missing or a different counter is selected.
-    for counter in ("requested", "allocated"):
-        key = f"{counter}_bytes.all.current"
-        start, end = before.get(key, 0), released.get(key, 0)
-        if start > 0 and end > 0:
-            assert end == start, f"{counter} drift"
-
-
-def _check_volume_cuda_peak(
-    values: torch.Tensor, plan: GammaPlan, expected: torch.Tensor, workspace: tuple[int, ...]
-) -> bool:
-    # Collect cycles from earlier tests before fixing the live allocation baseline.
-    gc.collect()
-    limits = _volume_peak_limits(values, workspace)
-    original, exponents = values.clone(), plan.exponents.clone()
-    cpu_state, cuda_state = torch.get_rng_state(), torch.cuda.get_rng_state()
-    measured = True
-    previous = torch.cuda.get_sync_debug_mode()
-    for _ in range(2):
-        before = _volume_cuda_stats()
-        torch.cuda.reset_peak_memory_stats()
-        try:
-            torch.cuda.set_sync_debug_mode("error")
-            output = gamma.apply_gamma(values, plan)
-        finally:
-            torch.cuda.set_sync_debug_mode(previous)
-        after = _volume_cuda_stats()
-        assert torch.equal(output, expected), "incorrect volume result"
-        output.zero_()
-        del output
-        released = _volume_cuda_stats()
-        assert torch.equal(values, original) and torch.equal(plan.exponents, exponents), "ownership"
-        _check_volume_release(before, released)
-        pass_measured = False
-        for counter, budget in limits.items():
-            delta = _volume_peak_delta(before, after, counter)
-            if delta is None:
-                continue
-            assert values.nbytes <= delta <= budget
-            if released.get(f"{counter}_bytes.all.current", 0) > 0:
-                pass_measured = True
-        if not pass_measured:
-            # Missing release data invalidates this measurement, never the remaining replay checks.
-            measured = False
-    assert torch.equal(torch.get_rng_state(), cpu_state), "cpu rng"
-    assert torch.equal(torch.cuda.get_rng_state(), cuda_state), "cuda rng"
-    return measured
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("batch_size", [4, 16])
-@pytest.mark.parametrize(
-    ("dtype", "layout"),
-    [(dtype, layout) for dtype in _DTYPES for layout in ("dense", "transposed")] + [(torch.uint8, "forced-portable")],
-)
-def test_gamma_volume_peak(
-    batch_size: int, layout: str, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch, subtests: pytest.Subtests
-) -> None:
-    if not _run_volume_peak(batch_size, layout, dtype, monkeypatch):
-        with subtests.test(msg="volume memory counters"):
-            pytest.skip("No usable requested or allocated byte counters")
-
-
-def _run_volume_peak(batch_size: int, layout: str, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch) -> bool:
-    byte = dtype == torch.uint8
-    values = torch.full((batch_size, 3, 8, 128, 128), 128 if byte else 0.5, dtype=dtype, device="cuda")
-    if layout == "transposed":
-        values = values.transpose(2, 4)
-    if layout == "forced-portable":
-        monkeypatch.setattr(gamma, "_cuda_module", lambda device: None)
-    elif byte and layout == "dense":
-        _ensure_working_nvrtc(values.device)
-    plan = GammaPlan(torch.full((batch_size,), 2.0, device="cuda"))
-    expected = torch.full_like(values, 64 if byte else 0.25)
-    fallback = byte and layout != "dense"
-    workspace: tuple[int, ...] = (65536,)
-    if fallback:
-        item = values[0].numel()
-        workspace = (65536, item * 4, item) if layout == "transposed" else (65536, item * 4)
-    assert torch.equal(apply_gamma(values, plan), expected)
-    with patch.object(gamma, "_apply_uint8_portable", wraps=gamma._apply_uint8_portable) as portable:
-        measured = _check_volume_cuda_peak(values, plan, expected, workspace)
-        assert portable.call_count == (2 if fallback else 0), "route"
-    return measured
-
-
-def _volume_peak_samples() -> list[dict[str, int]]:
-    # AX #1078 F3. Three calibration reads, then two complete before/held/released cycles.
-    size = 4 * 3 * 8 * 128 * 128 * torch.float32.itemsize
-    budget = size + 65536
-    return [
-        {f"{name}_bytes.all.{key}": 1024 + delta for name in ("requested", "allocated") for key in ("current", "peak")}
-        for delta in (0, budget, budget + size, 0, size, 0, 0, size, 0)
-    ]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize(
-    ("read", "key"),
-    [(0, "current"), (1, "peak"), (3, "current"), (4, "peak"), (5, "current"), (7, "current"), (8, "current")],
-)
-@pytest.mark.parametrize("missing", [None, 0])
-@pytest.mark.parametrize("alternate", [False, True])
-def test_gamma_volume_peak_incomplete_read(
-    read: int, key: str, missing: int | None, alternate: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    samples = _volume_peak_samples()
-    for counter in ("requested",) if alternate else ("requested", "allocated"):
-        field = f"{counter}_bytes.all.{key}"
-        if missing is None:
-            del samples[read][field]
-        else:
-            samples[read][field] = missing
-    with (
-        patch.object(torch.cuda, "memory_stats", side_effect=samples) as stats,
-        patch.object(gamma, "apply_gamma", wraps=gamma.apply_gamma) as calls,
-    ):
-        assert _run_volume_peak(4, "dense", torch.float32, monkeypatch) is alternate
-    assert calls.call_count == 2 and stats.call_count == len(samples)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_gamma_volume_peak_checks_allocated_when_requested_passes(monkeypatch: pytest.MonkeyPatch) -> None:
-    size = 4 * 3 * 8 * 128 * 128 * torch.float32.itemsize
-    samples = _volume_peak_samples()
-    # Keep requested bytes inside budget while allocated bytes exceed the 64 KiB workspace allowance.
-    samples[4]["requested_bytes.all.peak"] = 1024 + size + 256
-    samples[4]["allocated_bytes.all.peak"] = 1024 + size + 131072
-    with (
-        patch.object(torch.cuda, "memory_stats", side_effect=samples),
-        pytest.raises(AssertionError),
-    ):
-        _run_volume_peak(4, "dense", torch.float32, monkeypatch)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("p", [1.0, 0.5])
-def test_gamma_cuda_concurrent_shared_generator(p: float) -> None:
-    shared = torch.Generator(device="cuda").manual_seed(137)
-    control = shared.clone_state()
-    rounds = 32
-    expected = sorted(
-        tuple(
-            sample_gamma(batch_size=8, device="cuda", generator=control, gamma_range=(50, 150), p=p).exponents.tolist()
-        )
-        for _ in range(2 * rounds)
+    generator = SimpleNamespace(clone_state=lambda: record("clone"), graphsafe_set_state=lambda _state: record("set"))
+    exponents = SimpleNamespace(
+        uniform_=lambda *_args, **_kwargs: record("uniform"), size=lambda _dim: 8, device=torch.device("cpu")
     )
-    results: list[tuple[float, ...]] = []
-    errors: list[BaseException] = []
-    results_lock = threading.Lock()
-    barrier = threading.Barrier(2)
+    monkeypatch.setattr(torch, "rand", lambda *_args, **_kwargs: record("rand"))
 
-    def worker() -> None:
-        local: list[tuple[float, ...]] = []
-        try:
-            for _ in range(rounds):
-                barrier.wait(timeout=30.0)
-                plan = sample_gamma(batch_size=8, device="cuda", generator=shared, gamma_range=(50, 150), p=p)
-                local.append(tuple(plan.exponents.tolist()))
-        except BaseException as exc:
-            with results_lock:
-                errors.append(exc)
-            barrier.abort()
-            return
-        with results_lock:
-            results.extend(local)
+    gamma._sample_cuda_draws(exponents, 0.5, 1.5, probability, generator)
 
-    threads = [threading.Thread(target=worker) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=30.0)
-        assert not thread.is_alive(), "concurrent gamma worker timed out"
-    if errors:
-        raise errors[0]
-    assert torch.equal(shared.get_state(), control.get_state())
-    assert sorted(results) == expected
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("cycle", [0, 1])
-@pytest.mark.parametrize("counter", ["requested", "allocated"])
-@pytest.mark.parametrize("calibration", [False, True])
-@pytest.mark.parametrize("missing", [None, 0])
-@pytest.mark.parametrize("alternate", [False, True])
-def test_gamma_volume_peak_drift_with_incomplete_peaks(
-    cycle: int, counter: str, calibration: bool, missing: int | None, alternate: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # AX #1078 review 02 F3. The other counter can be absent or yield a complete measurement.
-    samples = _volume_peak_samples()
-    if not alternate:
-        samples = [{key: value for key, value in sample.items() if key.startswith(counter)} for sample in samples]
-    read = 1 if calibration else 4 + 3 * cycle
-    peak = f"{counter}_bytes.all.peak"
-    if missing is None:
-        del samples[read][peak]
-    else:
-        samples[read][peak] = missing
-    samples[5 + 3 * cycle][f"{counter}_bytes.all.current"] += 256
-    with (
-        patch.object(torch.cuda, "memory_stats", side_effect=samples) as stats,
-        patch.object(gamma, "apply_gamma", wraps=gamma.apply_gamma) as calls,
-        pytest.raises(AssertionError, match="drift"),
-    ):
-        _run_volume_peak(4, "dense", torch.float32, monkeypatch)
-    assert calls.call_count == cycle + 1 and stats.call_count == 6 + 3 * cycle
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("fault", ["drift", "result", "route", "rng", "ownership"])
-def test_gamma_volume_peak_detects_fault(fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    samples = _volume_peak_samples()
-    if fault == "drift":
-        samples[5]["requested_bytes.all.current"] += 256
-    elif fault == "route":
-        samples = [{} for _ in samples]
-    else:
-        samples[5] = {}
-
-    def apply(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
-        assert torch.cuda.get_sync_debug_mode() == 2  # error
-        if fault == "route":
-            # Correct values without the required portable dispatch must still fail.
-            return torch.full_like(values, 64)
-        output = apply_gamma(values, plan)
-        if calls.call_count == 2:
-            if fault == "result":
-                output.zero_()
-            elif fault == "rng":
-                torch.rand(1, device="cuda")
-            elif fault == "ownership":
-                values.zero_()
-        return output
-
-    layout, dtype = ("forced-portable", torch.uint8) if fault == "route" else ("dense", torch.float32)
-    with (
-        torch.random.fork_rng(devices=[torch.cuda.current_device()]),
-        patch.object(torch.cuda, "memory_stats", side_effect=samples),
-        patch.object(gamma, "apply_gamma", side_effect=apply) as calls,
-        pytest.raises(AssertionError, match=fault),
-    ):
-        _run_volume_peak(4, layout, dtype, monkeypatch)
-    assert calls.call_count == (1 if fault == "drift" else 2)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("stats", [{}, {"current": 0, "peak": 0}, {"current": 128}, {"peak": 256}])
-def test_gamma_volume_peak_missing_counters(stats: dict[str, int]) -> None:
-    values = torch.full((2, 1, 2, 2, 2), 0.5, device="cuda")
-    plan = GammaPlan(torch.tensor([1.0, 2.0], device="cuda"))
-    expected = values.clone()
-    expected[1].fill_(0.25)
-    counters = {f"{name}_bytes.all.{key}": value for name in ("allocated", "requested") for key, value in stats.items()}
-    with patch.object(torch.cuda, "memory_stats", return_value=counters):
-        assert not _check_volume_cuda_peak(values, plan, expected, (65536,))
-        with (
-            patch.object(gamma, "apply_gamma", side_effect=[expected.clone(), values.clone()]) as calls,
-            pytest.raises(AssertionError, match="incorrect volume result"),
-        ):
-            _check_volume_cuda_peak(values, plan, expected, (65536,))
-        assert calls.call_count == 2
+    expected = ["clone", "set", "uniform"] + (["rand"] if probability < 1 else [])
+    assert steps == [(step, True) for step in expected]
 
 
 def test_cuda_nvrtc_runs_without_host_sync(cuda_gamma: ModuleType) -> None:

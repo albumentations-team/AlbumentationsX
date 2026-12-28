@@ -257,3 +257,74 @@ def test_dropout_visibility_xy_masking() -> None:
 
     (column,) = np.flatnonzero(np.all(out["image"] == 0, axis=0))
     _assert_rows(out, points, ids, ids[ids // 2 != column])
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    ("box_end", "check_each", "clip", "remove", "columns", "survivors"),
+    [
+        pytest.param(9, False, True, True, [6], [0, 2], id="deferred"),
+        pytest.param(9, True, False, True, [6], [0, 2], id="unclipped"),
+        pytest.param(7, False, True, True, [], [0, 1, 2], id="empty"),
+        pytest.param(1, False, True, True, [6], [0, 2], id="negative-stop"),
+        pytest.param(16, False, True, True, [6, 7], [0], id="overshoot"),
+        pytest.param(9, True, True, True, list(range(7)), [2], id="clipped"),
+        pytest.param(9, False, True, False, [6], [0, 1, 2], id="keep-all"),
+    ],
+)
+def test_dropout_visibility_constrained_box_slices(
+    transpose: bool,
+    box_end: int,
+    check_each: bool,
+    clip: bool,
+    remove: bool,
+    columns: list[int],
+    survivors: list[int],
+) -> None:
+    # The crop moves the box's left edge to -2. In an eight-pixel slice that means column six.
+    image = np.full((8, 16), 255, dtype=np.uint8)
+    box = np.array([[0, 2, box_end, 4]], dtype=np.float32)
+    points = np.array([[4, 1.75], [8, 1.75], [9, 1.75]], dtype=np.float32)
+    ids = np.array([10, 11, 12])
+    crop = (2, 0, 10, 8)
+    hole = np.array([[0 if check_each and clip else -2, 2, box_end - 2, 4]])
+    expected_image = np.full((8, 8), 255, dtype=np.uint8)
+    expected_image[2:4, columns] = 0
+    if transpose:
+        image, points, expected_image = image.T, points[:, ::-1], expected_image.T
+        box, hole = box[:, [1, 0, 3, 2]], hole[:, [1, 0, 3, 2]]
+        crop = (0, 2, 8, 10)
+    transform = A.ReplayCompose(
+        [
+            A.Crop(x_min=crop[0], y_min=crop[1], x_max=crop[2], y_max=crop[3], p=1),
+            A.ConstrainedCoarseDropout(
+                bbox_labels=[1],
+                num_holes_range=(1, 1),
+                hole_height_range=(1.0, 1.0),
+                hole_width_range=(1.0, 1.0),
+                fill=0,
+                p=1,
+            ),
+        ],
+        bbox_params=A.BboxParams(
+            coord_format="pascal_voc", label_fields=["cls"], check_each_transform=check_each, clip_after_transform=clip
+        ),
+        keypoint_params=_params(remove),
+        seed=137,
+    )
+    original = {"image": image, "bboxes": box, "cls": np.array([1]), "keypoints": points, "ids": ids}
+    inputs = {k: v.copy() for k, v in original.items()}
+    fresh = {k: v.copy() for k, v in original.items()}
+
+    out = transform(**inputs)
+    sampled = out["replay"]["transforms"][1]["params"]["params"]["holes"]
+    np.testing.assert_array_equal(sampled, hole)
+    replay = A.ReplayCompose.replay(out["replay"], **fresh)
+
+    np.testing.assert_array_equal(sampled, hole)
+    for result in (out, replay):
+        np.testing.assert_array_equal(result["image"], expected_image)
+        _assert_rows(result, points - crop[:2], ids, np.array(survivors))
+    for key, value in original.items():
+        np.testing.assert_array_equal(inputs[key], value)
+        np.testing.assert_array_equal(fresh[key], value)

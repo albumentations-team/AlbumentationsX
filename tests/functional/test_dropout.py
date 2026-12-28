@@ -1233,3 +1233,22 @@ def test_dropout_visibility_rectangles(rectangles: list[tuple[int, int, int, int
     np.testing.assert_array_equal(points, original)
     empty = points[:0]
     assert fdropout.filter_keypoints_in_holes(keypoints=empty, holes=holes) is empty
+
+
+def test_dropout_visibility_slice_union() -> None:
+    holes = np.array([[-3, -3, -1, 6], [5, 1, 9, 3], [-9, 0, 1, 1], [-1, 0, 2, 2]], dtype=np.int32)
+    erased = np.zeros((4, 7), dtype=bool)
+    for x1, y1, x2, y2 in holes:
+        erased[y1:y2, x1:x2] = True
+    y, x = np.indices(erased.shape)
+    points = np.column_stack((x.ravel(), y.ravel(), np.arange(erased.size))).astype(np.float32)
+    outside = np.array([[-1, 0, 28], [7, 1, 29], [5, 4, 30]], dtype=np.float32)
+    expected = np.vstack((points[~erased.ravel()], outside))
+    points = np.vstack((points, outside))
+    points.flags.writeable = holes.flags.writeable = False
+
+    result = fdropout._filter_keypoints_in_holes(points, holes, shape=(4, 7, 3))
+
+    np.testing.assert_array_equal(result, expected)
+    # Without a frame the same negative bounds remain literal coordinates.
+    np.testing.assert_array_equal(fdropout.filter_keypoints_in_holes(outside, holes), outside[2:])

@@ -663,6 +663,14 @@ def _filter_keypoints_in_holes(
     """
     cells = _dropout_pixel_cells(keypoints[:, :2], shape)
     x, y = cells[:, :1], cells[:, 1:]
+    if shape is not None:
+        # Cropped boxes can extend beyond the frame. Match the slices used by cutout,
+        # where negative starts and stops count from the far edge before clipping.
+        height, width = shape[:2]
+        limits = np.array([width, height, width, height])
+        holes = np.minimum(holes, limits)
+        if holes.min(initial=0) < 0:
+            holes = np.where(holes < 0, np.maximum(holes + limits, 0), holes)
     x1, y1, x2, y2 = holes.T
     inside = (x >= x1) & (x < x2) & (y >= y1) & (y < y2)
     return keypoints[~inside.any(axis=1)]

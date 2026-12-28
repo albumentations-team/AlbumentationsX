@@ -488,10 +488,26 @@ def test_gamma_scalar_bounds(device: str) -> None:
         peer = generator.clone_state()
         kwargs: dict[str, Any] = {"batch_size": 4, "device": device}
         actual = sample_gamma(generator=generator, **(kwargs | {"gamma_range": bounds}))
-        # Preserve the original dtype's division before uniform_ converts each bound.
-        expected = torch.empty(4, device=device).uniform_(bounds[0] / 100, bounds[1] / 100, generator=peer)
+        # Scale validated scalars in binary64 so mixed-dtype bounds share one precision.
+        low, high = (float(bound.item()) / 100 for bound in bounds)
+        expected = torch.empty(4, device=device).uniform_(low, high, generator=peer)
         expected[torch.rand(4, device=device, generator=peer) >= 0.5] = 1
         assert torch.equal(actual.exponents, expected)
+        assert torch.equal(generator.get_state(), peer.get_state())
+    mixed_equal: list[tuple[object, object]] = [
+        (np.float32(80.0), 80.0),
+        (torch.tensor(80.0, dtype=torch.float32), 80.0),
+        (np.float16(80.0), 80.0),
+        (torch.tensor(80.0, dtype=torch.float32, device=device), 80.0),
+    ]
+    for bounds in mixed_equal:
+        generator = torch.Generator(device=device).manual_seed(137)
+        peer = generator.clone_state()
+        kwargs = {"batch_size": 4, "device": device}
+        actual = sample_gamma(generator=generator, **(kwargs | {"gamma_range": bounds, "p": 1.0}))
+        expected = torch.empty(4, device=device).uniform_(0.8, 0.8, generator=peer)
+        assert torch.equal(actual.exponents, expected)
+        assert torch.all(actual.exponents == torch.tensor(0.8, dtype=torch.float32, device=device))
         assert torch.equal(generator.get_state(), peer.get_state())
 
 
@@ -2551,7 +2567,7 @@ def test_gamma_volume_launch_arguments() -> None:
     seen: list[int] = []
 
     def record(*args: Any) -> int:
-        # The pointers refer to scalars on the caller's stack and expire after this callback.
+        # The pointers refer to pooled argument buffers that return to the pool after this callback.
         seen.extend(ctypes.c_uint64.from_address(args[9][index]).value for index in (3, 4))
         return 0
 

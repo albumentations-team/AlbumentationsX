@@ -168,28 +168,17 @@ extern "C" __global__ void map_gamma_lut(
     bool full_tile = (block_offset + 16384ULL <= sample_size);
     unsigned long long align_bits = (unsigned long long)src | (unsigned long long)dst;
     if (full_tile && (align_bits & 15ULL) == 0ULL) {
-        const unsigned int* src4 = reinterpret_cast<const unsigned int*>(src);
-        unsigned int* dst4 = reinterpret_cast<unsigned int*>(dst);
+        const uint4* src16 = reinterpret_cast<const uint4*>(src);
+        uint4* dst16 = reinterpret_cast<uint4*>(dst);
         #pragma unroll
         for (unsigned int step = 0U; step < 4U; ++step) {
-            unsigned int idx = (step * 256U + threadIdx.x) * 4U;
-            unsigned int w0;
-            unsigned int w1;
-            unsigned int w2;
-            unsigned int w3;
-            asm(
-                "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
-                : "l"(src4 + idx)
-            );
-            w0 = map_word(lut, w0);
-            w1 = map_word(lut, w1);
-            w2 = map_word(lut, w2);
-            w3 = map_word(lut, w3);
-            asm volatile(
-                "st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
-                :: "l"(dst4 + idx), "r"(w0), "r"(w1), "r"(w2), "r"(w3)
-            );
+            unsigned int idx16 = step * 256U + threadIdx.x;
+            uint4 word = __ldcs(src16 + idx16);
+            word.x = map_word(lut, word.x);
+            word.y = map_word(lut, word.y);
+            word.z = map_word(lut, word.z);
+            word.w = map_word(lut, word.w);
+            __stcs(dst16 + idx16, word);
         }
     } else if (full_tile && (align_bits & 3ULL) == 0ULL) {
         const unsigned int* src4 = reinterpret_cast<const unsigned int*>(src);
@@ -673,7 +662,7 @@ def _launch_map(
     output: Tensor,
     sample_size: int,
     blocks_per_image: int,
-    total_blocks: int,
+    grid_x: int,
     stream: int | ctypes.c_void_p,
     grid_y: int = 1,
 ) -> None:
@@ -686,7 +675,7 @@ def _launch_map(
         args.blocks.value = blocks_per_image
         status = launch(
             function,
-            total_blocks,
+            grid_x,
             grid_y,
             1,
             _THREADS_PER_BLOCK,
@@ -871,7 +860,7 @@ def apply_tables(
     device: torch.device | None = None,
     index: int | None = None,
 ) -> Tensor | None:
-    """Apply a 256-byte LUT per image on CUDA, or return None when NVRTC compilation is unavailable."""
+    """Apply a 256-byte LUT per image or volume on CUDA, or return None when NVRTC compilation is unavailable."""
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
     blocks_per_image = (sample_size + _MAP_PIXELS_PER_BLOCK - 1) // _MAP_PIXELS_PER_BLOCK

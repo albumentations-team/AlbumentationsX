@@ -21,7 +21,7 @@ _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
 _CUDA_DEVICES: dict[int, torch.device] = {}
-# Below a 2 MiB input the half kernel can lose the C5 win margin against direct broadcast pow.
+# Below 2 MiB of input elements, direct broadcast pow is competitive with launching the custom half kernel.
 _HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
 
 
@@ -99,10 +99,12 @@ def _scaled_bounds(bounds: tuple[float, float]) -> tuple[float, float]:
     low, high = bounds
     if type(low) in _PLAIN_NUMBERS and type(high) in _PLAIN_NUMBERS and 1 <= low <= high <= _FLOAT32_MAX:
         return low / 100, high / 100
-    if not 1 <= _bound_value(low) <= _bound_value(high) <= _FLOAT32_MAX:
+    low_value = _bound_value(low)
+    high_value = _bound_value(high)
+    if not 1 <= low_value <= high_value <= _FLOAT32_MAX:
         raise ValueError("Gamma requires 1 <= low <= high within float32 range.")
-    # Scale in the input dtype as before, then finish argument conversion before touching the generator.
-    return float(low / 100), float(high / 100)
+    # Scale validated scalar values in binary64 so mixed-dtype bounds cannot invert or re-launch device ops.
+    return float(low_value) / 100, float(high_value) / 100
 
 
 def _mask_exponents(

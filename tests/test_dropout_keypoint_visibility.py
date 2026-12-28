@@ -259,6 +259,27 @@ def test_dropout_visibility_xy_masking() -> None:
     _assert_rows(out, points, ids, ids[ids // 2 != column])
 
 
+@pytest.mark.parametrize("grid", [(4, 2), (3, 3)])
+@pytest.mark.parametrize("count", [1, 2, 128])
+def test_dropout_visibility_grid_slices(grid: tuple[int, int], count: int) -> None:
+    image = np.full((8, 16), 255, np.uint8)
+    y, x = np.indices(image.shape)
+    points = np.column_stack((x.ravel(), y.ravel())).astype(np.float32)[:count] - 0.5
+    ids = np.arange(count)
+    transform = A.ReplayCompose(
+        [A.GridDropout(holes_number_xy=grid, ratio=0.5, random_offset=False, fill=0, p=1)],
+        keypoint_params=_params(True),
+        seed=137,
+    )
+
+    out = transform(image=image, keypoints=points, ids=ids)
+
+    holes = out["replay"]["transforms"][0]["params"]["params"]["holes"]
+    assert len(holes) == grid[0] * grid[1]
+    assert np.any(out["image"] == 0) and np.any(out["image"] == 255)
+    _assert_rows(out, points, ids, np.flatnonzero(out["image"].ravel()[:count]))
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize(
     ("box_end", "check_each", "clip", "remove", "columns", "survivors"),

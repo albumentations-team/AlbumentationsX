@@ -1235,8 +1235,10 @@ def test_dropout_visibility_rectangles(rectangles: list[tuple[int, int, int, int
     assert fdropout.filter_keypoints_in_holes(keypoints=empty, holes=holes) is empty
 
 
-def test_dropout_visibility_slice_union() -> None:
+@pytest.mark.parametrize("count", [4, 8, 9, 16])
+def test_dropout_visibility_slice_union(count: int) -> None:
     holes = np.array([[-3, -3, -1, 6], [5, 1, 9, 3], [-9, 0, 1, 1], [-1, 0, 2, 2]], dtype=np.int32)
+    holes = np.resize(holes, (count, 4))
     erased = np.zeros((4, 7), dtype=bool)
     for x1, y1, x2, y2 in holes:
         erased[y1:y2, x1:x2] = True
@@ -1281,7 +1283,7 @@ def test_dropout_visibility_scalar_and_vector(dtype: type[np.floating], transpos
         assert fdropout.mask_dropout_keypoints(rows, mask[:0]).shape == (0, 3)
         direct = fdropout.filter_keypoints_in_holes(rows, literal)
         np.testing.assert_array_equal(direct, rows[~np.isin(rows[:, 2], [2, 3])], strict=True)
-        for rectangles in (holes[:1], holes):
+        for rectangles in (holes[:1], holes, np.tile(holes, (5, 1))):
             outside = fdropout._filter_keypoints_in_holes(rows, rectangles, shape=mask.shape)
             np.testing.assert_array_equal(outside, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)
             assert not np.shares_memory(rows, outside)

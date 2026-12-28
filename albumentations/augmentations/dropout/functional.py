@@ -35,6 +35,9 @@ from albumentations.core.type_definitions import ImageUInt8
 # OpenCV 5 matrices hold at most this many channels.
 CV2_MAX_CHANNELS = get_opencv_max_channels()
 
+# Resolving individual slices costs less than array setup for a small grid.
+_MAX_INDIVIDUAL_DROPOUT_SLICES = 8
+
 FillValueLiteral = Literal["random", "random_uniform", "inpaint_telea", "inpaint_ns", "grayscale"]
 
 __all__ = [
@@ -663,6 +666,50 @@ def filter_keypoints_in_holes(keypoints: np.ndarray, holes: np.ndarray) -> np.nd
     return _filter_keypoints_in_holes(keypoints, holes)
 
 
+def _dropout_hole_edges(holes: np.ndarray, shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
+    """Convert raster slices to half-open intervals in keypoint coordinates.
+
+    Args:
+        holes (np.ndarray): Integer bounds of multiple holes.
+        shape (tuple[int, ...]): Image shape starting with height and width.
+        dtype (np.dtype): Keypoint coordinate dtype.
+
+    Returns:
+        np.ndarray: Continuous edges in the same order as the input.
+
+    """
+    height, width = shape[:2]
+    # Move only the closed outer edge one representable step, so the same
+    # strict upper comparison works at interior seams and the frame boundary.
+    if dtype.itemsize > np.dtype(np.float64).itemsize:
+        x_end = np.nextafter(np.longdouble(width - 0.5), np.inf)
+        y_end = np.nextafter(np.longdouble(height - 0.5), np.inf)
+    else:
+        x_end = math.nextafter(width - 0.5, math.inf)
+        y_end = math.nextafter(height - 0.5, math.inf)
+
+    if len(holes) <= _MAX_INDIVIDUAL_DROPOUT_SLICES:
+        edges = []
+        for left, top, right, bottom in holes.tolist():
+            x1, x2, _ = slice(left, right).indices(width)
+            y1, y2, _ = slice(top, bottom).indices(height)
+            edges.append(
+                (
+                    x_end if x1 == width else x1 - 0.5,
+                    y_end if y1 == height else y1 - 0.5,
+                    x_end if x2 == width else x2 - 0.5,
+                    y_end if y2 == height else y2 - 0.5,
+                )
+            )
+        return np.asarray(edges)
+
+    # Match slice.indices in bulk. Cropped boxes may have negative starts or stops.
+    limits = np.array([width, height, width, height])
+    if holes.min() < 0:
+        holes = np.where(holes < 0, np.maximum(holes + limits, 0), holes)
+    return np.where(holes >= limits, [x_end, y_end, x_end, y_end], holes - 0.5)
+
+
 @handle_empty_array("keypoints")
 def _filter_keypoints_in_holes(
     keypoints: np.ndarray,
@@ -683,6 +730,13 @@ def _filter_keypoints_in_holes(
         np.ndarray: Original rows whose pixels are outside the holes.
 
     """
+    if shape is not None and len(holes) > 1:
+        # Shift the edges once instead of projecting every point to a cell.
+        x1, y1, x2, y2 = _dropout_hole_edges(holes, shape, keypoints.dtype).T[:, :, None]
+        x, y = keypoints[:, :2].T
+        inside = (x >= x1) & (x < x2) & (y >= y1) & (y < y2)
+        return keypoints[~inside.any(axis=0)]
+
     if len(holes) == 1:
         # A single slice needs neither a bounds array nor a reduction.
         x1, y1, x2, y2 = holes[0].tolist()
@@ -690,14 +744,6 @@ def _filter_keypoints_in_holes(
             x1, x2, _ = slice(x1, x2).indices(shape[1])
             y1, y2, _ = slice(y1, y2).indices(shape[0])
     else:
-        if shape is not None:
-            # Cropped boxes may extend beyond the frame. Resolve negative slice
-            # bounds from the far edge, then clip without changing sampled holes.
-            height, width = shape[:2]
-            limits = np.array([width, height, width, height])
-            holes = np.minimum(holes, limits)
-            if holes.min(initial=0) < 0:
-                holes = np.where(holes < 0, np.maximum(holes + limits, 0), holes)
         # Keep points on the contiguous axis when broadcasting over holes.
         x1, y1, x2, y2 = holes.T[:, :, None]
 

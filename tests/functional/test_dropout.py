@@ -1137,3 +1137,99 @@ def test_cutout_inpainting_leaves_the_input_untouched_and_returns_new_storage(dt
     for x_min, y_min, x_max, y_max in holes:
         outside[y_min:y_max, x_min:x_max] = False
     np.testing.assert_array_equal(result[outside], image[outside], strict=True)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_mask_cells(dtype: type[np.floating], transpose: bool) -> None:
+    half = dtype(0.5)
+    xs = [
+        np.nextafter(-half, dtype(-1)),
+        -0.5,
+        -0.25,
+        np.nextafter(half, dtype(0)),
+        half,
+        np.nextafter(half, dtype(1)),
+        3.49,
+        3.5,
+        3.51,
+        4.49,
+        4.5,
+        4.51,
+        5.5,
+        np.nextafter(dtype(5.5), dtype(6)),
+        1e30,
+    ]
+    # The singleton axis is centered at zero. The other axis has six pixels.
+    mask = np.array([[0, 1, 0, 0, 1, 0]], dtype=np.uint8)
+    points = np.zeros((len(xs), 8), dtype=dtype)[:, ::2]
+    points[:, 0] = xs
+    points[:, 2] = np.arange(len(xs))
+    points[:, 3] = 137
+    if transpose:
+        mask = mask.T
+        points[:, :2] = points[:, 1::-1]
+    original = points.copy()
+    points.flags.writeable = mask.flags.writeable = False
+
+    result = fdropout.mask_dropout_keypoints(points, mask)
+
+    np.testing.assert_array_equal(result, original[[1, 2, 3, 6, 10, 11, 12]])
+    assert result.dtype == dtype
+    assert not np.shares_memory(result, points)
+    np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, np.zeros_like(mask)), original[1:13])
+    assert fdropout.mask_dropout_keypoints(points, np.ones_like(mask)).shape == (0, 4)
+    assert fdropout.mask_dropout_keypoints(points, mask[:0]).shape == (0, 4)
+    empty = points[:0]
+    assert fdropout.mask_dropout_keypoints(empty, mask) is empty
+    np.testing.assert_array_equal(points, original)
+
+
+def test_dropout_visibility_mask_cells_preserve_last_integer_center() -> None:
+    # In float16 the edge at 1024.5 would round down to the last center.
+    mask = np.zeros((1, 1025), dtype=bool)
+    mask[0, -1] = True
+    points = np.array([[1023, 0], [1024, 0]], dtype=np.float16)
+
+    np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, mask), points[:1])
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    "rectangles",
+    [
+        [(4, 1, 5, 2)],
+        [(1, 0, 5, 2), (4, 1, 6, 3)],
+        [(0, 1, 4, 2), (4, 1, 5, 2)],
+        [(4, 1, 4, 2)],
+        [],
+        [(0, 0, 6, 3)],
+        [(0, 0, 7, 3)],
+    ],
+)
+def test_dropout_visibility_rectangles(rectangles: list[tuple[int, int, int, int]], transpose: bool) -> None:
+    holes = np.array(rectangles, dtype=np.int32).reshape(-1, 4)
+    xs = [-0.5, 0, np.nextafter(0.5, 0), 0.5, 3.49, 3.5, 3.75, 4, 4.49, 4.5, 4.75, 5, 5.5]
+    pixels = np.array([0, 0, 0, 1, 3, 4, 4, 4, 4, 5, 5, 5, 6])
+    points = np.ones((len(xs), 8), dtype=np.float64)[:, ::2]
+    points[:, 0] = xs
+    points[:, 2] = np.arange(len(xs))
+    erased = np.zeros((3, 7), dtype=bool)
+    if transpose:
+        points[:, :2] = points[:, 1::-1]
+        holes = holes[:, [1, 0, 3, 2]]
+        erased = erased.T
+    for x1, y1, x2, y2 in holes:
+        erased[y1:y2, x1:x2] = True
+    keep = ~erased[pixels, 1] if transpose else ~erased[1, pixels]
+    original = points.copy()
+    points.flags.writeable = holes.flags.writeable = False
+
+    result = fdropout.filter_keypoints_in_holes(points, holes)
+
+    np.testing.assert_array_equal(result, original[keep])
+    assert result.dtype == points.dtype
+    assert not np.shares_memory(points, result)
+    np.testing.assert_array_equal(points, original)
+    empty = points[:0]
+    assert fdropout.filter_keypoints_in_holes(keypoints=empty, holes=holes) is empty

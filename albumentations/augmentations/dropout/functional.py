@@ -600,36 +600,72 @@ def cutout_on_volume(
     return fill_volume_holes_with_value(volume, holes, fill_array)
 
 
-@handle_empty_array("keypoints")
+def _dropout_pixel_cells(xy: np.ndarray, shape: tuple[int, ...] | None) -> np.ndarray:
+    """Map pixel centers to half-open cells, including the outer edge of a known frame.
+
+    Args:
+        xy (np.ndarray): Keypoint coordinates of shape (N, 2).
+        shape (tuple[int, ...] | None): Image shape starting with height and width, if known.
+
+    Returns:
+        np.ndarray: Integral xy cells, kept floating until bounded for array indexing.
+
+    """
+    # Keep the half-pixel edges precise and each coordinate column contiguous.
+    xy = np.asarray(xy, dtype=np.float64, order="F")
+    # Adding 0.5 first can round the float immediately below 0.5 up to the next cell.
+    cells = np.floor(xy)
+    cells += xy >= cells + 0.5
+    if shape is not None:
+        height, width = shape[:2]
+        cells[:, 0] -= xy[:, 0] == width - 0.5
+        cells[:, 1] -= xy[:, 1] == height - 0.5
+    return cells
+
+
 def filter_keypoints_in_holes(keypoints: np.ndarray, holes: np.ndarray) -> np.ndarray:
-    """Filter keypoints inside any rectangular hole. keypoints (N,2+); holes (K,4) [x1,y1,x2,y2].
-    Returns keypoints not inside any hole.
+    """Keep keypoints whose pixels fall outside all rectangular holes.
+
+    Each pixel i owns [i - 0.5, i + 0.5) on each axis. Without an image shape
+    every tie goes to the higher index, even at the last hole's edge.
 
     Args:
         keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 2+).
                                 The first two columns are x and y coordinates.
-        holes (np.ndarray): Array of holes with shape (num_holes, 4).
-                            Each hole is represented as [x1, y1, x2, y2].
+        holes (np.ndarray): Integer rectangles [x1, y1, x2, y2] with exclusive upper bounds, shape (num_holes, 4).
 
     Returns:
         np.ndarray: Array of keypoints that are not inside any hole.
 
     """
-    # Broadcast keypoints and holes for vectorized comparison
-    kp_x = keypoints[:, 0][:, np.newaxis]  # Shape: (num_keypoints, 1)
-    kp_y = keypoints[:, 1][:, np.newaxis]  # Shape: (num_keypoints, 1)
+    return _filter_keypoints_in_holes(keypoints, holes)
 
-    hole_x1 = holes[:, 0]  # Shape: (num_holes,)
-    hole_y1 = holes[:, 1]  # Shape: (num_holes,)
-    hole_x2 = holes[:, 2]  # Shape: (num_holes,)
-    hole_y2 = holes[:, 3]  # Shape: (num_holes,)
 
-    inside_hole = (kp_x >= hole_x1) & (kp_x < hole_x2) & (kp_y >= hole_y1) & (kp_y < hole_y2)
+@handle_empty_array("keypoints")
+def _filter_keypoints_in_holes(
+    keypoints: np.ndarray,
+    holes: np.ndarray,
+    *,
+    shape: tuple[int, ...] | None = None,
+    **params: object,
+) -> np.ndarray:
+    """Filter by the union of holes, accounting for the frame boundary when available.
 
-    # A keypoint is valid if it's not inside any hole
-    valid_keypoints = ~np.any(inside_hole, axis=1)
+    Args:
+        keypoints (np.ndarray): Rows starting with xy coordinates.
+        holes (np.ndarray): Integer rectangles with exclusive upper bounds.
+        shape (tuple[int, ...] | None): Image shape starting with height and width.
+        **params (object): Unused transform parameters.
 
-    return keypoints[valid_keypoints]
+    Returns:
+        np.ndarray: Original rows whose pixels are outside the holes.
+
+    """
+    cells = _dropout_pixel_cells(keypoints[:, :2], shape)
+    x, y = cells[:, :1], cells[:, 1:]
+    x1, y1, x2, y2 = holes.T
+    inside = (x >= x1) & (x < x2) & (y >= y1) & (y < y2)
+    return keypoints[~inside.any(axis=1)]
 
 
 @handle_empty_array("bboxes")
@@ -940,8 +976,10 @@ def mask_dropout_keypoints(
     keypoints: np.ndarray,
     dropout_mask: np.ndarray,
 ) -> np.ndarray:
-    """Filter keypoints on dropped pixels. dropout_mask (H,W); keypoints (N,2+). Returns keypoints
-    on non-dropped pixels. For MaskDropout.
+    """Keep rows on visible pixels inside the mask frame.
+
+    A tie between pixel centers belongs to the higher index. The outer half-pixel
+    boundaries belong to the first and last pixels.
 
     Args:
         keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 2+)
@@ -951,22 +989,13 @@ def mask_dropout_keypoints(
         np.ndarray: Filtered keypoints
 
     """
-    coords = keypoints[:, :2].astype(int)
-
-    # Filter out keypoints that are outside the mask dimensions
-    valid_mask = (
-        (coords[:, 0] >= 0)
-        & (coords[:, 0] < dropout_mask.shape[1])
-        & (coords[:, 1] >= 0)
-        & (coords[:, 1] < dropout_mask.shape[0])
-    )
-
-    # For valid keypoints, check if they fall on non-dropped pixels
-    if np.any(valid_mask):
-        valid_coords = coords[valid_mask]
-        valid_mask[valid_mask] = ~dropout_mask[valid_coords[:, 1], valid_coords[:, 0]]
-
-    return keypoints[valid_mask]
+    height, width = dropout_mask.shape
+    x, y = _dropout_pixel_cells(keypoints[:, :2], dropout_mask.shape).T
+    visible = (x >= 0) & (x < width) & (y >= 0) & (y < height)
+    rows = y[visible].astype(np.intp)
+    cols = x[visible].astype(np.intp)
+    visible[visible] = dropout_mask[rows, cols] == 0
+    return keypoints[visible]
 
 
 def label(mask: np.ndarray, return_num: bool = False, connectivity: int = 2) -> np.ndarray | tuple[np.ndarray, int]:

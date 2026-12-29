@@ -39,8 +39,9 @@ extras that the license registry excludes.
   `LICENSING.md`) leads with what the commercial license permits for the
   agreed scope. It does not tell readers whether they need lawyers, legal
   review, or an AGPL analysis, and does not explain how to avoid buying; it
-  names AGPL-3.0-only in one neutral line with a link to `LICENSE`. The legal statement "The AGPL permits commercial use
-  subject to its terms" stays in the `LICENSING.md` repository-license section.
+  names AGPL-3.0-only in one neutral line with a link to `LICENSE`. The legal
+  statement "The AGPL permits commercial use subject to its terms" stays in
+  the `LICENSING.md` repository-license section.
 - Separately negotiated commercial terms grant alternative permissions only
   for their stated scope. Do not promise support, warranties, maintenance, or
   an SLA unless an executed agreement or order form includes it.

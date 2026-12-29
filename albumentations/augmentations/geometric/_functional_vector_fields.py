@@ -1025,29 +1025,70 @@ def _pull_cell_contains_target_2d(
     return np.where(convex, inside, exact)
 
 
+def _parallel_pull_columns_2d(x: NDArray[np.float32], y: NDArray[np.float32]) -> bool:
+    """Check whether the inverse column can be bracketed independently of the row.
+
+    Projecting parallel columns onto their common normal eliminates the row coordinate,
+    even if the source axes are mixed. Use the first column as the reference direction.
+    """
+    dx = float(x[-1, 0]) - float(x[0, 0])
+    dy = float(y[-1, 0]) - float(y[0, 0])
+    if dx == 0 and dy == 0:
+        return False
+    if dx == 0:
+        return bool((x == x[:1]).all())
+    if dy == 0:
+        return bool((y == y[:1]).all())
+
+    # A nonparallel last column rules out most curved maps without scanning the grid.
+    if dx * (float(y[-1, -1]) - float(y[0, -1])) != dy * (float(x[-1, -1]) - float(x[0, -1])):
+        return False
+    height, width = x.shape
+    chunk = max(1, 16384 // width)
+    for start in range(0, height, chunk):
+        u = np.subtract(x[start : start + chunk], x[:1], dtype=np.float64)
+        v = np.subtract(y[start : start + chunk], y[:1], dtype=np.float64)
+        if not (dx * v == dy * u).all():
+            return False
+    return True
+
+
 def _safeguard_pull_step_2d(
     shift: _Point2D,
     delta: _Point2D,
-    error: _Coordinate,
     rows: NDArray[np.intp],
-    anchor: tuple[_Coordinate, _Coordinate, _Coordinate],
+    previous: _Point2D,
+    opposite: _Point2D,
+    *,
+    independent: tuple[bool, bool],
 ) -> _Point2D:
-    """Bisect a non-improving trial when full Newton steps jump over a steeper cell.
+    """Bisect a step that would retrace a segment past its opposite end.
 
-    Keep the last improving shift per row so a failed trial can be halved again. Boundary
-    probes can also be part of a cycle. Every proposal needs ordinary verification.
+    On reversal, the point we just left bounds the search in the new direction. Keep
+    that bound while advancing toward it, so repeated overshoots shrink the interval.
+    A coordinate that depends only on its own axis can reverse independently. On
+    coupled axes only constrain steps along the same line. A larger residual after
+    a change of direction can precede an exact correction.
     """
     dx, dy = shift
-    anchor_x, anchor_y, anchor_error = anchor
-    retry = error >= anchor_error[rows]
-    next_x, next_y = dx + delta[0], dy + delta[1]
-    if retry.any():
-        previous = rows[retry]
-        next_x[retry] = (anchor_x[previous] + dx[retry]) * 0.5
-        next_y[retry] = (anchor_y[previous] + dy[retry]) * 0.5
-        rows, dx, dy, error = rows[~retry], dx[~retry], dy[~retry], error[~retry]
-    anchor_x[rows], anchor_y[rows], anchor_error[rows] = dx, dy, error
-    return next_x, next_y
+    ux, uy = delta
+    px, py = previous[0][rows], previous[1][rows]
+    back_x, back_y = (px - dx) * ux, (py - dy) * uy
+    reverse = back_x + back_y > 0
+    bx = np.where(back_x >= 0 if independent[0] else reverse, px, opposite[0][rows])
+    by = np.where(back_y >= 0 if independent[1] else reverse, py, opposite[1][rows])
+    vx, vy = bx - dx, by - dy
+    # Allow roundoff in the direction and length comparison only, never in the endpoint gates.
+    eps = 16 * np.finfo(np.float64).eps
+    projection = vx * ux + vy * uy
+    retrace = (projection > 0) & (np.abs(vx * uy - vy * ux) <= eps * projection)
+    toward_x = vx * ux > 0 if independent[0] else retrace
+    toward_y = vy * uy > 0 if independent[1] else retrace
+    previous[0][rows], previous[1][rows] = dx, dy
+    opposite[0][rows], opposite[1][rows] = np.where(toward_x, bx, np.nan), np.where(toward_y, by, np.nan)
+    bisect_x = toward_x & (np.abs(ux) >= (1 - eps) * np.abs(vx))
+    bisect_y = toward_y & (np.abs(uy) >= (1 - eps) * np.abs(vy))
+    return dx + np.where(bisect_x, vx * 0.5, ux), dy + np.where(bisect_y, vy * 0.5, uy)
 
 
 def _newton_inverse_pull_map_2d(
@@ -1059,12 +1100,14 @@ def _newton_inverse_pull_map_2d(
     map_y: NDArray[np.float32],
     *,
     allow_edge_probe: bool,
+    independent: tuple[bool, bool],
 ) -> tuple[_Point2D, NDArray[np.bool_], NDArray[np.bool_]]:
     """Keep map-search activity separate from eligibility for the elastic inverse."""
     height, width = map_x.shape
     converged = np.zeros_like(valid)
     active = np.flatnonzero(valid)
-    anchor = (np.empty_like(shift[0]), np.empty_like(shift[1]), np.full_like(shift[0], np.inf))
+    previous = np.full_like(shift[0], np.nan), np.full_like(shift[1], np.nan)
+    opposite = np.full_like(shift[0], np.nan), np.full_like(shift[1], np.nan)
     for _ in range(12):
         if not active.size:
             break
@@ -1110,7 +1153,14 @@ def _newton_inverse_pull_map_2d(
         delta, stable = _solve_pull_step_2d((xx[step], xy[step], yx[step], yy[step]), (rx[step], ry[step]))
         rows = active[step]
         valid[rows] = stable
-        dx[step], dy[step] = _safeguard_pull_step_2d((dx[step], dy[step]), delta, error[step], rows, anchor)
+        dx[step], dy[step] = _safeguard_pull_step_2d(
+            (dx[step], dy[step]),
+            delta,
+            rows,
+            previous,
+            opposite,
+            independent=independent,
+        )
         if not inside.all():
             new_x = np.clip(ox + dx, -0.5, width - 0.5)
             new_y = np.clip(oy + dy, -0.5, height - 0.5)
@@ -1172,6 +1222,8 @@ def _push_displacements_through_pull_map_2d(
             sampled[~supported] = np.nan
             return sampled
 
+        # Independent grid axes can reverse at different times. Check this once for the whole map.
+        independent = _parallel_pull_columns_2d(map_x, map_y), _parallel_pull_columns_2d(map_x.T, map_y.T)
         # Limit the float64 working set independently of raster size and field density.
         row_indices, col_indices = np.nonzero(supported)
         block_size = 16384
@@ -1199,6 +1251,7 @@ def _push_displacements_through_pull_map_2d(
                 map_x,
                 map_y,
                 allow_edge_probe=inverse_model is None,
+                independent=independent,
             )
             shift, resolved = _resolve_elastic_pull_endpoints_2d(
                 target,

@@ -11,6 +11,7 @@ import torch
 from pytest_mock import MockerFixture
 
 import albumentations as A
+from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.geometric._functional_vector_fields import (
     pull_map_from_matrix_2d,
     pull_map_from_matrix_3d,
@@ -522,6 +523,111 @@ def test_subpixel_remap_monotone_cells_edge_probe(transpose: bool) -> None:
     got = _solve_xy(field, x, y, transpose=transpose)
     np.testing.assert_allclose(got[2, 0], (1 + (0.625 - 0.25) / 1.25, 0), rtol=0, atol=1e-5)
     assert np.isnan(got[3, 0]).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("dx", (4 / 256, 23 / 256, 657 / 256))
+def test_subpixel_remap_monotone_cells_unequal(dx: float, transpose: bool) -> None:
+    knots = np.array([0, 8, 248, 285, 533], dtype=np.float32) / 256
+    x, y = np.meshgrid(knots, 3 * np.arange(5, dtype=np.float32) / 16)
+    field = np.full((5, 5, 2), (dx, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    if dx == 657 / 256:
+        # The last segment reaches the target only at the excluded edge x=4.5.
+        assert np.isnan(got).all()
+        return
+
+    # The second segment is 30 times steeper than the first. The low-edge probe jumps back to 2.875.
+    expected = 0.5 if dx == 4 / 256 else 1 + (23 - 8) / 240
+    np.testing.assert_allclose(got, (expected, 0), rtol=0, atol=1e-5)
+    assert abs(np.interp(got[0], np.arange(5), knots) - dx) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("first", (16 / 128, 19 / 128))
+def test_subpixel_remap_monotone_cells_interior(first: float, transpose: bool) -> None:
+    # Only the first grid cycles. On the second the next full step lands inside the solution cell.
+    knots = np.cumsum([0, first, *([1 / 8] * 6), 9 / 8, 1 / 8], dtype=np.float32)
+    x, y = np.meshgrid(knots, np.arange(10, dtype=np.float32))
+    field = np.full((10, 10, 2), (79 / 256, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 6]
+    expected = 1 + (79 / 256 - 1 / 8) / (9 / 8)
+    np.testing.assert_allclose(got, (expected, 0), rtol=0, atol=1e-5)
+    assert abs(np.interp(6 + float(got[0]), np.arange(10), knots) - (knots[6] + 79 / 256)) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("mix", (False, True))
+def test_subpixel_remap_monotone_cells_both_axes(transpose: bool, mix: bool) -> None:
+    # Full steps cycle between 2.5 and 0.5 in X, but through 1.5, 2.5 and 4.5 in Y.
+    x, y = np.meshgrid(
+        np.array([0, 1, 4, 5, 8, 9], dtype=np.float32) / 4,
+        np.array([0, 15, 20, 21, 30, 33], dtype=np.float32) / 32,
+    )
+    dx, dy = 0.625, 45 / 64
+    if mix:
+        # Changing the source basis does not change either inverse coordinate.
+        x, y = x + y / 4, y + x / 4
+        dx, dy = dx + dy / 4, dy + dx / 4
+    field = np.full((6, 6, 2), (dx, dy), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    np.testing.assert_allclose(got, (1.5, 3 + 1 / 6), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_coupled_step_one_independent_axis(transpose: bool) -> None:
+    # X cycles through three cells while the change in shear alters Y at each crossing.
+    x, y = np.meshgrid(np.array([0, 15, 20, 21, 30, 33], dtype=np.float32) / 32, np.arange(6, dtype=np.float32) / 2)
+    y += np.array([0, 0, 1, 2, 1, 1], dtype=np.float32) / 8
+    field = np.full((6, 6, 2), (45 / 64, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    # At X=3+1/6 the vertical shear is (2-1/6)/8 and the Y slope is 1/2.
+    np.testing.assert_allclose(got, (3 + 1 / 6, -11 / 24), rtol=0, atol=1e-5)
+
+
+def test_subpixel_remap_coupled_step_retraces_diagonal() -> None:
+    knots = np.array([0, 1, 4, 5, 8], dtype=np.float32) / 4
+    x, y = np.meshgrid(knots, knots)
+    # Bend the far corner to break parallelism while preserving the diagonal cycle at 0.5 and 2.5.
+    pull_x, pull_y = x + y / 4, y + x / 4
+    pull_x[-1, -1] += 0.125
+    field = np.full((5, 5, 2), 0.625 * 1.25, dtype=np.float32)
+    got = _solve_xy(field, pull_x, pull_y)[0, 0]
+    np.testing.assert_allclose(got, (1.5, 1.5), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("bend", (False, True))
+def test_subpixel_remap_coupled_step(bend: bool, transpose: bool) -> None:
+    # The bent map first increases the residual while crossing x=2. The new cell solves Y exactly.
+    x, y = np.meshgrid(np.array([0, 1, 3, 5, 7], dtype=np.float32) / 8, np.arange(5, dtype=np.float32) / 2)
+    y += np.array([0, 0, 1, 7, 7] if bend else [0, 0, 1, 2, 3], dtype=np.float32) / 8
+    field = np.full((5, 5, 2), (0.25, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    np.testing.assert_allclose(got, (1.5, -0.125), rtol=0, atol=1e-5)
+    qx, qy = got.astype(np.float64) + (0, 2)
+    assert np.hypot((1 + 2 * (qx - 1)) / 8 - 0.25, qy / 2 + (qx - 1) / 8 - 1) <= 0.001
+
+
+def test_subpixel_route_grid_plateau(monkeypatch: pytest.MonkeyPatch) -> None:
+    grid = A.GridDistortion(num_steps=4, normalized=False, distort_range=(-1, 1), p=1)
+    x, y = fgeometric.generate_grid((4, 8), [1 / 16, 5 / 16, 7 / 128, 1 / 2, 1], [1.0] * 5, 4)
+    np.testing.assert_array_equal(x[2, :6], np.array([0, 8, 8, 48, 48, 55]) / 64)
+    monkeypatch.setattr(
+        grid,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    volume = np.broadcast_to(8 * np.arange(8, dtype=np.uint8)[None, None, :, None], (2, 4, 8, 1)).copy()
+    field = np.empty((2, 4, 8, 3), dtype=np.float32)
+    field[0], field[1] = (9 / 16, 0, 1), (1 / 16, 0, -2)
+    field[:, 0] = np.nan
+    result = A.Compose([grid], seed=137)(volume=volume, displacement3d=field)
+    np.testing.assert_array_equal(result["volume"][:, 2, 3, 0], (6, 6))
+    got = result["displacement3d"]
+    assert np.isnan(got[:, 0, 0]).all()
+    # The inverse lies on [2, 3]. Halving the new cell's step would enter the flat segment [3, 4].
+    np.testing.assert_allclose(got[:, 2, 0], ((2.7, 0, 1), (0.5, 0, -2)), rtol=0, atol=1e-5)
 
 
 def test_subpixel_route_monotone_cells(monkeypatch: pytest.MonkeyPatch) -> None:

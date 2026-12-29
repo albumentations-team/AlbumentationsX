@@ -293,8 +293,8 @@ class Perspective(DualTransform):
         This transformation creates a perspective effect by randomly moving the four corners of the image.
         The amount of movement is controlled by the 'scale' parameter.
 
-        When 'keep_size' is True, the output image will have the same size as the input image,
-        which may cause some parts of the transformed image to be cut off or padded.
+        The four sampled corners become the corners of the output. When 'keep_size' is True, that
+        rectangle is resized to the input size.
 
         When 'fit_output' is True, the transformation ensures that the entire transformed image is visible,
         which may result in a larger output image if keep_size is False.
@@ -496,10 +496,7 @@ class Perspective(DualTransform):
         )
         points = fgeometric.order_points(points)
 
-        matrix, max_width, max_height = fgeometric.compute_perspective_params(
-            points,
-            image_shape,
-        )
+        matrix, max_width, max_height = fgeometric.compute_perspective_params(points)
 
         if self.fit_output:
             matrix, max_width, max_height = fgeometric.expand_transform(
@@ -1063,12 +1060,7 @@ class Affine(BorderCopyInstances, DualTransform):
             matrix, output_shape = fgeometric.compute_affine_warp_output_shape(matrix, shape)
         warp: dict[str, Any] = {"matrix": matrix, "output_shape": output_shape}
         if include_bbox:
-            bbox_matrix = fgeometric.create_affine_transformation_matrix(
-                translate, shear, scale, rotate, fgeometric.center_bbox(shape)
-            )
-            if self.fit_output:
-                bbox_matrix, _ = fgeometric.compute_affine_warp_output_shape(bbox_matrix, shape)
-            warp["bbox_matrix"] = bbox_matrix
+            warp["bbox_matrix"] = fgeometric.pixel_to_bbox_matrix(matrix)
         return warp
 
 

@@ -972,9 +972,66 @@ def _solve_pull_step_2d(
     rx, ry = residual
     determinant = xx * yy - xy * yx
     stable = np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-    dx = (yy * rx - xy * ry) / determinant
-    dy = (xx * ry - yx * rx) / determinant
+    dx = np.divide(yy * rx - xy * ry, determinant, out=np.zeros_like(rx), where=stable)
+    dy = np.divide(xx * ry - yx * rx, determinant, out=np.zeros_like(ry), where=stable)
     return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
+
+
+def _classify_pull_quad_2d(
+    corners: _Point2D,
+    target: _Point2D,
+    right_edge: NDArray[np.bool_],
+    bottom_edge: NDArray[np.bool_],
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], _Coordinate]:
+    """Test strict convexity and target membership, leaving the two high image edges open."""
+    cx, cy = corners
+    ex, ey = np.roll(cx, -1, axis=0) - cx, np.roll(cy, -1, axis=0) - cy
+    turns = ex * np.roll(ey, -1, axis=0) - ey * np.roll(ex, -1, axis=0)
+    convex = np.asarray((turns > 0).all(axis=0) | (turns < 0).all(axis=0), dtype=np.bool_)
+    sides = ex * (target[1] - cy) - ey * (target[0] - cx)
+    sides *= np.sign(turns[0])
+    inside = (sides >= 0).all(axis=0)
+    inside &= ~(right_edge & (sides[1] == 0)) & ~(bottom_edge & (sides[2] == 0))
+    return convex, inside, turns
+
+
+def _inside_local_pull_quad_2d(
+    corners: _Point2D,
+    turns: _Coordinate,
+    position: _Point2D,
+    extent: _Point2D,
+    target: _Point2D,
+    right_edge: NDArray[np.bool_],
+    bottom_edge: NDArray[np.bool_],
+) -> NDArray[np.bool_]:
+    """Prove membership on a regular part of a folded or pinched bilinear cell."""
+    width, height = extent
+    u, v = position[0] / width, position[1] / height
+    # On the unit square the determinant is affine. Each turn is its value at
+    # the end of that side, starting at the top right. Limit the change over
+    # the smaller rectangle to half the determinant magnitude at the query.
+    slope_u, slope_v = turns[0] - turns[3], turns[2] - turns[3]
+    determinant = turns[3] + u * slope_u + v * slope_v
+    stable = np.abs(determinant) > np.float32(1e-8) * width * height
+    radius = np.abs(determinant) / (2 * (np.abs(slope_u) + np.abs(slope_v)))
+    u0, u1 = np.maximum(0, u - radius), np.minimum(1, u + radius)
+    v0, v1 = np.maximum(0, v - radius), np.minimum(1, v + radius)
+    horizontal = np.stack((u0, u1, u1, u0))
+    vertical = np.stack((v0, v0, v1, v1))
+
+    def restrict(values: _Coordinate) -> _Coordinate:
+        tl, tr, br, bl = values
+        upper = _interpolate_coordinate(tl, tr, horizontal)
+        lower = _interpolate_coordinate(bl, br, horizontal)
+        return _interpolate_coordinate(upper, lower, vertical)
+
+    convex, inside, _ = _classify_pull_quad_2d(
+        (restrict(corners[0]), restrict(corners[1])),
+        target,
+        right_edge & (u1 == 1),
+        bottom_edge & (v1 == 1),
+    )
+    return stable & convex & inside
 
 
 def _pull_cell_contains_target_2d(
@@ -1014,15 +1071,25 @@ def _pull_cell_contains_target_2d(
         return np.stack((tl, tr, br, bl))
 
     cx, cy = corners(map_x), corners(map_y)
-    ex, ey = np.roll(cx, -1, axis=0) - cx, np.roll(cy, -1, axis=0) - cy
-    turns = ex * np.roll(ey, -1, axis=0) - ey * np.roll(ex, -1, axis=0)
-    convex = (turns > 0).all(axis=0) | (turns < 0).all(axis=0)
-    sides = ex * (target[1] - cy) - ey * (target[0] - cx)
-    sides *= np.sign(turns[0])
-    inside = (sides >= 0).all(axis=0)
-    inside &= ~(right_edge & (sides[1] == 0)) & ~(bottom_edge & (sides[2] == 0))
-    # A seam can leave a known value at a pixel but no derivative or complete quadrilateral.
-    return np.where(convex, inside, exact)
+    convex, inside, turns = _classify_pull_quad_2d((cx, cy), target, right_edge, bottom_edge)
+    # A seam can leave a known value at a pixel but no complete quadrilateral.
+    accepted = np.where(convex, inside, exact)
+    local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
+    if local.any():
+        x0 = left[local] - 0.5 * (left[local] == 0)
+        y0 = top[local] - 0.5 * (top[local] == 0)
+        span_x = left[local] + 1 + 0.5 * right_edge[local] - x0
+        span_y = top[local] + 1 + 0.5 * bottom_edge[local] - y0
+        accepted[local] = _inside_local_pull_quad_2d(
+            (cx[:, local], cy[:, local]),
+            turns[:, local],
+            (x[local] - x0, y[local] - y0),
+            (span_x, span_y),
+            (target[0][local], target[1][local]),
+            right_edge[local],
+            bottom_edge[local],
+        )
+    return accepted
 
 
 _PullBounds = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
@@ -1164,14 +1231,17 @@ def _select_pull_trial_2d(
     return indices[selected]
 
 
-def _needs_pull_cell_search(jacobian: _PullJacobian2D, *, last_step: bool) -> NDArray[np.bool_]:
-    # A plateau can match both values exactly. Otherwise seek a sloped cell before
-    # requesting a singular update. Keep the full step on regular cells until the
-    # last opportunity to place a trial that Newton can still verify.
-    xx, xy, yx, yy = jacobian
-    flat = ((xx == 0) & (yx == 0)) | ((xy == 0) & (yy == 0))
-    det = xx * yy - xy * yx
-    return np.isfinite(det) & (flat | (last_step & (np.abs(det) > np.float32(1e-8))))
+def _stalled_pull_probes_2d(
+    origin: _Point2D,
+    probe: _Point2D,
+    shift: _Point2D,
+    shape: tuple[int, int],
+) -> NDArray[np.bool_]:
+    """An outside proposal must change the projected point to justify another probe."""
+    height, width = shape
+    new_x = np.clip(origin[0] + shift[0], -0.5, width - 0.5)
+    new_y = np.clip(origin[1] + shift[1], -0.5, height - 0.5)
+    return (new_x == probe[0]) & (new_y == probe[1]) & ~_inside_pull_map_2d(origin, shift, shape)
 
 
 def _newton_inverse_pull_map_2d(
@@ -1231,21 +1301,22 @@ def _newton_inverse_pull_map_2d(
         step = np.isfinite(error) & (error > 0) & ~done
         if not (step | retry).any():
             break
-        if allow_edge_probe and remaining:
-            search = step & _needs_pull_cell_search((xx, xy, yx, yy), last_step=remaining == 1)
-            found = _select_pull_trial_2d((map_x, map_y), (tx, ty), (ox, oy), (dx, dy), levels, search)
-            step[found], retry[found] = False, True
         jacobian = xx[step], xy[step], yx[step], yy[step]
         delta, stable = _solve_pull_step_2d(jacobian, (rx[step], ry[step]))
-        rows = active[step]
-        valid[rows] = stable
+        valid[active[step]] = stable
         dx[step] += delta[0]
         dy[step] += delta[1]
+        moving = step & valid[active]
         if not inside.all():
-            new_x = np.clip(ox + dx, -0.5, width - 0.5)
-            new_y = np.clip(oy + dy, -0.5, height - 0.5)
-            step &= inside | (new_x != x) | (new_y != y) | _inside_pull_map_2d((ox, oy), (dx, dy), map_x.shape)
-        keep = (step | retry) & valid[active]
+            moving &= inside | ~_stalled_pull_probes_2d((ox, oy), (x, y), (dx, dy), map_x.shape)
+        if allow_edge_probe and remaining:
+            # A finite singular cell or a stalled probe can hide a regular inverse elsewhere.
+            # Keep Newton on moving rows until the last opportunity to verify a joint trial.
+            search = step & (~moving | (remaining == 1)) & np.isfinite(xx * yy - xy * yx)
+            found = _select_pull_trial_2d((map_x, map_y), (tx, ty), (ox, oy), (dx, dy), levels, search)
+            valid[active[found]] = True
+            moving[found] = True
+        keep = moving | retry
         active = active[keep]
         shift[0][active], shift[1][active] = dx[keep], dy[keep]
     return shift, valid, converged

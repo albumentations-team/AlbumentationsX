@@ -673,7 +673,14 @@ def test_subpixel_remap_cross_row_update(transpose: bool) -> None:
 
 
 @pytest.mark.parametrize("plateau", (False, True))
-def test_subpixel_route_cross_row(monkeypatch: pytest.MonkeyPatch, plateau: bool) -> None:
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("tensor", (False, True))
+def test_subpixel_route_cross_row(
+    monkeypatch: pytest.MonkeyPatch,
+    plateau: bool,
+    dtype: type[np.generic],
+    tensor: bool,
+) -> None:
     # Supply a fixed map to exercise public slice dispatch independently of random map generation.
     transform = A.PiecewiseAffine(p=1)
     x, y = _cross_row_map(plateau=plateau)
@@ -683,12 +690,21 @@ def test_subpixel_route_cross_row(monkeypatch: pytest.MonkeyPatch, plateau: bool
         lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
     )
     volume = np.broadcast_to(16 * np.arange(5, dtype=np.uint8)[None, None, :, None], (2, 5, 5, 1)).copy()
-    field = np.empty((2, 5, 5, 3), dtype=np.float32)
+    field = np.empty((2, 5, 5, 3), dtype=dtype)
     field[0], field[1] = (5 / 8, 1 / 2, 1), (5 / 8, 1 / 2, -2)
     field[:, 0] = np.nan
-    result = A.Compose([transform], seed=137)(volume=volume, displacement3d=field)
+    original = field.copy()
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    result = A.Compose([transform], seed=137)(volume=volume, displacement3d=source)
     np.testing.assert_array_equal(result["volume"][:, 2, 1, 0], (4, 4))
     got = result["displacement3d"]
+    assert type(got) is type(source)
+    assert got.shape == source.shape
+    assert got.dtype == source.dtype
+    if tensor:
+        assert got.device.type == "cpu"
+        got = np.moveaxis(got.numpy(), 0, -1)
+    np.testing.assert_array_equal(field, original)
     assert np.isnan(got[:, 0, 0]).all()
     dx, dy = (2.5, 1) if plateau else (1.5, 0.5)
     np.testing.assert_allclose(got[:, 2, 0], ((dx, dy, 1), (dx, dy, -2)), rtol=0, atol=1e-5)
@@ -1103,6 +1119,114 @@ def test_subpixel_estimate_corner(root: float, reflected: bool) -> None:
         assert np.isnan(got).all()
 
 
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(
+    ("height", "scale", "dx", "dy"),
+    ((4, 0.3, 1 / 16, 11 / 16), (4, 0.25, 3 / 16, 0.75), (5, 0, 9 / 16, 1 / 16)),
+)
+def test_subpixel_remap_inverse_compression(
+    height: int,
+    scale: float,
+    dx: float,
+    dy: float,
+    transpose: bool,
+) -> None:
+    # The last half-cell folds for the compressed row. The interior pinch has zero width at y=3.
+    y, x = np.mgrid[:height, :8].astype(np.float32)
+    x[3] *= scale
+    field = np.full((9, 9, 2), (dx, dy), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 1]
+    # Y determines the row mixture independently. Invert its strictly increasing X knots.
+    knots = (1 - dy) * x[2].astype(np.float64) + dy * x[3].astype(np.float64)
+    expected = np.interp(1 + dx, knots, np.arange(8)) - 1
+    np.testing.assert_allclose(got, (expected, dy), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("offset", (-1 / 4096, 0, 1 / 4096))
+def test_subpixel_remap_inverse_open_edge(offset: float, transpose: bool) -> None:
+    y, x = np.mgrid[:4, :8].astype(np.float32)
+    x[3] *= 0.25
+    # At y=2.5 the X scale is 5/8. The excluded edge x=7.5 maps to 4.6875.
+    field = np.full((9, 9, 2), (3.6875 + offset, 0.5), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 1]
+    if offset < 0:
+        np.testing.assert_allclose(got, (6.5 + offset / 0.625, 0.5), rtol=0, atol=1e-5)
+    else:
+        assert np.isnan(got).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("epsilon", (0, 2**-20, 2**-14))
+@pytest.mark.parametrize("dx", (2.5, 4.75, 5.0))
+def test_subpixel_remap_inverse_shear(dx: float, epsilon: float, transpose: bool) -> None:
+    y, x = np.mgrid[:5, :5].astype(np.float32)
+    # The initial estimate hits a strip with nonzero columns and determinant epsilon/1024.
+    # X - 1024*Y = x - g(x) = 5/8 has its only root at x=1.5, outside that strip.
+    shear = np.array([0, 0.75, 1, 2 - epsilon, 2.75 - epsilon], dtype=np.float32)
+    field = np.full((9, 9, 2), (dx, (dx - 0.625) / 1024), dtype=np.float32)
+    got = _solve_xy(field, x + y, (shear + y) / 1024, transpose=transpose)[1, 0]
+    if dx < 5:
+        np.testing.assert_allclose(got, (1.5, dx - 1.5), rtol=0, atol=1e-5)
+    else:
+        assert np.isnan(got).all()
+
+
+def _turning_pull_map() -> tuple[np.ndarray, np.ndarray]:
+    # Rows are consecutive rays around (2, 2). The initial step and the corner probe
+    # both point outward, although the last sector contains valid inverse points.
+    radius = 1 + np.arange(5, dtype=np.float32) / 4
+    x = 2 + radius * np.array([1, 1, 0, -1, 0], dtype=np.float32)[:, None]
+    y = 2 + radius * np.array([0, 0.25, 1, 0, -1], dtype=np.float32)[:, None]
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("endpoint", (-0.625, -0.5, 1, 4.25, 4.5))
+def test_subpixel_remap_inverse_corner(endpoint: float, transpose: bool) -> None:
+    x, y = _turning_pull_map()
+    field = np.full((5, 5, 2), (-1, -(1 + endpoint / 4)), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    if -0.5 <= endpoint < 4.5:
+        np.testing.assert_allclose(got, (endpoint, 4), rtol=0, atol=1e-5)
+    else:
+        assert np.isnan(got).all()
+
+
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("tensor", (False, True))
+def test_subpixel_route_inverse_corner(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: type[np.generic],
+    tensor: bool,
+) -> None:
+    transform = A.PiecewiseAffine(p=1)
+    x, y = _turning_pull_map()
+    monkeypatch.setattr(
+        transform,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    image = np.arange(25, dtype=np.uint8).reshape(5, 5, 1)
+    field = np.full((5, 5, 2), np.nan, dtype=dtype)
+    # P(0, 0) = (3, 2). P(1.5, 3.5) is halfway between the last two rays at radius 1.375.
+    field[2, 3] = (-1.6875, -0.6875)
+    original = field.copy()
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    result = A.Compose([transform], seed=137)(image=image, displacement=source)
+    assert result["image"][0, 0, 0] == 13
+    got = result["displacement"]
+    assert type(got) is type(source)
+    assert got.shape == source.shape
+    assert got.dtype == source.dtype
+    if tensor:
+        assert got.device.type == "cpu"
+        got = np.moveaxis(got.numpy(), 0, -1)
+    np.testing.assert_array_equal(field, original)
+    np.testing.assert_array_equal(got[0, 0], (1.5, 3.5))
+    assert np.isnan(got[-1, -1]).all()
+
+
 def test_subpixel_estimate_invalid() -> None:
     y, x = np.mgrid[:8, :8].astype(np.float32)
     field = np.zeros((8, 8, 2), dtype=np.float32)
@@ -1159,6 +1283,34 @@ def test_nonlinear_pull_map_transforms_local_vectors_and_finite_displacements() 
 
     assert vector_result[1, 4, 0] == pytest.approx(4.0, abs=0.05)
     assert displacement_result[1, 4, 0] == pytest.approx(5.0, abs=2e-3)
+
+
+@pytest.mark.parametrize("shift", (15, 16))
+@pytest.mark.parametrize("dtype", (torch.float16, torch.float32))
+def test_subpixel_route_elastic_storage(monkeypatch: pytest.MonkeyPatch, shift: int, dtype: torch.dtype) -> None:
+    # At the origin the cubic lattice contributes exactly shift. At the distant endpoint
+    # it contributes zero, so the returned X is 65519 or 65520 before storage.
+    control = np.zeros((4, 4, 2), dtype=np.float32)
+    control[:, :3, 0] = shift
+    transform = A.ElasticTransform(displacement_range=(0.25, 0.25), control_grid_shape=(4, 4), p=1)
+    monkeypatch.setattr(
+        transform,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(
+            params={"control_coefficients": control.tolist(), "displacement_magnitude": 0.25},
+        ),
+    )
+    field = torch.empty((3, 2, 65, 65), dtype=dtype)
+    field[0], field[1], field[2] = 65504, 0.25, -2
+    volume = np.zeros((2, 65, 65, 1), dtype=np.uint8)
+    got = A.Compose([transform], seed=137)(volume=volume, displacement3d=field)["displacement3d"]
+    assert got.dtype == dtype
+    assert got.shape == field.shape
+    if dtype == torch.float16 and shift == 16:
+        assert torch.isnan(got[:, :, 0, 0]).all()
+    else:
+        expected = 65504 if dtype == torch.float16 else 65504 + shift
+        np.testing.assert_array_equal(got[:, 0, 0, 0].numpy(), (expected, 0.25, -2))
 
 
 def test_elastic_control_model_keeps_computable_2d_endpoints_outside_output_grid() -> None:

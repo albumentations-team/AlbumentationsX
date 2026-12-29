@@ -35,8 +35,9 @@ from albumentations.core.type_definitions import ImageUInt8
 # OpenCV 5 matrices hold at most this many channels.
 CV2_MAX_CHANNELS = get_opencv_max_channels()
 
-# Iterate over short lists directly. Bound temporary memory independently of grid size.
+# Sparse lookups can scan all holes for one point.
 _DIRECT_LOOP_LIMIT = 11
+# Dense blocks compare at most this many pairs, or one hole against a longer point list.
 _MAX_HOLE_COMPARISONS = 512 * 1024
 _MAX_SPARSE_MASK_POINTS = 16
 # The half-pixel shift is exact for integer edges in (-2**52, 2**52].
@@ -632,7 +633,7 @@ def _wide_frame_pixels(keypoints: np.ndarray, shape: tuple[int, ...]) -> np.ndar
     if xy.dtype.kind in "iu":
         # Unsigned centers above the signed index range wrap to negative (outside).
         return xy.astype(np.intp, copy=False)
-    # Keep the fractional part in a private buffer. Never cast NaNs or overflow an index.
+    # Use a private buffer for rounding. The caller rejects out-of-frame indices before mask lookup.
     fraction = np.array(xy, dtype=np.promote_types(xy.dtype, np.float64), order="C")
     fraction[~((fraction >= -0.5) & (fraction < 2.0**63))] = -1
     lower = np.floor(fraction)
@@ -669,8 +670,9 @@ def _pixel_bounds(holes: np.ndarray, shape: tuple[int, ...] | None) -> list[list
     bounds: list[list[int]] = holes.tolist()
     if shape is not None:
         for box in bounds:
-            if min(box) < 0:
+            if box[0] < 0 or box[2] < 0:
                 box[0], box[2], _ = slice(box[0], box[2]).indices(shape[1])
+            if box[1] < 0 or box[3] < 0:
                 box[1], box[3], _ = slice(box[1], box[3]).indices(shape[0])
     return bounds
 
@@ -743,19 +745,24 @@ def _filter_keypoints_in_holes(
         return _filter_sparse_keypoints(keypoints, holes, shape)
 
     dtype = np.promote_types(keypoints.dtype, np.float32)
-    extent = max(shape[:2]) if shape is not None else max(-int(holes.min()), int(holes.max()))
-    # Once adjacent floating-point values are a pixel apart, use exact indices instead.
-    if extent >= 1 << np.finfo(dtype).nmant:
+    edges = holes.T.astype(dtype, order="C")
+    lower = edges.item(edges.argmin())
+    upper = edges.item(edges.argmax())
+    extent = max(shape[:2]) if shape is not None else max(-lower, upper)
+    # Even float32 represents every half pixel below 2**23. Check wider types only for larger extents.
+    if extent >= 2**23 and extent >= 1 << np.finfo(dtype).nmant:
         return _filter_sparse_keypoints(keypoints, holes, shape)
 
     xy = keypoints.T[:2].astype(dtype, order="C", copy=False)
-    edges = holes.T.astype(dtype, order="C")
     edges -= 0.5
     if shape is not None:
         height, width = shape[:2]
-        xmax, ymax = np.fmax.reduce(xy, axis=1).tolist()
-        # Interior points need no clipping unless a slice counts from the far edge.
-        if holes.min() < 0 or xmax + 0.5 >= width or ymax + 0.5 >= height:
+        # Only inspect point coordinates when a nonnegative hole can reach the frame edge.
+        clip = lower < 0
+        if not clip and upper >= min(width, height):
+            xmax, ymax = np.fmax.reduce(xy, 1).tolist()
+            clip = xmax + 0.5 >= width or ymax + 0.5 >= height
+        if clip:
             limits = np.array([width, height] * 2, dtype=dtype)[:, None]
             np.add(edges, limits, out=edges, where=holes.T < 0)
             limits -= 0.5
@@ -772,7 +779,7 @@ def _filter_keypoints_in_holes(
             covered |= _covered_by_holes(xy, edges[:, start : start + block_size])
     # compress would copy a strided input in full before selecting the visible rows.
     keep = ~covered
-    return keypoints.compress(keep, axis=0) if keypoints.flags.c_contiguous else keypoints[keep]
+    return keypoints.compress(keep, 0) if keypoints.flags.c_contiguous else keypoints[keep]
 
 
 @handle_empty_array("bboxes")

@@ -1340,6 +1340,9 @@ def test_dropout_visibility_scalar_and_vector(dtype: type[np.floating], transpos
 
     # Cross the direct-loop limit independently for points and rectangles.
     tiled = np.tile(holes, (6, 1))
+    # A positive stop of 3 reaches the shorter side only. The point at 2.5 belongs to the last pixel.
+    positive = np.tile(literal, (12, 1))
+    frame = (3, 5) if transpose else (5, 3)
     for rows in (points, points[:12], points[:11], points[:2], *(points[i : i + 1] for i in range(len(xs)))):
         visible = fdropout.mask_dropout_keypoints(rows, mask)
         np.testing.assert_array_equal(visible, rows[rows[:, 2] < 2], strict=True)
@@ -1347,6 +1350,10 @@ def test_dropout_visibility_scalar_and_vector(dtype: type[np.floating], transpos
         assert fdropout.mask_dropout_keypoints(rows, mask[:0]).shape == (0, 3)
         direct = fdropout.filter_keypoints_in_holes(rows, literal)
         np.testing.assert_array_equal(direct, rows[~np.isin(rows[:, 2], [2, 3])], strict=True)
+        interior = fdropout._filter_keypoints_in_holes(rows, positive, shape=(5, 5))
+        np.testing.assert_array_equal(interior, direct, strict=True)
+        at_edge = fdropout._filter_keypoints_in_holes(rows, positive, shape=frame)
+        np.testing.assert_array_equal(at_edge, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)
         for rectangles in (holes[:1], holes, tiled[:11], tiled):
             outside = fdropout._filter_keypoints_in_holes(rows, rectangles, shape=mask.shape)
             np.testing.assert_array_equal(outside, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)

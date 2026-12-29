@@ -594,7 +594,6 @@ class Rotate(BorderCopyInstances, DualTransform):
             out_params = {"x_min": -1, "x_max": -1, "y_min": -1, "y_max": -1}
 
         center = fgeometric.center(image_shape)
-        bbox_center = fgeometric.center_bbox(image_shape)
 
         translate: dict[str, int] = {"x": 0, "y": 0}
         shear: dict[str, float] = {"x": 0, "y": 0}
@@ -608,15 +607,8 @@ class Rotate(BorderCopyInstances, DualTransform):
             rotate,
             center,
         )
-        bbox_matrix = fgeometric.create_affine_transformation_matrix(
-            translate,
-            shear,
-            scale,
-            rotate,
-            bbox_center,
-        )
         out_params["matrix"] = matrix
-        out_params["bbox_matrix"] = bbox_matrix
+        out_params["bbox_matrix"] = fgeometric.pixel_to_bbox_matrix(matrix)
 
         return SampledParams(params=out_params)
 

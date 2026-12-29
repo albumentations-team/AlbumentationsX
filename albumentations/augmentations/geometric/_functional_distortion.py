@@ -50,7 +50,7 @@ def generate_inverse_distortion_map(
     outputs = np.flatnonzero((cols >= 0) & (cols < width) & (rows >= 0) & (rows < height))
 
     owner = np.full(height * width, -1, dtype=np.int32)
-    owner[rows[outputs] * width + cols[outputs]] = outputs
+    owner[(rows[outputs] * width + cols[outputs]).astype(np.intp)] = outputs
 
     missing = (owner < 0).reshape(height, width)
     if outputs.size and missing.any():

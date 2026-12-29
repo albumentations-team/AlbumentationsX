@@ -1186,24 +1186,40 @@ def _pull_cell_trial_2d(
     m = rx * dy - ry * dx
     du, dv = bx * dy - by * dx, dx * cy - dy * cx
     ru, rv = rx * cy - ry * cx, bx * ry - by * rx
-    # Both quadratics have the same discriminant. Choose the orientation at the cell
-    # center and use the conjugate when subtraction would cancel significant digits.
-    det = np.copysign(np.sqrt((j - m) ** 2 + 4 * du * ru), j + (du + dv) / 2)
-
-    def root(a: _Coordinate, b: _Coordinate, r: _Coordinate) -> _Coordinate:
-        return np.where(b * det >= 0, 2 * r / (b + det), (det - b) / (2 * a))
-
-    u, v = root(du, j - m, ru), root(dv, j + m, rv)
+    # The sign of the common square root pairs the two coordinates of each inverse.
+    center = j + (du + dv) / 2
+    det = np.copysign(np.sqrt((j - m) ** 2 + 4 * du * ru), center)
+    stable = np.isfinite(det) & (np.abs(det) > np.float32(1e-8))
     height, width = map_x.shape
-    usable = (
-        np.isfinite(det)
-        & (np.abs(det) > np.float32(1e-8))
-        & (u >= -0.5 * (left == 0))
-        & np.where(left == width - 2, u < 1.5, u <= 1)
-        & (v >= -0.5 * (top == 0))
-        & np.where(top == height - 2, v < 1.5, v <= 1)
-    )
-    return u, v, usable
+
+    def root(a: _Coordinate, b: _Coordinate, r: _Coordinate, signed_det: _Coordinate) -> _Coordinate:
+        # Use the conjugate to avoid cancellation. A linear equation has only this branch.
+        conjugate = b * signed_det >= 0
+        numerator = np.where(conjugate, 2 * r, signed_det - b)
+        denominator = np.where(conjugate, b + signed_det, 2 * a)
+        return np.divide(numerator, denominator, out=np.full_like(r, np.nan), where=denominator != 0)
+
+    def trial(signed_det: _Coordinate) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
+        u = root(du, j - m, ru, signed_det)
+        v = root(dv, j + m, rv, signed_det)
+        inside = (
+            (u >= -0.5 * (left == 0))
+            & np.where(left == width - 2, u < 1.5, u <= 1)
+            & (v >= -0.5 * (top == 0))
+            & np.where(top == height - 2, v < 1.5, v <= 1)
+        )
+        return u, v, inside
+
+    u, v, inside = trial(det)
+    # J = center + du*(u - 0.5) + dv*(v - 0.5). Even in the outer half-pixels
+    # each offset is at most one, so only these cells can have an opposite orientation.
+    retry = stable & ~inside & (np.abs(center) <= np.abs(du) + np.abs(dv))
+    if retry.any():
+        other_u, other_v, other_inside = trial(-det)
+        use = retry & other_inside
+        u[use], v[use] = other_u[use], other_v[use]
+        inside |= use
+    return u, v, stable & inside
 
 
 def _select_pull_trial_2d(
@@ -1310,9 +1326,9 @@ def _newton_inverse_pull_map_2d(
         if not inside.all():
             moving &= inside | ~_stalled_pull_probes_2d((ox, oy), (x, y), (dx, dy), map_x.shape)
         if allow_edge_probe and remaining:
-            # A finite singular cell or a stalled probe can hide a regular inverse elsewhere.
-            # Keep Newton on moving rows until the last opportunity to verify a joint trial.
-            search = step & (~moving | (remaining == 1)) & np.isfinite(xx * yy - xy * yx)
+            # A finite value can have an unavailable derivative at a seam. Search a separate
+            # complete cell without using that derivative or retrying a missing map value.
+            search = step & (~moving | (remaining == 1))
             found = _select_pull_trial_2d((map_x, map_y), (tx, ty), (ox, oy), (dx, dy), levels, search)
             valid[active[found]] = True
             moving[found] = True

@@ -772,22 +772,92 @@ def test_subpixel_remap_inverse_cell_joint_step(transpose: bool) -> None:
     np.testing.assert_allclose(got, (3, 2.5), rtol=0, atol=1e-5)
 
 
-@pytest.mark.parametrize("transpose", (False, True))
-@pytest.mark.parametrize("mirror", (False, True))
-@pytest.mark.parametrize("missing", (None, 0, 4))
-def test_subpixel_remap_inverse_cell_support(missing: int | None, mirror: bool, transpose: bool) -> None:
-    # The initial estimate is on a plateau. Only knots 3 and 4 contribute to the inverse at x=3.5.
+def _plateau_support_map(missing: tuple[int, int] | None) -> tuple[np.ndarray, np.ndarray]:
     x, y = np.meshgrid(np.array([0, 0, 0.25, 0.5, 1.25, 1.25, 1.5], dtype=np.float32), np.arange(5, dtype=np.float32))
     if missing is not None:
-        x[2, missing] = np.nan
+        x[missing] = np.nan
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("mirror", (False, True))
+@pytest.mark.parametrize("missing", (None, (2, 0), (3, 5), (2, 4), (2, 5)))
+def test_subpixel_remap_inverse_cell_support(missing: tuple[int, int] | None, mirror: bool, transpose: bool) -> None:
+    # At (4.5, 2) row 3 affects only the derivative. The inverse at (3.5, 2) needs no part of column 5.
+    x, y = _plateau_support_map(missing)
     if mirror:
         x = x[:, ::-1].copy()
     field = np.full((5, 7, 2), (5 / 8, 0), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[2, 4 if mirror else 2]
-    if missing == 4:
+    if missing in ((2, 4), (2, 5)):
         assert np.isnan(got).all()
     else:
         np.testing.assert_array_equal(got, (-1.5 if mirror else 1.5, 0))
+
+
+def _folded_edge_map(*, plateau: bool) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[0, 20, 31], [0, 20, 31], [16, 20, 23]], dtype=np.float32) / 32
+    if plateau:
+        x[:, -1] = 5 / 8
+    return x, np.indices(x.shape, dtype=np.float32)[0] / 4
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("mirror", (False, True))
+@pytest.mark.parametrize("plateau", (False, True))
+@pytest.mark.parametrize(("dx", "dy"), ((9 / 16, 1 / 2), (21 / 32, 19 / 32), (21 / 32, 5 / 8)))
+def test_subpixel_remap_inverse_cell_folded_edge(
+    dx: float,
+    dy: float,
+    plateau: bool,
+    mirror: bool,
+    transpose: bool,
+) -> None:
+    x, y = _folded_edge_map(plateau=plateau)
+    field = np.full((*x.shape, 2), (dx, dy), dtype=np.float32)
+    grid = x[:, ::-1].copy() if mirror else x
+    got = _solve_xy(field, grid, y, transpose=transpose)[0, -1 if mirror else 0]
+    if dy == 5 / 8:
+        assert np.isnan(got).all()
+        return
+    # Y fixes the row. Beyond the fold at y=2.25 only the first interval still spans the target.
+    knots = x[1].astype(np.float64) + (4 * dy - 1) * (x[2] - x[1])
+    assert knots[0] != knots[1] and (knots[0] + knots[1]) / 2 == dx
+    sign = -1 if mirror else 1
+    np.testing.assert_allclose(got, (sign * 0.5, 4 * dy), rtol=0, atol=1e-5)
+    qx, qy = got.astype(np.float64)
+    px = (1 - sign * qx) * (qy - 1) / 2 + sign * qx * 5 / 8
+    assert np.hypot(px - dx, qy / 4 - dy) <= 0.001
+
+
+def _folded_corner_map() -> tuple[np.ndarray, np.ndarray]:
+    a, b = [0, 16, 16, 16, 32], [24, 24, 24, 23, 25]
+    x = np.array([b, b, a, b], dtype=np.float32) / 32
+    return x, np.indices(x.shape, dtype=np.float32)[0] / 2
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("dx", "dy"), ((3 / 4, 3 / 8), (95 / 128, 5 / 8), (3 / 4, 5 / 8), (97 / 128, 5 / 8)))
+def test_subpixel_remap_inverse_cell_folded_corner(dx: float, dy: float, transpose: bool) -> None:
+    x, y = _folded_corner_map()
+    field = np.full((*x.shape, 2), (dx, dy), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    # The estimate x=2*dx lands on a plateau. At y=3.25 the last two knots are 99/128 and 93/128.
+    expected = 3.5 if dy == 3 / 8 else 3 + (99 - 128 * dx) / 6
+    np.testing.assert_allclose(got, (expected, 2 * dy), rtol=0, atol=1e-5)
+    qx, shift_y = got.astype(np.float64)
+    left, right = x[2, 3:] + shift_y * (x[3, 3:] - x[2, 3:])
+    assert np.hypot(left + (qx - 3) * (right - left) - dx, shift_y / 2 - dy) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_folded_coupled(transpose: bool) -> None:
+    x, y = _folded_corner_map()
+    # Both eliminations are quadratic. At x=3.5 the Y offsets cancel and X is 3/4 on both rows.
+    y[:, 3:] += np.array([-1, 1], dtype=np.float32) / 64
+    field = np.full((*x.shape, 2), (3 / 4, 5 / 8), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    np.testing.assert_allclose(got, (3.5, 1.25), rtol=0, atol=1e-5)
 
 
 @pytest.mark.parametrize("transpose", (False, True))
@@ -810,6 +880,62 @@ def test_subpixel_remap_inverse_cell_overlapping_rows(transpose: bool) -> None:
     got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
     # The estimate x=29.5 is flat. The interval [58, 59] maps to [7.25, 7.5].
     np.testing.assert_array_equal(got, (58.5, 0))
+
+
+@pytest.mark.parametrize("case", ("derivative", "edge", "plateau", "corner"))
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("tensor", (False, True))
+def test_subpixel_route_inverse_cell_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    dtype: type[np.generic],
+    tensor: bool,
+) -> None:
+    if case == "derivative":
+        x, y = _plateau_support_map((3, 5))
+        origin, offset, expected = (2, 2), (5 / 8, 0), (1.5, 0)
+        source_row, pixel, ramp = 2, origin, 4
+    elif case == "corner":
+        x, y = _folded_corner_map()
+        origin, offset, expected = (2, 0), (3 / 4, 5 / 8), (3.5, 1.25)
+        source_row, pixel, ramp = 1, (0, 0), 12
+    else:
+        x, y = _folded_edge_map(plateau=case == "plateau")
+        origin, offset, expected = (0, 0), (21 / 32, 19 / 32), (0.5, 19 / 8)
+        source_row, pixel, ramp = 0, (0, 1), 10
+
+    transform = A.PiecewiseAffine(p=1)
+    monkeypatch.setattr(
+        transform,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    row = 16 * np.arange(x.shape[1], dtype=np.uint8)
+    volume = np.broadcast_to(row[None, None, :, None], (2, *x.shape, 1)).copy()
+    field = np.empty((2, *x.shape, 3), dtype=dtype)
+    field[0], field[1] = (*offset, 1), (*offset, -2)
+    original = field.copy()
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    compose = A.Compose([transform], seed=137)
+    result = compose(volume=volume, displacement3d=source)
+    np.testing.assert_array_equal(result["volume"][:, pixel[0], pixel[1], 0], (ramp, ramp))
+    got = result["displacement3d"]
+    assert type(got) is type(source)
+    assert got.shape == source.shape
+    assert got.dtype == source.dtype
+    if tensor:
+        assert got.device.type == "cpu"
+        got = np.moveaxis(got.numpy(), 0, -1)
+    np.testing.assert_array_equal(field, original)
+    np.testing.assert_array_equal(got[:, origin[0], origin[1]], ((*expected, 1), (*expected, -2)))
+
+    # Remove the contributing row on just one plane. Both containers share the field's storage.
+    field[0, source_row] = np.nan
+    masked = compose(volume=volume, displacement3d=source)["displacement3d"]
+    if tensor:
+        masked = np.moveaxis(masked.numpy(), 0, -1)
+    assert np.isnan(masked[0, origin[0], origin[1]]).all()
+    np.testing.assert_array_equal(masked[1, origin[0], origin[1]], (*expected, -2))
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:

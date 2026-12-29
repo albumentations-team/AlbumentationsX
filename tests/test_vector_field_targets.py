@@ -365,12 +365,7 @@ def _full_frame_grid_elastic_pull_map(generated_mesh: Any, height: int, width: i
     map_y = np.full_like(map_x, np.nan)
     owner = np.full((height, width), -1, dtype=np.int32)
     geometry = prepare_grid_elastic_geometry(generated_mesh)
-    for cell_index, matrix, contour in zip(
-        geometry.owners,
-        geometry.matrices,
-        geometry.destination_contours,
-        strict=True,
-    ):
+    for piece, (matrix, contour) in enumerate(zip(geometry.matrices, geometry.destination_contours, strict=True)):
         inverse = np.linalg.inv(np.asarray(matrix, dtype=np.float32)).astype(np.float32)
         source_x, source_y, finite = _project_points_2d(inverse, output_x, output_y)
         cell_mask = np.zeros((height, width), dtype=np.uint8)
@@ -378,22 +373,36 @@ def _full_frame_grid_elastic_pull_map(generated_mesh: Any, height: int, width: i
         active = (cell_mask != 0) & finite
         map_x[active] = source_x[active]
         map_y[active] = source_y[active]
-        owner[active] = cell_index
+        owner[active] = piece
     return geometric_transforms._mark_pull_map_seams(map_x, map_y, owner)
 
 
-def test_grid_elastic_pull_map_marks_the_fold_of_a_split_cell() -> None:
+@pytest.mark.parametrize(
+    "mesh",
+    [
+        # A concave cell: the two triangles meet along the diagonal without overlapping.
+        [0, 0, 40, 40, 0, 0, 40, 0, 10, 20, 0, 40],
+        # The third corner crosses the left edge, so one triangle covers part of the other.
+        [20, 20, 60, 60, 20, 20, 60, 20, 10, 60, 20, 60],
+    ],
+    ids=["concave", "folded"],
+)
+def test_grid_elastic_pull_map_never_differentiates_across_triangles(mesh: list[int]) -> None:
+    from albumentations.augmentations.geometric._functional_grid import prepare_grid_elastic_geometry
     from albumentations.augmentations.geometric.transforms import _grid_elastic_pull_map
 
-    # The third corner crosses the left edge, so one triangle of the cell covers part of the other.
-    mesh = np.array([[20, 20, 60, 60, 20, 20, 60, 20, 10, 60, 20, 60]], dtype=np.float32)
+    cells = np.array([mesh], dtype=np.float32)
+    pieces = [np.linalg.inv(matrix)[:2, :2] for matrix in prepare_grid_elastic_geometry(cells).matrices]
 
-    map_x, map_y = _grid_elastic_pull_map(mesh, 80, 80)
+    map_x, map_y = _grid_elastic_pull_map(cells, 80, 80)
 
-    for source in (map_x, map_y):
-        for axis in (0, 1):
-            # The steepest triangle moves five source pixels per output pixel; the fold jumps by more than twenty.
-            assert np.nanmax(np.abs(np.diff(source, axis=axis))) < 6
+    jacobians = np.stack([np.gradient(source, axis=axis) for source in (map_x, map_y) for axis in (1, 0)], axis=-1)
+    jacobians = jacobians[np.isfinite(jacobians).all(axis=-1)]
+    matches = [np.isclose(jacobians, piece.ravel(), atol=1e-4).all(axis=-1) for piece in pieces]
+    assert np.logical_or.reduce(matches).all()
+    # The covered sliver of the folded cell keeps few samples; the rest of the cell must stay finite.
+    assert len(jacobians) > 400
+    assert all(match.any() for match in matches)
 
 
 @pytest.mark.parametrize("grid", [(2, 2), (4, 3), (6, 6)])

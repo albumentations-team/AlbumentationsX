@@ -661,6 +661,42 @@ def test_grid_elastic_rectangular_recovery(mocker, strict):
     assert_contract_values_equal(data, original)
 
 
+@pytest.mark.parametrize(
+    ("shape", "grid", "seed", "repeated_vertex"),
+    [
+        pytest.param((5, 2), (3, 2), 0, (0, 3), id="left"),
+        pytest.param((5, 2), (3, 2), 1, (2, 3), id="right"),
+        pytest.param((2, 5), (2, 3), 137, (3, 0), id="top"),
+        pytest.param((2, 5), (2, 3), 1, (3, 2), id="bottom"),
+    ],
+)
+def test_grid_elastic_keeps_collapsed_edge_fixed(shape, grid, seed, repeated_vertex):
+    pipeline = A.ReplayCompose([A.GridElasticDeform(grid, magnitude=1, p=1)], seed=seed)
+    result = pipeline(image=np.ones(shape, dtype=np.uint8))
+    mesh = _grid_elastic_mesh(result)
+    assert mesh.shape == (6, 12)
+
+    source = mesh[:, [0, 1, 2, 1, 2, 3, 0, 3]].reshape(-1, 2)
+    destination = mesh[:, 4:].reshape(-1, 2)
+    # Two collapsed cells each contribute two corners, and two surviving cells contribute one each.
+    assert np.count_nonzero(np.all(source == repeated_vertex, axis=1)) == 6
+    height, width = shape
+    x, y = source.T
+    perimeter = (x == 0) | (x == width) | (y == 0) | (y == height)
+    np.testing.assert_array_equal(destination[perimeter], source[perimeter])
+    assert np.any(destination[~perimeter] != source[~perimeter])
+
+
+@pytest.mark.parametrize(("shape", "grid"), [((5, 1), (3, 2)), ((1, 5), (2, 3))])
+def test_grid_elastic_single_pixel_axis_has_no_interior_vertices(shape, grid):
+    image = np.arange(5, dtype=np.uint8).reshape(shape)
+    ones = np.ones(shape, dtype=np.uint8)
+    pipeline = A.Compose([A.GridElasticDeform(grid, magnitude=1, p=1)], seed=0)
+    result = pipeline(image=image.copy(), mask=ones.copy())
+    np.testing.assert_array_equal(result["image"], image, strict=True)
+    np.testing.assert_array_equal(result["mask"], ones, strict=True)
+
+
 @pytest.mark.parametrize("legacy_replay", [False, True], ids=["sampled", "legacy-replay"])
 def test_grid_elastic_shares_cell_matrices_across_targets(mocker, legacy_replay):
     image = np.arange(12 * 16, dtype=np.uint8).reshape(12, 16)

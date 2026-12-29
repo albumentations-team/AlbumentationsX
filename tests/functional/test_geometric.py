@@ -1263,3 +1263,13 @@ def test_direct_remapping_never_returns_a_false_origin(warp) -> None:
         assert not (result == 0).all(axis=1).any()
         if isinstance(warp, A.PixelSpread):
             assert np.abs(result - keypoints).max() <= 6
+
+
+def test_remap_keypoints_keeps_visible_points_next_to_a_flipped_scaled_border() -> None:
+    height, width = 64, 64
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    keypoints = np.array([(61.5, 20.0), (70.0, 30.0)], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints(keypoints, 63 - 4 * x, y, (height, width))
+
+    np.testing.assert_allclose(result, [(0.375, 20), (-1.75, 30)], atol=1e-3)

@@ -748,15 +748,15 @@ def _refine_remapped_keypoints(
     map_x: np.ndarray,
     map_y: np.ndarray,
     iterations: int = 5,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Solve map(p) = source by Newton steps on the bilinearly interpolated maps, starting at the estimates.
 
     A point keeps the position with the smallest residual, so a fold or a source that no output pixel
-    samples never ends up further from its source than the estimate.
+    samples never ends up further from its source than the estimate. Also returns that residual per point.
     """
     height, width = map_x.shape[:2]
     if height < 2 or width < 2:
-        return estimates
+        return estimates, np.zeros(len(estimates))
     maps = (map_x.ravel(), map_y.ravel())
     corners = np.array((0, 1, width, width + 1))[:, None]
     # Keypoints are valid up to half a pixel outside the pixel centers; edge cells extrapolate there.
@@ -794,7 +794,7 @@ def _refine_remapped_keypoints(
         active = active[unsolved]
         points[active] = np.minimum(np.maximum(current[unsolved] - delta.T[unsolved], -0.5), limit)
 
-    return best
+    return best, best_error
 
 
 @handle_empty_array("keypoints")
@@ -842,7 +842,7 @@ def remap_keypoints_via_mask(
         new_keypoints[:, axis] = (
             target_sum[labels] / target_count[labels] + visible[:, axis] - source_sum[labels] / source_count[labels]
         )
-    new_keypoints[:, :2] = _refine_remapped_keypoints(new_keypoints[:, :2], visible[:, :2], map_x, map_y)
+    new_keypoints[:, :2], _ = _refine_remapped_keypoints(new_keypoints[:, :2], visible[:, :2], map_x, map_y)
     return new_keypoints
 
 
@@ -893,22 +893,46 @@ def remap_keypoints(
     y_idx = np.clip(np.rint(sources[:, 1]), 0, height - 1).astype(np.intp)
     inv_map_x, inv_map_y = generate_inverse_distortion_map(map_x, map_y, image_shape[:2])
     nearest = np.column_stack([inv_map_x[y_idx, x_idx], inv_map_y[y_idx, x_idx]])
-    points = _refine_remapped_keypoints(nearest, sources, map_x, map_y)
+    points, error = _refine_remapped_keypoints(nearest, sources, map_x, map_y)
     points = np.clip(points, 0, (width - 1, height - 1))
 
     # A source beyond what a border pixel samples has left the image: continue outward so that it is filtered.
-    col, row = nearest.astype(np.intp).T
-    residual = sources - np.column_stack([map_x[row, col], map_y[row, col]])
-    outside = nearest + residual
-    on_border = (col == 0) | (col == width - 1) | (row == 0) | (row == height - 1)
-    left = (
-        on_border
-        & (np.abs(residual).max(axis=1) > 1)
-        & ((outside < -0.5) | (outside > (width - 0.5, height - 0.5))).any(axis=1)
-    )
-    points[left] = outside[left]
+    on_border = ((nearest == 0) | (nearest == (width - 1, height - 1))).any(axis=1)
+    candidates = np.flatnonzero(on_border & (error > 1))
+    outside = _extrapolate_beyond_border(nearest[candidates], sources[candidates], map_x, map_y)
+    left = ((outside < -0.5) | (outside > (width - 0.5, height - 0.5))).any(axis=1)
+    points[candidates[left]] = outside[left]
 
     return np.column_stack([points, keypoints[:, 2:]])
+
+
+def _extrapolate_beyond_border(
+    border_points: np.ndarray,
+    sources: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    span: int = 8,
+) -> np.ndarray:
+    """Solve map(p) = source by one linear step from border points, without limiting p to the image.
+
+    The slope is taken over `span` pixels inward, so it follows flips and scaling but not per-pixel jitter.
+    Points where the maps are flat stay on the border.
+    """
+    height, width = map_x.shape[:2]
+    col, row = border_points.astype(np.intp).T
+    step_x = np.where(col < width / 2, 1, -1) * min(span, width - 1)
+    step_y = np.where(row < height / 2, 1, -1) * min(span, height - 1)
+    value = np.array((map_x[row, col], map_y[row, col]), dtype=np.float64)
+    a, c = (np.array((map_x[row, col + step_x], map_y[row, col + step_x])) - value) / np.maximum(np.abs(step_x), 1)
+    b, d = (np.array((map_x[row + step_y, col], map_y[row + step_y, col])) - value) / np.maximum(np.abs(step_y), 1)
+    a, c = a * np.sign(step_x), c * np.sign(step_x)
+    b, d = b * np.sign(step_y), d * np.sign(step_y)
+
+    residual_x, residual_y = sources.T - value
+    determinant = a * d - b * c
+    inverse = np.divide(1.0, determinant, out=np.zeros_like(determinant), where=np.abs(determinant) > 1e-6)
+    delta = np.column_stack([d * residual_x - b * residual_y, a * residual_y - c * residual_x])
+    return border_points + delta * inverse[:, None]
 
 
 @handle_empty_array("keypoints")

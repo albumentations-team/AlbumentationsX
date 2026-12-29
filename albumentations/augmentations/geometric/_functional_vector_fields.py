@@ -1041,6 +1041,7 @@ def _pull_cell_contains_target_2d(
     y: _Coordinate,
     target: _Point2D,
     exact: NDArray[np.bool_],
+    trial_cells: NDArray[np.intp] | None,
 ) -> NDArray[np.bool_]:
     """A small source residual alone cannot distinguish an inside point from a true exit.
 
@@ -1050,6 +1051,12 @@ def _pull_cell_contains_target_2d(
     height, width = map_x.shape
     left = np.clip(np.floor(x).astype(np.intp), 0, width - 2)
     top = np.clip(np.floor(y).astype(np.intp), 0, height - 2)
+    if trial_cells is not None:
+        # At a shared edge either polynomial evaluates the same samples. Verify a joint
+        # trial in the complete cell that supplied it, even if floor picks a missing neighbor.
+        col, row = trial_cells
+        left = np.where((col >= 0) & (x == col + 1), col, left)
+        top = np.where((row >= 0) & (y == row + 1), row, top)
     right_edge, bottom_edge = left == width - 2, top == height - 2
 
     def corners(grid: NDArray[np.float32]) -> _Coordinate:
@@ -1188,7 +1195,15 @@ def _pull_cell_trial_2d(
     ru, rv = rx * cy - ry * cx, bx * ry - by * rx
     # The sign of the common square root pairs the two coordinates of each inverse.
     center = j + (du + dv) / 2
-    det = np.copysign(np.sqrt((j - m) ** 2 + 4 * du * ru), center)
+    # Either elimination gives the same discriminant. Minimize the term added to the
+    # square to avoid cancellation near a fold. A linear elimination wins with zero.
+    product_u, product_v = du * ru, dv * rv
+    discriminant = np.where(
+        np.abs(product_u) <= np.abs(product_v),
+        (j - m) ** 2 + 4 * product_u,
+        (j + m) ** 2 + 4 * product_v,
+    )
+    det = np.copysign(np.sqrt(discriminant), center)
     stable = np.isfinite(det) & (np.abs(det) > np.float32(1e-8))
     height, width = map_x.shape
 
@@ -1229,22 +1244,32 @@ def _select_pull_trial_2d(
     trial: _Point2D,
     levels: list[_PullBounds],
     search: NDArray[np.bool_],
-) -> NDArray[np.intp]:
-    """Propose one coupled trial per target. Only the next ordinary evaluation can verify it."""
+) -> tuple[NDArray[np.intp], NDArray[np.intp] | None]:
+    """Propose a coupled trial and remember its cell for the next ordinary evaluation."""
     indices = np.flatnonzero(search)
     if not indices.size:
-        return indices
+        return indices, None
     if not levels:
         levels.extend(_pull_tile_bounds_2d(*maps))
     subset = target[0][indices], target[1][indices]
     selected = np.zeros_like(indices, dtype=bool)
+    cells = np.full((2, search.size), -1, dtype=np.intp)
     for rows, top, left in _pull_cell_candidates_2d(levels, subset, maps[0].shape, selected):
         u, v, keep = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]))
         chosen = indices[rows[keep]]
         trial[0][chosen] = (left[keep] - origin[0][chosen]) + u[keep]
         trial[1][chosen] = (top[keep] - origin[1][chosen]) + v[keep]
+        cells[0, chosen], cells[1, chosen] = left[keep], top[keep]
         selected[rows[keep]] = True
-    return indices[selected]
+    return indices[selected], cells if selected.any() else None
+
+
+def _project_pull_probe_2d(origin: _Point2D, shift: _Point2D, point: _Point2D, shape: tuple[int, int]) -> None:
+    """Project in place, preserving a tiny orthogonal offset even if its absolute position rounded."""
+    for start, offset, coord, length in zip(origin, shift, point, shape[::-1], strict=True):
+        outside = (coord < -0.5) | (coord >= length - 0.5)
+        np.clip(coord, -0.5, length - 0.5, out=coord)
+        offset[outside] = coord[outside] - start[outside]
 
 
 def _stalled_pull_probes_2d(
@@ -1275,6 +1300,7 @@ def _newton_inverse_pull_map_2d(
     height, width = map_x.shape
     converged = np.zeros_like(valid)
     active = np.flatnonzero(valid)
+    trial_cells: NDArray[np.intp] | None = None
     for remaining in reversed(range(12)):
         if not active.size:
             break
@@ -1286,11 +1312,7 @@ def _newton_inverse_pull_map_2d(
         # At a corner a probe at the nearest pixel center could repeat the rejected initial estimate.
         if not inside.all():
             if allow_edge_probe:
-                # Reconstructing a shift from an absolute coordinate can erase a tiny orthogonal offset.
-                for coord, offset, start, length in ((x, dx, ox, width), (y, dy, oy, height)):
-                    outside = (coord < -0.5) | (coord >= length - 0.5)
-                    np.clip(coord, -0.5, length - 0.5, out=coord)
-                    offset[outside] = coord[outside] - start[outside]
+                _project_pull_probe_2d((ox, oy), (dx, dy), (x, y), map_x.shape)
             else:
                 active, x, y = active[inside], x[inside], y[inside]
                 dx, dy = dx[inside], dy[inside]
@@ -1310,7 +1332,9 @@ def _newton_inverse_pull_map_2d(
                 y[check],
                 (tx[check], ty[check]),
                 error[check] == 0,
+                None if trial_cells is None else trial_cells[:, check],
             )
+        trial_cells = None
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
         retry = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)
@@ -1329,10 +1353,12 @@ def _newton_inverse_pull_map_2d(
             # A finite value can have an unavailable derivative at a seam. Search a separate
             # complete cell without using that derivative or retrying a missing map value.
             search = step & (~moving | (remaining == 1))
-            found = _select_pull_trial_2d((map_x, map_y), (tx, ty), (ox, oy), (dx, dy), levels, search)
+            found, trial_cells = _select_pull_trial_2d((map_x, map_y), (tx, ty), (ox, oy), (dx, dy), levels, search)
             valid[active[found]] = True
             moving[found] = True
         keep = moving | retry
+        if trial_cells is not None:
+            trial_cells = trial_cells[:, keep]
         active = active[keep]
         shift[0][active], shift[1][active] = dx[keep], dy[keep]
     return shift, valid, converged

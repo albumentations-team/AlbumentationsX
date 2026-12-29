@@ -781,18 +781,94 @@ def _plateau_support_map(missing: tuple[int, int] | None) -> tuple[np.ndarray, n
 
 @pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize("mirror", (False, True))
-@pytest.mark.parametrize("missing", (None, (2, 0), (3, 5), (2, 4), (2, 5)))
-def test_subpixel_remap_inverse_cell_support(missing: tuple[int, int] | None, mirror: bool, transpose: bool) -> None:
-    # At (4.5, 2) row 3 affects only the derivative. The inverse at (3.5, 2) needs no part of column 5.
+@pytest.mark.parametrize("missing", (None, (2, 0), (3, 5), (3, 4), (1, 4), (2, 4), (2, 5)))
+@pytest.mark.parametrize(("dx", "expected"), ((9 / 16, 17 / 12), (5 / 8, 1.5)))
+def test_subpixel_remap_inverse_cell_support(
+    dx: float,
+    expected: float,
+    missing: tuple[int, int] | None,
+    mirror: bool,
+    transpose: bool,
+) -> None:
+    # Row 3 affects the derivative at the flat trial. The edge between columns 3 and 4
+    # has a complete cell on at least one side, even when the inverse is not an exact midpoint.
     x, y = _plateau_support_map(missing)
     if mirror:
         x = x[:, ::-1].copy()
-    field = np.full((5, 7, 2), (5 / 8, 0), dtype=np.float32)
+    field = np.full((5, 7, 2), (dx, 0), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[2, 4 if mirror else 2]
     if missing in ((2, 4), (2, 5)):
         assert np.isnan(got).all()
     else:
-        np.testing.assert_array_equal(got, (-1.5 if mirror else 1.5, 0))
+        shift = -expected if mirror else expected
+        np.testing.assert_array_equal(got, np.array((shift, 0), dtype=np.float32))
+        assert abs(0.5 + 0.75 * (abs(float(got[0])) - 1) - (0.25 + dx)) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_shallow_plateau(transpose: bool) -> None:
+    # The ordinary estimate x=2 is at the start of the plateau. Its small residual
+    # cannot certify the solution halfway along the preceding segment.
+    x, y = np.meshgrid(np.array([0, 1, 3, 3], dtype=np.float32) / 1024, np.arange(3, dtype=np.float32))
+    field = np.full((*x.shape, 2), (2 / 1024, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[1, 0]
+    np.testing.assert_array_equal(got, (1.5, 0))
+
+
+def _narrow_fold_map(peak: int, delta: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.zeros((3, peak + 1), dtype=np.float32)
+    x[0] = 0.5 + 3 * np.arange(peak + 1, dtype=np.float32) / 8
+    x[1, 1:] = peak
+    x[2, 0] = delta
+    return x, np.indices(x.shape, dtype=np.float32)[0] / 4
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("mirror", (False, True))
+@pytest.mark.parametrize(
+    ("peak", "delta", "tilt"),
+    ((4, 2**-25, 0), (4, 2**-24, 0), (4, 2**-24, 1 / 16), (4, 2**-23, 0), (64, 2**-20, 0)),
+)
+@pytest.mark.parametrize("dy", (1 / 2, 5 / 8))
+def test_subpixel_remap_inverse_cell_narrow_fold(
+    peak: int,
+    delta: float,
+    tilt: float,
+    dy: float,
+    mirror: bool,
+    transpose: bool,
+) -> None:
+    x, y = _narrow_fold_map(peak, delta)
+    # Tilting the preceding row makes both eliminations quadratic without moving the solution.
+    y[1, 1] += tilt
+    if delta == 2**-25:
+        # Keep the below-threshold control's half-delta representable in the sampled offset.
+        x[0] /= 2
+    field = np.full((*x.shape, 2), (-float(x[0, 0]) + delta / 2, dy), dtype=np.float32)
+    if mirror:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    got = _solve_xy(field, x, y, transpose=transpose)[0, -1 if mirror else 0]
+    # Row 2 is the unique solution for Y = 1/2. The only sloped segment maps x to
+    # delta * (1 - x). Y = 5/8 would require reaching or crossing the open high edge.
+    if dy == 5 / 8 or delta * (0.25 - tilt / 2) <= 1e-8:
+        assert np.isnan(got).all()
+        return
+    np.testing.assert_array_equal(got, (-0.5 if mirror else 0.5, 2))
+    assert np.hypot(delta * (1 - abs(float(got[0]))) - delta / 2, float(got[1]) / 4 - dy) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_narrow_pinch(transpose: bool) -> None:
+    # The determinant stays positive. Near the pinch the first interval is only e wide,
+    # and the second interval is flat. The target bisects the first interval.
+    e = 2**-26
+    x = np.array([[0, 1, 1], [0.5] * 3, [9 / 16] * 3, [1, 1.25, 1.25]], dtype=np.float32)
+    y = np.broadcast_to(np.array([7 / 8, 15 / 8, 31 / 16, 2], dtype=np.float32)[:, None], x.shape).copy()
+    field = np.full((*x.shape, 2), (-0.5, -1 / 8 - e), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[3, 0]
+    np.testing.assert_array_equal(got, (0.5, -2))
+    qx, qy = got.astype(np.float64) + (0, 3)
+    assert np.hypot((1 - qy) * (qx - 0.5), qy - (1 - e)) <= 0.001
 
 
 def _folded_edge_map(*, plateau: bool) -> tuple[np.ndarray, np.ndarray]:
@@ -882,7 +958,7 @@ def test_subpixel_remap_inverse_cell_overlapping_rows(transpose: bool) -> None:
     np.testing.assert_array_equal(got, (58.5, 0))
 
 
-@pytest.mark.parametrize("case", ("derivative", "edge", "plateau", "corner"))
+@pytest.mark.parametrize("case", ("derivative", "shared", "edge", "plateau", "corner", "narrow"))
 @pytest.mark.parametrize("dtype", (np.float16, np.float32))
 @pytest.mark.parametrize("tensor", (False, True))
 def test_subpixel_route_inverse_cell_recovery(
@@ -891,18 +967,27 @@ def test_subpixel_route_inverse_cell_recovery(
     dtype: type[np.generic],
     tensor: bool,
 ) -> None:
-    if case == "derivative":
-        x, y = _plateau_support_map((3, 5))
-        origin, offset, expected = (2, 2), (5 / 8, 0), (1.5, 0)
-        source_row, pixel, ramp = 2, origin, 4
+    if case in {"derivative", "shared"}:
+        shared = case == "shared"
+        x, y = _plateau_support_map((3, 4 if shared else 5))
+        dx, shift = (9 / 16, 17 / 12) if shared else (5 / 8, 1.5)
+        origin, offset, expected = (2, 2), (dx, 0), (shift, 0)
+        source_rows, pixel, ramp = slice(2, 3), origin, 4
+    elif case == "narrow":
+        # A larger delta keeps the half-precision displacement distinct from -0.5.
+        delta = 2**-24 if dtype is np.float32 else 2**-11
+        u, v = _narrow_fold_map(4, delta)
+        x, y = v.T.copy(), u.T.copy()
+        origin, offset, expected = (0, 0), (0.5, -0.5 + delta / 2), (2, 0.5)
+        source_rows, pixel, ramp = slice(0, 2), (0, 1), 4
     elif case == "corner":
         x, y = _folded_corner_map()
         origin, offset, expected = (2, 0), (3 / 4, 5 / 8), (3.5, 1.25)
-        source_row, pixel, ramp = 1, (0, 0), 12
+        source_rows, pixel, ramp = slice(1, 2), (0, 0), 12
     else:
         x, y = _folded_edge_map(plateau=case == "plateau")
         origin, offset, expected = (0, 0), (21 / 32, 19 / 32), (0.5, 19 / 8)
-        source_row, pixel, ramp = 0, (0, 1), 10
+        source_rows, pixel, ramp = slice(0, 1), (0, 1), 10
 
     transform = A.PiecewiseAffine(p=1)
     monkeypatch.setattr(
@@ -927,15 +1012,16 @@ def test_subpixel_route_inverse_cell_recovery(
         assert got.device.type == "cpu"
         got = np.moveaxis(got.numpy(), 0, -1)
     np.testing.assert_array_equal(field, original)
-    np.testing.assert_array_equal(got[:, origin[0], origin[1]], ((*expected, 1), (*expected, -2)))
+    stored = np.array(((*expected, 1), (*expected, -2)), dtype=dtype)
+    np.testing.assert_array_equal(got[:, origin[0], origin[1]], stored)
 
-    # Remove the contributing row on just one plane. Both containers share the field's storage.
-    field[0, source_row] = np.nan
+    # Remove the contributing samples on just one plane. Both containers share the field's storage.
+    field[0, source_rows] = np.nan
     masked = compose(volume=volume, displacement3d=source)["displacement3d"]
     if tensor:
         masked = np.moveaxis(masked.numpy(), 0, -1)
     assert np.isnan(masked[0, origin[0], origin[1]]).all()
-    np.testing.assert_array_equal(masked[1, origin[0], origin[1]], (*expected, -2))
+    np.testing.assert_array_equal(masked[1, origin[0], origin[1]], stored[1])
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:

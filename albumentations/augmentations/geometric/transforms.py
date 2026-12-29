@@ -1264,12 +1264,8 @@ def _grid_elastic_pull_map(generated_mesh: Any, height: int, width: int) -> tupl
     map_y = np.full_like(map_x, np.nan)
     owner = np.full((height, width), -1, dtype=np.int32)
     geometry = prepare_grid_elastic_geometry(generated_mesh)
-    for owner_index, matrix, contour in zip(
-        geometry.owners,
-        geometry.matrices,
-        geometry.destination_contours,
-        strict=True,
-    ):
+    # Each piece owns its pixels: the Jacobian changes at every piece boundary, the diagonal of a split cell included.
+    for piece, (matrix, contour) in enumerate(zip(geometry.matrices, geometry.destination_contours, strict=True)):
         try:
             inverse = np.asarray(np.linalg.inv(np.asarray(matrix, dtype=np.float32)), dtype=np.float32)
         except np.linalg.LinAlgError:
@@ -1292,7 +1288,7 @@ def _grid_elastic_pull_map(generated_mesh: Any, height: int, width: int) -> tupl
         active = (cell_mask != 0) & finite
         map_x[window][active] = source_x[active]
         map_y[window][active] = source_y[active]
-        owner[window][active] = owner_index
+        owner[window][active] = piece
     map_x, map_y = _mark_pull_map_seams(map_x, map_y, owner)
     return map_x, map_y
 

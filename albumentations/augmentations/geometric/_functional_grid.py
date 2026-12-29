@@ -21,7 +21,8 @@ _WHOLE_CELL = (0.0, 0.0, -1.0)
 class GridElasticGeometry:
     """Pieces of one realized elastic grid: convex cells, and two triangles for every other cell.
 
-    `destination_contours`, `matrices` and `cell_indices` describe the pieces that cover pixels.
+    `destination_contours`, `matrices` and `owners` describe the pieces that cover pixels. Neighboring pixels
+    with different owners lie on a seam: another cell, or the other layer of a folded one.
     `keypoint_pieces` holds (source rectangle, half-plane, matrix) in application order: a point of the
     rectangle with `a * x + b * y > c` belongs to the piece until a later piece claims it.
 
@@ -29,7 +30,7 @@ class GridElasticGeometry:
 
     destination_contours: np.ndarray
     matrices: tuple[np.ndarray, ...]
-    cell_indices: tuple[int, ...]
+    owners: tuple[int, ...]
     keypoint_pieces: tuple[tuple[np.ndarray, tuple[float, float, float], np.ndarray], ...]
 
 
@@ -81,11 +82,11 @@ def prepare_grid_elastic_geometry(generated_mesh: np.ndarray | GridElasticGeomet
     edges = corners[:, next_corner] - corners
     next_edges = edges[:, next_corner]
     turns = edges[..., 0] * next_edges[..., 1] - edges[..., 1] * next_edges[..., 0]
-    convex = (turns > 0).all(axis=1) | (turns < 0).all(axis=1)
+    convex: np.ndarray = np.all(turns > 0, axis=1) | np.all(turns < 0, axis=1)
 
     contours: list[np.ndarray] = []
     matrices: list[np.ndarray] = []
-    cell_indices: list[int] = []
+    owners: list[int] = []
     keypoint_pieces = []
     for cell, (rectangle, source, destination) in enumerate(
         zip(source_rectangles, source_quads, destination_quads, strict=True),
@@ -94,23 +95,27 @@ def prepare_grid_elastic_geometry(generated_mesh: np.ndarray | GridElasticGeomet
             matrix = cv2.getPerspectiveTransform(source, destination)
             contours.append(destination)
             matrices.append(matrix)
-            cell_indices.append(cell)
+            owners.append(2 * cell)
             keypoint_pieces.append((rectangle, _WHOLE_CELL, matrix))
             continue
+        first_area = 0.0
         for triangle, plane, matrix in _split_cell(source, destination, turns[cell]):
             keypoint_pieces.append((rectangle, plane, matrix))
             first, second, third = destination[triangle].astype(np.float64)
             (ux, uy), (vx, vy) = second - first, third - first
             # A triangle without area covers no pixel, and its matrix cannot be inverted by a warp.
-            if ux * vy != uy * vx:
+            area = ux * vy - uy * vx
+            if area:
                 contours.append(destination[[*triangle, triangle[-1]]])
                 matrices.append(matrix)
-                cell_indices.append(cell)
+                # Opposite orientations overlap, and the inverse map jumps where one covers the other.
+                owners.append(2 * cell + int(area * first_area < 0))
+                first_area = area
 
     return GridElasticGeometry(
         np.array(contours, dtype=np.int32).reshape(-1, 4, 2),
         tuple(matrices),
-        tuple(cell_indices),
+        tuple(owners),
         tuple(keypoint_pieces),
     )
 

@@ -466,6 +466,8 @@ formatter-cmds = [ "ruff check --exit-zero --fix $file", "ruff format $file" ]
 [tool.pytest.ini_options]
 minversion = "9.0"
 testpaths = ["tests"]
+# A hung test prints every thread stack instead of running silently into the CI job limit.
+faulthandler_timeout = 300
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]

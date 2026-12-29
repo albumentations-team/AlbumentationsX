@@ -1215,3 +1215,70 @@ def test_identity_maps_keep_keypoints_in_the_outer_half_pixel() -> None:
     np.testing.assert_allclose(result, keypoints, atol=1e-4)
     empty = np.zeros((0, 2), dtype=np.float32)
     assert fgeometric.remap_keypoints_via_mask(empty, map_x, map_y, (height, width)).shape == (0, 2)
+
+
+def test_remap_keypoints_stays_near_the_source_where_no_output_pixel_samples_it() -> None:
+    height, width = 64, 64
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    # Columns left of 32 are squeezed by half, so most of them are sampled by no output pixel.
+    map_x = np.where(x < 16, 2 * x, x).astype(np.float32)
+    map_y = y.copy()
+    map_y[:, 40] += 3
+    keypoints = np.array([(1.0, 10.0), (15.0, 20.0), (27.0, 30.0), (40.0, 40.0), (0.0, 0.0)], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints(keypoints, map_x, map_y, (height, width))
+
+    col, row = np.rint(result).astype(int).T
+    assert (np.abs(map_x[row, col] - keypoints[:, 0]) <= 4).all()
+    assert (np.abs(map_y[row, col] - keypoints[:, 1]) <= 3).all()
+    np.testing.assert_allclose(result[-1], (0, 0), atol=1e-6)
+
+
+@pytest.mark.parametrize("shift", [(10, 0), (-10, 0), (0, 10), (0, -10), (-5, 0)])
+def test_remap_keypoints_puts_points_that_left_the_image_outside(shift) -> None:
+    height, width = 48, 64
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    keypoints = np.array([(4.0, 4.0), (59.0, 43.0), (30.0, 20.0)], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints(keypoints, x - shift[0], y - shift[1], (height, width))
+
+    np.testing.assert_allclose(result, keypoints + np.array(shift, dtype=np.float32), atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "warp",
+    [
+        A.PixelSpread(radius=2, keypoint_remapping_method="direct", p=1),
+        A.WaterRefraction(keypoint_remapping_method="direct", p=1),
+    ],
+)
+def test_direct_remapping_never_returns_a_false_origin(warp) -> None:
+    height, width = 240, 320
+    keypoints = np.array([(x, y) for y in range(20, height, 40) for x in range(20, width, 40)], np.float32)
+    transform = A.Compose([warp], keypoint_params=A.KeypointParams(coord_format="xy"), seed=137)
+
+    for _ in range(10):
+        result = transform(image=np.zeros((height, width, 3), np.uint8), keypoints=keypoints)["keypoints"]
+
+        assert len(result) > 0
+        assert not (result == 0).all(axis=1).any()
+        if isinstance(warp, A.PixelSpread):
+            assert np.abs(result - keypoints).max() <= 6
+
+
+def test_remap_keypoints_keeps_visible_points_next_to_a_flipped_scaled_border() -> None:
+    height, width = 64, 64
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    keypoints = np.array([(61.5, 20.0), (70.0, 30.0)], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints(keypoints, 63 - 4 * x, y, (height, width))
+
+    np.testing.assert_allclose(result, [(0.375, 20), (-1.75, 30)], atol=1e-3)
+
+
+def test_remap_keypoints_filters_a_departure_of_exactly_one_pixel() -> None:
+    y, x = np.mgrid[:16, :16].astype(np.float32)
+
+    result = fgeometric.remap_keypoints(np.array([(0.0, 4.0)], np.float32), x + 1, y, (16, 16))
+
+    np.testing.assert_allclose(result, [(-1, 4)], atol=1e-3)

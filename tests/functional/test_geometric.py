@@ -1108,3 +1108,47 @@ def test_chromatic_aberration_is_mirror_symmetric(axis: int) -> None:
     mirrored_last = np.flip(transform(image=image)["image"], axis)
 
     assert np.mean(mirrored_first != mirrored_last) < 0.01
+
+
+@pytest.mark.parametrize("normalized", [True, False])
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (100, 100), (7, 3)])
+def test_near_zero_grid_distortion_keeps_every_pixel(image_shape: tuple[int, int], normalized: bool) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (*image_shape, 3), dtype=np.uint8)
+    # A range of exactly zero takes a shortcut that skips the grid.
+    transform = A.Compose(
+        [A.GridDistortion(distort_range=(1e-7, 1e-7), normalized=normalized, p=1)],
+        seed=137,
+        strict=True,
+    )
+
+    np.testing.assert_array_equal(transform(image=image)["image"], image)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67)])
+def test_normalized_grid_maps_are_monotonic_and_keep_the_borders(image_shape: tuple[int, int]) -> None:
+    height, width = image_shape
+    steps = fgeometric.normalize_grid_distortion_steps(
+        image_shape,
+        5,
+        [1.3, 0.7, 1.2, 0.8, 1.1, 0.9],
+        [0.7, 1.3, 0.8, 1.2, 0.9, 1.1],
+    )
+
+    map_x, map_y = fgeometric.generate_grid(image_shape, steps["steps_x"], steps["steps_y"], 5)
+
+    np.testing.assert_allclose(map_x[:, [0, -1]], [[0, width - 1]] * height, atol=1e-4)
+    np.testing.assert_allclose(map_y[[0, -1]], [[0] * width, [height - 1] * width], atol=1e-4)
+    assert np.all(np.diff(map_x, axis=1) > 0)
+    assert np.all(np.diff(map_y, axis=0) > 0)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (7, 3)])
+def test_unit_grid_steps_give_identity_maps(image_shape: tuple[int, int]) -> None:
+    height, width = image_shape
+    normalized = fgeometric.normalize_grid_distortion_steps(image_shape, 5, [1.0] * 6, [1.0] * 6)
+
+    for steps_x, steps_y in (([1.0] * 6, [1.0] * 6), (normalized["steps_x"], normalized["steps_y"])):
+        map_x, map_y = fgeometric.generate_grid(image_shape, steps_x, steps_y, 5)
+
+        np.testing.assert_allclose(map_x, np.tile(np.arange(width), (height, 1)), atol=1e-4)
+        np.testing.assert_allclose(map_y, np.tile(np.arange(height)[:, None], (1, width)), atol=1e-4)

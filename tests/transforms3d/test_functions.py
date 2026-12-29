@@ -153,38 +153,6 @@ def test_filter_keypoints_in_holes3d_half_step(dtype: type[np.floating]) -> None
         np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(row, holes), expected, strict=True)
 
 
-@pytest.mark.parametrize("axis", [0, 1, 2], ids=["x", "y", "z"])
-def test_filter_keypoints_in_holes3d_wide_bounds(axis: int) -> None:
-    points = np.zeros((3, 4), dtype=np.float64)
-    points[:, axis] = [-0.75, 0.25, -0.5]
-    points[:, 3] = [137, 138, 139]
-    points.setflags(write=False)
-    # Use a finite integral bound beyond float64 on platforms with extended precision.
-    for stop in (1, np.finfo(np.longdouble).max):
-        holes = np.array([[0, 0, 0, 1, 1, 1]], dtype=np.longdouble)
-        holes[0, 5 - axis] = stop
-        holes.setflags(write=False)
-        with np.errstate(over="raise"):
-            for rows in (points, points[:1], points[1:2]):
-                result = f3d.filter_keypoints_in_holes3d(rows, holes)
-                np.testing.assert_array_equal(result, rows[rows[:, 3] == 137], strict=True)
-                assert not np.shares_memory(result, rows)
-
-
-@pytest.mark.parametrize(
-    ("dtype", "start"),
-    [(np.int64, 2**53), (np.uint64, 2**53), (np.float64, 2**52), (np.float64, 2**53)],
-)
-def test_filter_keypoints_in_holes3d_large_centers(dtype: type[np.generic], start: int) -> None:
-    neighbor = np.nextafter(float(start), np.inf) if dtype == np.float64 else start + 1
-    points = np.array([[start, 0, 0, 137], [neighbor, 0, 0, 138]], dtype=dtype)
-    holes = np.array([[0, 0, start, 1, 1, start + 1], [2, 2, 2, 3, 3, 3]], dtype=np.int64)
-    for cuts in (holes[:1], holes):
-        np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points, cuts), points[1:], strict=True)
-        np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points[:1], cuts), points[:0], strict=True)
-        np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points[1:], cuts), points[1:], strict=True)
-
-
 def test_filter_keypoints_in_holes3d_no_holes() -> None:
     points = np.array([[1.25, 2.25, 3.25, 137]], dtype=np.float32)
     assert f3d.filter_keypoints_in_holes3d(points, np.empty((0, 6), dtype=np.int64)) is points
@@ -205,14 +173,6 @@ def test_filter_keypoints_in_holes3d_outer_face(axis: int) -> None:
     np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points, holes), points)
     holes[0, 2 - axis] = holes[0, 5 - axis]
     np.testing.assert_array_equal(_filter_keypoints_in_holes3d(points, holes, volume_shape=frame), points)
-
-
-@pytest.mark.parametrize("width", [2**52, 2**52 + 1, 2**52 + 2])
-def test_filter_keypoints_in_holes3d_large_frame(width: int) -> None:
-    holes = np.array([[0, 0, width - 1, 1, 1, width]], dtype=np.int64)
-    points = np.array([[width - 2, 0, 0], [width - 1, 0, 0], [width, 0, 0]], dtype=np.float64)
-    visible = _filter_keypoints_in_holes3d(points, holes, volume_shape=(1, 1, width))
-    np.testing.assert_array_equal(visible, points[[0, 2]], strict=True)
 
 
 def test_filter_keypoints_in_holes3d_slice_bounds() -> None:

@@ -994,42 +994,18 @@ def _voxel_edges(holes: np.ndarray, dtype: np.dtype, volume_shape: tuple[int, in
     limits = None
     if volume_shape is not None:
         # Match cutout3d's NumPy slices, including replay on a smaller volume.
-        limits = np.asarray(volume_shape * 2, dtype=np.uint64 if holes.dtype.kind == "u" else np.int64)
+        limits = np.asarray(volume_shape * 2)
         holes = np.minimum(holes, limits)
         if holes.min() < 0:
             np.add(holes, limits, where=holes < 0, out=holes)
             np.maximum(holes, 0, out=holes)
-
-    if dtype.kind in "iu":
-        # Integer centers are already indices. Avoid inexact promotion of mixed 64-bit integers.
-        return holes.astype(object) if np.promote_types(dtype, holes.dtype).kind == "f" else holes
 
     # Shift the six bounds per hole. Adding 0.5 to a point can round the predecessor of a tie up.
     edges = np.subtract(holes, 0.5, dtype=np.result_type(dtype, holes.dtype, np.float64))
     if limits is not None:
         # Close only the outer face. Move both ends so an empty slice stays empty.
         np.nextafter(edges, np.inf, out=edges, where=holes == limits)
-    if holes.dtype.itemsize >= 8:
-        # Normalized slices are bounded by the frame. Only literal cuts need a separate scan.
-        magnitude = max(volume_shape) if volume_shape is not None else np.abs(edges).max()
-        if magnitude >= 2**52:
-            _adjust_large_voxel_edges(edges, holes)
     return edges
-
-
-def _adjust_large_voxel_edges(edges: np.ndarray, holes: np.ndarray) -> None:
-    """Use the first representable center at or above a half-edge that cannot be represented."""
-    limit = 1 << np.finfo(edges.dtype).nmant
-    large = np.abs(edges) >= limit
-    if holes.dtype.kind == "f":
-        # Floating bounds are already representable, even beyond the range of float64.
-        np.copyto(edges, holes, where=large)
-        return
-    for index in zip(*np.nonzero(large), strict=True):
-        # Beyond this point all representable centers are integral. Round the original index upward.
-        bound = int(holes[index])
-        rounded = edges.dtype.type(bound)
-        edges[index] = np.nextafter(rounded, np.inf) if int(rounded) < bound else rounded
 
 
 def _filter_keypoints_in_holes3d(

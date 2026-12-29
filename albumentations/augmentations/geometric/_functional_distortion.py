@@ -10,6 +10,7 @@ from albucore import pairwise_distances_squared
 
 from albumentations.core.bbox_utils import denormalize_bboxes, normalize_bboxes, obb_to_polygons, polygons_to_obb
 
+from ._functional_images import center
 from ._functional_shared import (
     cv2,
     np,
@@ -693,19 +694,18 @@ def get_camera_matrix_distortion_maps(
     """
     height, width = image_shape[:2]
 
-    center_x, center_y = width / 2, height / 2
+    center_x, center_y = center(image_shape)
 
     camera_matrix = np.array(
         [[width, 0, center_x], [0, height, center_y], [0, 0, 1]],
         dtype=np.float32,
     )
     distortion = np.array([k, k, 0, 0, 0], dtype=np.float32)
-    empty_matrix = np.empty((0,), dtype=np.float32)
     map_x, map_y = cv2.initUndistortRectifyMap(
         camera_matrix,
         distortion,
         None,
-        empty_matrix,
+        camera_matrix,
         (width, height),
         cv2.CV_32FC1,
     )
@@ -729,11 +729,11 @@ def get_fisheye_distortion_maps(
     """
     height, width = image_shape[:2]
 
-    center_x, center_y = width / 2, height / 2
+    center_x, center_y = center(image_shape)
     x = np.arange(width, dtype=np.float32)[np.newaxis, :] - center_x
     y = np.arange(height, dtype=np.float32)[:, np.newaxis] - center_y
 
-    max_radius_squared = max(center_x, width - center_x) ** 2 + max(center_y, height - center_y) ** 2
+    max_radius_squared = (width / 2) ** 2 + (height / 2) ** 2
     distortion_scale = x * x + y * y
     distortion_scale *= np.float32(k / max_radius_squared)
     distortion_scale += 1
@@ -759,8 +759,9 @@ def _invert_fisheye_coordinates(
 ) -> np.ndarray:
     height, width = image_shape
     origin_shift = 0.5 if edge_coordinates else 0.0
-    center = np.array((width / 2 + origin_shift, height / 2 + origin_shift), dtype=np.float64)
-    offsets = points - center
+    center_x, center_y = center(image_shape)
+    origin = np.array((center_x + origin_shift, center_y + origin_shift), dtype=np.float64)
+    offsets = points - origin
     diagonal = hypot(width, height)
     radius = np.hypot(offsets[..., 0], offsets[..., 1]) / (diagonal / 2)
     # Solve t + distortion * t**3 = radius on the branch that contains the image center.
@@ -777,7 +778,7 @@ def _invert_fisheye_coordinates(
         output_radius += np.maximum(radius - boundary, 0) / (1 + 3 * distortion)
 
     scale = np.divide(output_radius, radius, out=np.ones_like(radius), where=radius > 0)
-    return center + offsets * scale[..., None]
+    return origin + offsets * scale[..., None]
 
 
 def remap_fisheye_keypoints(

@@ -46,6 +46,8 @@ from ._functional_vector_fields import transform_vector_field_symmetry
 __all__ = ["RandomRotate90", "Rotate", "SafeRotate"]
 
 SMALL_NUMBER = 1e-10
+# Absorbs floating-point error when a crop edge should land on a whole pixel.
+_PIXEL_TOLERANCE = 1e-3
 
 
 class RandomRotate90(DualTransform):
@@ -567,10 +569,10 @@ class Rotate(BorderCopyInstances, DualTransform):
             )
 
         return {
-            "x_min": max(0, int(width / 2 - wr / 2)),
-            "x_max": min(width, int(width / 2 + wr / 2)),
-            "y_min": max(0, int(height / 2 - hr / 2)),
-            "y_max": min(height, int(height / 2 + hr / 2)),
+            "x_min": max(0, int(width / 2 - wr / 2 + _PIXEL_TOLERANCE)),
+            "x_max": min(width, int(width / 2 + wr / 2 + _PIXEL_TOLERANCE)),
+            "y_min": max(0, int(height / 2 - hr / 2 + _PIXEL_TOLERANCE)),
+            "y_max": min(height, int(height / 2 + hr / 2 + _PIXEL_TOLERANCE)),
         }
 
     def sample_parameters(

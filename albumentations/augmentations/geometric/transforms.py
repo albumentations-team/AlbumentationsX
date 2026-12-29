@@ -1264,8 +1264,12 @@ def _grid_elastic_pull_map(generated_mesh: Any, height: int, width: int) -> tupl
     map_y = np.full_like(map_x, np.nan)
     owner = np.full((height, width), -1, dtype=np.int32)
     geometry = prepare_grid_elastic_geometry(generated_mesh)
-    for cell_index, (matrix, contour) in enumerate(
-        zip(geometry.matrices, geometry.destination_contours, strict=True),
+    # Both triangles of a split cell share an owner: the map is continuous across their diagonal.
+    for cell_index, matrix, contour in zip(
+        geometry.cell_indices,
+        geometry.matrices,
+        geometry.destination_contours,
+        strict=True,
     ):
         try:
             inverse = np.asarray(np.linalg.inv(np.asarray(matrix, dtype=np.float32)), dtype=np.float32)
@@ -1328,6 +1332,8 @@ class GridElasticDeform(DualTransform):
 
     Note:
         Raster targets repeat the edge pixel where a cell samples past the source frame.
+        A large magnitude relative to the cell size can make a destination cell concave, folded or flat.
+        Such a cell is mapped as two affine triangles.
 
     Examples:
         >>> import numpy as np

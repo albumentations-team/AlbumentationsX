@@ -365,7 +365,12 @@ def _full_frame_grid_elastic_pull_map(generated_mesh: Any, height: int, width: i
     map_y = np.full_like(map_x, np.nan)
     owner = np.full((height, width), -1, dtype=np.int32)
     geometry = prepare_grid_elastic_geometry(generated_mesh)
-    for cell_index, (matrix, contour) in enumerate(zip(geometry.matrices, geometry.destination_contours, strict=True)):
+    for cell_index, matrix, contour in zip(
+        geometry.cell_indices,
+        geometry.matrices,
+        geometry.destination_contours,
+        strict=True,
+    ):
         inverse = np.linalg.inv(np.asarray(matrix, dtype=np.float32)).astype(np.float32)
         source_x, source_y, finite = _project_points_2d(inverse, output_x, output_y)
         cell_mask = np.zeros((height, width), dtype=np.uint8)

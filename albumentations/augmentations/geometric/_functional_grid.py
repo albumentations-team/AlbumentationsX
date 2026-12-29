@@ -13,18 +13,56 @@ from ._functional_shared import (
     reduce_sum,
 )
 
+# Keypoints of a cell's first piece pass this test, so it needs no side of a diagonal.
+_WHOLE_CELL = (0.0, 0.0, -1.0)
+
 
 @dataclass(frozen=True, slots=True)
 class GridElasticGeometry:
-    """Shared geometry for the cells of one realized elastic grid."""
+    """Pieces of one realized elastic grid: convex cells, and two triangles for every other cell.
 
-    source_rectangles: np.ndarray
+    `destination_contours`, `matrices` and `cell_indices` describe the pieces that cover pixels.
+    `keypoint_pieces` holds (source rectangle, half-plane, matrix) in application order: a point of the
+    rectangle with `a * x + b * y > c` belongs to the piece until a later piece claims it.
+
+    """
+
     destination_contours: np.ndarray
     matrices: tuple[np.ndarray, ...]
+    cell_indices: tuple[int, ...]
+    keypoint_pieces: tuple[tuple[np.ndarray, tuple[float, float, float], np.ndarray], ...]
+
+
+def _split_cell(
+    source: np.ndarray,
+    destination: np.ndarray,
+    turns: np.ndarray,
+) -> list[tuple[list[int], tuple[float, float, float], np.ndarray]]:
+    """Split a concave, folded or degenerate cell into two affine triangles.
+
+    The diagonal starts at the reflex or straight corner, which keeps both triangles inside a concave cell.
+
+    """
+    x_min, y_min = source[0]
+    x_max, y_max = source[2]
+    width, height = x_max - x_min, y_max - y_min
+    # turns[i] is the turn at corner i + 1. A turn against the majority is the lowest, then a straight one.
+    split_at = int(np.argmin(turns * np.sign(np.sign(turns).sum())))
+    if split_at % 2 == 0:
+        second = (-height, -width, -(width * height + height * x_min + width * y_min))
+        triangles = (([1, 2, 3], _WHOLE_CELL), ([1, 3, 0], second))
+    else:
+        second = (-height, width, width * y_min - height * x_min)
+        triangles = (([0, 1, 2], _WHOLE_CELL), ([0, 2, 3], second))
+
+    return [
+        (corners, plane, np.vstack((cv2.getAffineTransform(source[corners], destination[corners]), (0, 0, 1))))
+        for corners, plane in triangles
+    ]
 
 
 def prepare_grid_elastic_geometry(generated_mesh: np.ndarray | GridElasticGeometry) -> GridElasticGeometry:
-    """Fit each nonempty cell, leaving cells with collinear destination corners in place."""
+    """Fit one homography per convex cell and two affine triangles per cell of any other shape."""
     if isinstance(generated_mesh, GridElasticGeometry):
         return generated_mesh
 
@@ -37,22 +75,44 @@ def prepare_grid_elastic_geometry(generated_mesh: np.ndarray | GridElasticGeomet
     x_min, y_min, x_max, y_max = source_rectangles.T
     source_quads = np.stack((x_min, y_min, x_max, y_min, x_max, y_max, x_min, y_max), axis=1).reshape(-1, 4, 2)
 
-    # An invertible homography cannot map three corners of a rectangle onto a line.
+    # A homography maps a rectangle onto its destination only when every corner turns the same way.
     corners = destination_quads.astype(np.float64)
     next_corner = (1, 2, 3, 0)
     edges = corners[:, next_corner] - corners
     next_edges = edges[:, next_corner]
     turns = edges[..., 0] * next_edges[..., 1] - edges[..., 1] * next_edges[..., 0]
-    degenerate = (turns == 0).any(axis=1)
-    if degenerate.any():
-        destination_quads = np.where(degenerate[:, None, None], source_quads, destination_quads)
+    convex = (turns > 0).all(axis=1) | (turns < 0).all(axis=1)
 
-    matrices = tuple(
-        cv2.getPerspectiveTransform(source, destination)
-        for source, destination in zip(source_quads, destination_quads, strict=True)
+    contours: list[np.ndarray] = []
+    matrices: list[np.ndarray] = []
+    cell_indices: list[int] = []
+    keypoint_pieces = []
+    for cell, (rectangle, source, destination) in enumerate(
+        zip(source_rectangles, source_quads, destination_quads, strict=True),
+    ):
+        if convex[cell]:
+            matrix = cv2.getPerspectiveTransform(source, destination)
+            contours.append(destination)
+            matrices.append(matrix)
+            cell_indices.append(cell)
+            keypoint_pieces.append((rectangle, _WHOLE_CELL, matrix))
+            continue
+        for triangle, plane, matrix in _split_cell(source, destination, turns[cell]):
+            keypoint_pieces.append((rectangle, plane, matrix))
+            first, second, third = destination[triangle].astype(np.float64)
+            (ux, uy), (vx, vy) = second - first, third - first
+            # A triangle without area covers no pixel, and its matrix cannot be inverted by a warp.
+            if ux * vy != uy * vx:
+                contours.append(destination[[*triangle, triangle[-1]]])
+                matrices.append(matrix)
+                cell_indices.append(cell)
+
+    return GridElasticGeometry(
+        np.array(contours, dtype=np.int32).reshape(-1, 4, 2),
+        tuple(matrices),
+        tuple(cell_indices),
+        tuple(keypoint_pieces),
     )
-
-    return GridElasticGeometry(source_rectangles, destination_quads.astype(np.int32), matrices)
 
 
 def _grid_nodes(size: int, num_steps: int) -> np.ndarray:

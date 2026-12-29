@@ -694,6 +694,126 @@ def test_subpixel_route_cross_row(monkeypatch: pytest.MonkeyPatch, plateau: bool
     np.testing.assert_allclose(got[:, 2, 0], ((dx, dy, 1), (dx, dy, -2)), rtol=0, atol=1e-5)
 
 
+@pytest.mark.parametrize("pad", (0, 1))
+@pytest.mark.parametrize("offset", (11 / 32, 47 / 64, 3 / 4, 49 / 64))
+def test_subpixel_remap_inverse_cell_adjacent(offset: float, pad: int) -> None:
+    # Equal targets force x=y. Full steps at 3/4 alternate between 1.5 and 0 in adjacent cells.
+    y, x = np.mgrid[-pad:3, -pad:3].astype(np.float32)
+    bend = np.array([[0, 0, 0], [0, 0.75, 0.375], [0, 0.375, 0]], dtype=np.float32)
+    if pad:
+        bend = np.vstack((-bend[1], bend))
+        bend = np.column_stack((-bend[:, 1], bend))
+    field = np.full((*x.shape, 2), offset, dtype=np.float32)
+    got = _solve_xy(field, pad + (x + bend) / 2, pad + (y + bend) / 2)[pad, pad]
+    root = (np.sqrt(1 + 6 * offset) - 1) / 1.5
+    np.testing.assert_allclose(got, (root, root), rtol=0, atol=0.001)
+    dx, dy = got.astype(np.float64)
+    residual = (got.astype(np.float64) + 0.75 * dx * dy) / 2 - offset
+    assert np.hypot(*residual) <= 0.001
+
+
+@pytest.mark.parametrize("offset", (20 / 32, 21 / 32))
+def test_subpixel_remap_inverse_cell_skipped(offset: float) -> None:
+    # Both projected signs agree in each direction, yet f+g strictly increases through the target.
+    f = np.array([0, 5, 19, 31, 43], dtype=np.float32) / 32
+    g = np.array([0, 3, 13, 9, 5], dtype=np.float32) / 32
+    x = f[None, :] + g[:, None]
+    got = _solve_xy(np.full((5, 5, 2), offset, dtype=np.float32), x, x.T.copy())[0, 0]
+    root = 1 + (32 * offset - 8) / 24
+    np.testing.assert_allclose(got, (root, root), rtol=0, atol=1e-5)
+    a = np.interp(got, np.arange(5), f)
+    b = np.interp(got[::-1], np.arange(5), g)
+    assert np.hypot(*(a + b - offset)) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("offset", "expected"), (((-45, 12), (-2.75, 1.5)), ((-15, -8), (-0.5, 0))))
+def test_subpixel_remap_inverse_cell_full_step(
+    offset: tuple[int, int],
+    expected: tuple[float, float],
+    transpose: bool,
+) -> None:
+    # Moving the trial from (0.5, 0.5) to (1.5, 0.5) makes both Y derivatives vanish.
+    x = np.array([[0, 20, 28, 34, 64], [8, 12, 28, 34, 64], [0, 20, 28, 34, 64]], dtype=np.float32) / 64
+    y = np.array([[16, 16, 16, 0, 16], [48, 16, 16, 16, 88], [80, 40, 40, 32, 112]], dtype=np.float32) / 64
+    field = np.full((3, 5, 2), offset, dtype=np.float32) / 64
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 4]
+    np.testing.assert_allclose(got, expected, rtol=0, atol=1e-5)
+
+
+def _inverse_cell_map() -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[0, 14, 14, 18, 20]] + [[0, 2, 2, 6, 8]] * 2 + [[0, 7, 7, 8, 10]] * 2, dtype=np.float32) / 8
+    y = np.broadcast_to(np.array([0, 4, 5, 7, 9], dtype=np.float32)[:, None] / 8, x.shape).copy()
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_joint_step(transpose: bool) -> None:
+    # Choosing X and Y independently gives (1.5, 2.5) on a plateau. At y=2.5, x=3 maps to 7/8.
+    x, y = _inverse_cell_map()
+    field = np.full((5, 5, 2), (7 / 8, 6 / 8), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    np.testing.assert_allclose(got, (3, 2.5), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("mirror", (False, True))
+@pytest.mark.parametrize("missing", (None, 0, 4))
+def test_subpixel_remap_inverse_cell_support(missing: int | None, mirror: bool, transpose: bool) -> None:
+    # The initial estimate is on a plateau. Only knots 3 and 4 contribute to the inverse at x=3.5.
+    x, y = np.meshgrid(np.array([0, 0, 0.25, 0.5, 1.25, 1.25, 1.5], dtype=np.float32), np.arange(5, dtype=np.float32))
+    if missing is not None:
+        x[2, missing] = np.nan
+    if mirror:
+        x = x[:, ::-1].copy()
+    field = np.full((5, 7, 2), (5 / 8, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 4 if mirror else 2]
+    if missing == 4:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, (-1.5 if mirror else 1.5, 0))
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("dx", (9 / 16, 5 / 8))
+def test_subpixel_remap_inverse_cell_terminal_plateau(dx: float, transpose: bool) -> None:
+    # The entire row at the initial Y is below the target. At y=2+2/3 the rising segment spans 1/4 to 3/4.
+    x = np.array([[0, 4, 18, 18, 18]] * 3 + [[0, 4, 9, 9, 9], [0, 2, 4, 4, 4]], dtype=np.float32) / 16
+    y = np.broadcast_to(np.array([0, 1, 2, 5, 8], dtype=np.float32)[:, None] / 4, x.shape).copy()
+    got = _solve_xy(np.full((5, 5, 2), (dx, 0.5), dtype=np.float32), x, y, transpose=transpose)[2, 0]
+    np.testing.assert_allclose(got, (1 + 2 * (dx - 0.25), 2 / 3), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_overlapping_rows(transpose: bool) -> None:
+    # Many intervals on the neighboring rows span the target in X. Only row 2 contributes at y=2.
+    knots = np.ceil(np.arange(65, dtype=np.float32) / 2) / 4
+    x = np.stack((knots * 4, knots * 4, knots, knots / 4, knots / 4))
+    y = np.broadcast_to(np.arange(5, dtype=np.float32)[:, None], x.shape).copy()
+    field = np.full((5, 65, 2), (7.375, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    # The estimate x=29.5 is flat. The interval [58, 59] maps to [7.25, 7.5].
+    np.testing.assert_array_equal(got, (58.5, 0))
+
+
+def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:
+    x, y = _inverse_cell_map()
+    transform = A.PiecewiseAffine(p=1)
+    monkeypatch.setattr(
+        transform,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    volume = np.broadcast_to(32 * np.arange(5, dtype=np.uint8)[None, None, :, None], (2, 5, 5, 1)).copy()
+    field = np.full((2, 5, 5, 3), np.nan, dtype=np.float32)
+    field[0, 0], field[1, 0] = (7 / 8, 6 / 8, 1), (7 / 8, 6 / 8, -2)
+    result = A.Compose([transform], seed=137)(volume=volume, displacement3d=field)
+    np.testing.assert_array_equal(result["volume"][:, 0, 1, 0], (56, 56))
+    got = result["displacement3d"]
+    assert np.isnan(got[:, -1, 0]).all()
+    np.testing.assert_allclose(got[:, 0, 0], ((3, 2.5, 1), (3, 2.5, -2)), rtol=0, atol=1e-5)
+
+
 _PLATEAU_GRIDS = (
     (0, 16, 16, 31, 31, 241, 241, 257, 257, 279, 279, 305),
     (0, 16, 16, 31, 31, 56, 56, 312, 312, 344, 344, 408),

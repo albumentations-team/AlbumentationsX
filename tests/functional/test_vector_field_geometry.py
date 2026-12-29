@@ -361,10 +361,344 @@ def test_identity_pull_map_preserves_field_components(semantics: str) -> None:
 
     result = warp_vector_field_from_pull_map_2d(field, map_x, map_y, semantics=semantics)
 
-    if semantics == "displacement":
-        np.testing.assert_allclose(result[1, 2], field[1, 2], rtol=0, atol=1e-6)
+    np.testing.assert_allclose(result, field, rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "op",
+    (
+        A.NoOp(p=1),
+        A.OpticalDistortion(distort_range=(0, 0), p=1),
+        A.GridDistortion(distort_range=(0, 0), p=1),
+        A.PiecewiseAffine(scale_range=(0, 0), p=1),
+        A.ThinPlateSpline(scale_range=(0, 0), p=1),
+        A.WaterRefraction(amplitude_range=(0, 0), p=1),
+    ),
+    ids=lambda op: type(op).__name__,
+)
+def test_subpixel_remap_issue(op: A.BasicTransform) -> None:
+    pipeline = A.Compose([op], seed=137)
+    image = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    outputs = []
+    for dx in (0.2, 0.25, -0.25):
+        field = np.zeros((8, 8, 2), dtype=np.float32)
+        field[:, :4, 0] = dx
+        field[:, 4:, 0] = -dx
+        result = pipeline(image=image.copy(), displacement=field.copy())
+        np.testing.assert_array_equal(result["image"], image)
+        outputs.append((result["displacement"], field))
+    assert [int(np.isnan(got).all(axis=-1).sum()) for got, _ in outputs] == [0, 0, 0]
+    for got, original in outputs:
+        assert got.shape == original.shape
+        assert got.dtype == original.dtype
+        assert np.isfinite(got).all()
+        np.testing.assert_allclose(got, original, rtol=0, atol=1e-5)
+
+
+def _solve_xy(field: np.ndarray, x: np.ndarray, y: np.ndarray, *, transpose: bool = False) -> np.ndarray:
+    if transpose:
+        field = field.transpose(1, 0, 2)[..., ::-1].copy()
+        x, y = y.T.copy(), x.T.copy()
+    result = warp_vector_field_from_pull_map_2d(field, x, y, semantics="displacement")
+    return result.transpose(1, 0, 2)[..., ::-1] if transpose else result
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_cells(transpose: bool) -> None:
+    y, x = np.mgrid[:5, :8].astype(np.float32)
+    field = np.zeros((5, 8, 2), dtype=np.float32)
+    field[0, 0], field[0, -1] = (-0.2, -0.25), (0.25, -0.2)
+    field[-1, 0], field[-1, -1] = (-0.25, 0.2), (0.2, 0.25)
+    field[1, 0] = (-0.5, 0)
+    field[2, 0] = (np.nextafter(np.float32(-0.5), np.float32(-1)), 0)
+    field[1, -1] = (np.nextafter(np.float32(7.5), np.float32(7)) - 7, 0)
+    field[2, -1] = (0.5, 0)
+    field[1:4, 2:5] = np.nan
+    field[2, 3] = (1, 1)
+    field[0, 5], field[4, 5] = (np.nan, 1), (1, np.inf)
+    expected = field.copy()
+    expected[2, [0, -1]] = np.nan
+    expected[[0, 4], 5] = np.nan
+    np.testing.assert_allclose(_solve_xy(field, x, y, transpose=transpose), expected, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("local_identity", (False, True))
+def test_subpixel_remap_last_center(transpose: bool, local_identity: bool) -> None:
+    y, x = np.mgrid[:5, :8].astype(np.float32)
+    if local_identity:
+        # Force the general inverse while keeping the last cell and its neighbors identical.
+        x[0, 0] = 0.125
+    half = np.float32(0.5)
+    for dx in (np.nextafter(half, np.float32(0)), half, np.nextafter(half, np.float32(np.inf)), np.float32(2**-60)):
+        field = np.full((5, 8, 2), (0.25, -0.25), dtype=np.float32)
+        field[2, 7, 0] = dx
+        result = _solve_xy(field, x, y, transpose=transpose)
+        np.testing.assert_array_equal(result[2, 6], field[2, 6])
+        if dx < half:
+            np.testing.assert_array_equal(result[2, 7], field[2, 7])
+        else:
+            assert np.isnan(result[2, 7]).all()
+
+
+def test_subpixel_remap_translation_requires_exact_map_and_support() -> None:
+    y, x = np.mgrid[:5, :8].astype(np.float32)
+    x += 1
+    y -= 1
+    field = np.full((5, 8, 2), (0.25, 0), dtype=np.float32)
+    field[1, 1, 0] = -0.25
+    field[1, 2, 0] = -1.625
+    field[3, 4, 1] = 0.5
+    field[2, 5, 0] = np.nan
+    expected = np.full_like(field, np.nan)
+    expected[1:, :-1] = field[:-1, 1:]
+    expected[2, 1] = expected[4, 3] = expected[3, 4] = np.nan
+    np.testing.assert_array_equal(_solve_xy(field, x, y), expected)
+
+    # A change away from the first row and column changes the slope of the inverse segment.
+    x[2, 2] += 0.125
+    got = _solve_xy(field, x, y)
+    np.testing.assert_allclose(got[2, 2], (0.25 / 0.875, 0), rtol=0, atol=1e-6)
+
+
+def _coupled_pull_map() -> tuple[np.ndarray, np.ndarray]:
+    y, x = np.mgrid[:7, :9].astype(np.float32)
+    return x * (1 + y / 8), y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(
+    ("ox", "dx", "dy"),
+    ((2, 2, 1.25), (0, 0.25, 0.25), (0, -0.28125, 1.25), (8, 1.53125, 1.25)),
+)
+def test_subpixel_remap_nonlinear(ox: int, dx: float, dy: float, transpose: bool) -> None:
+    x, y = _coupled_pull_map()
+    field = np.full((7, 16, 2), (dx, dy), dtype=np.float32)
+    result = _solve_xy(field, x, y, transpose=transpose)
+    tx, ty = 1.25 * ox + dx, 2 + dy
+    expected = (tx / (1 + ty / 8) - ox, dy)
+    np.testing.assert_allclose(result[2, ox], expected, rtol=0, atol=1e-5)
+    qx, qy = result[2, ox].astype(np.float64) + (ox, 2)
+    assert np.hypot(qx * (1 + qy / 8) - tx, qy - ty) <= 0.001
+    if ox == 2:
+        local = warp_vector_field_from_pull_map_2d(field, x, y, semantics="vector_field")
+        np.testing.assert_allclose(local[2, ox], (1.35, 1.25), rtol=0, atol=1e-6)
+
+
+def test_subpixel_remap_mixed_model() -> None:
+    x, y = _coupled_pull_map()
+    # Linear cubic-spline moments give x*y/8 on this grid, with no taps left at x=40.
+    j, i = np.mgrid[:4, :4]
+    model = np.zeros((4, 4, 2), dtype=np.float32)
+    model[..., 0] = 6 * (i - 1) * (j - 1)
+    field = np.full((7, 16, 2), np.nan, dtype=np.float32)
+    field[0, 0] = (40, 0)
+    isolated = warp_vector_field_from_pull_map_2d(field, x, y, semantics="displacement", inverse_model=model)
+    np.testing.assert_array_equal(isolated[0, 0], (40, 0))
+    field[2, 0] = (0.25, 0.25)
+    field[4, 0] = (0.25, np.nan)
+    # The initial estimate (0.2, 2.25) misses by 0.00625, so a different row needs an update.
+    mixed = warp_vector_field_from_pull_map_2d(field, x, y, semantics="displacement", inverse_model=model)
+    without = _solve_xy(field, x, y)
+    np.testing.assert_array_equal(mixed[0, 0], isolated[0, 0])
+    assert np.isnan(without[0, 0]).all()
+    for result in (mixed, without):
+        np.testing.assert_allclose(result[2, 0], (8 / 41, 0.25), rtol=0, atol=1e-5)
+        assert np.isnan(result[4, 0]).all()
+
+
+def test_subpixel_route_fisheye() -> None:
+    image = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    field = np.zeros((8, 8, 2), dtype=np.float32)
+
+    def fixed() -> A.ReplayCompose:
+        return A.ReplayCompose(
+            [A.OpticalDistortion(mode="fisheye", distort_range=(0.125, 0.125), p=1)],
+            seed=137,
+            save_applied_params=True,
+        )
+
+    first = fixed()(image=image.copy(), displacement=field.copy())
+    node = first["replay"]["transforms"][0]
+    assert node["applied"]
+    params = SampledParams.from_dict(node["params"]).params_for("image")
+    row = np.column_stack((params["map_x"][4], params["map_y"][4])).astype(np.float64)
+    field[...] = 0.8 * row[5] + 0.2 * row[6] - row[4]
+    assert field[0, 0, 0] > 1.2
+    result = fixed()(image=image.copy(), displacement=field.copy())
+    actual_node = result["replay"]["transforms"][0]
+    assert actual_node["applied"]
+    actual = SampledParams.from_dict(actual_node["params"]).params_for("image")
+    for key in ("map_x", "map_y"):
+        np.testing.assert_array_equal(actual[key], params[key])
+    dx, dy = result["displacement"][4, 4]
+    np.testing.assert_allclose((dx, dy), (1.2, 0), rtol=0, atol=0.001)
+    residual = row[5] + (float(dx) - 1) * (row[6] - row[5]) - row[4] - field[4, 4]
+    assert np.linalg.norm(residual) <= 0.001
+    record = json.loads(json.dumps(A.ReplayCompose.to_json_ready(result["replay"])))
+    replayed = A.ReplayCompose.replay(record, image=image.copy(), displacement=field.copy())
+    for key in ("image", "displacement"):
+        np.testing.assert_array_equal(replayed[key], result[key])
+    peer = fixed()(image=image.copy())
+    np.testing.assert_array_equal(result["image"], peer["image"])
+    assert result["applied_transforms"] == peer["applied_transforms"]
+
+    def random_lens() -> A.Compose:
+        return A.Compose(
+            [A.OpticalDistortion(mode="fisheye", distort_range=(0.05, 0.15), p=1)],
+            seed=137,
+            save_applied_params=True,
+        )
+
+    with_field, image_only = random_lens(), random_lens()
+    for _ in range(2):
+        result = with_field(image=image.copy(), displacement=field.copy())
+        peer = image_only(image=image.copy())
+        np.testing.assert_array_equal(result["image"], peer["image"])
+        assert result["applied_transforms"] == peer["applied_transforms"]
+
+
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("tensor", (False, True))
+@pytest.mark.parametrize("volume", (False, True))
+def test_subpixel_route_fields(dtype: type[np.generic], tensor: bool, volume: bool) -> None:
+    target = "displacement3d" if volume else "displacement"
+    shape = (2, 5, 8) if volume else (5, 8)
+    image = np.zeros((*shape, 1), dtype=np.uint8)
+    data = {"volume" if volume else "image": image}
+    fields = {}
+    for name, sign in ((target, 1), ("other", -1)):
+        field = np.zeros((*shape, 6), dtype=dtype)[..., : (6 if volume else 4) : 2]
+        field[..., :2] = (sign * 0.2, -sign * 0.25)
+        if volume:
+            field[0, ..., 2], field[1, ..., 2] = 1, -2
+        field[..., 1, 3, 0] = np.nan
+        if tensor:
+            fields[name] = torch.from_numpy(np.moveaxis(field, -1, 0))
+        else:
+            field.flags.writeable = False
+            fields[name] = field
+
+    snapshots = {name: np.asarray(value).copy() for name, value in fields.items()}
+    lens = A.OpticalDistortion(distort_range=(0, 0), p=1)
+    pipeline = A.Compose([lens], seed=137, additional_targets={"other": target})
+    result = pipeline(**data, **fields)
+    for name, original in fields.items():
+        got = result[name]
+        assert type(got) is type(original)
+        assert got.dtype == original.dtype
+        assert got.shape == original.shape
+        expected = snapshots[name].copy()
+        if tensor:
+            expected = np.moveaxis(expected, 0, -1)
+        expected[..., 1, 3, :] = np.nan
+        values = np.moveaxis(np.asarray(got), 0, -1) if tensor else got
+        np.testing.assert_allclose(values, expected, rtol=0, atol=0 if dtype is np.float16 else 1e-5)
+        if not volume and not tensor and name == target:
+            direct = A.OpticalDistortion(distort_range=(0, 0), p=1)(image=image.copy(), displacement=original)
+            np.testing.assert_array_equal(direct[target], got)
+        got[(0,) * got.ndim] = 7
+    for name, original in fields.items():
+        np.testing.assert_array_equal(np.asarray(original), snapshots[name])
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("dx", (1.8828125, 1.953125, 2.12890625))
+def test_subpixel_estimate_exit(dx: float, transpose: bool) -> None:
+    x, y = _coupled_pull_map()
+    field = np.full((7, 16, 2), (dx, 1.25), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 8]
+    # All initial estimates leave the grid, but the true X coordinates are 8.45, 8.5 and 8.625.
+    assert 8 + (dx - 1.25) / 1.25 > 8.5
+    if (10 + dx) / (1 + 3.25 / 8) < 8.5:
+        np.testing.assert_allclose(got, (0.45, 1.25), rtol=0, atol=1e-5)
+        qx, qy = got.astype(np.float64) + (8, 2)
+        assert np.hypot(qx * (1 + qy / 8) - (10 + dx), qy - 3.25) <= 0.001
     else:
-        np.testing.assert_allclose(result, field, rtol=0, atol=1e-6)
+        assert np.isnan(got).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("mirror", (False, True))
+@pytest.mark.parametrize("dx", (0.616455078125, 0.61669921875, 0.616943359375))
+def test_subpixel_estimate_small_residual(dx: float, mirror: bool, transpose: bool) -> None:
+    x, y = _coupled_pull_map()
+    dy = -0.0078125
+    tx, ty = 10 + dx, 2 + dy
+    estimate = 8 + (dx - dy) / 1.25
+    assert estimate < 8.5
+    assert 0 < abs(estimate * (1 + ty / 8) - tx) < 0.001
+    root = tx / (1 + ty / 8)
+    ox = 0 if mirror else 8
+    if mirror:
+        x = x[:, ::-1].copy()
+        root = 8 - root
+    field = np.full((7, 16, 2), (dx, dy), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, ox]
+    if -0.5 <= root < 8.5:
+        np.testing.assert_allclose(got, (root - ox, dy), rtol=0, atol=0.001)
+        qx, qy = got.astype(np.float64) + (ox, 2)
+        assert -0.5 <= qx < 8.5
+        px = (8 - qx if mirror else qx) * (1 + qy / 8)
+        assert np.hypot(px - tx, qy - ty) <= 0.001
+    else:
+        assert np.isnan(got).all()
+
+
+@pytest.mark.parametrize("reflected", (False, True))
+@pytest.mark.parametrize("root", (-31 / 64, -0.5, -33 / 64))
+def test_subpixel_estimate_corner(root: float, reflected: bool) -> None:
+    y, x = np.mgrid[:3, :3].astype(np.float32)
+    if reflected:
+        x, y = 2 - x, 2 - y
+    offset = root - root**2 / 8
+    assert offset < -0.5
+    field = np.full((4, 4, 2), offset, dtype=np.float32)
+    origin = 2 if reflected else 0
+    got = _solve_xy(field, 1 + x - x * y / 8, 1 + y - x * y / 8)[origin, origin]
+    expected = -root if reflected else root
+    if -0.5 <= origin + expected < 2.5:
+        np.testing.assert_allclose(got, (expected, expected), rtol=0, atol=0.0001)
+        q = got.astype(np.float64) + origin
+        assert ((q >= -0.5) & (q < 2.5)).all()
+        endpoint = 2 - q if reflected else q
+        assert np.linalg.norm(endpoint - endpoint.prod() / 8 - offset) <= 0.001
+    else:
+        assert np.isnan(got).all()
+
+
+def test_subpixel_estimate_invalid() -> None:
+    y, x = np.mgrid[:8, :8].astype(np.float32)
+    field = np.zeros((8, 8, 2), dtype=np.float32)
+    assert np.isnan(_solve_xy(field, np.ones_like(x), y)).all()
+    field[3, 3, 0] = 1.02
+    assert np.isnan(_solve_xy(field, np.minimum(x, 4), y)[3, 3]).all()
+
+    # A known value at x=4 is usable even though the derivative toward the missing column is unknown.
+    x[:, 5] = np.nan
+    field[2:5, 2, 0] = (2, 2.2, 3)
+    field[1, 1, 0] = np.finfo(np.float32).max
+    got = _solve_xy(field, x, y)
+    np.testing.assert_array_equal(got[2, 2], (2, 0))
+    assert np.isnan(got[3:5, 2]).all()
+    assert np.isnan(got[:, 5]).all()
+    assert np.isnan(got[1, 1]).all()
+    np.testing.assert_array_equal(got[1, 2], (0, 0))
+
+
+@pytest.mark.parametrize("with_model", (False, True))
+def test_subpixel_estimate_model(*, with_model: bool) -> None:
+    y, x = np.mgrid[:8, :8].astype(np.float32)
+    model = np.zeros((4, 4, 2), dtype=np.float32) if with_model else None
+    field = np.zeros((8, 8, 2), dtype=np.float32)
+    field[2, 2:5, 0] = (0.2, 20, np.nan)
+    got = warp_vector_field_from_pull_map_2d(field, x, y, semantics="displacement", inverse_model=model)
+    np.testing.assert_allclose(got[2, 2], (0.2, 0), rtol=0, atol=1e-5)
+    if with_model:
+        np.testing.assert_array_equal(got[2, 3], (20, 0))
+    else:
+        assert np.isnan(got[2, 3]).all()
+    assert np.isnan(got[2, 4]).all()
 
 
 def test_nonlinear_pull_map_transforms_local_vectors_and_finite_displacements() -> None:

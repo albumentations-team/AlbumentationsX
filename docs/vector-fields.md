@@ -121,9 +121,12 @@ fails when it imports any other Albucore name.
 
 ## Numerical limits and cost
 
-Interpolating transforms compute field components in float32 and cast the result back to the input dtype. If a result
-overflows that dtype, the complete vector becomes NaN. Use float32 when field magnitudes or transform scales may approach
-float16's finite range.
+Interpolating transforms sample fields in float32. When inverting a 2D pull map for a displacement, the solver uses
+float64 for coordinates, XY offsets and residuals so it can distinguish endpoints near a pixel boundary. This also
+applies to the XY calculation on each volume slice. The elastic control model uses float32 for its fallback calculation.
+
+Computed components are stored in float32 and cast back to the input dtype. If a result overflows that dtype, the
+complete vector becomes NaN. Use float32 when field magnitudes or transform scales may approach float16's finite range.
 
 Nonlinear displacement transforms may iteratively invert their spatial map. The work grows with field size, so high-
 resolution 3D fields can take substantially longer than affine transforms or local-vector fields.

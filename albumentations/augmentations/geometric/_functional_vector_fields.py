@@ -899,61 +899,221 @@ def _inverse_elastic_pull_points_2d(
     return transformed, converged
 
 
+_Coordinate = NDArray[np.float64]
+_Point2D = tuple[_Coordinate, _Coordinate]
+_PullJacobian2D = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
+
+
+def _interpolate_coordinate(start: _Coordinate, end: _Coordinate, fraction: _Coordinate) -> _Coordinate:
+    # Ignore a missing corner only where its weight is exactly zero, including on NaN seams.
+    value = start + fraction * (end - start)
+    np.copyto(value, start, where=fraction == 0)
+    np.copyto(value, end, where=fraction == 1)
+    return value
+
+
+def _evaluate_pull_cells_2d(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    x: _Coordinate,
+    y: _Coordinate,
+) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate]:
+    """Evaluate the continuous pull map and its derivatives from the same four centers.
+
+    Field sampling quantizes positions and renormalizes border weights. Inverting coordinates
+    needs the actual fraction and the nearest cell's slope through the outer half-pixels.
+    """
+    height, width = map_x.shape
+    left = np.clip(np.floor(x).astype(np.intp), 0, width - 2)
+    top = np.clip(np.floor(y).astype(np.intp), 0, height - 2)
+    u, v = x - left, y - top
+
+    def evaluate(grid: NDArray[np.float32]) -> tuple[_Coordinate, _Coordinate, _Coordinate]:
+        tl = grid[top, left].astype(np.float64)
+        tr = grid[top, left + 1].astype(np.float64)
+        bl = grid[top + 1, left].astype(np.float64)
+        br = grid[top + 1, left + 1].astype(np.float64)
+        upper = _interpolate_coordinate(tl, tr, u)
+        lower = _interpolate_coordinate(bl, br, u)
+        value = _interpolate_coordinate(upper, lower, v)
+        return value, _interpolate_coordinate(tr - tl, br - bl, v), lower - upper
+
+    px, xx, xy = evaluate(map_x)
+    py, yx, yy = evaluate(map_y)
+    return px, py, xx, xy, yx, yy
+
+
+def _inside_pull_map_2d(
+    origin: _Point2D,
+    shift: _Point2D,
+    shape: tuple[int, int],
+) -> NDArray[np.bool_]:
+    # Check both representations before storage. Adding the origin can round up onto an open edge.
+    x, y = origin
+    dx, dy = shift
+    height, width = shape
+    return (
+        (dx >= -0.5 - x)
+        & (dx < width - 0.5 - x)
+        & (dy >= -0.5 - y)
+        & (dy < height - 0.5 - y)
+        & (x + dx >= -0.5)
+        & (x + dx < width - 0.5)
+        & (y + dy >= -0.5)
+        & (y + dy < height - 0.5)
+    )
+
+
+def _solve_pull_step_2d(
+    jacobian: _PullJacobian2D,
+    residual: _Point2D,
+) -> tuple[_Point2D, NDArray[np.bool_]]:
+    xx, xy, yx, yy = jacobian
+    rx, ry = residual
+    determinant = xx * yy - xy * yx
+    stable = np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
+    dx = (yy * rx - xy * ry) / determinant
+    dy = (xx * ry - yx * rx) / determinant
+    return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
+
+
+def _pull_cell_contains_target_2d(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    x: _Coordinate,
+    y: _Coordinate,
+    target: _Point2D,
+    exact: NDArray[np.bool_],
+) -> NDArray[np.bool_]:
+    """A small source residual alone cannot distinguish an inside point from a true exit.
+
+    Each side of a bilinear cell maps to a straight segment. Test the target against those
+    segments in winding order, excluding only the high image edges for either orientation.
+    """
+    height, width = map_x.shape
+    left = np.clip(np.floor(x).astype(np.intp), 0, width - 2)
+    top = np.clip(np.floor(y).astype(np.intp), 0, height - 2)
+    right_edge, bottom_edge = left == width - 2, top == height - 2
+
+    def corners(grid: NDArray[np.float32]) -> _Coordinate:
+        tl = grid[top, left].astype(np.float64)
+        tr = grid[top, left + 1].astype(np.float64)
+        bl = grid[top + 1, left].astype(np.float64)
+        br = grid[top + 1, left + 1].astype(np.float64)
+        # Extend the same polynomial to the outer half-pixels, including both ends for length two.
+        upper, lower = (tr - tl) * 0.5, (br - bl) * 0.5
+        tl -= upper * (left == 0)
+        tr += upper * right_edge
+        bl -= lower * (left == 0)
+        br += lower * right_edge
+        west, east = (bl - tl) * 0.5, (br - tr) * 0.5
+        tl -= west * (top == 0)
+        tr -= east * (top == 0)
+        bl += west * bottom_edge
+        br += east * bottom_edge
+        return np.stack((tl, tr, br, bl))
+
+    cx, cy = corners(map_x), corners(map_y)
+    ex, ey = np.roll(cx, -1, axis=0) - cx, np.roll(cy, -1, axis=0) - cy
+    turns = ex * np.roll(ey, -1, axis=0) - ey * np.roll(ex, -1, axis=0)
+    convex = (turns > 0).all(axis=0) | (turns < 0).all(axis=0)
+    sides = ex * (target[1] - cy) - ey * (target[0] - cx)
+    sides *= np.sign(turns[0])
+    inside = (sides >= 0).all(axis=0)
+    inside &= ~(right_edge & (sides[1] == 0)) & ~(bottom_edge & (sides[2] == 0))
+    # A seam can leave a known value at a pixel but no derivative or complete quadrilateral.
+    return np.where(convex, inside, exact)
+
+
 def _newton_inverse_pull_map_2d(
-    target_x: NDArray[np.float32],
-    target_y: NDArray[np.float32],
-    query_x: NDArray[np.float32],
-    query_y: NDArray[np.float32],
+    target: _Point2D,
+    origin: _Point2D,
+    shift: _Point2D,
     valid: NDArray[np.bool_],
-    pull_map: NDArray[np.float32],
-    jacobian_map: NDArray[np.float32],
-) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_], NDArray[np.bool_]]:
-    converged = np.zeros(query_x.shape, dtype=bool)
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    *,
+    allow_edge_probe: bool,
+) -> tuple[_Point2D, NDArray[np.bool_], NDArray[np.bool_]]:
+    """Keep map-search activity separate from eligibility for the elastic inverse."""
+    height, width = map_x.shape
+    converged = np.zeros_like(valid)
+    active = np.flatnonzero(valid)
     for _ in range(12):
-        estimated_source, _ = resample_field_2d(pull_map, query_x, query_y)
-        residual_x = target_x - estimated_source[..., 0]
-        residual_y = target_y - estimated_source[..., 1]
-        residual_norm = np.hypot(residual_x, residual_y)
-        converged |= valid & (residual_norm <= np.float32(1e-3))
-        active = valid & ~converged & np.isfinite(residual_norm)
-        if not np.any(active):
+        if not active.size:
             break
-        jacobian, _ = resample_field_2d(jacobian_map, query_x, query_y)
-        a, b, c, d = (jacobian[..., index] for index in range(4))
-        determinant = a * d - b * c
-        stable = np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-        update_x = np.zeros_like(query_x)
-        update_y = np.zeros_like(query_y)
-        np.divide(d * residual_x - b * residual_y, determinant, out=update_x, where=stable)
-        np.divide(-c * residual_x + a * residual_y, determinant, out=update_y, where=stable)
-        valid &= stable | converged
-        query_x += np.where(active, update_x, np.float32(0))
-        query_y += np.where(active, update_y, np.float32(0))
-    return query_x, query_y, valid, converged
+        ox, oy = origin[0][active], origin[1][active]
+        dx, dy = shift[0][active], shift[1][active]
+        inside = _inside_pull_map_2d((ox, oy), (dx, dy), map_x.shape)
+        x, y = ox + dx, oy + dy
+        # Probe the physical edges, including the open high edge, only to propose a Newton step.
+        # At a corner a probe at the nearest pixel center could repeat the rejected initial estimate.
+        if not inside.all():
+            if allow_edge_probe:
+                np.clip(x, -0.5, width - 0.5, out=x)
+                np.clip(y, -0.5, height - 0.5, out=y)
+                dx[~inside], dy[~inside] = x[~inside] - ox[~inside], y[~inside] - oy[~inside]
+            else:
+                active, x, y = active[inside], x[inside], y[inside]
+                dx, dy = dx[inside], dy[inside]
+                inside = inside[inside]
+
+        px, py, xx, xy, yx, yy = _evaluate_pull_cells_2d(map_x, map_y, x, y)
+        rx, ry = target[0][active] - px, target[1][active] - py
+        error = np.hypot(rx, ry)
+        done = inside & (error <= np.float32(1e-3))
+        check = done & ((error != 0) | (x < 1) | (x >= width - 2) | (y < 1) | (y >= height - 2))
+        if check.any():
+            indices = active[check]
+            done[check] = _pull_cell_contains_target_2d(
+                map_x,
+                map_y,
+                x[check],
+                y[check],
+                (target[0][indices], target[1][indices]),
+                error[check] == 0,
+            )
+        converged[active[done]] = True
+        # Even an exact probe at the included low edge needs ordinary verification next time.
+        hit = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)
+        step = np.isfinite(error) & (error > 0) & ~done
+        if not (step | hit).any():
+            break
+        delta, stable = _solve_pull_step_2d((xx[step], xy[step], yx[step], yy[step]), (rx[step], ry[step]))
+        valid[active[step]] = stable
+        dx[step] += delta[0]
+        dy[step] += delta[1]
+        if not inside.all():
+            new_x = np.clip(ox + dx, -0.5, width - 0.5)
+            new_y = np.clip(oy + dy, -0.5, height - 0.5)
+            step &= inside | (new_x != x) | (new_y != y) | _inside_pull_map_2d((ox, oy), (dx, dy), map_x.shape)
+        keep = (step | hit) & valid[active]
+        active = active[keep]
+        shift[0][active], shift[1][active] = dx[keep], dy[keep]
+    return shift, valid, converged
 
 
 def _resolve_elastic_pull_endpoints_2d(
-    target_x: NDArray[np.float32],
-    target_y: NDArray[np.float32],
-    query_x: NDArray[np.float32],
-    query_y: NDArray[np.float32],
+    target: _Point2D,
+    origin: _Point2D,
+    shift: _Point2D,
     valid: NDArray[np.bool_],
     converged: NDArray[np.bool_],
     map_shape: tuple[int, int],
     inverse_model: NDArray[np.float32] | None,
-) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_]]:
-    inside_map = (query_x >= -0.5) & (query_x < map_shape[1] - 0.5) & (query_y >= -0.5) & (query_y < map_shape[0] - 0.5)
-    model_resolved = np.zeros(valid.shape, dtype=bool)
+) -> tuple[_Point2D, NDArray[np.bool_]]:
+    resolved = valid & converged & _inside_pull_map_2d(origin, shift, map_shape)
     if inverse_model is not None:
-        fallback = valid & (~converged | ~inside_map)
-        if fallback.any():
-            endpoints = np.stack((target_x[fallback], target_y[fallback]), axis=-1)
-            mapped_points, mapped_valid = _inverse_elastic_pull_points_2d(endpoints, inverse_model, map_shape)
-            query_x[fallback] = mapped_points[:, 0]
-            query_y[fallback] = mapped_points[:, 1]
-            converged[fallback] = mapped_valid
-            model_resolved[fallback] = mapped_valid
-    return query_x, query_y, converged & (inside_map | model_resolved)
+        fallback = np.flatnonzero(valid & ~resolved)
+        if fallback.size:
+            endpoints = np.column_stack((target[0][fallback], target[1][fallback])).astype(np.float32)
+            finite = np.isfinite(endpoints).all(axis=-1)
+            fallback = fallback[finite]
+            mapped, success = _inverse_elastic_pull_points_2d(endpoints[finite], inverse_model, map_shape)
+            shift[0][fallback] = mapped[:, 0] - origin[0][fallback]
+            shift[1][fallback] = mapped[:, 1] - origin[1][fallback]
+            resolved[fallback] = success
+    return shift, resolved
 
 
 def _push_displacements_through_pull_map_2d(
@@ -963,43 +1123,68 @@ def _push_displacements_through_pull_map_2d(
     supported: NDArray[np.bool_],
     inverse_model: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
-    """Invert a smooth pull map at finite-displacement endpoints with bounded Newton steps."""
-    dsource_x = sampled[..., 0]
-    dsource_y = sampled[..., 1]
-    map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy = _pull_jacobian_2d(map_x, map_y)
-    determinant = map_dx_dx * map_dy_dy - map_dx_dy * map_dy_dx
-    supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-    target_x = map_x + dsource_x
-    target_y = map_y + dsource_y
+    """Solve P(o + shift) = P(o) + d. Keep the shift itself so tiny offsets survive large origins."""
+    if min(map_x.shape) < 2 or not supported.any():
+        sampled.fill(np.nan)
+        return sampled
+
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        output_dx = (map_dy_dy * dsource_x - map_dx_dy * dsource_y) / determinant
-        output_dy = (-map_dy_dx * dsource_x + map_dx_dx * dsource_y) / determinant
-    output_x = np.arange(map_x.shape[1], dtype=np.float32)[None, :]
-    output_y = np.arange(map_x.shape[0], dtype=np.float32)[:, None]
-    pull_map = np.stack((map_x, map_y), axis=-1)
-    jacobian_map = np.stack((map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy), axis=-1)
-    query_x, query_y, valid, converged = _newton_inverse_pull_map_2d(
-        target_x,
-        target_y,
-        np.asarray(output_x + output_dx, dtype=np.float32),
-        np.asarray(output_y + output_dy, dtype=np.float32),
-        supported,
-        pull_map,
-        jacobian_map,
-    )
-    query_x, query_y, valid = _resolve_elastic_pull_endpoints_2d(
-        target_x,
-        target_y,
-        query_x,
-        query_y,
-        valid,
-        converged,
-        map_x.shape,
-        inverse_model,
-    )
-    np.subtract(query_x, output_x, out=sampled[..., 0])
-    np.subtract(query_y, output_y, out=sampled[..., 1])
-    sampled[~valid] = np.nan
+        xx, xy, yx, yy = _pull_jacobian_2d(map_x, map_y)
+        determinant = xx * yy - xy * yx
+        supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
+
+        # On an exact translation P(o + d) - P(o) = d throughout every extended cell.
+        # Keep the source support and both endpoint bounds. A model can still resolve real exits.
+        height, width = map_x.shape
+        x = np.arange(width, dtype=np.float64)[None, :]
+        y = np.arange(height, dtype=np.float64)[:, None]
+        if inverse_model is None and (map_x == x + map_x[0, 0]).all() and (map_y == y + map_y[0, 0]).all():
+            displacement = (sampled[..., 0].astype(np.float64), sampled[..., 1].astype(np.float64))
+            supported &= _inside_pull_map_2d((x, y), displacement, map_x.shape)
+            sampled[~supported] = np.nan
+            return sampled
+
+        # Limit the float64 working set independently of raster size and field density.
+        row_indices, col_indices = np.nonzero(supported)
+        block_size = 16384
+        for start in range(0, row_indices.size, block_size):
+            rows = row_indices[start : start + block_size]
+            cols = col_indices[start : start + block_size]
+            origin = (cols.astype(np.float64), rows.astype(np.float64))
+            dx, dy = sampled[rows, cols, 0].astype(np.float64), sampled[rows, cols, 1].astype(np.float64)
+            target = (map_x[rows, cols] + dx, map_y[rows, cols] + dy)
+            shift, valid = _solve_pull_step_2d(
+                (
+                    xx[rows, cols].astype(np.float64),
+                    xy[rows, cols].astype(np.float64),
+                    yx[rows, cols].astype(np.float64),
+                    yy[rows, cols].astype(np.float64),
+                ),
+                (dx, dy),
+            )
+            valid &= np.isfinite(target[0]) & np.isfinite(target[1])
+            shift, valid, converged = _newton_inverse_pull_map_2d(
+                target,
+                origin,
+                shift,
+                valid,
+                map_x,
+                map_y,
+                allow_edge_probe=inverse_model is None,
+            )
+            shift, resolved = _resolve_elastic_pull_endpoints_2d(
+                target,
+                origin,
+                shift,
+                valid,
+                converged,
+                map_x.shape,
+                inverse_model,
+            )
+            sampled[rows, cols, 0] = shift[0]
+            sampled[rows, cols, 1] = shift[1]
+            supported[rows, cols] = resolved
+    sampled[~supported] = np.nan
     return sampled
 
 

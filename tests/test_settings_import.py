@@ -172,7 +172,7 @@ def _default_int_digit_limit() -> Iterator[None]:
     ("content", "decoder_error"),
     [
         pytest.param("9" * 4301, ValueError, id="integer-digit-limit"),
-        pytest.param("[" * 100_000 + "]" * 100_000, RecursionError, id="array-nesting-limit"),
+        pytest.param("[" * 1_000_000 + "]" * 1_000_000, RecursionError, id="array-nesting-limit"),
     ],
 )
 @pytest.mark.parametrize("offline", [False, True], ids=["defaults", "offline"])

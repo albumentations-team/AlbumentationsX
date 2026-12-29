@@ -1241,15 +1241,19 @@ def test_dropout_visibility_virtual_frame(width: int, dtype: type[np.generic], t
 
 
 @pytest.mark.skipif(np.finfo(np.longdouble).nmant <= 52 or np.intp(0).itemsize < 8, reason="Requires wider half pixels")
-def test_dropout_visibility_virtual_frame_exact_tie() -> None:
-    width = 2**52 + 2
+@pytest.mark.parametrize(("width", "dtype"), [(2**52 + 2, np.int64), (2**53 + 1, np.uint64)])
+def test_dropout_visibility_virtual_frame_exact_tie(width: int, dtype: type[np.generic]) -> None:
     edge = np.longdouble(width) - np.longdouble(0.5)
     points = np.array([[edge, 0], [np.nextafter(edge, np.longdouble(width)), 0], [np.nan, 0], [np.inf, 0]])
     mask = np.broadcast_to(False, (1, width))
-    holes = np.array([[width - 1, 0, width, 1]], dtype=np.int64)
+    holes = np.array([[width - 1, 0, width, 1]], dtype=dtype)
 
     np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, mask), points[:1], strict=True)
     np.testing.assert_array_equal(fdropout._filter_keypoints_in_holes(points, holes, shape=mask.shape), points[1:])
+
+    # Exercise the vector comparison when the outer tie is itself the maximum.
+    ties = np.repeat(points[:1], 12, axis=0)
+    np.testing.assert_array_equal(fdropout._filter_keypoints_in_holes(ties, holes, shape=mask.shape), ties[:0])
 
 
 @pytest.mark.parametrize("transpose", [False, True])

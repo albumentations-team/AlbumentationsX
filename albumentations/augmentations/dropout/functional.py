@@ -757,8 +757,9 @@ def _filter_keypoints_in_holes(
     if shape is not None:
         height, width = shape[:2]
         xmax, ymax = np.fmax.reduce(xy, axis=1).tolist()
-        if holes.min() < 0 or xmax >= width - 0.5 or ymax >= height - 0.5:
-            limits = np.array([width, height] * 2)
+        # Shift the maxima so subtracting half a pixel cannot round a large frame size up.
+        if holes.min() < 0 or xmax + 0.5 >= width or ymax + 0.5 >= height:
+            limits = np.array([width, height] * 2, dtype=dtype)
             holes = np.clip(np.where(holes < 0, holes + limits, holes), 0, limits)
 
     edges = np.subtract(holes.T, 0.5, dtype=dtype, order="C")

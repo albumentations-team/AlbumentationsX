@@ -10,6 +10,7 @@ from albucore import pairwise_distances_squared
 
 from albumentations.core.bbox_utils import denormalize_bboxes, normalize_bboxes, obb_to_polygons, polygons_to_obb
 
+from ._functional_images import center
 from ._functional_shared import (
     cv2,
     np,
@@ -27,61 +28,40 @@ def generate_inverse_distortion_map(
     map_y: np.ndarray,
     shape: tuple[int, int],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Generate inverse mapping for strong distortions. From forward map_x, map_y;
-    returns inverse map for sampling. For PiecewiseAffine and similar.
+    """Invert a remap: for every source pixel, find the output pixel that samples it or the nearest one.
+
+    A warp that squeezes or jitters the image leaves source pixels that no output pixel samples. They take the
+    output pixel of the nearest sampled source pixel, so every entry of the result is a real match.
+
+    Args:
+        map_x (np.ndarray): x-coordinates sampled by each output pixel.
+        map_y (np.ndarray): y-coordinates sampled by each output pixel.
+        shape (tuple[int, int]): Shape (height, width) of the maps.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: float32 x and y output coordinates of each source pixel. All zeros when the
+            maps sample nothing inside the image.
+
     """
-    h, w = shape
+    height, width = shape
 
-    src_y, src_x = np.mgrid[:h, :w]
-    src_x_flat = src_x.ravel().astype(np.float32)
-    src_y_flat = src_y.ravel().astype(np.float32)
+    cols = np.rint(map_x).astype(np.int32).ravel()
+    rows = np.rint(map_y).astype(np.int32).ravel()
+    outputs = np.flatnonzero((cols >= 0) & (cols < width) & (rows >= 0) & (rows < height))
 
-    valid = (map_x >= 0) & (map_x < w) & (map_y >= 0) & (map_y < h)
+    owner = np.full(height * width, -1, dtype=np.int32)
+    owner[rows[outputs] * width + cols[outputs]] = outputs
 
-    dst_x_floor = np.floor(map_x).astype(np.int32)
-    dst_y_floor = np.floor(map_y).astype(np.int32)
+    missing = (owner < 0).reshape(height, width)
+    if outputs.size and missing.any():
+        # Labels number the sampled (zero) pixels in row-major order, starting at 1.
+        _, labels = cv2.distanceTransformWithLabels(
+            missing.view(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL
+        )
+        owner = owner[~missing.ravel()][labels.ravel().astype(np.intp) - 1]
 
-    inv_map_x = np.zeros((h, w), dtype=np.float32)
-    inv_map_y = np.zeros((h, w), dtype=np.float32)
-    best_dist = np.full((h, w), np.inf, dtype=np.float32)
-
-    map_x_flat = map_x.ravel()
-    map_y_flat = map_y.ravel()
-
-    for dy in range(2):
-        for dx in range(2):
-            ny = dst_y_floor + dy
-            nx = dst_x_floor + dx
-
-            mask = valid & (ny >= 0) & (ny < h) & (nx >= 0) & (nx < w)
-            flat_mask = np.flatnonzero(mask.ravel())
-
-            ny_m = ny.ravel()[flat_mask]
-            nx_m = nx.ravel()[flat_mask]
-            dist = np.abs(nx_m.astype(np.float32) - map_x_flat[flat_mask]) + np.abs(
-                ny_m.astype(np.float32) - map_y_flat[flat_mask],
-            )
-
-            improve = dist < best_dist[ny_m, nx_m]
-
-            ny_upd = ny_m[improve]
-            nx_upd = nx_m[improve]
-            flat_upd = flat_mask[improve]
-            dist_upd = dist[improve]
-
-            # Sort descending by dist so the minimum-dist source is written last and wins
-            # when multiple source pixels compete for the same destination cell.
-            order = np.argsort(dist_upd)[::-1]
-            ny_upd = ny_upd[order]
-            nx_upd = nx_upd[order]
-            flat_upd = flat_upd[order]
-            dist_upd = dist_upd[order]
-
-            inv_map_x[ny_upd, nx_upd] = src_x_flat[flat_upd]
-            inv_map_y[ny_upd, nx_upd] = src_y_flat[flat_upd]
-            best_dist[ny_upd, nx_upd] = dist_upd
-
-    return inv_map_x, inv_map_y
+    inv_y, inv_x = np.divmod(np.maximum(owner, 0).reshape(height, width), width)
+    return inv_x.astype(np.float32), inv_y.astype(np.float32)
 
 
 def upscale_distortion_maps(
@@ -693,19 +673,18 @@ def get_camera_matrix_distortion_maps(
     """
     height, width = image_shape[:2]
 
-    center_x, center_y = width / 2, height / 2
+    center_x, center_y = center(image_shape)
 
     camera_matrix = np.array(
         [[width, 0, center_x], [0, height, center_y], [0, 0, 1]],
         dtype=np.float32,
     )
     distortion = np.array([k, k, 0, 0, 0], dtype=np.float32)
-    empty_matrix = np.empty((0,), dtype=np.float32)
     map_x, map_y = cv2.initUndistortRectifyMap(
         camera_matrix,
         distortion,
         None,
-        empty_matrix,
+        camera_matrix,
         (width, height),
         cv2.CV_32FC1,
     )
@@ -729,11 +708,11 @@ def get_fisheye_distortion_maps(
     """
     height, width = image_shape[:2]
 
-    center_x, center_y = width / 2, height / 2
+    center_x, center_y = center(image_shape)
     x = np.arange(width, dtype=np.float32)[np.newaxis, :] - center_x
     y = np.arange(height, dtype=np.float32)[:, np.newaxis] - center_y
 
-    max_radius_squared = max(center_x, width - center_x) ** 2 + max(center_y, height - center_y) ** 2
+    max_radius_squared = (width / 2) ** 2 + (height / 2) ** 2
     distortion_scale = x * x + y * y
     distortion_scale *= np.float32(k / max_radius_squared)
     distortion_scale += 1
@@ -759,8 +738,9 @@ def _invert_fisheye_coordinates(
 ) -> np.ndarray:
     height, width = image_shape
     origin_shift = 0.5 if edge_coordinates else 0.0
-    center = np.array((width / 2 + origin_shift, height / 2 + origin_shift), dtype=np.float64)
-    offsets = points - center
+    center_x, center_y = center(image_shape)
+    origin = np.array((center_x + origin_shift, center_y + origin_shift), dtype=np.float64)
+    offsets = points - origin
     diagonal = hypot(width, height)
     radius = np.hypot(offsets[..., 0], offsets[..., 1]) / (diagonal / 2)
     # Solve t + distortion * t**3 = radius on the branch that contains the image center.
@@ -777,7 +757,7 @@ def _invert_fisheye_coordinates(
         output_radius += np.maximum(radius - boundary, 0) / (1 + 3 * distortion)
 
     scale = np.divide(output_radius, radius, out=np.ones_like(radius), where=radius > 0)
-    return center + offsets * scale[..., None]
+    return origin + offsets * scale[..., None]
 
 
 def remap_fisheye_keypoints(

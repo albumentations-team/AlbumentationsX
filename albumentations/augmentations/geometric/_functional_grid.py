@@ -9,7 +9,6 @@ from typing import Literal
 from ._functional_shared import (
     cv2,
     defaultdict,
-    math,
     np,
     reduce_sum,
 )
@@ -54,6 +53,27 @@ def prepare_grid_elastic_geometry(generated_mesh: np.ndarray | GridElasticGeomet
     )
 
     return GridElasticGeometry(source_rectangles, destination_quads.astype(np.int32), matrices)
+
+
+def _grid_nodes(size: int, num_steps: int) -> np.ndarray:
+    """Return the num_steps + 2 source positions of the grid lines on one axis, from the first pixel to the last."""
+    nodes = np.minimum(np.arange(num_steps + 2) * (size // num_steps), size - 1)
+    nodes[-1] = size - 1
+    return nodes
+
+
+def _warped_grid_axis(size: int, num_steps: int, steps: list[float]) -> np.ndarray:
+    """Return the source coordinate of every pixel on one axis: linear between grid lines, identity for unit steps."""
+    nodes = _grid_nodes(size, num_steps)
+    warped = np.concatenate(([0.0], np.cumsum(np.diff(nodes) * np.asarray(steps, dtype=np.float64))))
+    return np.interp(np.arange(size), nodes, warped).astype(np.float32)
+
+
+def _normalize_grid_axis(size: int, num_steps: int, steps: list[float]) -> np.ndarray:
+    """Scale the steps of one axis so the last pixel stays on the last pixel."""
+    steps_array = np.asarray(steps, dtype=np.float64)
+    length = float(reduce_sum(np.diff(_grid_nodes(size, num_steps)) * steps_array))
+    return steps_array * ((size - 1) / length) if length else steps_array
 
 
 def generate_grid(
@@ -106,27 +126,8 @@ def generate_grid(
 
     """
     height, width = image_shape[:2]
-    x_step = width // num_steps
-    xx = np.zeros(width, np.float32)
-    prev = 0.0
-    for idx, step in enumerate(steps_x):
-        x = idx * x_step
-        start = x
-        end = min(x + x_step, width)
-        cur = prev + x_step * step
-        xx[start:end] = np.linspace(prev, cur, end - start)
-        prev = cur
-
-    y_step = height // num_steps
-    yy = np.zeros(height, np.float32)
-    prev = 0.0
-    for idx, step in enumerate(steps_y):
-        y = idx * y_step
-        start = y
-        end = min(y + y_step, height)
-        cur = prev + y_step * step
-        yy[start:end] = np.linspace(prev, cur, end - start)
-        prev = cur
+    xx = _warped_grid_axis(width, num_steps, steps_x)
+    yy = _warped_grid_axis(height, num_steps, steps_y)
 
     map_x, map_y = np.meshgrid(xx, yy)
     return map_x, map_y
@@ -141,9 +142,8 @@ def normalize_grid_distortion_steps(
     """Normalize grid distortion steps so distortion stays in image bounds.
     image_shape, num_steps, x_steps, y_steps. Returns dict steps_x, steps_y.
 
-    This function normalizes the grid distortion steps, ensuring that the distortion never leaves the image bounds.
-    It compensates for smaller last steps in the source image and normalizes the steps such that the distortion
-    never leaves the image bounds.
+    Scales the steps so that the first and last pixel of each axis map to themselves, which keeps the sampled
+    coordinates inside the image.
 
     Args:
         image_shape (tuple[int, int]): The shape of the image as (height, width).
@@ -161,23 +161,8 @@ def normalize_grid_distortion_steps(
 
     """
     height, width = image_shape[:2]
-
-    # compensate for smaller last steps in source image.
-    x_step = width // num_steps
-    last_x_step = min(width, ((num_steps + 1) * x_step)) - (num_steps * x_step)
-    x_steps[-1] *= last_x_step / x_step
-
-    y_step = height // num_steps
-    last_y_step = min(height, ((num_steps + 1) * y_step)) - (num_steps * y_step)
-    y_steps[-1] *= last_y_step / y_step
-
-    # now normalize such that distortion never leaves image bounds.
-    tx = width / math.floor(width / num_steps)
-    ty = height / math.floor(height / num_steps)
-    x_steps_arr = np.array(x_steps, dtype=np.float32)
-    y_steps_arr = np.array(y_steps, dtype=np.float32)
-    normalized_x_steps = x_steps_arr * (tx / float(reduce_sum(x_steps_arr)))
-    normalized_y_steps = y_steps_arr * (ty / float(reduce_sum(y_steps_arr)))
+    normalized_x_steps = _normalize_grid_axis(width, num_steps, x_steps)
+    normalized_y_steps = _normalize_grid_axis(height, num_steps, y_steps)
 
     return {"steps_x": normalized_x_steps, "steps_y": normalized_y_steps}
 
@@ -359,24 +344,21 @@ def compose_perspective_output_scale(
 
 def compute_perspective_params(
     points: np.ndarray,
-    image_shape: tuple[int, int],
 ) -> tuple[np.ndarray, int, int]:
-    """Compute perspective params from four points and image_shape. Returns
-    (matrix, max_width, max_height). Adjusts dims so transformed image keeps size.
+    """Compute perspective params from four points. Returns (matrix, max_width, max_height).
+    The matrix maps the quadrilateral onto a max_width by max_height canvas.
 
     Computes the perspective transformation matrix and output dimensions for a given
     set of four corner points; call from Perspective or similar transforms.
 
     Args:
         points (np.ndarray): The points to compute the perspective transformation parameters for.
-        image_shape (tuple[int, int]): The shape of the image.
 
     Returns:
         tuple[np.ndarray, int, int]: The perspective transformation parameters and the maximum
             dimensions of the transformed image.
 
     """
-    height, width = image_shape
     top_left, top_right, bottom_right, bottom_left = points
 
     def adjust_dimension(
@@ -403,10 +385,13 @@ def compute_perspective_params(
         adjust_dimension(bottom_left, top_left),
     )
 
-    dst = np.array([[0, 0], [width, 0], [width, height], [0, height]], dtype=np.float32)
+    # A side that is a whole number up to float error must not lose a pixel.
+    max_width, max_height = int(max_width + 1e-3), int(max_height + 1e-3)
+    # The quadrilateral fills the output canvas exactly, so both use the same size.
+    dst = np.array([[0, 0], [max_width, 0], [max_width, max_height], [0, max_height]], dtype=np.float32)
     matrix = cv2.getPerspectiveTransform(points, dst)
 
-    return matrix, int(max_width), int(max_height)
+    return matrix, max_width, max_height
 
 
 def expand_transform(

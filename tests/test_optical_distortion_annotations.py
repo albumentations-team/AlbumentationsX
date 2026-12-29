@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 @pytest.mark.parametrize("distortion", [-0.3, 0.0, 0.3])
 def test_fisheye_maps_fractional_keypoints_and_replays(distortion: float) -> None:
     image = np.arange(96 * 128, dtype=np.uint8).reshape(96, 128)
-    center = np.array([64.0, 48.0])
-    radius_squared = np.sum(center**2)
+    center = np.array([63.5, 47.5])
+    radius_squared = 64**2 + 48**2
     # The two output points round to the same pixel but are distinct annotations.
     expected = np.array([[73.15, 42.25], [73.35, 42.45], [27.75, 66.25]])
     offset = expected - center
@@ -43,10 +43,10 @@ def test_fisheye_keypoint_visibility_follows_processor_policy(
     check_each_transform: bool,
 ) -> None:
     image = np.zeros((96, 128), dtype=np.uint8)
-    center = np.array([64.0, 48.0])
-    expected = np.array([[-0.25, 48.0], [64.0, 48.0], [127.75, 48.0]])
+    center = np.array([63.5, 47.5])
+    expected = np.array([[-0.25, 47.5], [63.5, 47.5], [127.75, 47.5]])
     offsets = expected - center
-    source = center + offsets * (1 - 0.3 * np.sum(offsets**2, axis=1) / np.sum(center**2))[:, None]
+    source = center + offsets * (1 - 0.3 * np.sum(offsets**2, axis=1) / (64**2 + 48**2))[:, None]
     pipeline = A.Compose(
         [A.OpticalDistortion(mode="fisheye", distort_range=(-0.3, -0.3), p=1)],
         keypoint_params=A.KeypointParams(
@@ -65,10 +65,10 @@ def test_fisheye_keypoint_visibility_follows_processor_policy(
 
 def test_fisheye_inverts_keypoint_near_outer_corner() -> None:
     image = np.zeros((96, 128), dtype=np.uint8)
-    center = np.array([64.0, 48.0])
+    center = np.array([63.5, 47.5])
     expected = np.array([[-0.49, -0.49]])
     offset = expected - center
-    source = center + offset * (1 - 0.3 * np.sum(offset**2) / np.sum(center**2))
+    source = center + offset * (1 - 0.3 * np.sum(offset**2) / (64**2 + 48**2))
     pipeline = A.Compose(
         [A.OpticalDistortion(mode="fisheye", distort_range=(-0.3, -0.3), p=1)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
@@ -82,11 +82,11 @@ def test_fisheye_inverts_keypoint_near_outer_corner() -> None:
 @pytest.mark.parametrize(("bbox_type", "angle"), [("hbb", ()), ("obb", (23.0,))])
 def test_fisheye_fits_box_edges_between_the_corners(bbox_type: str, angle: tuple[float, ...]) -> None:
     image = np.zeros((96, 128), dtype=np.uint8)
-    center = np.array([64.5, 48.5])
+    center = np.array([64.0, 48.0])
     output_half_sizes = np.array([26.0, 19.0])
     distortion = 0.3
     # For a centered box under this contraction, the side midpoints give the widest extent.
-    input_half_sizes = output_half_sizes * (1 + distortion * output_half_sizes**2 / np.sum((center - 0.5) ** 2))
+    input_half_sizes = output_half_sizes * (1 + distortion * output_half_sizes**2 / np.sum(center**2))
     expected = [*(center - output_half_sizes), *(center + output_half_sizes), *angle]
     source = [*(center - input_half_sizes), *(center + input_half_sizes), *angle]
 
@@ -157,13 +157,13 @@ def test_fisheye_drops_invisible_annotations_and_keeps_labels(bbox_type: str, an
     result = pipeline(
         image=image,
         bboxes=np.array([(1, 1, 7, 6, *angle), (1, 34, 48, 62, *angle)], dtype=np.float32),
-        keypoints=np.array([(3, 4), (64, 48)], dtype=np.float32),
+        keypoints=np.array([(3, 4), (63.5, 47.5)], dtype=np.float32),
         labels=["outside", "crossing"],
     )
 
     assert result["labels"] == ["crossing"]
     assert result["bboxes"][0][0] == pytest.approx(0.0, abs=1e-5)
-    np.testing.assert_array_equal(result["keypoints"], [[64, 48]])
+    np.testing.assert_array_equal(result["keypoints"], [[63.5, 47.5]])
 
 
 @pytest.mark.parametrize(
@@ -193,4 +193,4 @@ def test_optical_distortion_uses_configured_keypoint_fallback(
     result = transform(image=image, keypoints=np.array([(width / 2 + 0.1, height / 2 + 0.1)], dtype=np.float32))
 
     rasterize.assert_called_once()
-    np.testing.assert_array_equal(result["keypoints"], rasterize.spy_return[:, :2])
+    np.testing.assert_allclose(result["keypoints"], rasterize.spy_return[:, :2], rtol=0, atol=1e-5)

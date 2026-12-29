@@ -6,6 +6,7 @@ import pytest
 from albucore import convert_dtype
 
 import albumentations as A
+from albumentations.augmentations.blur import functional as fblur
 from albumentations.augmentations.pixel import _functional_weather as fweather
 from albumentations.augmentations.pixel import functional as fpixel
 from albumentations.augmentations.pixel import weather
@@ -4166,3 +4167,16 @@ def test_atmospheric_fog_row_depth_matches_full_frame_depth(dtype: type, shape: 
     # The vector and scalar tails of the float32 exp can differ by one ulp between the two array lengths.
     atol = 1 if dtype == np.uint8 else 1e-6
     np.testing.assert_allclose(from_rows.astype(np.float64), from_frame.astype(np.float64), atol=atol, rtol=0)
+
+
+@pytest.mark.parametrize("zoom_factor", [1.01, 1.1, 1.3, 2.0])
+@pytest.mark.parametrize("shape", [(64, 80), (65, 81), (100, 100), (33, 48)])
+def test_central_zoom_is_mirror_symmetric(shape: tuple[int, int], zoom_factor: float) -> None:
+    image = np.random.default_rng(137).random((*shape, 3), dtype=np.float32)
+
+    zoomed = fblur.central_zoom(image, zoom_factor)
+
+    assert zoomed.shape == image.shape
+    for axis in (0, 1):
+        mirrored = fblur.central_zoom(np.ascontiguousarray(np.flip(image, axis)), zoom_factor)
+        np.testing.assert_allclose(mirrored, np.flip(zoomed, axis), atol=1e-4)

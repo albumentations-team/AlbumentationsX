@@ -898,9 +898,12 @@ def remap_keypoints(
 
     # A source beyond what a border pixel samples has left the image: continue outward so that it is filtered.
     on_border = ((nearest == 0) | (nearest == (width - 1, height - 1))).any(axis=1)
-    candidates = np.flatnonzero(on_border & (error >= 1 - 1e-3))
+    candidates = np.flatnonzero(on_border & (error > 1e-3))
     outside = _extrapolate_beyond_border(nearest[candidates], sources[candidates], map_x, map_y)
-    left = ((outside < -0.5) | (outside > (width - 0.5, height - 0.5))).any(axis=1)
+    # A step shorter than a pixel is jitter of the sampling, not a departure.
+    left = (np.abs(outside - nearest[candidates]).max(axis=1) >= 1 - 1e-3) & (
+        (outside < -0.5) | (outside > (width - 0.5, height - 0.5))
+    ).any(axis=1)
     points[candidates[left]] = outside[left]
 
     return np.column_stack([points, keypoints[:, 2:]])

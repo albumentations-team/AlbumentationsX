@@ -1338,14 +1338,16 @@ def test_dropout_visibility_scalar_and_vector(dtype: type[np.floating], transpos
         literal = literal[:, [1, 0, 3, 2]]
     points.flags.writeable = mask.flags.writeable = holes.flags.writeable = False
 
-    for rows in (points, points[:8], points[:2], *(points[i : i + 1] for i in range(len(xs)))):
+    # Cross the direct-loop limit independently for points and rectangles.
+    tiled = np.tile(holes, (6, 1))
+    for rows in (points, points[:12], points[:11], points[:2], *(points[i : i + 1] for i in range(len(xs)))):
         visible = fdropout.mask_dropout_keypoints(rows, mask)
         np.testing.assert_array_equal(visible, rows[rows[:, 2] < 2], strict=True)
         assert not np.shares_memory(rows, visible)
         assert fdropout.mask_dropout_keypoints(rows, mask[:0]).shape == (0, 3)
         direct = fdropout.filter_keypoints_in_holes(rows, literal)
         np.testing.assert_array_equal(direct, rows[~np.isin(rows[:, 2], [2, 3])], strict=True)
-        for rectangles in (holes[:1], holes, np.tile(holes, (5, 1)), np.tile(holes, (9, 1))):
+        for rectangles in (holes[:1], holes, tiled[:11], tiled):
             outside = fdropout._filter_keypoints_in_holes(rows, rectangles, shape=mask.shape)
             np.testing.assert_array_equal(outside, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)
             assert not np.shares_memory(rows, outside)

@@ -36,7 +36,7 @@ from albumentations.core.type_definitions import ImageUInt8
 CV2_MAX_CHANNELS = get_opencv_max_channels()
 
 # Iterate over short lists directly. Bound temporary memory independently of grid size.
-_SMALL_DROPOUT_GRID = 10
+_DIRECT_LOOP_LIMIT = 11
 _MAX_HOLE_COMPARISONS = 512 * 1024
 _MAX_SPARSE_MASK_POINTS = 16
 # The half-pixel shift is exact for integer edges in (-2**52, 2**52].
@@ -664,7 +664,7 @@ def filter_keypoints_in_holes(keypoints: np.ndarray, holes: np.ndarray) -> np.nd
 
 def _pixel_bounds(holes: np.ndarray, shape: tuple[int, ...] | None) -> list[list[int]] | np.ndarray:
     """Keep large grids in NumPy unless they contain frame-relative bounds."""
-    if len(holes) > _SMALL_DROPOUT_GRID and (shape is None or holes.min() >= 0):
+    if len(holes) > _DIRECT_LOOP_LIMIT and (shape is None or holes.min() >= 0):
         return holes
     bounds: list[list[int]] = holes.tolist()
     if shape is not None:
@@ -684,16 +684,16 @@ def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tu
         if not (math.isfinite(px) and math.isfinite(py)):
             keep.append(True)
             continue
-        x = _dropout_pixel_index(px, width)
-        y = _dropout_pixel_index(py, height)
-        if shape is not None and (x >= shape[1] or y >= shape[0]):
+        col = _dropout_pixel_index(px, width)
+        row = _dropout_pixel_index(py, height)
+        if shape is not None and (col >= shape[1] or row >= shape[0]):
             keep.append(True)
         elif isinstance(bounds, np.ndarray):
             left, top, right, bottom = bounds.T
-            keep.append(not ((left <= x) & (x < right) & (top <= y) & (y < bottom)).any())
+            keep.append(not ((left <= col) & (col < right) & (top <= row) & (row < bottom)).any())
         else:
             for left, top, right, bottom in bounds:
-                if left <= x < right and top <= y < bottom:
+                if left <= col < right and top <= row < bottom:
                     keep.append(False)
                     break
             else:
@@ -705,18 +705,15 @@ def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tu
 
 def _covered_by_holes(xy: np.ndarray, edges: np.ndarray) -> np.ndarray:
     """Compare x and y together, keeping the longer dimension contiguous."""
-    if edges.shape[1] == 1:
-        # A single column already broadcasts against every point. No reduction is needed.
-        hole_axis = None
-    elif xy.shape[1] < edges.shape[1]:
-        xy, edges = xy[:, :, None], edges[:, None, :]
+    if xy.shape[1] < edges.shape[1]:
+        xy, edges = xy[..., None], edges[:, None]
         hole_axis = 1
     else:
-        xy, edges = xy[:, None, :], edges[:, :, None]
+        xy, edges = xy[:, None], edges[..., None]
         hole_axis = 0
     inside = (xy >= edges[:2]) & (xy < edges[2:])
     covered = inside[0] & inside[1]
-    return covered if hole_axis is None else np.logical_or.reduce(covered, hole_axis)
+    return covered.ravel() if covered.shape[hole_axis] == 1 else np.logical_or.reduce(covered, hole_axis)
 
 
 def _filter_keypoints_in_holes(
@@ -742,7 +739,7 @@ def _filter_keypoints_in_holes(
         return keypoints
     if not len(holes):
         return keypoints.copy()
-    if len(keypoints) == 1 or (len(keypoints) <= _SMALL_DROPOUT_GRID and len(holes) <= _SMALL_DROPOUT_GRID):
+    if len(keypoints) == 1 or (len(keypoints) <= _DIRECT_LOOP_LIMIT and len(holes) <= _DIRECT_LOOP_LIMIT):
         return _filter_sparse_keypoints(keypoints, holes, shape)
 
     dtype = np.promote_types(keypoints.dtype, np.float32)
@@ -751,29 +748,31 @@ def _filter_keypoints_in_holes(
     if extent >= 1 << np.finfo(dtype).nmant:
         return _filter_sparse_keypoints(keypoints, holes, shape)
 
-    xy = np.ascontiguousarray(keypoints[:, :2].T, dtype=dtype)
-    # Nonnegative slices need no clipping for points strictly below both upper edges.
-    limits = None
+    xy = keypoints.T[:2].astype(dtype, order="C", copy=False)
+    edges = holes.T.astype(dtype, order="C")
+    edges -= 0.5
     if shape is not None:
         height, width = shape[:2]
         xmax, ymax = np.fmax.reduce(xy, axis=1).tolist()
-        # Shift the maxima so subtracting half a pixel cannot round a large frame size up.
+        # Interior points need no clipping unless a slice counts from the far edge.
         if holes.min() < 0 or xmax + 0.5 >= width or ymax + 0.5 >= height:
-            limits = np.array([width, height] * 2, dtype=dtype)
-            holes = np.clip(np.where(holes < 0, holes + limits, holes), 0, limits)
-
-    edges = np.subtract(holes.T, 0.5, dtype=dtype, order="C")
-    if limits is not None:
-        # Include the last tie. Moving both ends keeps empty slices empty.
-        np.nextafter(edges, np.inf, out=edges, where=limits[:, None] == holes.T)
+            limits = np.array([width, height] * 2, dtype=dtype)[:, None]
+            np.add(edges, limits, out=edges, where=holes.T < 0)
+            limits -= 0.5
+            np.clip(edges, -0.5, limits, out=edges)
+            # Include the last tie. Moving both ends keeps empty slices empty.
+            np.nextafter(edges, np.inf, out=edges, where=edges == limits)
 
     if len(holes) * len(keypoints) <= _MAX_HOLE_COMPARISONS:
-        return keypoints[~_covered_by_holes(xy, edges)]
-    block_size = max(1, _MAX_HOLE_COMPARISONS // len(keypoints))
-    covered = np.zeros(len(keypoints), dtype=bool)
-    for start in range(0, len(holes), block_size):
-        covered |= _covered_by_holes(xy, edges[:, start : start + block_size])
-    return keypoints[~covered]
+        covered = _covered_by_holes(xy, edges)
+    else:
+        block_size = max(1, _MAX_HOLE_COMPARISONS // len(keypoints))
+        covered = np.zeros(len(keypoints), dtype=bool)
+        for start in range(0, len(holes), block_size):
+            covered |= _covered_by_holes(xy, edges[:, start : start + block_size])
+    # compress would copy a strided input in full before selecting the visible rows.
+    keep = ~covered
+    return keypoints.compress(keep, axis=0) if keypoints.flags.c_contiguous else keypoints[keep]
 
 
 @handle_empty_array("bboxes")

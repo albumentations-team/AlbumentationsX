@@ -705,14 +705,18 @@ def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tu
 
 def _covered_by_holes(xy: np.ndarray, edges: np.ndarray) -> np.ndarray:
     """Compare x and y together, keeping the longer dimension contiguous."""
-    if xy.shape[1] < edges.shape[1]:
+    if edges.shape[1] == 1:
+        # A single column already broadcasts against every point. No reduction is needed.
+        hole_axis = None
+    elif xy.shape[1] < edges.shape[1]:
         xy, edges = xy[:, :, None], edges[:, None, :]
         hole_axis = 1
     else:
         xy, edges = xy[:, None, :], edges[:, :, None]
         hole_axis = 0
     inside = (xy >= edges[:2]) & (xy < edges[2:])
-    return np.logical_or.reduce(inside[0] & inside[1], axis=hole_axis)
+    covered = inside[0] & inside[1]
+    return covered if hole_axis is None else np.logical_or.reduce(covered, hole_axis)
 
 
 def _filter_keypoints_in_holes(
@@ -750,9 +754,12 @@ def _filter_keypoints_in_holes(
     xy = np.ascontiguousarray(keypoints[:, :2].T, dtype=dtype)
     # Nonnegative slices need no clipping for points strictly below both upper edges.
     limits = None
-    if shape is not None and (holes.min() < 0 or np.fmax.reduce(xy, axis=None) >= min(shape[:2]) - 0.5):
-        limits = np.array([shape[1], shape[0]] * 2)
-        holes = np.clip(np.where(holes < 0, holes + limits, holes), 0, limits)
+    if shape is not None:
+        height, width = shape[:2]
+        xmax, ymax = np.fmax.reduce(xy, axis=1).tolist()
+        if holes.min() < 0 or xmax >= width - 0.5 or ymax >= height - 0.5:
+            limits = np.array([width, height] * 2)
+            holes = np.clip(np.where(holes < 0, holes + limits, holes), 0, limits)
 
     edges = np.subtract(holes.T, 0.5, dtype=dtype, order="C")
     if limits is not None:

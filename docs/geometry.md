@@ -177,8 +177,17 @@ caller input ownership, and replay. The focused tests below add geometric oracle
 | Grid shuffle | Sample integer tiles and a permutation within groups of equal tile shape. Image and mask tiles move without resampling. Keypoints move by the offset of their source tile. Boxes are rebuilt from visible components of the permuted box masks, so a box crossing tiles can yield multiple surviving boxes. | [Tile construction](../tests/functional/test_geometric.py), [image permutation](../tests/test_transforms.py), [keypoint tile offsets](../tests/test_keypoint.py), [box components, visibility, and metadata](../tests/test_bbox.py). |
 | Morphology | Use one elliptical structuring element for erosion or dilation in the existing frame. HBBs follow the bounds of their independently processed binary masks. Keypoint positions stay in the same frame. | [Morphology and dtype](../tests/functional/test_morphology.py), [box morphology](../tests/test_bbox.py). |
 
-If a remap leaves a box's binary mask empty, the remap stage retains the original box coordinates and metadata.
-The configured box processor still applies its output filters. [Empty support tests](../tests/test_bbox.py)
+For a raster remap, round each horizontal box edge to the nearest integer (ties to even) and clip to the frame.
+The source pixels occupy `[left, right)` and `[top, bottom)`. Remap this support separately for each box with nearest
+sampling and zero outside the image. The output box ends one past its last occupied column and row. On an 8×8 image
+an identity map therefore keeps the bottom-right pixel's box `[7, 7, 8, 8]`. A user mask with different interpolation,
+nonzero fill or a reflected border can have different support.
+
+If a box's support is empty after rasterization or remapping, retain its original coordinates and metadata.
+The configured box processor still applies its output filters. For example, `[5.125, 2, 5.375, 4]` rounds to
+an empty column interval. It keeps its width of 0.25 pixels before a `min_width=0.5` filter removes it.
+[Remap and replay tests](../tests/contracts/test_geometry_contract.py) ·
+[Fixed maps and rounding](../tests/test_perf_equivalence_geometric.py) · [Empty support tests](../tests/test_bbox.py)
 
 The same registry includes 2D dual cases whose annotation semantics follow a different rule.
 

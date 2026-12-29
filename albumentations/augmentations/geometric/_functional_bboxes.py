@@ -700,8 +700,10 @@ def _fit_remapped_boxes(
 
     else:
         num_coords = 4
-        limits = (width - 1, height - 1, width - 1, height - 1)
-        rects = np.clip(np.rint(bboxes[:, :4]), 0, limits).astype(int).tolist()
+        # Clip half-open edges before converting to inclusive inRange indices. Empty intervals stay empty.
+        corners = np.clip(np.rint(bboxes[:, :4]), 0, (width, height, width, height)).astype(int)
+        corners[:, 2:] -= 1
+        rects = corners.tolist()
 
         def warp_box(index: int, region: np.ndarray) -> np.ndarray:
             # The box mask is its rectangle, so a pixel is set when its source lies inside.
@@ -732,7 +734,8 @@ def _fit_support(
         return None
     if bbox_type == "hbb":
         left, top = offset
-        return [left + x, top + y, left + x + box_width - 1, top + y + box_height - 1]
+        # boundingRect counts occupied pixels, so adding the full extent restores the exclusive edge.
+        return [left + x, top + y, left + x + box_width, top + y + box_height]
     points = (cv2.findNonZero(support).reshape(-1, 2) + np.array(offset, dtype=np.int32)).astype(np.float32)
     # boxPoints + polygons_to_obb keeps the angle convention independent of the OpenCV version.
     corners = cv2.boxPoints(cv2.minAreaRect(points)).astype(np.float64)

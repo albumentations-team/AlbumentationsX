@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 
 import cv2
 import numpy as np
@@ -299,6 +300,144 @@ def test_fixed_resize_replay_preserves_output_geometry_and_maps_current_annotati
     corners = cv2.boxPoints((bbox[:2], bbox[2:4], bbox[4]))
     mapped = corners * (scale_x, scale_y) + (0, pad_top)
     _assert_labeled_obb(result, cv2.boxPoints(cv2.minAreaRect(mapped.astype(np.float32))))
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        pytest.param(A.NoOp(p=1), id="noop"),
+        pytest.param(A.GridDistortion(distort_range=(0, 0), p=1), id="grid"),
+        pytest.param(A.OpticalDistortion(distort_range=(0, 0), p=1), id="optical"),
+        pytest.param(A.PiecewiseAffine(scale_range=(0, 0), p=1), id="piecewise"),
+        pytest.param(A.ThinPlateSpline(scale_range=(0, 0), p=1), id="spline"),
+    ],
+)
+def test_remap_hbb_identity(transform: A.BasicTransform) -> None:
+    image = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    boxes = _rows([[0, 0, 8, 8], [7, 7, 8, 8], [2, 2, 3, 3]])
+    pipeline = A.Compose([transform], bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["ids"]), seed=1)
+
+    result = pipeline(image=image.copy(), bboxes=boxes.copy(), ids=[10, 11, 12])
+
+    np.testing.assert_array_equal(result["image"], image, strict=True)
+    np.testing.assert_array_equal(result["bboxes"], boxes, strict=True)
+    assert result["ids"] == [10, 11, 12]
+
+
+@pytest.mark.parametrize(
+    ("size", "box", "distortion"),
+    [(32, (11, 11, 16, 16), -0.05), (32, (11, 11, 16, 16), 0.05), (136, (8, 66, 13, 71), 0.05)],
+)
+def test_remap_hbb_camera(size: int, box: tuple[int, int, int, int], distortion: float) -> None:
+    mask = np.zeros((size, size), dtype=np.uint8)
+    left, top, right, bottom = box
+    mask[top:bottom, left:right] = 1
+    pipeline = A.Compose(
+        [A.OpticalDistortion(mode="camera", distort_range=(distortion, distortion), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["ids"]),
+        seed=1,
+    )
+
+    result = pipeline(image=mask.copy(), mask=mask.copy(), bboxes=_rows([box]), ids=[0])
+
+    warped = result["mask"]
+    assert warped.shape == mask.shape
+    assert warped.dtype == mask.dtype
+    assert warped.max() == 1
+    ys, xs = np.nonzero(warped)
+    expected = [[xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]]
+    np.testing.assert_allclose(result["bboxes"], expected, rtol=0, atol=1e-4)
+    assert result["ids"] == [0]
+
+
+def _remap_filter_boxes() -> np.ndarray:
+    # A subpixel interval, the last pixel and an interior box with deliberately repeated metadata.
+    return _rows([[5.125, 2, 5.375, 4, 23], [15, 7, 16, 8, 24], [3, 1, 7, 4, 23]])
+
+
+@pytest.mark.parametrize("check_each_transform", [True, False])
+@pytest.mark.parametrize(("min_width", "first_kept"), [(0, 0), (0.5, 1), (2, 2)])
+def test_remap_hbb_filtering_and_replay(check_each_transform: bool, min_width: float, first_kept: int) -> None:
+    image = np.arange(128, dtype=np.uint8).reshape(8, 16)
+    boxes = _remap_filter_boxes()
+    ids = [10, 11, 12]
+    pipeline = A.ReplayCompose(
+        [A.OpticalDistortion(distort_range=(0, 0), p=1)],
+        bbox_params=A.BboxParams(
+            coord_format="pascal_voc",
+            label_fields=["ids"],
+            min_width=min_width,
+            check_each_transform=check_each_transform,
+        ),
+        seed=137,
+    )
+
+    result = pipeline(image=image.copy(), bboxes=boxes.copy(), ids=ids.copy())
+    record = json.loads(json.dumps(A.ReplayCompose.to_json_ready(result["replay"]), allow_nan=False))
+    replayed = A.ReplayCompose.replay(record, image=image.copy(), bboxes=boxes.copy(), ids=ids.copy())
+
+    for output in (result, replayed):
+        np.testing.assert_array_equal(output["image"], image, strict=True)
+        np.testing.assert_array_equal(output["bboxes"], boxes[first_kept:], strict=True)
+        assert output["ids"] == ids[first_kept:]
+
+
+def test_remap_hbb_normalized_leaf() -> None:
+    image = np.arange(128, dtype=np.uint8).reshape(8, 16, 1)
+    boxes = _remap_filter_boxes()
+    boxes[:, :4] /= [16, 8, 16, 8]
+    transform = A.OpticalDistortion(distort_range=(0, 0), p=1)
+    original = boxes.copy()
+    result = transform(image=image, bboxes=boxes)
+    np.testing.assert_array_equal(boxes, original, strict=True)
+    np.testing.assert_array_equal(result["bboxes"], original)
+    empty_result = transform(image=image, bboxes=boxes[:0])
+    np.testing.assert_array_equal(empty_result["bboxes"], original[:0], strict=True)
+
+    pipeline = A.Compose(
+        [transform],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["ids"]),
+        seed=137,
+    )
+    empty = np.empty((0, 4), dtype=np.float32)
+    output = pipeline(image=image, bboxes=empty, ids=[])
+    np.testing.assert_array_equal(output["bboxes"], empty, strict=True)
+    assert output["ids"] == []
+
+
+@pytest.mark.parametrize("with_masks", [False, True])
+def test_remap_hbb_bound_instances(with_masks: bool) -> None:
+    image = np.arange(64, dtype=np.uint8).reshape(8, 8)
+    binding = ["bboxes", "keypoints", "masks"] if with_masks else ["bboxes", "keypoints"]
+    pipeline = A.Compose(
+        [A.GridDistortion(distort_range=(0, 0), p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["ids"]),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=binding,
+        seed=137,
+    )
+    instances = []
+    for label, pos in [(11, 7), (12, 2)]:
+        instance = {
+            "bbox": _rows([pos, pos, pos + 1, pos + 1]),
+            "bbox_labels": {"ids": label},
+            "keypoints": _rows([[pos, pos]]),
+        }
+        if with_masks:
+            mask = np.zeros_like(image)
+            mask[pos, pos] = 1
+            instance["mask"] = mask
+        instances.append(instance)
+
+    result = pipeline(image=image, instances=deepcopy(instances))
+
+    assert len(result["instances"]) == 2
+    for actual, expected in zip(result["instances"], instances, strict=True):
+        assert actual["bbox_labels"] == expected["bbox_labels"]
+        np.testing.assert_array_equal(actual["bbox"], expected["bbox"])
+        np.testing.assert_array_equal(actual["keypoints"], expected["keypoints"])
+        if with_masks:
+            np.testing.assert_array_equal(actual["mask"], expected["mask"])
 
 
 def test_identity_remap_preserves_fractional_obb():

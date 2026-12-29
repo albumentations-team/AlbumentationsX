@@ -366,7 +366,7 @@ def _full_frame_grid_elastic_pull_map(generated_mesh: Any, height: int, width: i
     owner = np.full((height, width), -1, dtype=np.int32)
     geometry = prepare_grid_elastic_geometry(generated_mesh)
     for cell_index, matrix, contour in zip(
-        geometry.cell_indices,
+        geometry.owners,
         geometry.matrices,
         geometry.destination_contours,
         strict=True,
@@ -380,6 +380,20 @@ def _full_frame_grid_elastic_pull_map(generated_mesh: Any, height: int, width: i
         map_y[active] = source_y[active]
         owner[active] = cell_index
     return geometric_transforms._mark_pull_map_seams(map_x, map_y, owner)
+
+
+def test_grid_elastic_pull_map_marks_the_fold_of_a_split_cell() -> None:
+    from albumentations.augmentations.geometric.transforms import _grid_elastic_pull_map
+
+    # The third corner crosses the left edge, so one triangle of the cell covers part of the other.
+    mesh = np.array([[20, 20, 60, 60, 20, 20, 60, 20, 10, 60, 20, 60]], dtype=np.float32)
+
+    map_x, map_y = _grid_elastic_pull_map(mesh, 80, 80)
+
+    for source in (map_x, map_y):
+        for axis in (0, 1):
+            # The steepest triangle moves five source pixels per output pixel; the fold jumps by more than twenty.
+            assert np.nanmax(np.abs(np.diff(source, axis=axis))) < 6
 
 
 @pytest.mark.parametrize("grid", [(2, 2), (4, 3), (6, 6)])

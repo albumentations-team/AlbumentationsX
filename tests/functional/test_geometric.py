@@ -1152,3 +1152,21 @@ def test_unit_grid_steps_give_identity_maps(image_shape: tuple[int, int]) -> Non
 
         np.testing.assert_allclose(map_x, np.tile(np.arange(width), (height, 1)), atol=1e-4)
         np.testing.assert_allclose(map_y, np.tile(np.arange(height)[:, None], (1, width)), atol=1e-4)
+
+
+@pytest.mark.parametrize("image_shape", [(64, 80), (33, 67), (100, 100)])
+@pytest.mark.parametrize(
+    "transform",
+    [
+        A.Rotate(angle_range=(1e-7, 1e-7), crop_border=True, p=1),
+        A.Perspective(scale=(1e-7, 1e-7), p=1),
+        A.Perspective(scale=(1e-7, 1e-7), keep_size=False, p=1),
+    ],
+    ids=["rotate-crop-border", "perspective", "perspective-own-size"],
+)
+def test_near_identity_geometry_keeps_the_whole_image(transform, image_shape: tuple[int, int]) -> None:
+    image = np.random.default_rng(137).integers(0, 256, (*image_shape, 3), dtype=np.uint8)
+
+    result = A.Compose([transform], seed=137, strict=True)(image=image)["image"]
+
+    np.testing.assert_allclose(result, image, atol=1)

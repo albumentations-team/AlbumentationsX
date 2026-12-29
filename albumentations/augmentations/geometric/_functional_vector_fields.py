@@ -1169,6 +1169,82 @@ def _pull_cell_candidates_2d(
             pending.append((depth - 1, rows[idx], top[idx], left[idx]))
 
 
+_HighLow = tuple[_Coordinate, _Coordinate]
+
+
+def _two_sum(x: _Coordinate, y: _Coordinate) -> _HighLow:
+    """Return a binary64 sum and its exact rounding error (Knuth's TwoSum)."""
+    total = x + y
+    increment = total - x
+    return total, (x - (total - increment)) + (y - increment)
+
+
+def _subtract_parts(x: _HighLow, y: _HighLow) -> _HighLow:
+    high, error = _two_sum(x[0], -y[0])
+    return _two_sum(high, error + (x[1] - y[1]))
+
+
+def _multiply_parts(x: _HighLow, y: _HighLow) -> _HighLow:
+    def split(value: _Coordinate) -> _HighLow:
+        # Dekker splitting for the 53-bit significand of binary64.
+        scaled = (2**27 + 1) * value
+        high = scaled - (scaled - value)
+        return high, value - high
+
+    product = x[0] * y[0]
+    xh, xl = split(x[0])
+    yh, yl = split(y[0])
+    error = ((xh * yh - product + xh * yl) + xl * yh) + xl * yl
+    return _two_sum(product, error + (x[0] * y[1] + x[1] * y[0]))
+
+
+_PullQuadratic = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate]
+
+
+def _compensated_pull_quadratics_2d(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    target: _Point2D,
+) -> tuple[_PullQuadratic, _PullQuadratic]:
+    """Recompute both quadratics from the samples before any coefficient rounding."""
+
+    def corner(row: NDArray[np.intp], col: NDArray[np.intp]) -> tuple[_HighLow, _HighLow]:
+        x = _two_sum(map_x[row, col].astype(np.float64), -target[0])
+        y = _two_sum(map_y[row, col].astype(np.float64), -target[1])
+        return x, y
+
+    def cross(p: tuple[_HighLow, _HighLow], q: tuple[_HighLow, _HighLow]) -> _HighLow:
+        return _subtract_parts(_multiply_parts(p[0], q[1]), _multiply_parts(p[1], q[0]))
+
+    def polynomial(first: _HighLow, mixed: _HighLow, last: _HighLow) -> _PullQuadratic:
+        # Expand first*(1-t)² + mixed*t*(1-t) + last*t².
+        linear = _subtract_parts(mixed, (2 * first[0], 2 * first[1]))
+        quadratic = _subtract_parts(_subtract_parts(last, first), linear)
+        # Move the polynomial origin near the double root. Use half-integers
+        # so a nearby cell side is represented exactly. Only the origin moves.
+        zeros = np.zeros_like(linear[0])
+        twice_vertex = np.divide(-linear[0], quadratic[0], out=zeros.copy(), where=quadratic[0] != 0)
+        origin = 0.5 * np.clip(np.rint(twice_vertex), -1, 3)
+        shift = _multiply_parts((-origin, zeros), quadratic)
+        slope = _subtract_parts(linear, shift)
+        constant = _subtract_parts(first, _multiply_parts((-origin, zeros), slope))
+        slope = _subtract_parts(slope, shift)
+        product = _multiply_parts(quadratic, constant)
+        det_sq = _subtract_parts(_multiply_parts(slope, slope), (4 * product[0], 4 * product[1]))
+        return quadratic[0], slope[0], -constant[0], origin, det_sq[0]
+
+    # The U polynomial is the cross product of the upper and lower edge
+    # residuals. Reverse the order for V to keep the determinant sign paired.
+    tl, tr = corner(top, left), corner(top, left + 1)
+    bl, br = corner(top + 1, left), corner(top + 1, left + 1)
+    diagonal, other = cross(tl, br), cross(bl, tr)
+    u = polynomial(cross(tl, bl), _subtract_parts(diagonal, other), cross(tr, br))
+    v = polynomial(cross(tr, tl), _subtract_parts((-other[0], -other[1]), diagonal), cross(br, bl))
+    return u, v
+
+
 def _pull_cell_trial_2d(
     map_x: NDArray[np.float32],
     map_y: NDArray[np.float32],
@@ -1197,12 +1273,30 @@ def _pull_cell_trial_2d(
     center = j + (du + dv) / 2
     # Either elimination gives the same discriminant. Minimize the term added to the
     # square to avoid cancellation near a fold. A linear elimination wins with zero.
+    linear_u, linear_v = j - m, j + m
     product_u, product_v = du * ru, dv * rv
     discriminant = np.where(
         np.abs(product_u) <= np.abs(product_v),
-        (j - m) ** 2 + 4 * product_u,
-        (j + m) ** 2 + 4 * product_v,
+        linear_u**2 + 4 * product_u,
+        linear_v**2 + 4 * product_v,
     )
+    # If cancellation can consume half the significand, recover the small
+    # difference using both parts of each operation on the original samples.
+    scale = np.abs(j) + np.abs(m) + np.abs(du) + np.abs(dv)
+    close = (scale > 0) & (np.abs(discriminant) <= np.sqrt(np.finfo(np.float64).eps) * scale**2)
+    offsets = None
+    if close.any():
+        pu, pv = _compensated_pull_quadratics_2d(
+            map_x,
+            map_y,
+            left[close],
+            top[close],
+            (target[0][close], target[1][close]),
+        )
+        du[close], linear_u[close], ru[close], u0, disc_u = pu
+        dv[close], linear_v[close], rv[close], v0, disc_v = pv
+        offsets = u0, v0
+        discriminant[close] = np.where(np.abs(pu[1]) <= np.abs(pv[1]), disc_u, disc_v)
     det = np.copysign(np.sqrt(discriminant), center)
     stable = np.isfinite(det) & (np.abs(det) > np.float32(1e-8))
     height, width = map_x.shape
@@ -1215,8 +1309,11 @@ def _pull_cell_trial_2d(
         return np.divide(numerator, denominator, out=np.full_like(r, np.nan), where=denominator != 0)
 
     def trial(signed_det: _Coordinate) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
-        u = root(du, j - m, ru, signed_det)
-        v = root(dv, j + m, rv, signed_det)
+        u = root(du, linear_u, ru, signed_det)
+        v = root(dv, linear_v, rv, signed_det)
+        if offsets is not None:
+            u[close] += offsets[0]
+            v[close] += offsets[1]
         inside = (
             (u >= -0.5 * (left == 0))
             & np.where(left == width - 2, u < 1.5, u <= 1)

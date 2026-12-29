@@ -888,23 +888,27 @@ def remap_keypoints(
     """
     height, width = image_shape[:2]
 
-    x, y = keypoints[:, 0], keypoints[:, 1]
-
-    # Clip coordinates to image boundaries
-    x = np.clip(x, 0, width - 1)
-    y = np.clip(y, 0, height - 1)
-
-    x_idx, y_idx = x.astype(int), y.astype(int)
+    sources = keypoints[:, :2]
+    x_idx = np.clip(np.rint(sources[:, 0]), 0, width - 1).astype(np.intp)
+    y_idx = np.clip(np.rint(sources[:, 1]), 0, height - 1).astype(np.intp)
     inv_map_x, inv_map_y = generate_inverse_distortion_map(map_x, map_y, image_shape[:2])
-    new_x = inv_map_x[y_idx, x_idx]
-    new_y = inv_map_y[y_idx, x_idx]
-    new_x, new_y = _refine_remapped_keypoints(np.column_stack([new_x, new_y]), keypoints[:, :2], map_x, map_y).T
+    nearest = np.column_stack([inv_map_x[y_idx, x_idx], inv_map_y[y_idx, x_idx]])
+    points = _refine_remapped_keypoints(nearest, sources, map_x, map_y)
+    points = np.clip(points, 0, (width - 1, height - 1))
 
-    # Clip the new coordinates to ensure they're within the image bounds
-    new_x = np.clip(new_x, 0, width - 1)
-    new_y = np.clip(new_y, 0, height - 1)
+    # A source beyond what a border pixel samples has left the image: continue outward so that it is filtered.
+    col, row = nearest.astype(np.intp).T
+    residual = sources - np.column_stack([map_x[row, col], map_y[row, col]])
+    outside = nearest + residual
+    on_border = (col == 0) | (col == width - 1) | (row == 0) | (row == height - 1)
+    left = (
+        on_border
+        & (np.abs(residual).max(axis=1) > 1)
+        & ((outside < -0.5) | (outside > (width - 0.5, height - 0.5))).any(axis=1)
+    )
+    points[left] = outside[left]
 
-    return np.column_stack([new_x, new_y, keypoints[:, 2:]])
+    return np.column_stack([points, keypoints[:, 2:]])
 
 
 @handle_empty_array("keypoints")

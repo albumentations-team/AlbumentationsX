@@ -589,7 +589,7 @@ def cutout_on_volume(
     """
     # Inpainting returns new slices, so it needs no copy of the input volume.
     if isinstance(fill, str) and fill in {"inpaint_telea", "inpaint_ns"}:
-        inpainted = np.empty(volume.shape, dtype=volume.dtype)
+        inpainted = np.empty_like(volume, order="C")
         for index, img in enumerate(volume):
             inpainted[index] = apply_inpainting(img, holes, fill).reshape(img.shape)
         return inpainted

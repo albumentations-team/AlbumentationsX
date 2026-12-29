@@ -2331,6 +2331,8 @@ class Compose(BaseCompose, HubMixin):
         context.trace_session = trace
         if self._instance_binding and "bboxes" in self._instance_binding:
             context.compose_state(self).annotation_policy = self
+        elif self._instance_binding and "keypoints" in self._instance_binding:
+            context.keypoints_bound_to_masks = True
         with context:
             return self._execute_with_preprocessing(
                 data,

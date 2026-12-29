@@ -249,7 +249,10 @@ def warp_vector_field_3d(
     if forward_matrix.shape == (3, 4):
         forward_matrix = np.vstack((forward_matrix, np.asarray((0, 0, 0, 1), dtype=np.float32)))
     if forward_matrix.shape != (4, 4):
-        return np.full((*output_shape, field.shape[-1]), np.nan, dtype=field.dtype)
+        return cast(
+            "NDArray[np.float16] | NDArray[np.float32]",
+            np.full((*output_shape, field.shape[-1]), np.nan, dtype=field.dtype),
+        )
     grid, source_x, source_y, source_z, source_domain = pull_map_from_matrix_3d(
         forward_matrix,
         output_shape,
@@ -625,7 +628,7 @@ def warp_vector_field_from_pull_grid_3d(
     source_shape = field.shape[:3]
     output_shape = normalized_grid.shape[:3]
     if field.size == 0 or normalized_grid.size == 0:
-        return np.full((*output_shape, 3), np.nan, dtype=field.dtype)
+        return cast("NDArray[np.float16] | NDArray[np.float32]", np.full((*output_shape, 3), np.nan, dtype=field.dtype))
     result = np.empty((*output_shape, 3), dtype=np.float32)
     packed_field = _pack_field_and_support(field)
     packed_pull_grid = _pack_field_and_support(normalized_grid) if semantics == "displacement3d" else None
@@ -702,7 +705,10 @@ def translate_vector_field(
         for source_size, output_size, shift in zip(source_shape, output_shape, offset, strict=True)
     )
     if any(start >= stop for start, stop in bounds):
-        return np.full((*leading_shape, *output_shape, field.shape[-1]), np.nan, dtype=field.dtype)
+        return cast(
+            "NDArray[np.float16] | NDArray[np.float32]",
+            np.full((*leading_shape, *output_shape, field.shape[-1]), np.nan, dtype=field.dtype),
+        )
 
     leading_slices = (slice(None),) * len(leading_shape)
     region_slices = (*leading_slices, *(slice(start, stop) for start, stop in bounds), slice(None))

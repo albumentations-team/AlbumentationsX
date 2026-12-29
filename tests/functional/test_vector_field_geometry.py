@@ -556,8 +556,8 @@ def test_subpixel_remap_monotone_cells_interior(first: float, transpose: bool) -
 
 
 @pytest.mark.parametrize("transpose", (False, True))
-@pytest.mark.parametrize("mix", (False, True))
-def test_subpixel_remap_monotone_cells_both_axes(transpose: bool, mix: bool) -> None:
+@pytest.mark.parametrize(("mix", "bend"), ((False, 0), (True, 0), (True, 1 / 1024)))
+def test_subpixel_remap_monotone_cells_both_axes(transpose: bool, mix: bool, bend: float) -> None:
     # Full steps cycle between 2.5 and 0.5 in X, but through 1.5, 2.5 and 4.5 in Y.
     x, y = np.meshgrid(
         np.array([0, 1, 4, 5, 8, 9], dtype=np.float32) / 4,
@@ -568,20 +568,25 @@ def test_subpixel_remap_monotone_cells_both_axes(transpose: bool, mix: bool) -> 
         # Changing the source basis does not change either inverse coordinate.
         x, y = x + y / 4, y + x / 4
         dx, dy = dx + dy / 4, dy + dx / 4
+    x[-1, -1] += bend  # The six-point cycle and the solution never touch this cell.
     field = np.full((6, 6, 2), (dx, dy), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
     np.testing.assert_allclose(got, (1.5, 3 + 1 / 6), rtol=0, atol=1e-5)
 
 
 @pytest.mark.parametrize("transpose", (False, True))
-def test_subpixel_remap_coupled_step_one_independent_axis(transpose: bool) -> None:
+@pytest.mark.parametrize("bend", (0, 1 / 1024, 1 / 32))
+def test_subpixel_remap_coupled_step_shear(transpose: bool, bend: float) -> None:
     # X cycles through three cells while the change in shear alters Y at each crossing.
     x, y = np.meshgrid(np.array([0, 15, 20, 21, 30, 33], dtype=np.float32) / 32, np.arange(6, dtype=np.float32) / 2)
     y += np.array([0, 0, 1, 2, 1, 1], dtype=np.float32) / 8
+    x[-1, -1] += bend  # A remote sample must not change how the local inverse is found.
     field = np.full((6, 6, 2), (45 / 64, 0), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
     # At X=3+1/6 the vertical shear is (2-1/6)/8 and the Y slope is 1/2.
     np.testing.assert_allclose(got, (3 + 1 / 6, -11 / 24), rtol=0, atol=1e-5)
+    qx, qy = got.astype(np.float64) + (0, 2)
+    assert np.hypot((21 + 9 * (qx - 3)) / 32 - 45 / 64, qy / 2 + (5 - qx) / 8 - 1) <= 0.001
 
 
 def test_subpixel_remap_coupled_step_retraces_diagonal() -> None:
@@ -608,26 +613,82 @@ def test_subpixel_remap_coupled_step(bend: bool, transpose: bool) -> None:
     assert np.hypot((1 + 2 * (qx - 1)) / 8 - 0.25, qy / 2 + (qx - 1) / 8 - 1) <= 0.001
 
 
-def test_subpixel_route_grid_plateau(monkeypatch: pytest.MonkeyPatch) -> None:
-    grid = A.GridDistortion(num_steps=4, normalized=False, distort_range=(-1, 1), p=1)
+_PLATEAU_GRIDS = (
+    (0, 16, 16, 31, 31, 241, 241, 257, 257, 279, 279, 305),
+    (0, 16, 16, 31, 31, 56, 56, 312, 312, 344, 344, 408),
+)
+
+
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("offset", (-5 / 16, -6 / 16, -7 / 16))
+def test_subpixel_remap_grid_plateau_corner(offset: float, reflect: bool) -> None:
+    knots = np.array([0, 1, 1, 5, 5, 6], dtype=np.float32) / 4
+    if reflect:
+        knots = knots[::-1]
+    x, y = np.meshgrid(knots, knots)
+    field = np.full((6, 6, 2), offset, dtype=np.float32)
+    origin = 3 if reflect else 2
+    got = _solve_xy(field, x, y)[origin, origin]
+    # Both initial slopes are 1/2. Both estimates land on plateaus.
+    # The outer segments have slope 1/4 and extend half a pixel past their centers.
+    root = 1 + 4 * offset
+    endpoint = 5 - root if reflect else root
+    if -0.5 <= endpoint < 5.5:
+        np.testing.assert_array_equal(got, (endpoint - origin, endpoint - origin))
+    else:
+        assert np.isnan(got).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("knots", "left"), zip(_PLATEAU_GRIDS, (4, 6), strict=True))
+def test_subpixel_remap_grid_plateau(knots: tuple[int, ...], left: int, transpose: bool) -> None:
+    # At 136/256 the full steps visit 8.5, 2.5 and 10. Bisecting the reversal hits the flat cell at 5.5.
+    x, y = np.meshgrid(np.array(knots, dtype=np.float32) / 256, np.arange(6, dtype=np.float32))
+    field = np.zeros((6, 12, 2), dtype=np.float32)
+    field[:, :, 0] = np.array([8, 136, 138, 140, 143, knots[-1] + (knots[-1] - knots[-2]) / 2])[:, None] / 256
+    got = _solve_xy(field, x, y, transpose=transpose)[:, 0]
+    np.testing.assert_array_equal(got[0], (0.5, 0))
+    assert np.isnan(got[-1]).all()  # The last segment reaches this target at the excluded edge 11.5.
+    targets = field[1:-1, 0, 0].astype(np.float64)
+    expected = left + (256 * targets - knots[left]) / (knots[left + 1] - knots[left])
+    np.testing.assert_allclose(got[1:-1, 0], expected, rtol=0, atol=1e-5)
+    np.testing.assert_array_equal(got[1:-1, 1], 0)
+    residual = np.interp(got[1:-1, 0], np.arange(12), x[0]) - targets
+    assert np.max(np.abs(residual)) <= 0.001
+
+
+@pytest.mark.parametrize(
+    ("knots", "dx", "expected"),
+    (
+        ((0, 32, 32, 192, 192, 220, 220, 476), 9 / 16, 2.7),
+        (_PLATEAU_GRIDS[0], 17 / 32, 4.5),
+        (_PLATEAU_GRIDS[1], 17 / 32, 6.3125),
+    ),
+)
+def test_subpixel_route_grid_plateau(
+    monkeypatch: pytest.MonkeyPatch,
+    knots: tuple[int, ...],
+    dx: float,
+    expected: float,
+) -> None:
+    height, width = len(knots) // 2, len(knots)
+    grid = A.GridDistortion(num_steps=height, normalized=False, distort_range=(-1, 1), p=1)
     # Fix the realized pull map so changes in grid generation cannot remove the flat segments.
-    knots = np.array([0, 8, 8, 48, 48, 55, 55, 119], dtype=np.float32) / 64
-    x, y = np.meshgrid(knots, np.arange(4, dtype=np.float32))
+    x, y = np.meshgrid(np.array(knots, dtype=np.float32) / 256, np.arange(height, dtype=np.float32))
     monkeypatch.setattr(
         grid,
         "sample_parameters",
         lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
     )
-    volume = np.broadcast_to(8 * np.arange(8, dtype=np.uint8)[None, None, :, None], (2, 4, 8, 1)).copy()
-    field = np.empty((2, 4, 8, 3), dtype=np.float32)
-    field[0], field[1] = (9 / 16, 0, 1), (1 / 16, 0, -2)
+    volume = np.broadcast_to(16 * np.arange(width, dtype=np.uint8)[None, None, :, None], (2, height, width, 1)).copy()
+    field = np.empty((2, height, width, 3), dtype=np.float32)
+    field[0], field[1] = (dx, 0, 1), (knots[1] / 512, 0, -2)
     field[:, 0] = np.nan
     result = A.Compose([grid], seed=137)(volume=volume, displacement3d=field)
-    np.testing.assert_array_equal(result["volume"][:, 2, 3, 0], (6, 6))
+    np.testing.assert_array_equal(result["volume"][:, 2, 1, 0], knots[1] // 16)
     got = result["displacement3d"]
     assert np.isnan(got[:, 0, 0]).all()
-    # The inverse lies on [2, 3]. Halving the new cell's step would enter the flat segment [3, 4].
-    np.testing.assert_allclose(got[:, 2, 0], ((2.7, 0, 1), (0.5, 0, -2)), rtol=0, atol=1e-5)
+    np.testing.assert_allclose(got[:, 2, 0], ((expected, 0, 1), (0.5, 0, -2)), rtol=0, atol=1e-5)
 
 
 def test_subpixel_route_monotone_cells(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -845,8 +906,11 @@ def test_subpixel_estimate_invalid() -> None:
     y, x = np.mgrid[:8, :8].astype(np.float32)
     field = np.zeros((8, 8, 2), dtype=np.float32)
     assert np.isnan(_solve_xy(field, np.ones_like(x), y)).all()
-    field[3, 3, 0] = 1.02
-    assert np.isnan(_solve_xy(field, np.minimum(x, 4), y)[3, 3]).all()
+    # An exact hit on the plateau needs no derivative. A further step would be singular.
+    field[2:4, 3, 0] = (1, 1.02)
+    plateau = _solve_xy(field, np.minimum(x, 4), y)
+    np.testing.assert_array_equal(plateau[2, 3], (1, 0))
+    assert np.isnan(plateau[3, 3]).all()
 
     # A known value at x=4 is usable even though the derivative toward the missing column is unknown.
     x[:, 5] = np.nan

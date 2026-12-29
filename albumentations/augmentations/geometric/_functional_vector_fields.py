@@ -1025,70 +1025,86 @@ def _pull_cell_contains_target_2d(
     return np.where(convex, inside, exact)
 
 
-def _parallel_pull_columns_2d(x: NDArray[np.float32], y: NDArray[np.float32]) -> bool:
-    """Check whether the inverse column can be bracketed independently of the row.
-
-    Projecting parallel columns onto their common normal eliminates the row coordinate,
-    even if the source axes are mixed. Use the first column as the reference direction.
-    """
-    dx = float(x[-1, 0]) - float(x[0, 0])
-    dy = float(y[-1, 0]) - float(y[0, 0])
-    if dx == 0 and dy == 0:
-        return False
-    if dx == 0:
-        return bool((x == x[:1]).all())
-    if dy == 0:
-        return bool((y == y[:1]).all())
-
-    # A nonparallel last column rules out most curved maps without scanning the grid.
-    if dx * (float(y[-1, -1]) - float(y[0, -1])) != dy * (float(x[-1, -1]) - float(x[0, -1])):
-        return False
-    height, width = x.shape
-    chunk = max(1, 16384 // width)
-    for start in range(0, height, chunk):
-        u = np.subtract(x[start : start + chunk], x[:1], dtype=np.float64)
-        v = np.subtract(y[start : start + chunk], y[:1], dtype=np.float64)
-        if not (dx * v == dy * u).all():
-            return False
-    return True
-
-
-def _safeguard_pull_step_2d(
-    shift: _Point2D,
-    delta: _Point2D,
-    rows: NDArray[np.intp],
-    previous: _Point2D,
-    opposite: _Point2D,
+def _select_pull_cell(
+    grid: tuple[NDArray[np.float32], NDArray[np.float32]],
+    target: _Point2D,
+    start: _Point2D,
+    origin: _Coordinate,
+    proposal: _Coordinate,
+    tangent: _Point2D,
     *,
-    independent: tuple[bool, bool],
-) -> _Point2D:
-    """Bisect a step that would retrace a segment past its opposite end.
+    initial: bool,
+) -> None:
+    """Use the local column normal to locate a crossing between sampled columns.
 
-    On reversal, the point we just left bounds the search in the new direction. Keep
-    that bound while advancing toward it, so repeated overshoots shrink the interval.
-    A coordinate that depends only on its own axis can reverse independently. On
-    coupled axes only constrain steps along the same line. A larger residual after
-    a change of direction can precede an exact correction.
+    On parallel columns the projection eliminates Y exactly. On a curved grid
+    it only suggests a trial. Always verify the pair in the ordinary XY solve.
     """
-    dx, dy = shift
-    ux, uy = delta
-    px, py = previous[0][rows], previous[1][rows]
-    back_x, back_y = (px - dx) * ux, (py - dy) * uy
-    reverse = back_x + back_y > 0
-    bx = np.where(back_x >= 0 if independent[0] else reverse, px, opposite[0][rows])
-    by = np.where(back_y >= 0 if independent[1] else reverse, py, opposite[1][rows])
-    vx, vy = bx - dx, by - dy
-    # Allow roundoff in the direction and length comparison only, never in the endpoint gates.
-    eps = 16 * np.finfo(np.float64).eps
-    projection = vx * ux + vy * uy
-    retrace = (projection > 0) & (np.abs(vx * uy - vy * ux) <= eps * projection)
-    toward_x = vx * ux > 0 if independent[0] else retrace
-    toward_y = vy * uy > 0 if independent[1] else retrace
-    previous[0][rows], previous[1][rows] = dx, dy
-    opposite[0][rows], opposite[1][rows] = np.where(toward_x, bx, np.nan), np.where(toward_y, by, np.nan)
-    bisect_x = toward_x & (np.abs(ux) >= (1 - eps) * np.abs(vx))
-    bisect_y = toward_y & (np.abs(uy) >= (1 - eps) * np.abs(vy))
-    return dx + np.where(bisect_x, vx * 0.5, ux), dy + np.where(bisect_y, vy * 0.5, uy)
+    map_x, map_y = grid
+    height, width = map_x.shape
+    x, y = start
+    end = origin + proposal
+    finite = np.isfinite(end)
+    first = np.clip(np.floor(x), 0, width - 2).astype(np.intp)
+    last = np.clip(np.floor(np.where(finite, end, x)), 0, width - 2).astype(np.intp)
+    row = np.clip(np.rint(y), 0, height - 1).astype(np.intp)
+    # A flat segment cannot supply a Newton correction. Look for a crossing
+    # in the direction of travel before committing to this trial.
+    flat = (map_x[row, last] == map_x[row, last + 1]) & (map_y[row, last] == map_y[row, last + 1])
+    flat &= (end != x) & (end >= -0.5) & (end < width - 0.5)
+    # Keep the original initial estimate unless it lands on a plateau.
+    # Later steps can skip the solution cell in either direction.
+    rows = np.flatnonzero(flat if initial else flat | (finite & (np.abs(last - first) > 1)))
+    if not rows.size:
+        return
+
+    # Search the skipped cells. For a flat proposal include the starting
+    # cell and the outer half-pixel on the far side.
+    forward = end[rows] > x[rows]
+    lo, hi = np.minimum(first[rows], last[rows]) + 1, np.maximum(first[rows], last[rows])
+    lo = np.where(flat[rows], np.where(forward, first[rows], 0), lo)
+    hi = np.where(flat[rows], np.where(forward, width - 1, first[rows] + 1), hi)
+    row = row[rows]
+    tx, ty = target[0][rows], target[1][rows]
+    ux, uy = tangent[0][rows], tangent[1][rows]
+
+    def side(column: NDArray[np.intp]) -> _Coordinate:
+        return (tx - map_x[row, column]) * uy - (ty - map_y[row, column]) * ux
+
+    left, right = side(lo), side(hi)
+    left += np.where(lo == 0, (left - side(lo + 1)) * 0.5, 0)
+    right += np.where(hi == width - 1, (right - side(hi - 1)) * 0.5, 0)
+    bracket = (left * right <= 0) & (left != right)
+    # A flat cell can already be a hit. Preserve that proposal for XY verification.
+    bracket &= ~flat[rows] | (side(last[rows]) != 0)
+    # Bisect only the discrete knot indices. This chooses a trial cell,
+    # without performing or accepting any extra Newton updates.
+    while np.any(bracket & (hi - lo > 1)):
+        middle = (lo + hi) // 2
+        value = side(middle)
+        bracket &= np.isfinite(value)
+        advance = (hi - lo == 1) | (left * value > 0)
+        lo = np.where(advance, middle, lo)
+        hi = np.where(advance, hi, middle)
+    proposal[rows[bracket]] = lo[bracket] + 0.5 - origin[rows[bracket]]
+
+
+def _select_pull_trial_2d(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    target: _Point2D,
+    origin: _Point2D,
+    proposal: _Point2D,
+    jacobian: _PullJacobian2D,
+    start: _Point2D | None = None,
+) -> None:
+    """Adjust each component of an owned trial using the other Jacobian column."""
+    xx, xy, yx, yy = jacobian
+    x, y = origin if start is None else start
+    _select_pull_cell((map_x, map_y), target, (x, y), origin[0], proposal[0], (xy, yy), initial=start is None)
+    _select_pull_cell(
+        (map_y.T, map_x.T), (target[1], target[0]), (y, x), origin[1], proposal[1], (yx, xx), initial=start is None
+    )
 
 
 def _newton_inverse_pull_map_2d(
@@ -1100,14 +1116,11 @@ def _newton_inverse_pull_map_2d(
     map_y: NDArray[np.float32],
     *,
     allow_edge_probe: bool,
-    independent: tuple[bool, bool],
 ) -> tuple[_Point2D, NDArray[np.bool_], NDArray[np.bool_]]:
     """Keep map-search activity separate from eligibility for the elastic inverse."""
     height, width = map_x.shape
     converged = np.zeros_like(valid)
     active = np.flatnonzero(valid)
-    previous = np.full_like(shift[0], np.nan), np.full_like(shift[1], np.nan)
-    opposite = np.full_like(shift[0], np.nan), np.full_like(shift[1], np.nan)
     for _ in range(12):
         if not active.size:
             break
@@ -1150,17 +1163,21 @@ def _newton_inverse_pull_map_2d(
         step = np.isfinite(error) & (error > 0) & ~done
         if not (step | hit).any():
             break
-        delta, stable = _solve_pull_step_2d((xx[step], xy[step], yx[step], yy[step]), (rx[step], ry[step]))
+        jacobian = xx[step], xy[step], yx[step], yy[step]
+        delta, stable = _solve_pull_step_2d(jacobian, (rx[step], ry[step]))
         rows = active[step]
         valid[rows] = stable
-        dx[step], dy[step] = _safeguard_pull_step_2d(
-            (dx[step], dy[step]),
-            delta,
-            rows,
-            previous,
-            opposite,
-            independent=independent,
+        trial = dx[step] + delta[0], dy[step] + delta[1]
+        _select_pull_trial_2d(
+            map_x,
+            map_y,
+            (target[0][rows], target[1][rows]),
+            (origin[0][rows], origin[1][rows]),
+            trial,
+            jacobian,
+            (x[step], y[step]),
         )
+        dx[step], dy[step] = trial
         if not inside.all():
             new_x = np.clip(ox + dx, -0.5, width - 0.5)
             new_y = np.clip(oy + dy, -0.5, height - 0.5)
@@ -1222,8 +1239,6 @@ def _push_displacements_through_pull_map_2d(
             sampled[~supported] = np.nan
             return sampled
 
-        # Independent grid axes can reverse at different times. Check this once for the whole map.
-        independent = _parallel_pull_columns_2d(map_x, map_y), _parallel_pull_columns_2d(map_x.T, map_y.T)
         # Limit the float64 working set independently of raster size and field density.
         row_indices, col_indices = np.nonzero(supported)
         block_size = 16384
@@ -1233,16 +1248,16 @@ def _push_displacements_through_pull_map_2d(
             origin = (cols.astype(np.float64), rows.astype(np.float64))
             dx, dy = sampled[rows, cols, 0].astype(np.float64), sampled[rows, cols, 1].astype(np.float64)
             target = (map_x[rows, cols] + dx, map_y[rows, cols] + dy)
-            shift, valid = _solve_pull_step_2d(
-                (
-                    xx[rows, cols].astype(np.float64),
-                    xy[rows, cols].astype(np.float64),
-                    yx[rows, cols].astype(np.float64),
-                    yy[rows, cols].astype(np.float64),
-                ),
-                (dx, dy),
+            jacobian = (
+                xx[rows, cols].astype(np.float64),
+                xy[rows, cols].astype(np.float64),
+                yx[rows, cols].astype(np.float64),
+                yy[rows, cols].astype(np.float64),
             )
+            shift, valid = _solve_pull_step_2d(jacobian, (dx, dy))
             valid &= np.isfinite(target[0]) & np.isfinite(target[1])
+            if inverse_model is None:
+                _select_pull_trial_2d(map_x, map_y, target, origin, shift, jacobian)
             shift, valid, converged = _newton_inverse_pull_map_2d(
                 target,
                 origin,
@@ -1251,7 +1266,6 @@ def _push_displacements_through_pull_map_2d(
                 map_x,
                 map_y,
                 allow_edge_probe=inverse_model is None,
-                independent=independent,
             )
             shift, resolved = _resolve_elastic_pull_endpoints_2d(
                 target,

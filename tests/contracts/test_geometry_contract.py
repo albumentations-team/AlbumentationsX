@@ -1,4 +1,7 @@
 import json
+from copy import deepcopy
+from itertools import pairwise
+from typing import Any
 
 import cv2
 import numpy as np
@@ -9,6 +12,7 @@ import albumentations as A
 from albumentations.augmentations.geometric import _functional_images
 from albumentations.core.transform_params import SampledParams, SampledParamsError
 from tests.helpers import obb_corners_equivalent
+from tests.helpers.contract_assertions import assert_contract_values_equal
 
 
 def _rows(values):
@@ -463,6 +467,198 @@ def test_affine_keeps_alignment_requirement_for_non_raster_targets(annotation, v
     data = {"image": np.zeros((8, 12), dtype=np.uint8), "mask": np.zeros((7, 9), dtype=np.uint8), annotation: value}
     with pytest.raises(SampledParamsError, match="requires aligned spatial targets"):
         pipeline(**data)
+
+
+def _grid_elastic_mesh(result: dict[str, Any]) -> np.ndarray:
+    params = result["replay"]["transforms"][0]["params"]
+    return SampledParams.from_dict(params).params_for("image")["generated_mesh"]
+
+
+def _assert_grid_elastic_mesh(
+    mesh: np.ndarray,
+    widths: tuple[int, ...],
+    heights: tuple[int, ...],
+    magnitude: int,
+    context: str,
+) -> dict[tuple[int, int], tuple[int, int]]:
+    assert mesh.shape == (len(widths) * len(heights), 12)
+    assert mesh.dtype == np.float32
+    assert np.isfinite(mesh).all() and np.equal(mesh, np.rint(mesh)).all()
+
+    vertices: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for left, top, right, bottom, *coords in mesh.astype(int).tolist():
+        corners = ((left, top), (right, top), (right, bottom), (left, bottom))
+        for source, dest in zip(corners, zip(coords[::2], coords[1::2], strict=True), strict=True):
+            vertices.setdefault(source, []).append(dest)
+
+    xs = sorted({x for x, _ in vertices})
+    ys = sorted({y for _, y in vertices})
+    conflict = next(((src, dest) for src, dest in vertices.items() if len(set(dest)) > 1), None)
+    detail = f"{context}, grid={(len(xs) - 1, len(ys) - 1)}, {conflict=}"
+    assert xs[0] == ys[0] == 0 and xs[-1] == sum(widths) and ys[-1] == sum(heights), detail
+    assert sorted(np.diff(xs)) == sorted(widths) and sorted(np.diff(ys)) == sorted(heights), detail
+    expected = [(x0, y0, x1, y1) for y0, y1 in pairwise(ys) for x0, x1 in pairwise(xs)]
+    np.testing.assert_array_equal(mesh[:, :4], expected, err_msg=detail)
+    assert len(vertices) == len(xs) * len(ys) and conflict is None, detail
+
+    for (x, y), destinations in vertices.items():
+        on_side = x in (0, xs[-1])
+        on_end = y in (0, ys[-1])
+        assert len(destinations) == (1 if on_side else 2) * (1 if on_end else 2), detail
+        dx, dy = destinations[0]
+        limit = 0 if on_side or on_end else magnitude
+        assert max(abs(dx - x), abs(dy - y)) <= limit, detail
+    return {source: destinations[0] for source, destinations in vertices.items()}
+
+
+@pytest.mark.parametrize(
+    ("grid", "widths", "heights", "magnitude", "calls"),
+    [
+        pytest.param((3, 2), (30,) * 3, (30,) * 2, 3, 1, id="issue"),
+        pytest.param((3, 3), (30,) * 3, (20,) * 3, 3, 1, id="square"),
+        pytest.param((5, 4), (80,) * 5, (82,) * 4, 6, 12, id="wide"),
+        pytest.param((4, 5), (100,) * 4, (65, 65, 66, 66, 66), 6, 12, id="tall"),
+        pytest.param((4, 4), (100,) * 4, (82,) * 4, 6, 12, id="control"),
+        pytest.param((3, 2), (30, 31, 31), (30, 31), 3, 1, id="uneven"),
+    ],
+)
+def test_grid_elastic_mesh_and_coverage(grid, widths, heights, magnitude, calls):
+    pipeline = A.ReplayCompose([A.GridElasticDeform(grid, magnitude, p=1)], seed=137)
+    row_boundaries = set()
+    displacements = set()
+    for call in range(calls):
+        ones = np.ones((sum(heights), sum(widths)), dtype=np.uint8)
+        if calls == 1:
+            data = {"image": ones.copy(), "mask": ones.copy()}
+        else:
+            labels = np.zeros_like(ones)
+            labels[31:241, 57:309] = 1
+            data = {"image": labels.copy(), "masks": np.stack((ones, labels))}
+        original = deepcopy(data)
+        result = pipeline(**data)
+        coverage = result["mask"] if calls == 1 else result["masks"][0]
+        holes = coverage == 0
+        context = f"{grid=} call {call + 1}, holes={holes.sum()}, interior={holes[5:-5, 5:-5].sum()}"
+        vertices = _assert_grid_elastic_mesh(_grid_elastic_mesh(result), widths, heights, magnitude, context)
+        assert_contract_values_equal(data, original)
+        np.testing.assert_array_equal(coverage, ones, strict=True, err_msg=context)
+        if ones.shape == (60, 90) and grid == (3, 2):
+            assert (45, 20) not in vertices
+            assert any(source != dest for source, dest in vertices.items())
+        row_boundaries.add(tuple(sorted({y for _, y in vertices})))
+        displacements.add(tuple((dx - x, dy - y) for (x, y), (dx, dy) in vertices.items()))
+
+    if grid == (4, 5):
+        assert len(row_boundaries) > 1
+        assert len(displacements) > 1
+
+
+def _grid_elastic_pipeline(compose: type[A.Compose]) -> A.Compose:
+    return compose(
+        [A.GridElasticDeform((3, 2), 3, interpolation=cv2.INTER_NEAREST)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc", label_fields=["box_ids"]),
+        keypoint_params=A.KeypointParams(coord_format="xy", label_fields=["point_ids"]),
+        seed=137,
+    )
+
+
+def _assert_grid_elastic_targets(result: dict[str, Any], data: dict[str, np.ndarray]) -> None:
+    mesh = _grid_elastic_mesh(result)
+    vertices = _assert_grid_elastic_mesh(mesh, (30,) * 3, (30,) * 2, 3, "markers")
+    destinations = [vertices[30, 30], vertices[60, 30]]
+    for (x, y), source_x, marker in zip(destinations, (30, 60), (11, 23), strict=True):
+        np.testing.assert_array_equal(result["image"][y, x], [source_x, 30, marker])
+    np.testing.assert_array_equal(result["image"][..., -1], result["mask"])
+    assert not np.array_equal(result["image"], data["image"])
+    assert not np.array_equal(result["mask"], data["mask"])
+    np.testing.assert_allclose(result["keypoints"], destinations, rtol=0, atol=1e-5)
+    rows, cols = np.nonzero(result["mask"])
+    support = [[cols.min(), rows.min(), cols.max() + 1, rows.max() + 1]]
+    np.testing.assert_allclose(result["bboxes"], support, rtol=0, atol=1e-5)
+    np.testing.assert_array_equal(result["point_ids"], [11, 23])
+    np.testing.assert_array_equal(result["box_ids"], [137])
+
+
+def test_grid_elastic_rectangular_replay(mocker):
+    rows, cols = np.indices((60, 90), dtype=np.uint8)
+    labels = np.zeros_like(rows)
+    labels[15:45, 18:72] = 1
+    labels[30, 30], labels[30, 60] = 11, 23
+    data = {
+        "image": np.stack((cols, rows, labels), axis=-1),
+        "mask": labels.copy(),
+        "keypoints": _rows([(30, 30), (60, 30)]),
+        "point_ids": _rows([11, 23]),
+        "bboxes": _rows([(18, 15, 72, 45)]),
+        "box_ids": _rows([137]),
+    }
+    original = deepcopy(data)
+    pipeline = _grid_elastic_pipeline(A.ReplayCompose)
+    peer = _grid_elastic_pipeline(A.ReplayCompose)
+    first = pipeline(**data)
+    _assert_grid_elastic_targets(first, original)
+    assert_contract_values_equal(first, peer(**deepcopy(original)))
+    record = first["replay"]
+    assert tuple(record["transforms"][0]["num_grid_xy"]) == (3, 2)
+    snapshot = deepcopy(record)
+    transported = json.loads(json.dumps(A.ReplayCompose.to_json_ready(record), allow_nan=False))
+    outputs = {name: first[name] for name in data}
+    sample = mocker.spy(A.GridElasticDeform, "sample_parameters")
+    for saved in (record, transported):
+        inputs = deepcopy(original)
+        replayed = A.ReplayCompose.replay(saved, **inputs)
+        np.testing.assert_array_equal(_grid_elastic_mesh(replayed), _grid_elastic_mesh(first), strict=True)
+        assert_contract_values_equal({name: replayed[name] for name in data}, outputs)
+        assert_contract_values_equal(inputs, original)
+    sample.assert_not_called()
+    mocker.stop(sample)
+    second = pipeline(**data)
+    assert_contract_values_equal(second, peer(**deepcopy(original)))
+    assert not np.array_equal(_grid_elastic_mesh(first), _grid_elastic_mesh(second))
+    assert_contract_values_equal(record, snapshot)
+    assert_contract_values_equal(_grid_elastic_pipeline(A.Compose)(**data), outputs)
+
+    direct = A.GridElasticDeform((3, 2), 3, interpolation=cv2.INTER_NEAREST)
+    direct.set_random_seed(137)
+    result = direct(image=data["image"], mask=data["mask"][..., None])
+    params = SampledParams.from_dict(direct.get_applied_params())
+    np.testing.assert_array_equal(params.params_for("image")["generated_mesh"], _grid_elastic_mesh(first))
+    np.testing.assert_array_equal(result["image"], first["image"], strict=True)
+    np.testing.assert_array_equal(result["mask"][..., 0], first["mask"], strict=True)
+    assert_contract_values_equal(data, original)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_grid_elastic_rectangular_recovery(mocker, strict):
+    for grid, magnitude in [((0, 2), 3), ((3, 0), 3), ((3, 2), 0)]:
+        with pytest.raises(ValueError, match="num_grid_xy" if magnitude else "magnitude"):
+            A.GridElasticDeform(grid, magnitude, strict=strict)
+
+    image = np.arange(10, dtype=np.uint8).reshape(5, 2, 1)
+    data = {"image": image, "mask": image % 2}
+    original = deepcopy(data)
+    pipeline = A.ReplayCompose([A.GridElasticDeform((3, 2), 1, strict=strict)], seed=137)
+    fit = mocker.spy(cv2, "getPerspectiveTransform")
+    result = pipeline(**data)
+    mesh = _grid_elastic_mesh(result)
+    assert mesh.shape == (6, 12)
+    widths = (mesh[:, 2] - mesh[:, 0]).reshape(2, 3)
+    np.testing.assert_array_equal(np.sort(widths), [[0, 1, 1], [0, 1, 1]])
+    np.testing.assert_array_equal(widths[0], widths[1])
+    assert np.all(mesh[:, 3] > mesh[:, 1])
+    assert fit.call_count == 4
+    mocker.stop(fit)
+
+    direct = A.GridElasticDeform((3, 2), 1, strict=strict)
+    direct.set_random_seed(137)
+    composed = A.Compose([A.GridElasticDeform((3, 2), 1, strict=strict)], seed=137)
+    replay = A.ReplayCompose.replay(result["replay"], **data)
+    np.testing.assert_array_equal(_grid_elastic_mesh(replay), mesh)
+    for output in (direct(**data), composed(**data), replay):
+        for name, value in original.items():
+            assert output[name].shape == value.shape and output[name].dtype == value.dtype
+            np.testing.assert_array_equal(output[name], result[name], strict=True)
+    assert_contract_values_equal(data, original)
 
 
 @pytest.mark.parametrize("legacy_replay", [False, True], ids=["sampled", "legacy-replay"])

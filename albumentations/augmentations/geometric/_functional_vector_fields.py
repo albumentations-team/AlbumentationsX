@@ -1087,12 +1087,16 @@ def _pull_cell_contains_target_2d(
         y0 = top[local] - 0.5 * (top[local] == 0)
         span_x = left[local] + 1 + 0.5 * right_edge[local] - x0
         span_y = top[local] + 1 + 0.5 * bottom_edge[local] - y0
+        # Restrict the residual polynomial around zero. Rounding a large mapped
+        # corner before subtracting the target can move an exact hit outside.
+        rx, ry = _pull_cell_residuals_2d(map_x, map_y, left[local], top[local], (target[0][local], target[1][local]))
+        zero = np.zeros_like(x0)
         accepted[local] = _inside_local_pull_quad_2d(
-            (cx[:, local], cy[:, local]),
+            (rx[0], ry[0]),
             turns[:, local],
             (x[local] - x0, y[local] - y0),
             (span_x, span_y),
-            (target[0][local], target[1][local]),
+            (zero, zero),
             right_edge[local],
             bottom_edge[local],
         )
@@ -1198,51 +1202,94 @@ def _multiply_parts(x: _HighLow, y: _HighLow) -> _HighLow:
     return _two_sum(product, error + (x[0] * y[1] + x[1] * y[0]))
 
 
-_PullQuadratic = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate]
+_PullQuadratic = tuple[_HighLow, _HighLow, _HighLow]
 
 
-def _compensated_pull_quadratics_2d(
+def _pull_cell_residuals_2d(
     map_x: NDArray[np.float32],
     map_y: NDArray[np.float32],
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     target: _Point2D,
-) -> tuple[_PullQuadratic, _PullQuadratic]:
-    """Recompute both quadratics from the samples before any coefficient rounding."""
+) -> tuple[_HighLow, _HighLow]:
+    """Return TL, TR, BR, BL relative to the target, retaining errors through the half-pixel extension."""
+    height, width = map_x.shape
+    rows = np.stack((top, top, top + 1, top + 1))
+    cols = np.stack((left, left + 1, left + 1, left))
+    x_extension = 0.5 * ((cols == 0) | (cols == width - 1))
+    y_extension = 0.5 * ((rows == 0) | (rows == height - 1))
 
-    def corner(row: NDArray[np.intp], col: NDArray[np.intp]) -> tuple[_HighLow, _HighLow]:
-        x = _two_sum(map_x[row, col].astype(np.float64), -target[0])
-        y = _two_sum(map_y[row, col].astype(np.float64), -target[1])
-        return x, y
+    def extend(values: _HighLow, opposite: list[int], distance: _Coordinate) -> _HighLow:
+        change = _subtract_parts((values[0][opposite], values[1][opposite]), values)
+        return _subtract_parts(values, (distance * change[0], distance * change[1]))
 
-    def cross(p: tuple[_HighLow, _HighLow], q: tuple[_HighLow, _HighLow]) -> _HighLow:
-        return _subtract_parts(_multiply_parts(p[0], q[1]), _multiply_parts(p[1], q[0]))
+    def residual(grid: NDArray[np.float32], goal: _Coordinate) -> _HighLow:
+        values = _two_sum(grid[rows, cols].astype(np.float64), -goal)
+        values = extend(values, [1, 0, 3, 2], x_extension)
+        return extend(values, [3, 2, 1, 0], y_extension)
 
-    def polynomial(first: _HighLow, mixed: _HighLow, last: _HighLow) -> _PullQuadratic:
-        # Expand first*(1-t)² + mixed*t*(1-t) + last*t².
-        linear = _subtract_parts(mixed, (2 * first[0], 2 * first[1]))
-        quadratic = _subtract_parts(_subtract_parts(last, first), linear)
-        # Move the polynomial origin near the double root. Use half-integers
-        # so a nearby cell side is represented exactly. Only the origin moves.
-        zeros = np.zeros_like(linear[0])
-        twice_vertex = np.divide(-linear[0], quadratic[0], out=zeros.copy(), where=quadratic[0] != 0)
-        origin = 0.5 * np.clip(np.rint(twice_vertex), -1, 3)
-        shift = _multiply_parts((-origin, zeros), quadratic)
-        slope = _subtract_parts(linear, shift)
-        constant = _subtract_parts(first, _multiply_parts((-origin, zeros), slope))
-        slope = _subtract_parts(slope, shift)
-        product = _multiply_parts(quadratic, constant)
-        det_sq = _subtract_parts(_multiply_parts(slope, slope), (4 * product[0], 4 * product[1]))
-        return quadratic[0], slope[0], -constant[0], origin, det_sq[0]
+    return residual(map_x, target[0]), residual(map_y, target[1])
 
-    # The U polynomial is the cross product of the upper and lower edge
-    # residuals. Reverse the order for V to keep the determinant sign paired.
-    tl, tr = corner(top, left), corner(top, left + 1)
-    bl, br = corner(top + 1, left), corner(top + 1, left + 1)
-    diagonal, other = cross(tl, br), cross(bl, tr)
-    u = polynomial(cross(tl, bl), _subtract_parts(diagonal, other), cross(tr, br))
-    v = polynomial(cross(tr, tl), _subtract_parts((-other[0], -other[1]), diagonal), cross(br, bl))
-    return u, v
+
+def _pull_cell_quadratics_2d(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    target: _Point2D,
+) -> tuple[_PullQuadratic, _PullQuadratic, _HighLow]:
+    """Eliminate each coordinate using the two opposite mapped sides of the full cell."""
+    x, y = _pull_cell_residuals_2d(map_x, map_y, left, top, target)
+
+    def cross(i: int, j: int) -> _HighLow:
+        xy = _multiply_parts((x[0][i], x[1][i]), (y[0][j], y[1][j]))
+        yx = _multiply_parts((y[0][i], y[1][i]), (x[0][j], x[1][j]))
+        return _subtract_parts(xy, yx)
+
+    # In normalized coordinates the U equation is the cross product of the
+    # upper and lower residuals. Reverse the V order to pair determinant signs.
+    diagonal, other = cross(0, 2), cross(3, 1)
+    u = cross(0, 3), _subtract_parts(diagonal, other), cross(1, 2)
+    v = cross(1, 0), _subtract_parts((-other[0], -other[1]), diagonal), cross(2, 3)
+
+    # Both discriminants equal the squared Jacobian in the normalized cell.
+    use_u = np.abs(u[1][0]) <= np.abs(v[1][0])
+
+    def choose(a: _HighLow, b: _HighLow) -> _HighLow:
+        return np.where(use_u, a[0], b[0]), np.where(use_u, a[1], b[1])
+
+    first, mixed, last = (choose(a, b) for a, b in zip(u, v, strict=True))
+    product = _multiply_parts(first, last)
+    discriminant = _subtract_parts(_multiply_parts(mixed, mixed), (4 * product[0], 4 * product[1]))
+    return u, v, discriminant
+
+
+def _pull_cell_root_2d(
+    coefficients: _PullQuadratic,
+    low: _Coordinate,
+    high: _Coordinate,
+    signed_det: _HighLow,
+) -> tuple[_Coordinate, NDArray[np.bool_]]:
+    """Solve first*(1-t)² + mixed*t*(1-t) + last*t² = 0 for t in the normalized cell."""
+    first, mixed, last = coefficients
+    # Solve for the ratio n/d = t/(1-t) using the larger of det ± mixed.
+    # An exact side gives a zero weight even when the other coordinate is inexact.
+    conjugate = mixed[0] * signed_det[0] >= 0
+    sign = np.where(conjugate, -1.0, 1.0)
+    q = _subtract_parts(signed_det, (sign * mixed[0], sign * mixed[1]))
+    n = np.where(conjugate, -2 * first[0], q[0]), np.where(conjugate, -2 * first[1], q[1])
+    d = np.where(conjugate, q[0], 2 * last[0]), np.where(conjugate, q[1], 2 * last[1])
+    inside = ((n[0] >= 0) & (d[0] >= 0)) | ((n[0] <= 0) & (d[0] <= 0))
+    inside &= (d[0] != 0) | (high == 1)
+
+    # Compute (low*d + high*n)/(n+d) without rounding the intermediate t.
+    # A rounded partner can invalidate an exact hit on a folded cell's side.
+    zero = np.zeros_like(low)
+    numerator = _subtract_parts(_multiply_parts(n, (high, zero)), (-low * d[0], -low * d[1]))
+    denominator = _subtract_parts(n, (-d[0], -d[1]))
+    root = np.divide(numerator[0], denominator[0], out=np.full_like(low, np.nan), where=inside)
+    error, _ = _subtract_parts(numerator, _multiply_parts((root, zero), denominator))
+    return root + error / denominator[0], inside
 
 
 def _pull_cell_trial_2d(
@@ -1252,83 +1299,32 @@ def _pull_cell_trial_2d(
     top: NDArray[np.intp],
     target: _Point2D,
 ) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
-    """Invert P = a + b*u + c*v + d*u*v within a candidate cell, in local coordinates."""
-
-    def coefficients(grid: NDArray[np.float32], value: _Coordinate) -> tuple[_Coordinate, ...]:
-        a = grid[top, left].astype(np.float64)
-        b = grid[top, left + 1] - a
-        c = grid[top + 1, left] - a
-        d = (grid[top + 1, left + 1] - a) - b - c
-        return value - a, b, c, d
-
-    rx, bx, cx, dx = coefficients(map_x, target[0])
-    ry, by, cy, dy = coefficients(map_y, target[1])
-    # Eliminate v with cross(target - a - b*u, c + d*u) = 0. The derivative of the
-    # resulting quadratic at a root gives the local determinant up to sign.
-    j = bx * cy - by * cx
-    m = rx * dy - ry * dx
-    du, dv = bx * dy - by * dx, dx * cy - dy * cx
-    ru, rv = rx * cy - ry * cx, bx * ry - by * rx
-    # The sign of the common square root pairs the two coordinates of each inverse.
-    center = j + (du + dv) / 2
-    # Either elimination gives the same discriminant. Minimize the term added to the
-    # square to avoid cancellation near a fold. A linear elimination wins with zero.
-    linear_u, linear_v = j - m, j + m
-    product_u, product_v = du * ru, dv * rv
-    discriminant = np.where(
-        np.abs(product_u) <= np.abs(product_v),
-        linear_u**2 + 4 * product_u,
-        linear_v**2 + 4 * product_v,
-    )
-    # If cancellation can consume half the significand, recover the small
-    # difference using both parts of each operation on the original samples.
-    scale = np.abs(j) + np.abs(m) + np.abs(du) + np.abs(dv)
-    close = (scale > 0) & (np.abs(discriminant) <= np.sqrt(np.finfo(np.float64).eps) * scale**2)
-    offsets = None
-    if close.any():
-        pu, pv = _compensated_pull_quadratics_2d(
-            map_x,
-            map_y,
-            left[close],
-            top[close],
-            (target[0][close], target[1][close]),
-        )
-        du[close], linear_u[close], ru[close], u0, disc_u = pu
-        dv[close], linear_v[close], rv[close], v0, disc_v = pv
-        offsets = u0, v0
-        discriminant[close] = np.where(np.abs(pu[1]) <= np.abs(pv[1]), disc_u, disc_v)
-    det = np.copysign(np.sqrt(discriminant), center)
-    stable = np.isfinite(det) & (np.abs(det) > np.float32(1e-8))
+    """Solve the paired quadratics in ratios of distances to the actual cell sides."""
     height, width = map_x.shape
+    x0, x1 = -0.5 * (left == 0), 1 + 0.5 * (left == width - 2)
+    y0, y1 = -0.5 * (top == 0), 1 + 0.5 * (top == height - 2)
+    horizontal, vertical, discriminant = _pull_cell_quadratics_2d(map_x, map_y, left, top, target)
 
-    def root(a: _Coordinate, b: _Coordinate, r: _Coordinate, signed_det: _Coordinate) -> _Coordinate:
-        # Use the conjugate to avoid cancellation. A linear equation has only this branch.
-        conjugate = b * signed_det >= 0
-        numerator = np.where(conjugate, 2 * r, signed_det - b)
-        denominator = np.where(conjugate, b + signed_det, 2 * a)
-        return np.divide(numerator, denominator, out=np.full_like(r, np.nan), where=denominator != 0)
+    def slope_at_center(coefficients: _PullQuadratic, low: _Coordinate, high: _Coordinate) -> _Coordinate:
+        # Prefer the orientation at the center of the four original samples.
+        first, mixed, last = (part[0] for part in coefficients)
+        position = (0.5 - low) / (high - low)
+        return last - first + (2 * position - 1) * (first + last - mixed)
 
-    def trial(signed_det: _Coordinate) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
-        u = root(du, linear_u, ru, signed_det)
-        v = root(dv, linear_v, rv, signed_det)
-        if offsets is not None:
-            u[close] += offsets[0]
-            v[close] += offsets[1]
-        inside = (
-            (u >= -0.5 * (left == 0))
-            & np.where(left == width - 2, u < 1.5, u <= 1)
-            & (v >= -0.5 * (top == 0))
-            & np.where(top == height - 2, v < 1.5, v <= 1)
-        )
-        return u, v, inside
+    center = slope_at_center(horizontal, x0, x1) + slope_at_center(vertical, y0, y1)
+    det = np.copysign(np.sqrt(discriminant[0]), center)
+    stable = np.isfinite(det) & (np.abs(det) > np.float32(1e-8) * (x1 - x0) * (y1 - y0))
+    approximate = det, np.zeros_like(det)
+    remainder, _ = _subtract_parts(discriminant, _multiply_parts(approximate, approximate))
+    correction = remainder / (2 * det)
 
-    u, v, inside = trial(det)
-    # J = center + du*(u - 0.5) + dv*(v - 0.5). Even in the outer half-pixels
-    # each offset is at most one, so only these cells can have an opposite orientation.
-    retry = stable & ~inside & (np.abs(center) <= np.abs(du) + np.abs(dv))
-    if retry.any():
-        other_u, other_v, other_inside = trial(-det)
-        use = retry & other_inside
+    u, inside_x = _pull_cell_root_2d(horizontal, x0, x1, (det, correction))
+    v, inside_y = _pull_cell_root_2d(vertical, y0, y1, (det, correction))
+    inside = inside_x & inside_y
+    if (stable & ~inside).any():
+        other_u, other_x = _pull_cell_root_2d(horizontal, x0, x1, (-det, -correction))
+        other_v, other_y = _pull_cell_root_2d(vertical, y0, y1, (-det, -correction))
+        use = ~inside & other_x & other_y
         u[use], v[use] = other_u[use], other_v[use]
         inside |= use
     return u, v, stable & inside

@@ -871,9 +871,9 @@ def test_subpixel_remap_inverse_cell_narrow_pinch(transpose: bool) -> None:
     assert np.hypot((1 - qy) * (qx - 0.5), qy - (1 - e)) <= 0.001
 
 
-def _pinched_corner_map(epsilon: float) -> tuple[np.ndarray, np.ndarray]:
+def _pinched_corner_map(epsilon: float, slope: float = 1) -> tuple[np.ndarray, np.ndarray]:
     rows, cols = np.indices((5, 5), dtype=np.float32)
-    x = np.minimum(1 + cols + rows, 4)
+    x = np.minimum((1 + cols + rows) * slope, 4)
     y = np.zeros_like(x)
     y[0, :2] = epsilon, 2 * epsilon
     y[1, :4] = epsilon, 4, 0, 0.5
@@ -890,6 +890,14 @@ def _pinched_corner_map(epsilon: float) -> tuple[np.ndarray, np.ndarray]:
         (2**-24, 1, 1),
         (2**-26, 8, 1),
         (2**-32, 64, 1),
+        # The half-pixel extension itself can erase the low bits of the corner.
+        (2**-35 + 7 * 2**-53, 512, 1),
+        # A positive discriminant can still put the exact low corner outside the cell.
+        (2**-5, 1, 1),
+        (2**-5 + 2**-26, 1, 1),
+        (2**-10 + 2**-31, 1, 1),
+        (2**-9 + 2**-30, 1, 1),
+        (2**-8, 1, 1 + 5 * 2**-22),
         # Rescaling X also exposes cancellation in the coefficients before squaring.
         (2**-26 + 2**-32, 1, 1 + 2**-19),
         # Rounding the unshifted roots can otherwise push v below -1/2.
@@ -923,20 +931,36 @@ def test_subpixel_remap_inverse_cell_cancellation_corner(
 
 
 @pytest.mark.parametrize("transpose", (False, True))
-def test_subpixel_remap_inverse_cell_cancellation_side(transpose: bool) -> None:
-    # X = 2 fixes y = 1 - x/2. Along that line Y increases to 2 + h at x = 1
-    # in the left cell and decreases in the right cell, whose derivative is singular.
-    e = 2**-27
+@pytest.mark.parametrize(
+    ("epsilon", "scale"),
+    (
+        (2**-27, 1),
+        (2**-5, 1),
+        (2**-5 + 2**-26, 1),
+        (2**-10 + 2**-31, 1),
+        (2**-9 + 2**-30, 1),
+        (2**-8, 1 - 5 * 2**-22),
+        # The partner on the shared side must also survive rounding.
+        (2**-11 + 2**-32, 1 - 2**-20),
+    ),
+)
+def test_subpixel_remap_inverse_cell_cancellation_side(epsilon: float, scale: float, transpose: bool) -> None:
+    # Near the join X fixes y = 1 - x/2. Y increases to 2 + h in the left
+    # cell and decreases in the right cell, whose derivative is singular.
+    e = epsilon
     h = e / 2
     rows, cols = np.indices((5, 5), dtype=np.float32)
     x = cols + 2 * rows
+    if scale != 1:
+        # The capped grid starts on a flat interior trial instead of an edge probe.
+        x = scale * np.minimum(x, 4)
     y = np.zeros_like(x)
     y[0], y[1] = (0, e, 0, h, h), (0, 4, 8, 0, 1)
-    field = np.full((5, 5, 2), (-2, 2), dtype=np.float32)
+    field = np.full((5, 5, 2), (-2 * scale, 2), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[0, 4]
     np.testing.assert_array_equal(got, (-3, 0.5))
     u, v = got.astype(np.float64) + (4, 0)
-    assert np.hypot(u + 2 * v - 2, u * (e + (4 - e) * v) - (2 + h)) <= 0.001
+    assert np.hypot(scale * (u + 2 * v - 2), u * (e + (4 - e) * v) - (2 + h)) <= 0.001
 
 
 @pytest.mark.parametrize("transpose", (False, True))
@@ -1051,7 +1075,17 @@ def _fixed_piecewise(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, y: np.ndarr
     return A.Compose([transform], seed=137)
 
 
-@pytest.mark.parametrize("case", ("derivative", "shared", "edge", "plateau", "corner", "narrow", "cancellation"))
+_CANCELLATION_CORNERS = {
+    "cancellation": (2**-26, 1),
+    "cancellation_positive": (2**-5 + 2**-26, 1),
+    "cancellation_scaled": (2**-8, 1 + 5 * 2**-22),
+}
+
+
+@pytest.mark.parametrize(
+    "case",
+    ("derivative", "shared", "edge", "plateau", "corner", "narrow", *_CANCELLATION_CORNERS),
+)
 @pytest.mark.parametrize("dtype", (np.float16, np.float32))
 @pytest.mark.parametrize("tensor", (False, True))
 def test_subpixel_route_inverse_cell_recovery(
@@ -1066,8 +1100,8 @@ def test_subpixel_route_inverse_cell_recovery(
         dx, shift = (9 / 16, 17 / 12) if shared else (5 / 8, 1.5)
         origin, offset, expected = (2, 2), (dx, 0), (shift, 0)
         source_rows, pixel, ramp = slice(2, 3), origin, 4
-    elif case == "cancellation":
-        x, y = _pinched_corner_map(2**-26)
+    elif case in _CANCELLATION_CORNERS:
+        x, y = _pinched_corner_map(*_CANCELLATION_CORNERS[case])
         origin, offset, expected = (0, 3), (-4, 1), (-3.5, -0.5)
         source_rows, pixel, ramp = slice(0, 1), origin, 64
     elif case == "narrow":
@@ -1107,7 +1141,7 @@ def test_subpixel_route_inverse_cell_recovery(
     np.testing.assert_array_equal(got[:, origin[0], origin[1]], stored)
 
     # Remove the contributing samples on just one plane. Both containers share the field's storage.
-    field[0, source_rows, 4 if case == "cancellation" else slice(None)] = np.nan
+    field[0, source_rows, 4 if case in _CANCELLATION_CORNERS else slice(None)] = np.nan
     masked = compose(volume=volume, displacement3d=source)["displacement3d"]
     if tensor:
         masked = np.moveaxis(masked.numpy(), 0, -1)

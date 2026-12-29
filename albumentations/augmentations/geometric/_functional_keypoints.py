@@ -742,6 +742,61 @@ def keypoints_transpose(keypoints: np.ndarray) -> np.ndarray:
     return transposed_keypoints
 
 
+def _refine_remapped_keypoints(
+    estimates: np.ndarray,
+    sources: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    iterations: int = 5,
+) -> np.ndarray:
+    """Solve map(p) = source by Newton steps on the bilinearly interpolated maps, starting at the estimates.
+
+    A point keeps the position with the smallest residual, so a fold or a source that no output pixel
+    samples never ends up further from its source than the estimate.
+    """
+    height, width = map_x.shape[:2]
+    if height < 2 or width < 2:
+        return estimates
+    maps = (map_x.ravel(), map_y.ravel())
+    corners = np.array((0, 1, width, width + 1))[:, None]
+    # Keypoints are valid up to half a pixel outside the pixel centers; edge cells extrapolate there.
+    limit = np.array((width - 0.5, height - 0.5), dtype=np.float64)
+    points = np.minimum(np.maximum(estimates, -0.5), limit)
+    best = estimates.copy()
+    best_error = np.full(len(points), np.inf)
+    targets = (sources[:, 0].astype(np.float64), sources[:, 1].astype(np.float64))
+    active = np.arange(len(points))
+
+    for step in range(iterations + 1):
+        current = points[active]
+        cell = np.minimum(current.astype(np.intp), (width - 2, height - 2))
+        fx, fy = (current - cell).T
+        index = cell[:, 1] * width + cell[:, 0] + corners
+        residual, gradient = [], []
+        for coordinate_map, target in zip(maps, targets, strict=True):
+            top_left, top_right, bottom_left, bottom_right = coordinate_map.take(index)
+            dx_top, dy_left = top_right - top_left, bottom_left - top_left
+            twist = bottom_right - bottom_left - dx_top
+            residual.append(top_left + fx * dx_top + fy * dy_left + fx * fy * twist - target[active])
+            gradient.append((dx_top + fy * twist, dy_left + fx * twist))
+
+        error = np.maximum(np.abs(residual[0]), np.abs(residual[1]))
+        better = error < best_error[active]
+        best[active[better]], best_error[active[better]] = current[better], error[better]
+        unsolved = error >= 1e-3
+        if step == iterations or not unsolved.any():
+            break
+
+        (a, b), (c, d) = gradient
+        determinant = a * d - b * c
+        inverse = np.divide(1.0, determinant, out=np.zeros_like(determinant), where=np.abs(determinant) > 1e-6)
+        delta = np.array((d * residual[0] - b * residual[1], a * residual[1] - c * residual[0])) * inverse
+        active = active[unsolved]
+        points[active] = np.minimum(np.maximum(current[unsolved] - delta.T[unsolved], -0.5), limit)
+
+    return best
+
+
 @handle_empty_array("keypoints")
 def remap_keypoints_via_mask(
     keypoints: np.ndarray,
@@ -787,6 +842,7 @@ def remap_keypoints_via_mask(
         new_keypoints[:, axis] = (
             target_sum[labels] / target_count[labels] + visible[:, axis] - source_sum[labels] / source_count[labels]
         )
+    new_keypoints[:, :2] = _refine_remapped_keypoints(new_keypoints[:, :2], visible[:, :2], map_x, map_y)
     return new_keypoints
 
 
@@ -842,6 +898,7 @@ def remap_keypoints(
     inv_map_x, inv_map_y = generate_inverse_distortion_map(map_x, map_y, image_shape[:2])
     new_x = inv_map_x[y_idx, x_idx]
     new_y = inv_map_y[y_idx, x_idx]
+    new_x, new_y = _refine_remapped_keypoints(np.column_stack([new_x, new_y]), keypoints[:, :2], map_x, map_y).T
 
     # Clip the new coordinates to ensure they're within the image bounds
     new_x = np.clip(new_x, 0, width - 1)

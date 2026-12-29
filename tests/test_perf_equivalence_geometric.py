@@ -9,6 +9,7 @@ from albumentations.augmentations.geometric._functional_distortion import (
     evaluate_control_grid,
 )
 from albumentations.augmentations.geometric._functional_images import is_identity_matrix
+from albumentations.augmentations.geometric._functional_keypoints import _refine_remapped_keypoints
 from albumentations.core import bbox_utils
 from albumentations.core.bbox_utils import (
     bboxes_from_masks,
@@ -244,6 +245,10 @@ def test_remap_keypoints_via_mask_matches_reference(kind: str, num_keypoints: in
     result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, shape)
 
     expected = _reference_keypoints_via_mask(keypoints, map_x, map_y, shape)
+    if len(expected):
+        # The reference stops at whole-pixel accuracy. The subpixel refinement runs on top of it.
+        sources = keypoints[np.isin(keypoints[:, 2], expected[:, 2].astype(np.float32))]
+        expected[:, :2] = _refine_remapped_keypoints(expected[:, :2], sources[:, :2], map_x, map_y)
     assert result.dtype == expected.dtype
     np.testing.assert_array_equal(result, expected)
 

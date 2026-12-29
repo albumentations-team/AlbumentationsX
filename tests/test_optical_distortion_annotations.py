@@ -193,4 +193,4 @@ def test_optical_distortion_uses_configured_keypoint_fallback(
     result = transform(image=image, keypoints=np.array([(width / 2 + 0.1, height / 2 + 0.1)], dtype=np.float32))
 
     rasterize.assert_called_once()
-    np.testing.assert_array_equal(result["keypoints"], rasterize.spy_return[:, :2])
+    np.testing.assert_allclose(result["keypoints"], rasterize.spy_return[:, :2], rtol=0, atol=1e-5)

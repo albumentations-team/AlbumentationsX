@@ -1185,3 +1185,33 @@ def test_perspective_maps_the_sampled_quadrilateral_onto_the_output_corners(keep
     corners = cv2.perspectiveTransform(points[None], matrix)[0]
     expected = [[0, 0], [max_width, 0], [max_width, max_height], [0, max_height]]
     np.testing.assert_allclose(corners, expected, atol=1e-3)
+
+
+@pytest.mark.parametrize("remap_keypoints", [fgeometric.remap_keypoints, fgeometric.remap_keypoints_via_mask])
+def test_remapped_keypoints_land_where_the_maps_sample_them(remap_keypoints) -> None:
+    height, width = 64, 80
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    map_x = x + 3 * np.sin(y / 9) + 0.002 * (x - 40) ** 2
+    map_y = y + 2 * np.cos(x / 11)
+    keypoints = np.array([(20.3, 15.6), (60.0, 45.0), (40.7, 32.2), (62.0, 14.0)], dtype=np.float32)
+
+    result = remap_keypoints(keypoints, map_x, map_y, (height, width))
+
+    col, row = np.floor(result[:, 0]).astype(int), np.floor(result[:, 1]).astype(int)
+    fx, fy = result[:, 0] - col, result[:, 1] - row
+    for coordinate_map, source in ((map_x, keypoints[:, 0]), (map_y, keypoints[:, 1])):
+        top = coordinate_map[row, col] * (1 - fx) + coordinate_map[row, col + 1] * fx
+        bottom = coordinate_map[row + 1, col] * (1 - fx) + coordinate_map[row + 1, col + 1] * fx
+        np.testing.assert_allclose(top * (1 - fy) + bottom * fy, source, atol=1e-3)
+
+
+def test_identity_maps_keep_keypoints_in_the_outer_half_pixel() -> None:
+    height, width = 48, 64
+    map_y, map_x = np.mgrid[:height, :width].astype(np.float32)
+    keypoints = np.array([(-0.25, 10.0), (63.4, 47.5), (10.0, -0.5)], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, (height, width))
+
+    np.testing.assert_allclose(result, keypoints, atol=1e-4)
+    empty = np.zeros((0, 2), dtype=np.float32)
+    assert fgeometric.remap_keypoints_via_mask(empty, map_x, map_y, (height, width)).shape == (0, 2)

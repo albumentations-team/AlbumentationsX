@@ -11,7 +11,6 @@ import torch
 from pytest_mock import MockerFixture
 
 import albumentations as A
-from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.augmentations.geometric._functional_vector_fields import (
     pull_map_from_matrix_2d,
     pull_map_from_matrix_3d,
@@ -611,8 +610,9 @@ def test_subpixel_remap_coupled_step(bend: bool, transpose: bool) -> None:
 
 def test_subpixel_route_grid_plateau(monkeypatch: pytest.MonkeyPatch) -> None:
     grid = A.GridDistortion(num_steps=4, normalized=False, distort_range=(-1, 1), p=1)
-    x, y = fgeometric.generate_grid((4, 8), [1 / 16, 5 / 16, 7 / 128, 1 / 2, 1], [1.0] * 5, 4)
-    np.testing.assert_array_equal(x[2, :6], np.array([0, 8, 8, 48, 48, 55]) / 64)
+    # Fix the realized pull map so changes in grid generation cannot remove the flat segments.
+    knots = np.array([0, 8, 8, 48, 48, 55, 55, 119], dtype=np.float32) / 64
+    x, y = np.meshgrid(knots, np.arange(4, dtype=np.float32))
     monkeypatch.setattr(
         grid,
         "sample_parameters",

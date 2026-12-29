@@ -383,6 +383,24 @@ def test_remap_hbb_filtering_and_replay(check_each_transform: bool, min_width: f
 
 
 def test_remap_hbb_normalized_leaf() -> None:
+    # A direct call takes normalized horizontal boxes without a Compose processor.
+    height, width = 32, 64
+    left, top, right, bottom = 4, 2, 12, 8
+    mask = np.zeros((height, width, 1), dtype=np.uint8)
+    mask[top:bottom, left:right] = 1
+    boxes = _rows([[left / width, top / height, right / width, bottom / height, 23]])
+    transform = A.OpticalDistortion(mode="camera", distort_range=(0.25, 0.25), p=1)
+
+    result = transform(image=mask.copy(), mask=mask, bboxes=boxes.copy())
+
+    ys, xs = np.nonzero(result["mask"][..., 0])
+    assert xs.size > 0
+    expected = _rows([[xs.min() / width, ys.min() / height, (xs.max() + 1) / width, (ys.max() + 1) / height, 23]])
+    assert not np.array_equal(expected, boxes)
+    np.testing.assert_array_equal(result["bboxes"], expected)
+
+
+def test_remap_hbb_normalized_leaf_identity_and_empty() -> None:
     image = np.arange(128, dtype=np.uint8).reshape(8, 16, 1)
     boxes = _remap_filter_boxes()
     boxes[:, :4] /= [16, 8, 16, 8]

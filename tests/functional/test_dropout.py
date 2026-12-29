@@ -1417,13 +1417,13 @@ def test_dropout_visibility_float32_edges(width: int, stop: int, survivors: list
 
 
 def test_dropout_visibility_slice_union_removes_first_and_last_hits() -> None:
-    # The last rectangle contributes a new pixel after a full block of 64 rectangles.
-    holes = np.tile(np.array([[0, 0, 1, 1]], dtype=np.int32), (65, 1))
-    holes[-1] = [64, 0, 65, 1]
+    # The last rectangle contributes a new pixel in the next block of comparisons.
+    holes = np.tile(np.array([[0, 0, 1, 1]], dtype=np.int32), (513, 1))
+    holes[-1] = [512, 0, 513, 1]
     points = np.zeros((1024, 3), dtype=np.float32)
     points[:, 0] = points[:, 2] = np.arange(1024)
     for result in (
         fdropout.filter_keypoints_in_holes(points, holes),
         fdropout._filter_keypoints_in_holes(points, holes, shape=(1, 1024)),
     ):
-        np.testing.assert_array_equal(result, np.delete(points, [0, 64], axis=0), strict=True)
+        np.testing.assert_array_equal(result, np.delete(points, [0, 512], axis=0), strict=True)

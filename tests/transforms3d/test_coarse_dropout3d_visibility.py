@@ -223,3 +223,22 @@ def test_dropout3d_visibility_replay_outer_face(source_shape: tuple[int, int, in
     replayed = A.ReplayCompose.replay(record, volume=smaller, keypoints=points.copy())
     assert result["keypoints"].shape == replayed["keypoints"].shape == (0, 3)
     assert not replayed["volume"].any()
+
+
+def test_dropout3d_visibility_replay_alias_only_on_larger_frame() -> None:
+    pipeline = A.ReplayCompose(
+        [_dropout((1, 1, 1))],
+        keypoint_params=A.KeypointParams(coord_format="xyz"),
+        additional_targets={"other": "keypoints"},
+        seed=137,
+    )
+    points = np.array([[0.5, 0, 0], [0, 0, 0]], dtype=np.float32)
+    result = pipeline(volume=np.ones((1, 1, 1, 1), dtype=np.uint8), other=points.copy())
+    assert not result["volume"].any()
+    assert result["other"].shape == (0, 3)
+
+    # The same upper face becomes an interior seam when the second voxel exists.
+    record = json.loads(json.dumps(A.ReplayCompose.to_json_ready(result["replay"])))
+    replayed = A.ReplayCompose.replay(record, volume=np.ones((1, 1, 2, 1), dtype=np.uint8), other=points.copy())
+    np.testing.assert_array_equal(replayed["volume"].ravel(), [0, 1])
+    np.testing.assert_array_equal(replayed["other"], points[:1], strict=True)

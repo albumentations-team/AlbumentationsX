@@ -131,6 +131,13 @@ def test_filter_keypoints_in_holes3d_union() -> None:
     points = np.stack((x - 0.25, y + 0.25, z - 0.25, np.arange(visible.size).reshape(visible.shape)), axis=-1)
     result = f3d.filter_keypoints_in_holes3d(points.reshape(-1, 4), holes)
     np.testing.assert_array_equal(result, points[visible], strict=True)
+    # A hit in the last hole and a miss with each axis covered by a different hole.
+    for voxel in ((3, 4, 5), (0, 4, 3)):
+        row = points[voxel][None, :]
+        row.setflags(write=False)
+        selected = f3d.filter_keypoints_in_holes3d(row, holes)
+        np.testing.assert_array_equal(selected, row if visible[voxel] else row[:0], strict=True)
+        assert not np.shares_memory(selected, row)
 
 
 @pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.longdouble])
@@ -140,6 +147,28 @@ def test_filter_keypoints_in_holes3d_half_step(dtype: type[np.floating]) -> None
     points[:, 0] = [np.nextafter(half, dtype(0)), half, np.nextafter(half, dtype(1))]
     holes = np.array([[0, 0, 1, 1, 1, 2]])
     np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points, holes), points[:1], strict=True)
+    for index in range(len(points)):
+        row = points[index : index + 1]
+        expected = row if index == 0 else row[:0]
+        np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(row, holes), expected, strict=True)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2], ids=["x", "y", "z"])
+def test_filter_keypoints_in_holes3d_wide_bounds(axis: int) -> None:
+    points = np.zeros((3, 4), dtype=np.float64)
+    points[:, axis] = [-0.75, 0.25, -0.5]
+    points[:, 3] = [137, 138, 139]
+    points.setflags(write=False)
+    # Use a finite integral bound beyond float64 on platforms with extended precision.
+    for stop in (1, np.finfo(np.longdouble).max):
+        holes = np.array([[0, 0, 0, 1, 1, 1]], dtype=np.longdouble)
+        holes[0, 5 - axis] = stop
+        holes.setflags(write=False)
+        with np.errstate(over="raise"):
+            for rows in (points, points[:1], points[1:2]):
+                result = f3d.filter_keypoints_in_holes3d(rows, holes)
+                np.testing.assert_array_equal(result, rows[rows[:, 3] == 137], strict=True)
+                assert not np.shares_memory(result, rows)
 
 
 @pytest.mark.parametrize(

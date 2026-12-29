@@ -1005,19 +1005,27 @@ def _voxel_edges(holes: np.ndarray, dtype: np.dtype, volume_shape: tuple[int, in
         return holes.astype(object) if np.promote_types(dtype, holes.dtype).kind == "f" else holes
 
     # Shift the six bounds per hole. Adding 0.5 to a point can round the predecessor of a tie up.
-    edges = np.subtract(holes, 0.5, dtype=np.promote_types(dtype, np.float64))
+    edges = np.subtract(holes, 0.5, dtype=np.result_type(dtype, holes.dtype, np.float64))
     if limits is not None:
         # Close only the outer face. Move both ends so an empty slice stays empty.
         np.nextafter(edges, np.inf, out=edges, where=holes == limits)
-    if holes.dtype.itemsize >= 8 and np.abs(edges).max() >= 2**52:
-        _adjust_large_voxel_edges(edges, holes)
+    if holes.dtype.itemsize >= 8:
+        # Normalized slices are bounded by the frame. Only literal cuts need a separate scan.
+        magnitude = max(volume_shape) if volume_shape is not None else np.abs(edges).max()
+        if magnitude >= 2**52:
+            _adjust_large_voxel_edges(edges, holes)
     return edges
 
 
 def _adjust_large_voxel_edges(edges: np.ndarray, holes: np.ndarray) -> None:
     """Use the first representable center at or above a half-edge that cannot be represented."""
     limit = 1 << np.finfo(edges.dtype).nmant
-    for index in zip(*np.nonzero(np.abs(edges) >= limit), strict=True):
+    large = np.abs(edges) >= limit
+    if holes.dtype.kind == "f":
+        # Floating bounds are already representable, even beyond the range of float64.
+        np.copyto(edges, holes, where=large)
+        return
+    for index in zip(*np.nonzero(large), strict=True):
         # Beyond this point all representable centers are integral. Round the original index upward.
         bound = int(holes[index])
         rounded = edges.dtype.type(bound)
@@ -1034,8 +1042,15 @@ def _filter_keypoints_in_holes3d(
     if len(keypoints) == 0 or holes.size == 0:
         return keypoints
 
+    edges = _voxel_edges(holes, keypoints.dtype, volume_shape)
+    if len(keypoints) == 1 and keypoints.shape[1] >= 3 and edges.shape[1] == 6:
+        # Compare one ZYX view with all starts and stops in two operations.
+        point = keypoints[0, 2::-1]
+        inside = (edges[:, :3] <= point) & (point < edges[:, 3:])
+        return keypoints[:0].copy() if inside.all(axis=1).any() else keypoints.copy()
+
     x, y, z = keypoints[:, 0], keypoints[:, 1], keypoints[:, 2]
-    edges = _voxel_edges(holes, keypoints.dtype, volume_shape)[:, :, None]
+    edges = edges[:, :, None]
     # Keep the point dimension contiguous in the comparison results, then reduce across holes.
     inside = (
         (z >= edges[:, 0])

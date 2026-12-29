@@ -50,7 +50,7 @@ def generate_inverse_distortion_map(
     outputs = np.flatnonzero((cols >= 0) & (cols < width) & (rows >= 0) & (rows < height))
 
     owner = np.full(height * width, -1, dtype=np.int32)
-    owner[(rows[outputs] * width + cols[outputs]).astype(np.intp)] = outputs
+    owner[rows[outputs] * width + cols[outputs]] = outputs
 
     missing = (owner < 0).reshape(height, width)
     if outputs.size and missing.any():
@@ -58,7 +58,7 @@ def generate_inverse_distortion_map(
         _, labels = cv2.distanceTransformWithLabels(
             missing.view(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5, labelType=cv2.DIST_LABEL_PIXEL
         )
-        owner = owner[~missing.ravel()][labels.ravel() - 1]
+        owner = owner[~missing.ravel()][labels.ravel().astype(np.intp) - 1]
 
     inv_y, inv_x = np.divmod(np.maximum(owner, 0).reshape(height, width), width)
     return inv_x.astype(np.float32), inv_y.astype(np.float32)

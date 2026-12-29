@@ -944,7 +944,7 @@ def distort_image_keypoints(
     generated_mesh: np.ndarray | GridElasticGeometry,
     image_shape: tuple[int, int],
 ) -> np.ndarray:
-    """Map keypoints through the perspective transform of their source cell.
+    """Map keypoints through the transform of their source cell or of its triangle.
 
     Source rectangles are half-open on the right and bottom. Output coordinates
     are clipped to the image. Angle and extra columns are preserved.
@@ -962,9 +962,9 @@ def distort_image_keypoints(
     distorted_keypoints = keypoints.copy()
     height, width = image_shape[:2]
 
-    for rectangle, matrix in zip(geometry.source_rectangles, geometry.matrices, strict=True):
-        x1, y1, x2, y2 = rectangle
-        mask = (keypoints[:, 0] >= x1) & (keypoints[:, 0] < x2) & (keypoints[:, 1] >= y1) & (keypoints[:, 1] < y2)
+    x, y = keypoints[:, 0], keypoints[:, 1]
+    for (x1, y1, x2, y2), (a, b, c), matrix in geometry.keypoint_pieces:
+        mask = (x >= x1) & (x < x2) & (y >= y1) & (y < y2) & (a * x + b * y > c)
         cell_keypoints = keypoints[mask]
 
         if len(cell_keypoints) > 0:

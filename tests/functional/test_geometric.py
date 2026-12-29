@@ -1010,7 +1010,9 @@ def _distort_image_full_frame_reference(image, mesh, interpolation):
     result = np.zeros_like(image)
     mask = np.zeros((height, width), dtype=np.uint8)
     for matrix, contour in zip(geometry.matrices, geometry.destination_contours, strict=True):
-        warped = cv2.warpPerspective(image, matrix, (width, height), flags=interpolation)
+        warped = cv2.warpPerspective(
+            image, matrix, (width, height), flags=interpolation, borderMode=cv2.BORDER_REPLICATE
+        )
         mask[:] = 0
         cv2.fillConvexPoly(mask, contour, 255)
         result = cv2.copyTo(warped, mask, result)
@@ -1042,6 +1044,24 @@ def test_distort_image_matches_full_frame_warps(dtype, interpolation):
         assert (result != expected).mean() < 1e-3
     else:
         np.testing.assert_allclose(result, expected, rtol=0, atol=1 if dtype == np.uint8 else 1e-4)
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.float16, np.float32])
+@pytest.mark.parametrize("channels", [1, 3, 5])
+@pytest.mark.parametrize("interpolation", [cv2.INTER_NEAREST, cv2.INTER_LINEAR, cv2.INTER_CUBIC])
+def test_grid_elastic_keeps_constant_rasters_filled_to_the_frame(dtype, channels, interpolation):
+    value = dtype(200 if dtype == np.uint8 else 0.75)
+    image = np.full((64, 64, channels), value, dtype=dtype)
+    mask = np.ones((64, 64), dtype=np.uint8)
+    transform = A.GridElasticDeform((4, 4), magnitude=3, interpolation=interpolation, p=1)
+    pipeline = A.Compose([transform], seed=137, strict=True)
+
+    # Cells this large against the magnitude stay convex, so their contours tile the whole frame.
+    for _ in range(20):
+        result = pipeline(image=image, mask=mask)
+
+        np.testing.assert_allclose(result["image"], image, rtol=0, atol=1e-3)
+        np.testing.assert_array_equal(result["mask"], mask)
 
 
 @pytest.mark.parametrize("mask_shape", [(3, 300, 320), (2, 300, 320, 1)])

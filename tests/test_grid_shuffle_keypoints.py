@@ -2,7 +2,7 @@
 
 import json
 from itertools import product
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -213,6 +213,73 @@ def test_inexact_int64_cut_and_reverse_offset(ndim: int) -> None:
     expected = points.copy()
     # Round only after the translation. The two fractions land on opposite sides of the midpoint.
     expected[:, 0] = [2 * cut - 1, 1, cut + 1, cut - 1]
+    np.testing.assert_array_equal(_direct(points, tiles, [1, 0]), expected)
+
+
+@pytest.mark.parametrize("errors", ["warn", "raise"])
+@pytest.mark.parametrize("tile_dtype", [np.int8, np.int16])
+def test_unmatched_half_extremes(ndim: int, errors: Literal["warn", "raise"], tile_dtype: type[np.integer]) -> None:
+    tiles = _tiles((1,) * (ndim - 1) + (64,), [0, 32, 64]).astype(tile_dtype)
+    points = np.zeros((4, ndim + 1), dtype=np.float16)
+    points[:, 0] = [31.75, 32, 65504, -65504]
+    points[:, -1] = [7, 8, 9, 10]
+    expected = points.copy()
+    expected[:2, 0] = [-0.25, 0]
+    with np.errstate(over=errors, invalid=errors):
+        with pytest.warns(RuntimeWarning, match=_MISS) as warnings:
+            result = _direct(points, tiles, [1, 0])
+        assert len(warnings) == 1
+        np.testing.assert_array_equal(result, expected)
+        np.testing.assert_array_equal(_direct(points[:2], tiles, [1, 0]), expected[:2])
+
+
+@pytest.mark.parametrize("dtype", [np.uint64, np.int64])
+@pytest.mark.parametrize("swap", [True, False], ids=["swap", "identity"])
+def test_exact_integer_centers(ndim: int, dtype: type[np.integer], swap: bool) -> None:
+    cut = 2**53 + 1
+    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut]).astype(dtype)
+    points = np.zeros((3, ndim), dtype=dtype)
+    points[:, 0] = [0, cut, cut + 1]
+    expected = points.copy()
+    if swap:
+        expected[:, 0] = [cut, 0, 1]
+    np.testing.assert_array_equal(_direct(points, tiles, [1, 0] if swap else [0, 1]), expected)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "tile_dtype", "cut", "delta", "expected_x"),
+    [
+        (np.float16, np.int16, 2049, 2**-14, (2048, 2048, 2050)),
+        (np.float16, np.int16, 4102, 2**-14, (4100, 4104, 4104)),
+        (np.float32, np.int32, 2**24 + 1, 2**-30, (2**24, 2**24, 2**24 + 2)),
+    ],
+)
+def test_fraction_breaks_tile_offset_tie(
+    ndim: int,
+    dtype: type[np.floating],
+    tile_dtype: type[np.integer],
+    cut: int,
+    delta: float,
+    expected_x: tuple[int, ...],
+) -> None:
+    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut]).astype(tile_dtype)
+    points = np.zeros((3, ndim), dtype=dtype)
+    points[:, 0] = [-delta, 0, delta]
+    expected = points.copy()
+    # The exact midpoint rounds to even. Either nonzero fraction breaks the tie.
+    expected[:, 0] = expected_x
+    np.testing.assert_array_equal(_direct(points, tiles, [1, 0]), expected)
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_wide_offset_rounds_once(ndim: int, delta: int) -> None:
+    cut = 2**53 + delta
+    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut])
+    points = np.zeros((1, ndim), dtype=np.float32)
+    points[0, 0] = 2**29
+    expected = points.copy()
+    # Adjacent float32 centers here are 2**30 apart. The exact midpoint rounds down.
+    expected[0, 0] = 2**53 + 2**30 if delta > 0 else 2**53
     np.testing.assert_array_equal(_direct(points, tiles, [1, 0]), expected)
 
 

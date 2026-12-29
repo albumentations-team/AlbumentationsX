@@ -1274,20 +1274,25 @@ def _keypoint_tile_bounds(tiles: np.ndarray, point_dtype: np.dtype) -> np.ndarra
     return bounds
 
 
-def _translate_wide_coordinates(points: np.ndarray, offsets: np.ndarray) -> np.ndarray:
-    """Translate direct-call coordinates without rounding an int64 offset to float64 first."""
-    fraction, whole = np.modf(points)
-    shifted = whole.astype(np.int64) + offsets
-    result: np.ndarray = shifted + fraction
+def _translate_wide_coordinates(points: np.ndarray, source: np.ndarray, destination: np.ndarray) -> np.ndarray:
+    """Move integer centers exactly, then round once at the keypoint precision."""
+    # A point just left of its first center has a negative fraction relative to that center.
+    source = source.astype(np.uint64, copy=False)
+    centers = np.maximum(np.trunc(points).astype(np.uint64), source)
+    fraction = points - centers.astype(points.dtype)
+    shifted = (centers - source) + destination.astype(np.uint64, copy=False)
 
-    # Where adjacent centers are at least two units apart, a fraction can only break a tie.
-    # Keep its direction as one extra bit until conversion. Twice a nonnegative int64 fits in uint64.
-    large = shifted >= 1 << (np.finfo(result.dtype).nmant + 1)
-    doubled = shifted[large].astype(np.uint64) * 2
-    tail = fraction[large]
-    doubled += tail > 0
-    doubled -= tail < 0
-    result[large] = doubled.astype(result.dtype) * 0.5
+    # Once floats are spaced at least two units apart, a fraction can only break a tie.
+    # Midpoints are odd for spacing two and even for all larger spacings. Moving one unit
+    # in the fraction's direction on that parity cannot cross any other midpoint.
+    limit = 1 << (np.finfo(points.dtype).nmant + 1)
+    large = shifted > limit
+    odd = (shifted & 1) != 0
+    can_be_tie = large & np.where(shifted <= 2 * limit, odd, ~odd)
+    shifted += can_be_tie & (fraction > 0)
+    shifted -= can_be_tie & (fraction < 0)
+    result = shifted.astype(points.dtype)
+    np.add(result, fraction, out=result, where=~large)
     return result
 
 
@@ -1300,8 +1305,8 @@ def _translate_tile_keypoints(
 ) -> np.ndarray:
     """Apply each source tile's signed displacement, preserving the other columns and unmatched rows."""
     result = keypoints.copy()
-    has_missing = missing.any()
-    if has_missing:
+    rows: slice | np.ndarray = slice(None)
+    if missing.any():
         warn(
             "Some keypoints are not in any tile. They will be returned unchanged. This is unexpected and should be "
             "investigated.",
@@ -1310,21 +1315,25 @@ def _translate_tile_keypoints(
         )
         if missing.all():
             return result
+        rows = ~missing
+        tile_indices = tile_indices[rows]
 
     axes = tiles.shape[1] // 2
     origins = tiles[:, axes - 1 :: -1]
-    if origins.dtype.kind == "u":
-        origins = origins.astype(np.int64)
+    # Smaller integer types fit exactly in the floating coordinate dtype (e.g. int16 in float32).
+    if keypoints.dtype.kind == "f" and origins.dtype.itemsize >= keypoints.dtype.itemsize:
+        result[rows, :axes] = _translate_wide_coordinates(
+            keypoints[rows, :axes], origins[tile_indices], origins[destinations][tile_indices]
+        )
+        return result
+
+    # Keep integer arithmetic in one dtype. Mixing uint64 centers with signed offsets loses bits.
+    if keypoints.dtype.kind in "iu" or origins.dtype.kind == "u":
+        origins = origins.astype(keypoints.dtype, copy=False)
     offsets = origins[destinations] - origins
-    if offsets.dtype == np.int64 and keypoints.dtype.kind == "f" and np.any(np.abs(offsets) > 2**53):
-        valid = ~missing
-        result[valid, :axes] = _translate_wide_coordinates(keypoints[valid, :axes], offsets[tile_indices[valid]])
-    else:
-        # Gather one column at a time to avoid two dense N-by-axes arrays.
-        for axis, displacement in enumerate(offsets.T):
-            result[:, axis] = keypoints[:, axis] + displacement[tile_indices]
-        if has_missing:
-            result[missing] = keypoints[missing]
+    # Gather one column at a time to avoid two dense N-by-axes arrays.
+    for axis, displacement in enumerate(offsets.T):
+        result[rows, axis] = keypoints[rows, axis] + displacement[tile_indices]
     return result
 
 

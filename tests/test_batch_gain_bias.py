@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from functools import partial
 from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import albumentations as A
 from albumentations import batch
+from albumentations.batch import gamma
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
@@ -23,7 +25,7 @@ if TYPE_CHECKING:
 
     _Plan = batch.RGBShiftPlan | batch.MultiplicativeNoisePlan
 
-DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
+DEVICES = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
 DTYPES = (torch.uint8, torch.float16, torch.float32)
 MODES = ("rgb", "image", "channel")
 
@@ -101,14 +103,6 @@ def _cuda_default_generator() -> torch.Generator:
     return torch.cuda.default_generators[index]
 
 
-def _cuda_alias(source: torch.Generator, method: str) -> torch.Generator:
-    if method == "get":
-        return source.graphsafe_get_state()
-    generator = _generator("cuda")
-    generator.graphsafe_set_state(source)
-    return generator
-
-
 def _draw(mode: str, rng: torch.Generator, **changes: Any) -> _Plan:
     kwargs: dict[str, Any] = dict(batch_size=9, generator=rng, device=rng.device, p=0.5)
     if mode == "rgb":
@@ -165,7 +159,7 @@ def test_sampled_plan_cpu_parity(mode: str, device: str, p: float) -> None:
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("p", [0, 0.5, 1])
 def test_reject_global_generator_and_retry(mode: str, device: str, p: float) -> None:
-    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
+    with torch.random.fork_rng():
         cpu_default = torch.manual_seed(137)
         assert cpu_default is torch.default_generator
         default = cpu_default if device == "cpu" else _cuda_default_generator()
@@ -186,69 +180,55 @@ def test_reject_global_generator_and_retry(mode: str, device: str, p: float) -> 
         assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("p", [0, 0.5, 1])
-@pytest.mark.parametrize("alias_method", ["get", "set"])
-@pytest.mark.parametrize("fixed", [False, True])
-def test_cuda_global_generator_alias(
-    mode: str, p: float, alias_method: str, fixed: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("p", "fail_at"), [(1.0, None), (0.5, None), (0.5, 1), (0.5, 2)])
+def test_cuda_sampling_shares_gamma_lock_on_cpu(
+    mode: str, p: float, fail_at: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    with torch.random.fork_rng(devices=list(range(torch.cuda.device_count()))):
-        torch.manual_seed(137)
-        default = _cuda_default_generator()
-        generator = _cuda_alias(default, alias_method)
-        assert generator is not default
-        initial = default.get_state()
-        invalid_size = {"batch_size": True} if mode == "rgb" else {"channels": False}
-        with pytest.raises(TypeError):
-            _draw(mode, generator, p=p, **invalid_size)
-        with pytest.raises(ValueError):
-            _draw(mode, generator, device="cuda:256", p=p)
-        assert torch.equal(default.get_state(), initial)
+    # Emulate a CUDA handle, using real CPU random draws to check the committed state.
+    handle = Mock(spec=torch.Generator, device=torch.device("cuda:0"))
+    source = _generator("cpu")
+    peer = source.clone_state()
+    expected = _draw(mode, peer, p=p)
+    steps: list[str] = []
+    rand = torch.rand
 
-        # A rejected call must leave the handles linked. Start the valid call at a nonzero offset.
-        torch.rand(1, device="cuda")
-        assert generator.get_offset() == default.get_offset() > 0
-        cpu_state = torch.get_rng_state()
-        cuda_states = torch.cuda.get_rng_state_all()
-        before = default.get_state()
-        peer = default.clone_state()
-        next_global = default.clone_state()
-        rand = torch.rand
-        limits = {}
-        if fixed:
-            if mode == "rgb":
-                limits = dict(r_shift_range=(0.25, 0.25), g_shift_range=(0.5, 0.5), b_shift_range=(-0.25, -0.25))
-            else:
-                limits = dict(multiplier_range=(1.5, 1.5))
+    def clone() -> torch.Generator:
+        assert gamma._CUDA_SAMPLE_LOCK.locked()
+        steps.append("clone")
+        return source.clone_state()
 
-        def checked_draw(*args: Any, **kwargs: Any) -> torch.Tensor:
-            result = rand(*args, **kwargs)
-            # Even a temporary advance followed by restoration can affect other consumers.
-            assert torch.equal(default.get_state(), before)
-            assert torch.equal(result, rand(*args, **(kwargs | {"generator": peer})))
-            return result
+    def draw(
+        size: int | tuple[int, ...], *, generator: torch.Generator, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        assert gamma._CUDA_SAMPLE_LOCK.locked()
+        assert device == handle.device
+        steps.append("draw")
+        if steps.count("draw") == fail_at:
+            raise torch.OutOfMemoryError("draw failed")
+        return rand(size, generator=generator, dtype=dtype)
 
-        with monkeypatch.context() as patch:
-            patch.setattr(torch, "rand", checked_draw)
-            plan = _draw(mode, generator, device=default.device if fixed else "cuda", p=p, **limits)
-        assert torch.equal(generator.get_state(), peer.get_state())
-        inputs = torch.full((9, 3, 1, 2), 0.25, device="cuda")
-        assert torch.equal(_apply(mode, inputs, plan), _apply(mode, inputs, plan))
-        assert torch.equal(generator.get_state(), peer.get_state())
-        assert torch.equal(generator.get_state(), before) == (p == 0)
-        assert torch.equal(torch.get_rng_state(), cpu_state)
-        assert all(torch.equal(a, b) for a, b in zip(torch.cuda.get_rng_state_all(), cuda_states, strict=True))
-        assert torch.equal(torch.rand(4, device="cuda"), torch.rand(4, device="cuda", generator=next_global))
-        if p == 0:
-            assert torch.equal(generator.get_state(), default.get_state())
-        else:
-            assert torch.equal(_field(_draw(mode, generator)), _field(_draw(mode, peer)))
-            assert torch.equal(
-                torch.rand(4, device="cuda", generator=generator), torch.rand(4, device="cuda", generator=peer)
-            )
-            assert torch.equal(default.get_state(), next_global.get_state())
+    def commit(state: torch.Generator) -> None:
+        assert gamma._CUDA_SAMPLE_LOCK.locked()
+        steps.append("commit")
+        source.set_state(state.get_state())
+
+    handle.clone_state.side_effect = clone
+    handle.graphsafe_set_state.side_effect = commit
+    monkeypatch.setattr(torch, "rand", draw)
+    if fail_at is not None:
+        with pytest.raises(torch.OutOfMemoryError, match="draw failed"):
+            _draw(mode, handle, p=p)
+        assert steps == ["clone"] + ["draw"] * fail_at
+        assert not gamma._CUDA_SAMPLE_LOCK.locked()
+        assert torch.equal(source.get_state(), _generator("cpu").get_state())
+        steps.clear()
+        fail_at = None
+    actual = _draw(mode, handle, p=p)
+    assert steps == ["clone"] + ["draw"] * (2 if p < 1 else 1) + ["commit"]
+    assert not gamma._CUDA_SAMPLE_LOCK.locked()
+    assert torch.equal(_field(actual), _field(expected))
+    assert torch.equal(source.get_state(), peer.get_state())
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -366,31 +346,22 @@ def test_validation_precedes_sampling_storage_limit(mode: str, p: float, monkeyp
         _draw(mode, generator, batch_size=last, p=p, **kwargs)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("method", ["get", "set"])
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("p", [0, 0.5, 1])
-def test_validation_precedes_sampling_cuda_overflow(
-    mode: str, method: str, p: float, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = _generator("cuda")
-    generator = _cuda_alias(source, method)
-    peer = source.clone_state()
-    invalid = {"batch_size": 2**32, "channels": 2**31} if mode == "channel" else {"batch_size": 2**62}
-
-    def unexpected_allocation(*args: object, **kwargs: object) -> Never:
-        pytest.fail("unrepresentable controls reached tensor allocation")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(torch, "rand", unexpected_allocation)
-        patch.setattr(torch, "full", unexpected_allocation)
-        with pytest.raises(ValueError):
-            _draw(mode, generator, p=p, **invalid)
-    # Equality immediately after rejection cannot distinguish an intact link from a detached copy.
-    assert torch.equal(torch.rand(1, device="cuda", generator=source), torch.rand(1, device="cuda", generator=peer))
+def test_channels_required_only_for_per_channel_gains(device: str, p: float) -> None:
+    generator, peer = _generator(device), _generator(device)
+    with pytest.raises(ValueError, match="channels"):
+        batch.sample_multiplicative_noise(batch_size=9, device=device, generator=generator, per_channel=True, p=p)
     assert torch.equal(generator.get_state(), peer.get_state())
-    assert torch.equal(_field(_draw(mode, generator)), _field(_draw(mode, peer)))
+    plan = batch.sample_multiplicative_noise(batch_size=9, device=device, generator=generator, p=p)
+    expected = batch.sample_multiplicative_noise(batch_size=9, channels=3, device=device, generator=peer, p=p)
+    assert plan.multipliers.shape == (9,)
+    assert torch.equal(plan.multipliers, expected.multipliers)
     assert torch.equal(generator.get_state(), peer.get_state())
+    for channels in (1, 5):
+        images = torch.full((9, channels, 1, 1), 0.25, device=device)
+        output = batch.apply_multiplicative_noise(images, plan)
+        assert torch.equal(output, images * expected.multipliers[:, None, None, None])
 
 
 @pytest.mark.parametrize("device", DEVICES)

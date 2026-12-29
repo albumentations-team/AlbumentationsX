@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import torch
 from torch.autograd.forward_ad import unpack_dual
 
+from ._sampling import _CUDA_SAMPLE_LOCK
+
 _Bounds = tuple[float, float] | list[float]
 _IMAGE_RANK = 4
 _RGB_CHANNELS = 3
@@ -117,13 +119,28 @@ def _sample(
     itemsize = torch.float32.itemsize if p == 0 else torch.float64.itemsize
     if math.prod(shape) > _MAX_SIZE // itemsize:
         raise ValueError("The requested control tensor exceeds the int64 storage limit.")
-    identity = 0.0 if shift else 1.0
     if p == 0:
-        return torch.full(shape, identity, device=target, dtype=torch.float32)
-    if target.type == "cuda":
-        # graphsafe_get_state() can return a different generator sharing the default generator's RNG state.
-        # Rebind only the supplied handle before either draw, preserving its seed and offset.
-        generator.graphsafe_set_state(generator.clone_state())
+        return torch.full(shape, 0.0 if shift else 1.0, device=target, dtype=torch.float32)
+    if target.type == "cpu":
+        return _draw_controls(shape, target, generator, p, ranges, shift=shift)
+
+    # A graphsafe alias may share the default generator's state. Keep that link intact on failure.
+    with _CUDA_SAMPLE_LOCK:
+        private = generator.clone_state()
+        controls = _draw_controls(shape, target, private, p, ranges, shift=shift)
+        generator.graphsafe_set_state(private)
+        return controls
+
+
+def _draw_controls(
+    shape: tuple[int, ...],
+    target: torch.device,
+    generator: torch.Generator,
+    p: float,
+    ranges: tuple[tuple[float, float], ...],
+    *,
+    shift: bool,
+) -> torch.Tensor:
     # Scale before rounding. Narrow intervals can straddle a byte transition.
     draws = torch.rand(shape, device=target, generator=generator, dtype=torch.float64)
     columns = draws.unbind(1) if shift else (draws,)
@@ -133,7 +150,7 @@ def _sample(
     if p < 1:
         decisions = torch.rand(shape[0], device=target, generator=generator, dtype=torch.float64)
         skip = decisions >= p
-        controls.masked_fill_(skip if controls.ndim == 1 else skip[:, None], identity)
+        controls.masked_fill_(skip if controls.ndim == 1 else skip[:, None], 0.0 if shift else 1.0)
     return controls
 
 
@@ -154,8 +171,9 @@ def sample_rgb_shift(
         batch_size (int): Positive number of images.
         device (torch.device | str): CPU or CUDA device of the images and generator.
         generator (torch.Generator): Generator for offsets and selection. Default generators, including the
-            one returned by torch.manual_seed, are rejected. For p > 0 a CUDA generator advances from a private
-            copy of its current state. Other generators sharing that state stop advancing with it.
+            one returned by torch.manual_seed, are rejected. After successful CUDA sampling with p > 0,
+            the generator advances independently of other handles that shared its state.
+            Serialize any other use of this generator outside the RGB shift, gain and gamma samplers.
         r_shift_range (_Bounds): Ordered red bounds as a tuple or list. Use normalized units in [-1, 1]
             unless either magnitude exceeds 1. Then both endpoints use pixel units in [-255, 255].
         g_shift_range (_Bounds): Green bounds follow the same rule. Each pair defaults to (-20, 20).
@@ -180,7 +198,7 @@ def sample_rgb_shift(
 def sample_multiplicative_noise(
     *,
     batch_size: int,
-    channels: int,
+    channels: int | None = None,
     device: torch.device | str,
     generator: torch.Generator,
     multiplier_range: _Bounds = (0.9, 1.1),
@@ -192,11 +210,13 @@ def sample_multiplicative_noise(
 
     Args:
         batch_size (int): Positive number of images.
-        channels (int): Positive number of channels per image.
+        channels (int | None): Positive number of channels per image. Required only when per_channel=True.
+            Omit it to sample one gain per image before the channel count is known.
         device (torch.device | str): CPU or CUDA device of the batch and generator.
         generator (torch.Generator): Generator for gains and selection. Default generators, including the
-            one returned by torch.manual_seed, are rejected. For p > 0 a CUDA generator advances from a private
-            copy of its current state. Other generators sharing that state stop advancing with it.
+            one returned by torch.manual_seed, are rejected. After successful CUDA sampling with p > 0,
+            the generator advances independently of other handles that shared its state.
+            Serialize any other use of this generator outside the RGB shift, gain and gamma samplers.
         multiplier_range (_Bounds): Tuple or list of ordered, finite nonnegative bounds within float32
             range. Defaults to (0.9, 1.1).
         per_channel (bool): Draw a factor per channel if True, otherwise one per image. Defaults to False.
@@ -209,16 +229,23 @@ def sample_multiplicative_noise(
         >>> import torch
         >>> from albumentations.batch import sample_multiplicative_noise
         >>> rng = torch.Generator().manual_seed(137)
+        >>> sample_multiplicative_noise(batch_size=2, device="cpu", generator=rng).multipliers.shape
+        torch.Size([2])
         >>> plan = sample_multiplicative_noise(batch_size=2, channels=5, device="cpu", generator=rng,
         ...                                    multiplier_range=(0.5, 1.5), per_channel=True)
         >>> plan.multipliers.shape
         torch.Size([2, 5])
 
     """
-    _positive_size(channels)
     if not isinstance(per_channel, bool):
         raise TypeError("per_channel must be a boolean.")
-    shape = (batch_size, channels) if per_channel else (batch_size,)
+    if channels is not None:
+        _positive_size(channels)
+    shape: tuple[int, ...] = (batch_size,)
+    if per_channel:
+        if channels is None:
+            raise ValueError("channels is required when per_channel=True.")
+        shape = (batch_size, channels)
     limits = _bounds(multiplier_range, shift=False)
     return MultiplicativeNoisePlan(_sample(shape, device, generator, p, (limits,), shift=False))
 
@@ -307,6 +334,8 @@ def apply_rgb_shift(values: torch.Tensor, plan: RGBShiftPlan) -> torch.Tensor:
         values (torch.Tensor): CPU or CUDA images (B, 3, H, W), uint8 or normalized float16/float32.
         plan (RGBShiftPlan): Finite float32 RGB offsets in [-1, 1] on the same device. For bytes, truncate
             255 times each offset toward zero before adding. Zero rows preserve their input.
+            If you create or edit a plan, ensure every offset is finite and in range. To avoid a CUDA
+            synchronization, this function checks tensor metadata only and does not validate offset values.
 
     Returns:
         torch.Tensor: Fresh, clipped images outside autograd with unchanged shape, dtype and device.
@@ -336,6 +365,8 @@ def apply_multiplicative_noise(values: torch.Tensor, plan: MultiplicativeNoisePl
             Requires at least one channel.
         plan (MultiplicativeNoisePlan): Finite nonnegative float32 gains on the same device, shaped (B,) or (B, C).
             A gain of one preserves a channel. All channels participate, including a fourth channel.
+            If you create or edit a plan, ensure every gain is finite and nonnegative. To avoid a CUDA
+            synchronization, this function checks tensor metadata only and does not validate gain values.
 
     Returns:
         torch.Tensor: Fresh images outside autograd with unchanged shape, dtype and device.

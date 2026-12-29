@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
@@ -14,6 +13,8 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from torch.autograd import forward_ad
 from torch.utils.dlpack import from_dlpack
 
+from ._sampling import _CUDA_SAMPLE_LOCK
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -22,7 +23,6 @@ _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
 _CUDA_DEVICES: dict[int, torch.device] = {}
-_CUDA_SAMPLE_LOCK = threading.Lock()
 # Below 2 MiB of input elements, direct broadcast pow is competitive with launching the custom half kernel.
 _HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
 

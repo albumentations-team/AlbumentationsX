@@ -1028,65 +1028,70 @@ def _pull_cell_contains_target_2d(
 def _select_pull_cell(
     grid: tuple[NDArray[np.float32], NDArray[np.float32]],
     target: _Point2D,
-    start: _Point2D,
     origin: _Coordinate,
+    trial: _Point2D,
     proposal: _Coordinate,
     tangent: _Point2D,
-    *,
-    initial: bool,
+    start: _Coordinate | None,
 ) -> None:
-    """Use the local column normal to locate a crossing between sampled columns.
+    """Locate a crossing on the continuous slice through the proposed endpoint.
 
-    On parallel columns the projection eliminates Y exactly. On a curved grid
-    it only suggests a trial. Always verify the pair in the ordinary XY solve.
+    A collapsed edge can leave a trial on a plateau. Later Newton steps can
+    also jump entirely over the solution cell. Keep ordinary trials unchanged.
     """
     map_x, map_y = grid
     height, width = map_x.shape
-    x, y = start
-    end = origin + proposal
-    finite = np.isfinite(end)
-    first = np.clip(np.floor(x), 0, width - 2).astype(np.intp)
-    last = np.clip(np.floor(np.where(finite, end, x)), 0, width - 2).astype(np.intp)
-    row = np.clip(np.rint(y), 0, height - 1).astype(np.intp)
-    # A flat segment cannot supply a Newton correction. Look for a crossing
-    # in the direction of travel before committing to this trial.
-    flat = (map_x[row, last] == map_x[row, last + 1]) & (map_y[row, last] == map_y[row, last + 1])
-    flat &= (end != x) & (end >= -0.5) & (end < width - 0.5)
-    # Keep the original initial estimate unless it lands on a plateau.
-    # Later steps can skip the solution cell in either direction.
-    rows = np.flatnonzero(flat if initial else flat | (finite & (np.abs(last - first) > 1)))
+    x, y = trial
+    finite = np.isfinite(x) & np.isfinite(y)
+    last = np.clip(np.floor(np.where(finite, x, 0)), 0, width - 2).astype(np.intp)
+    y = np.clip(np.where(finite, y, 0), -0.5, height - 0.5)
+    row = np.clip(np.floor(y), 0, height - 1).astype(np.intp)
+    # A plateau across the contributing rows requires a collapsed edge in this row.
+    flat_edge = (map_x[row, last] == map_x[row, last + 1]) & (map_y[row, last] == map_y[row, last + 1])
+    first = last if start is None else np.clip(np.floor(start), 0, width - 2).astype(np.intp)
+    skipped = np.abs(last - first) > 1
+    rows = np.flatnonzero(finite & ((flat_edge & (x >= -0.5) & (x < width - 0.5)) | skipped))
     if not rows.size:
         return
 
-    # Search the skipped cells. For a flat proposal include the starting
-    # cell and the outer half-pixel on the far side.
-    forward = end[rows] > x[rows]
-    lo, hi = np.minimum(first[rows], last[rows]) + 1, np.maximum(first[rows], last[rows])
-    lo = np.where(flat[rows], np.where(forward, first[rows], 0), lo)
-    hi = np.where(flat[rows], np.where(forward, width - 1, first[rows] + 1), hi)
-    row = row[rows]
+    first, last = first[rows], last[rows]
+    top = np.minimum(row[rows], height - 2)
+    fraction = y[rows] - top
     tx, ty = target[0][rows], target[1][rows]
     ux, uy = tangent[0][rows], tangent[1][rows]
 
-    def side(column: NDArray[np.intp]) -> _Coordinate:
-        return (tx - map_x[row, column]) * uy - (ty - map_y[row, column]) * ux
+    def knot(component: NDArray[np.float32], column: NDArray[np.intp]) -> _Coordinate:
+        upper = component[top, column].astype(np.float64)
+        lower = component[top + 1, column].astype(np.float64)
+        return _interpolate_coordinate(upper, lower, fraction)
 
+    def side(column: NDArray[np.intp]) -> _Coordinate:
+        return (tx - knot(map_x, column)) * uy - (ty - knot(map_y, column)) * ux
+
+    # Check both ends at the proposed Y. An exact XY hit needs no derivative,
+    # but a zero projection alone can still require a singular update.
+    ax, ay = knot(map_x, last), knot(map_y, last)
+    bx, by = knot(map_x, last + 1), knot(map_y, last + 1)
+    flat = (ax == bx) & (ay == by)
+    exact = (ax == tx) & (ay == ty)
+    at_left = (tx - ax) * uy - (ty - ay) * ux
+    at_right = (tx - bx) * uy - (ty - by) * ux
+
+    # Keep the full step if its segment already brackets the target. Search
+    # only skipped knots, except on a plateau where either side can have slope.
+    lo = np.where(flat, 0, np.minimum(first, last) + 1)
+    hi = np.where(flat, width - 1, np.maximum(first, last))
     left, right = side(lo), side(hi)
-    left += np.where(lo == 0, (left - side(lo + 1)) * 0.5, 0)
-    right += np.where(hi == width - 1, (right - side(hi - 1)) * 0.5, 0)
-    bracket = (left * right <= 0) & (left != right)
-    # A flat cell can already be a hit. Preserve that proposal for XY verification.
-    bracket &= ~flat[rows] | (side(last[rows]) != 0)
-    # Bisect only the discrete knot indices. This chooses a trial cell,
-    # without performing or accepting any extra Newton updates.
-    while np.any(bracket & (hi - lo > 1)):
+    crossing = skipped[rows] & (left * right <= 0) & (at_left * at_right > 0)
+    search = np.isfinite(left) & np.isfinite(right) & (left != right) & np.where(flat, ~exact, crossing)
+    while np.any(search & (hi - lo > 1)):
         middle = (lo + hi) // 2
         value = side(middle)
-        bracket &= np.isfinite(value)
-        advance = (hi - lo == 1) | (left * value > 0)
+        search &= np.isfinite(value)
+        advance = (hi - lo == 1) | np.where(left > right, value > 0, value < 0)
         lo = np.where(advance, middle, lo)
         hi = np.where(advance, hi, middle)
-    proposal[rows[bracket]] = lo[bracket] + 0.5 - origin[rows[bracket]]
+    proposal[rows[search]] = lo[search] + 0.5 - origin[rows[search]]
 
 
 def _select_pull_trial_2d(
@@ -1098,13 +1103,12 @@ def _select_pull_trial_2d(
     jacobian: _PullJacobian2D,
     start: _Point2D | None = None,
 ) -> None:
-    """Adjust each component of an owned trial using the other Jacobian column."""
+    """Use the original proposed pair for both axes. The next XY evaluation verifies any change."""
     xx, xy, yx, yy = jacobian
-    x, y = origin if start is None else start
-    _select_pull_cell((map_x, map_y), target, (x, y), origin[0], proposal[0], (xy, yy), initial=start is None)
-    _select_pull_cell(
-        (map_y.T, map_x.T), (target[1], target[0]), (y, x), origin[1], proposal[1], (yx, xx), initial=start is None
-    )
+    trial = origin[0] + proposal[0], origin[1] + proposal[1]
+    x, y = (None, None) if start is None else start
+    _select_pull_cell((map_x, map_y), target, origin[0], trial, proposal[0], (xy, yy), x)
+    _select_pull_cell((map_y.T, map_x.T), target[::-1], origin[1], trial[::-1], proposal[1], (yx, xx), y)
 
 
 def _newton_inverse_pull_map_2d(

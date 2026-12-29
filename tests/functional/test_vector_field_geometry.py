@@ -613,6 +613,87 @@ def test_subpixel_remap_coupled_step(bend: bool, transpose: bool) -> None:
     assert np.hypot((1 + 2 * (qx - 1)) / 8 - 0.25, qy / 2 + (qx - 1) / 8 - 1) <= 0.001
 
 
+def _cross_row_map(*, plateau: bool) -> tuple[np.ndarray, np.ndarray]:
+    if plateau:
+        upper = [0, 1, 4, 4, 5]
+        lower = [0, 1, 1, 4, 5]
+    else:
+        upper = [0, 1, 2, 3, 6]
+        lower = [0, 1, 6, 7, 10]
+    x = np.array([upper] * 3 + [lower] * 2, dtype=np.float32) / 4
+    y = np.broadcast_to(np.arange(5, dtype=np.float32)[:, None], x.shape).copy()
+    return x, y / 2 if plateau else y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("dy", (7 / 16, 1 / 2, 9 / 16))
+def test_subpixel_remap_cross_row_cycle(dy: float, transpose: bool) -> None:
+    # At dy=1/2 the full steps alternate between 2.5 and 0.5. Neither nearest row is the target row.
+    x, y = _cross_row_map(plateau=False)
+    field = np.full((5, 5, 2), (5 / 8, dy), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    knots = (1 - dy) * x[2] + dy * x[3]
+    expected = 1 + (5 / 8 - knots[1]) / (knots[2] - knots[1])
+    np.testing.assert_allclose(got, (expected, dy), rtol=0, atol=1e-5)
+    assert np.hypot(np.interp(got[0], np.arange(5), knots) - 5 / 8, got[1] - dy) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("dx", (9 / 16, 5 / 8))
+def test_subpixel_remap_cross_row_plateau(dx: float, transpose: bool) -> None:
+    # The estimate lies on a plateau in row 2, but on the correct rising segment in row 3.
+    x, y = _cross_row_map(plateau=True)
+    field = np.full((5, 5, 2), (dx, 1 / 2), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    np.testing.assert_allclose(got, (2 + (dx - 1 / 4) / (3 / 4), 1), rtol=0, atol=1e-5)
+    assert np.hypot(np.interp(got[0], np.arange(5), x[3]) - dx, got[1] / 2 - 1 / 2) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_cross_row_partial_hit(transpose: bool) -> None:
+    # The first trial (4/3, 3) matches X on a plateau, but Y still needs a correction.
+    x = np.array([[0, 3, 3, 8, 12]] * 3 + [[0, 4, 4, 8, 12]] * 2, dtype=np.float32) / 8
+    y = np.broadcast_to(np.array([0, 1, 2, 5, 8], dtype=np.float32)[:, None] / 4, x.shape).copy()
+    field = np.full((5, 5, 2), 1 / 2, dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 0]
+    # At Y = 2 + 2/3 the plateau ends at X = 11/24. The next rising segment reaches X = 1.
+    np.testing.assert_allclose(got, (2 + 1 / 13, 2 / 3), rtol=0, atol=1e-5)
+    residual = (11 + 13 * (float(got[0]) - 2)) / 24 - 1 / 2
+    assert np.hypot(residual, 3 * float(got[1]) / 4 - 1 / 2) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_cross_row_update(transpose: bool) -> None:
+    # From (0.5, 1.25) the full step solves both components. The skipped cell is flat on the new row.
+    x = np.array([[0, 5, 7, 9, 11], [0, 1, 4, 5, 6]] + [[0, 1, 1, 4, 6]] * 3, dtype=np.float32) / 4
+    y = np.broadcast_to(np.array([0, 4, 5, 6, 7], dtype=np.float32)[:, None] / 8, x.shape).copy()
+    field = np.full((5, 5, 2), 5 / 8, dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    np.testing.assert_array_equal(got, (2.5, 2))
+
+
+@pytest.mark.parametrize("plateau", (False, True))
+def test_subpixel_route_cross_row(monkeypatch: pytest.MonkeyPatch, plateau: bool) -> None:
+    # Supply a fixed map to exercise public slice dispatch independently of random map generation.
+    transform = A.PiecewiseAffine(p=1)
+    x, y = _cross_row_map(plateau=plateau)
+    monkeypatch.setattr(
+        transform,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    volume = np.broadcast_to(16 * np.arange(5, dtype=np.uint8)[None, None, :, None], (2, 5, 5, 1)).copy()
+    field = np.empty((2, 5, 5, 3), dtype=np.float32)
+    field[0], field[1] = (5 / 8, 1 / 2, 1), (5 / 8, 1 / 2, -2)
+    field[:, 0] = np.nan
+    result = A.Compose([transform], seed=137)(volume=volume, displacement3d=field)
+    np.testing.assert_array_equal(result["volume"][:, 2, 1, 0], (4, 4))
+    got = result["displacement3d"]
+    assert np.isnan(got[:, 0, 0]).all()
+    dx, dy = (2.5, 1) if plateau else (1.5, 0.5)
+    np.testing.assert_allclose(got[:, 2, 0], ((dx, dy, 1), (dx, dy, -2)), rtol=0, atol=1e-5)
+
+
 _PLATEAU_GRIDS = (
     (0, 16, 16, 31, 31, 241, 241, 257, 257, 279, 279, 305),
     (0, 16, 16, 31, 31, 56, 56, 312, 312, 344, 344, 408),

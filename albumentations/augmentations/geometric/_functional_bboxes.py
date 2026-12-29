@@ -486,7 +486,8 @@ def bboxes_affine(
         np.ndarray: Transformed and normalized bounding boxes
 
     """
-    if is_identity_matrix(matrix):
+    # Normalized boxes stay valid only on a canvas of the same size.
+    if output_shape[:2] == image_shape[:2] and is_identity_matrix(matrix):
         return bboxes
 
     bboxes = denormalize_bboxes(bboxes, image_shape)

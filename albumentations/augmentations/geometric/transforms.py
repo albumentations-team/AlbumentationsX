@@ -1060,12 +1060,7 @@ class Affine(BorderCopyInstances, DualTransform):
             matrix, output_shape = fgeometric.compute_affine_warp_output_shape(matrix, shape)
         warp: dict[str, Any] = {"matrix": matrix, "output_shape": output_shape}
         if include_bbox:
-            bbox_matrix = fgeometric.create_affine_transformation_matrix(
-                translate, shear, scale, rotate, fgeometric.center_bbox(shape)
-            )
-            if self.fit_output:
-                bbox_matrix, _ = fgeometric.compute_affine_warp_output_shape(bbox_matrix, shape)
-            warp["bbox_matrix"] = bbox_matrix
+            warp["bbox_matrix"] = fgeometric.pixel_to_bbox_matrix(matrix)
         return warp
 
 

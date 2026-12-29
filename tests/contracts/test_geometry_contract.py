@@ -721,3 +721,43 @@ def test_crop_removes_all_annotations_and_label_fields(bbox_type, check_each_tra
     assert result["box_labels"] == []
     assert len(result["box_scores"]) == 0
     assert result["point_labels"] == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"rotate": (10, 10)},
+        {"rotate": (-42, -42)},
+        {"scale": (0.5, 0.5)},
+        {"scale": (1.3, 0.7)},
+        {"shear": {"x": (14, 14), "y": (0, 0)}},
+        {"rotate": (27, 27), "scale": (0.8, 0.8), "shear": (5, 5), "translate_px": (7, 7)},
+    ],
+)
+@pytest.mark.parametrize("shape", [(64, 64), (101, 77)])
+def test_affine_fit_output_boxes_follow_transformed_corners(shape, params):
+    corners = np.array([[20, 30], [29, 30], [29, 39], [20, 39]], dtype=np.float32)
+    transform = A.Compose(
+        [A.Affine(**params, fit_output=True, p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+
+    result = transform(
+        image=np.zeros((*shape, 1), np.uint8),
+        bboxes=np.array([[20, 30, 29, 39]], dtype=np.float32),
+        keypoints=corners - 0.5,
+    )
+
+    moved = result["keypoints"] + 0.5
+    np.testing.assert_allclose(result["bboxes"][0], [*moved.min(axis=0), *moved.max(axis=0)], atol=1e-4)
+
+
+@pytest.mark.parametrize(("angle", "turns"), [(0, 0), (90, 1), (180, 2), (270, 3)])
+def test_affine_fit_output_right_angles_keep_every_pixel(angle, turns):
+    image = np.random.default_rng(137).integers(0, 256, (64, 95, 3), np.uint8)
+
+    result = A.Compose([A.Affine(rotate=(angle, angle), fit_output=True, p=1)])(image=image)
+
+    np.testing.assert_array_equal(result["image"], np.rot90(image, turns))

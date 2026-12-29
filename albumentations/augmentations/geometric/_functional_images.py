@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from operator import attrgetter, index
+from operator import attrgetter
 from typing import Any, Literal, cast
 
 import albucore
@@ -340,6 +340,7 @@ def perspective_keypoints(
     return transformed_keypoints
 
 
+_CANVAS_TOLERANCE = 1e-3
 _IDENTITY_3X3 = np.eye(3)
 _IDENTITY_TOLERANCE = 1e-8 + 1e-5 * _IDENTITY_3X3  # np.allclose defaults
 
@@ -959,55 +960,21 @@ def create_affine_transformation_matrix(
     return m
 
 
-def compute_transformed_image_bounds(
-    matrix: np.ndarray,
-    image_shape: tuple[int, int],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute the bounds of an image after applying an affine transformation. matrix
-    3x3, image_shape (H, W). Returns min_coords, max_coords of transformed corners.
-
-    Args:
-        matrix (np.ndarray): The 3x3 affine transformation matrix.
-        image_shape (tuple[int, int]): The shape of the image as (height, width).
-
-    Returns:
-        tuple[np.ndarray, np.ndarray]: A tuple containing:
-            - min_coords: An array with the minimum x and y coordinates.
-            - max_coords: An array with the maximum x and y coordinates.
-
-    """
-    height, width = image_shape[:2]
-
-    corners = np.array([[0, 0, 1], [width, 0, 1], [width, height, 1], [0, height, 1]])
-
-    # Transform the corners
-    transformed_corners = corners @ matrix.T
-    transformed_corners = transformed_corners[:, :2] / transformed_corners[:, 2:]
-
-    min_coords = np.floor(transformed_corners.min(axis=0)).astype(int)
-    max_coords = np.ceil(transformed_corners.max(axis=0)).astype(int)
-
-    return min_coords, max_coords
-
-
 def compute_affine_warp_output_shape(
     matrix: np.ndarray,
     input_shape: tuple[int, ...],
 ) -> tuple[np.ndarray, tuple[int, int]]:
-    """Compute the output shape of an affine warp. matrix 3x3, input_shape (H, W[, C]).
-    Returns (adjusted_matrix, output_shape). For Affine keep_size=False.
+    """Fit the canvas of an affine warp around the whole input, used by `Affine(fit_output=True)`.
 
-    This function computes the output shape of an affine warp based on the input matrix and input shape.
-    It calculates the transformed image bounds and then determines the output shape based on the input shape.
+    Pixel (0, 0) covers [-0.5, 0.5], so the bounds are those of the outer pixel edges. The warped input is
+    centered on the smallest whole-pixel canvas that holds it.
 
     Args:
-        matrix (np.ndarray): The 3x3 affine transformation matrix.
-        input_shape (tuple[int, ...]): The shape of the input image as (height, width, ...).
+        matrix (np.ndarray): 3x3 affine matrix in pixel-index coordinates.
+        input_shape (tuple[int, ...]): Input shape as (height, width) or (height, width, channels).
 
     Returns:
-        tuple[np.ndarray, tuple[int, int]]: A tuple containing:
-            - matrix: The 3x3 affine transformation matrix.
-            - output_shape: The output shape of the affine warp.
+        tuple[np.ndarray, tuple[int, int]]: The matrix shifted onto the canvas and the canvas shape.
 
     """
     height, width = input_shape[:2]
@@ -1015,24 +982,36 @@ def compute_affine_warp_output_shape(
     if height == 0 or width == 0:
         return matrix, cast("tuple[int, int]", input_shape[:2])
 
-    min_coords, max_coords = compute_transformed_image_bounds(matrix, (height, width))
-    minc, minr = min_coords
-    maxc, maxr = max_coords
+    right, bottom = width - 0.5, height - 0.5
+    corners = np.array([[-0.5, -0.5], [right, -0.5], [right, bottom], [-0.5, bottom]])
+    corners = corners @ matrix[:2, :2].T + matrix[:2, 2]
+    low = corners.min(axis=0)
+    extent = corners.max(axis=0) - low
 
-    out_height = maxr - minr + 1
-    out_width = maxc - minc + 1
+    # An extent that is a whole number up to float error must not gain a pixel.
+    size = np.maximum(np.ceil(extent - _CANVAS_TOLERANCE), 1)
+    shift = (size - extent) / 2 - 0.5 - low
+    out_width, out_height = int(size[0]), int(size[1])
 
     output_shape_tuple: tuple[int, ...] = (
-        (index(out_height), index(out_width), input_shape[-1])
+        (out_height, out_width, input_shape[-1])
         if len(input_shape) == NUM_MULTI_CHANNEL_DIMENSIONS
-        else (index(out_height), index(out_width))
+        else (out_height, out_width)
     )
 
-    # fit output image in new shape
-    translation = np.array([[1, 0, -minc], [0, 1, -minr], [0, 0, 1]])
-    matrix = translation @ matrix
+    translation = np.array([[1, 0, shift[0]], [0, 1, shift[1]], [0, 0, 1]])
 
-    return matrix, cast("tuple[int, int]", output_shape_tuple)
+    return translation @ matrix, cast("tuple[int, int]", output_shape_tuple)
+
+
+def pixel_to_bbox_matrix(matrix: np.ndarray) -> np.ndarray:
+    """Convert a 3x3 affine matrix from pixel-index to box coordinates, which are 0.5 px larger.
+
+    Deriving the box matrix from the image matrix keeps boxes and pixels aligned.
+    """
+    bbox_matrix = matrix.copy()
+    bbox_matrix[:2, 2] += 0.5 - 0.5 * matrix[:2, :2].sum(axis=1)
+    return bbox_matrix
 
 
 def center(image_shape: tuple[int, int]) -> tuple[float, float]:
@@ -1263,7 +1242,6 @@ __all__ = [
     "center",
     "center_bbox",
     "compute_affine_warp_output_shape",
-    "compute_transformed_image_bounds",
     "create_affine_transformation_matrix",
     "d4",
     "d4_images",
@@ -1282,6 +1260,7 @@ __all__ = [
     "perspective",
     "perspective_images",
     "perspective_keypoints",
+    "pixel_to_bbox_matrix",
     "resize",
     "rot90",
     "rot90_images",

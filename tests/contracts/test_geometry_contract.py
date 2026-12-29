@@ -761,3 +761,15 @@ def test_affine_fit_output_right_angles_keep_every_pixel(angle, turns):
     result = A.Compose([A.Affine(rotate=(angle, angle), fit_output=True, p=1)])(image=image)
 
     np.testing.assert_array_equal(result["image"], np.rot90(image, turns))
+
+
+def test_affine_fit_output_grows_for_a_fraction_of_a_pixel():
+    transform = A.Compose(
+        [A.Affine(scale=(1.00001, 1.00001), fit_output=True, p=1)],
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+
+    result = transform(image=np.zeros((64, 64, 1), np.uint8), keypoints=np.array([[-0.5, 20]], np.float32))
+
+    assert result["image"].shape == (65, 65, 1)
+    assert len(result["keypoints"]) == 1

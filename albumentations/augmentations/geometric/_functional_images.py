@@ -340,7 +340,7 @@ def perspective_keypoints(
     return transformed_keypoints
 
 
-_CANVAS_TOLERANCE = 1e-3
+_CANVAS_TOLERANCE = 1e-8  # above float64 error, below any real fraction of a pixel
 _IDENTITY_3X3 = np.eye(3)
 _IDENTITY_TOLERANCE = 1e-8 + 1e-5 * _IDENTITY_3X3  # np.allclose defaults
 
@@ -1009,7 +1009,7 @@ def pixel_to_bbox_matrix(matrix: np.ndarray) -> np.ndarray:
 
     Deriving the box matrix from the image matrix keeps boxes and pixels aligned.
     """
-    bbox_matrix = matrix.copy()
+    bbox_matrix = matrix.astype(np.float64)
     bbox_matrix[:2, 2] += 0.5 - 0.5 * matrix[:2, :2].sum(axis=1)
     return bbox_matrix
 

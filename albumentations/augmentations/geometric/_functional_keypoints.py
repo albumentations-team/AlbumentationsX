@@ -742,7 +742,6 @@ def keypoints_transpose(keypoints: np.ndarray) -> np.ndarray:
     return transposed_keypoints
 
 
-@handle_empty_array("keypoints")
 def _refine_remapped_keypoints(
     estimates: np.ndarray,
     sources: np.ndarray,
@@ -760,8 +759,9 @@ def _refine_remapped_keypoints(
         return estimates
     maps = (map_x.ravel(), map_y.ravel())
     corners = np.array((0, 1, width, width + 1))[:, None]
-    limit = np.array((width - 1, height - 1), dtype=np.float64)
-    points = np.minimum(np.maximum(estimates, 0), limit)
+    # Keypoints are valid up to half a pixel outside the pixel centers; edge cells extrapolate there.
+    limit = np.array((width - 0.5, height - 0.5), dtype=np.float64)
+    points = np.minimum(np.maximum(estimates, -0.5), limit)
     best = estimates.copy()
     best_error = np.full(len(points), np.inf)
     targets = (sources[:, 0].astype(np.float64), sources[:, 1].astype(np.float64))
@@ -792,11 +792,12 @@ def _refine_remapped_keypoints(
         inverse = np.divide(1.0, determinant, out=np.zeros_like(determinant), where=np.abs(determinant) > 1e-6)
         delta = np.array((d * residual[0] - b * residual[1], a * residual[1] - c * residual[0])) * inverse
         active = active[unsolved]
-        points[active] = np.minimum(np.maximum(current[unsolved] - delta.T[unsolved], 0), limit)
+        points[active] = np.minimum(np.maximum(current[unsolved] - delta.T[unsolved], -0.5), limit)
 
     return best
 
 
+@handle_empty_array("keypoints")
 def remap_keypoints_via_mask(
     keypoints: np.ndarray,
     map_x: np.ndarray,

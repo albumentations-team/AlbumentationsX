@@ -1083,3 +1083,15 @@ def test_remapped_keypoints_land_where_the_maps_sample_them(remap_keypoints) -> 
         top = coordinate_map[row, col] * (1 - fx) + coordinate_map[row, col + 1] * fx
         bottom = coordinate_map[row + 1, col] * (1 - fx) + coordinate_map[row + 1, col + 1] * fx
         np.testing.assert_allclose(top * (1 - fy) + bottom * fy, source, atol=1e-3)
+
+
+def test_identity_maps_keep_keypoints_in_the_outer_half_pixel() -> None:
+    height, width = 48, 64
+    map_y, map_x = np.mgrid[:height, :width].astype(np.float32)
+    keypoints = np.array([(-0.25, 10.0), (63.4, 47.5), (10.0, -0.5)], dtype=np.float32)
+
+    result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, (height, width))
+
+    np.testing.assert_allclose(result, keypoints, atol=1e-4)
+    empty = np.zeros((0, 2), dtype=np.float32)
+    assert fgeometric.remap_keypoints_via_mask(empty, map_x, map_y, (height, width)).shape == (0, 2)

@@ -1191,7 +1191,7 @@ def test_chromatic_aberration_matches_strided_channel_reference(dtype: type[np.g
     before = image.copy()
     working = convert_dtype(image, np.uint8)
     height, width = working.shape[:2]
-    camera = np.array([[width, 0, width / 2], [0, height, height / 2], [0, 0, 1]], dtype=np.float32)
+    camera = np.array([[width, 0, (width - 1) / 2], [0, height, (height - 1) / 2], [0, 0, 1]], dtype=np.float32)
     red_coeffs = np.array([0.1, 0.06, 0, 0], dtype=np.float32)
     blue_coeffs = np.array([-0.1, -0.06, 0, 0], dtype=np.float32)
 

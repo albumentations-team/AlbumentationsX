@@ -1025,6 +1025,31 @@ def _pull_cell_contains_target_2d(
     return np.where(convex, inside, exact)
 
 
+def _safeguard_pull_step_2d(
+    shift: _Point2D,
+    delta: _Point2D,
+    error: _Coordinate,
+    rows: NDArray[np.intp],
+    anchor: tuple[_Coordinate, _Coordinate, _Coordinate],
+) -> _Point2D:
+    """Bisect a non-improving trial when full Newton steps jump over a steeper cell.
+
+    Keep the last improving shift per row so a failed trial can be halved again. Boundary
+    probes can also be part of a cycle. Every proposal needs ordinary verification.
+    """
+    dx, dy = shift
+    anchor_x, anchor_y, anchor_error = anchor
+    retry = error >= anchor_error[rows]
+    next_x, next_y = dx + delta[0], dy + delta[1]
+    if retry.any():
+        previous = rows[retry]
+        next_x[retry] = (anchor_x[previous] + dx[retry]) * 0.5
+        next_y[retry] = (anchor_y[previous] + dy[retry]) * 0.5
+        rows, dx, dy, error = rows[~retry], dx[~retry], dy[~retry], error[~retry]
+    anchor_x[rows], anchor_y[rows], anchor_error[rows] = dx, dy, error
+    return next_x, next_y
+
+
 def _newton_inverse_pull_map_2d(
     target: _Point2D,
     origin: _Point2D,
@@ -1039,6 +1064,7 @@ def _newton_inverse_pull_map_2d(
     height, width = map_x.shape
     converged = np.zeros_like(valid)
     active = np.flatnonzero(valid)
+    anchor = (np.empty_like(shift[0]), np.empty_like(shift[1]), np.full_like(shift[0], np.inf))
     for _ in range(12):
         if not active.size:
             break
@@ -1050,9 +1076,11 @@ def _newton_inverse_pull_map_2d(
         # At a corner a probe at the nearest pixel center could repeat the rejected initial estimate.
         if not inside.all():
             if allow_edge_probe:
-                np.clip(x, -0.5, width - 0.5, out=x)
-                np.clip(y, -0.5, height - 0.5, out=y)
-                dx[~inside], dy[~inside] = x[~inside] - ox[~inside], y[~inside] - oy[~inside]
+                # Reconstructing a shift from an absolute coordinate can erase a tiny orthogonal offset.
+                for coord, offset, start, length in ((x, dx, ox, width), (y, dy, oy, height)):
+                    outside = (coord < -0.5) | (coord >= length - 0.5)
+                    np.clip(coord, -0.5, length - 0.5, out=coord)
+                    offset[outside] = coord[outside] - start[outside]
             else:
                 active, x, y = active[inside], x[inside], y[inside]
                 dx, dy = dx[inside], dy[inside]
@@ -1080,9 +1108,9 @@ def _newton_inverse_pull_map_2d(
         if not (step | hit).any():
             break
         delta, stable = _solve_pull_step_2d((xx[step], xy[step], yx[step], yy[step]), (rx[step], ry[step]))
-        valid[active[step]] = stable
-        dx[step] += delta[0]
-        dy[step] += delta[1]
+        rows = active[step]
+        valid[rows] = stable
+        dx[step], dy[step] = _safeguard_pull_step_2d((dx[step], dy[step]), delta, error[step], rows, anchor)
         if not inside.all():
             new_x = np.clip(ox + dx, -0.5, width - 0.5)
             new_y = np.clip(oy + dy, -0.5, height - 0.5)

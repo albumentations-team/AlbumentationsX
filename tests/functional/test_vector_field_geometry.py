@@ -485,6 +485,74 @@ def test_subpixel_remap_nonlinear(ox: int, dx: float, dy: float, transpose: bool
         np.testing.assert_allclose(local[2, ox], (1.35, 1.25), rtol=0, atol=1e-6)
 
 
+def _monotone_pull_map(size: int) -> tuple[np.ndarray, np.ndarray]:
+    # Unit-width GridDistortion cells with alternating slopes around the desired endpoint.
+    knots = [0, 0.25, 1, 1.25, 2] if size == 5 else [0, 0.25, 0.5, 1.25, 1.5, 2.25]
+    x, y = np.meshgrid(np.array(knots, dtype=np.float32), np.arange(size, dtype=np.float32))
+    return x, y if size == 5 else y / 2
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("size", "ox"), ((5, 0), (6, 1)))
+@pytest.mark.parametrize("dx", (0.125, 0.53125, 0.5625, 0.625, 2.375))
+def test_subpixel_remap_monotone_cells(size: int, ox: int, dx: float, transpose: bool) -> None:
+    x, y = _monotone_pull_map(size)
+    field = np.full((size, size, 2), (dx, 0), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, ox]
+    if dx == 2.375:
+        # The last segment extrapolates to this target exactly at the excluded high edge.
+        assert np.isnan(got).all()
+        return
+
+    # The slopes from ox are 1/4, 3/4, 1/4. Full Newton steps can skip the middle segment forever.
+    expected = dx / 0.25 if dx < 0.25 else 1 + (dx - 0.25) / 0.75
+    np.testing.assert_allclose(got, (expected, 0), rtol=0, atol=1e-5)
+    endpoint = ox + float(got[0])
+    residual = np.interp(endpoint, np.arange(size), x[2]) - (float(x[2, ox]) + dx)
+    assert np.hypot(residual, got[1]) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_monotone_cells_edge_probe(transpose: bool) -> None:
+    # The step from 2.5 overshoots to -1.5. A full step from the low edge would return to 2.5.
+    x, y = _monotone_pull_map(5)
+    x[:, 2:] += 0.5
+    field = np.full((5, 5, 2), (0.625, 0), dtype=np.float32)
+    field[3, 0, 0] = 2.875  # True exit at the excluded high edge.
+    got = _solve_xy(field, x, y, transpose=transpose)
+    np.testing.assert_allclose(got[2, 0], (1 + (0.625 - 0.25) / 1.25, 0), rtol=0, atol=1e-5)
+    assert np.isnan(got[3, 0]).all()
+
+
+def test_subpixel_route_monotone_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    grid = A.GridDistortion(num_steps=6, normalized=False, distort_range=(-0.75, 0), p=1)
+    x, y = _monotone_pull_map(6)
+    monkeypatch.setattr(
+        grid,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    volume = np.broadcast_to(4 * np.arange(6, dtype=np.uint8)[None, None, :, None], (2, 6, 6, 1)).copy()
+    field = np.empty((2, 6, 6, 3), dtype=np.float32)
+    field[0], field[1] = (0.625, 0, 1), (0.53125, 0, -2)
+    field[:, 0] = np.nan
+    result = A.Compose([grid], seed=137)(volume=volume, displacement3d=field)
+    np.testing.assert_array_equal(result["volume"][:, 2, 1, 0], (1, 1))
+    got = result["displacement3d"]
+    assert np.isnan(got[:, 0, 1]).all()
+    np.testing.assert_allclose(got[:, 2, 1], ((1.5, 0, 1), (1.375, 0, -2)), rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("dx", "expected"), ((0.375, 0.5), (0.9375, 1.25)))
+def test_subpixel_estimate_orthogonal_shift(dx: float, expected: float, transpose: bool) -> None:
+    x, y = _monotone_pull_map(6)
+    # Only the second X estimate overshoots. A probe must keep the Y shift even when 2 + dy rounds to 2.
+    field = np.full((6, 6, 2), (dx, 2**-60), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[2, 4]
+    np.testing.assert_array_equal(got, (expected, 2**-59))
+
+
 def test_subpixel_remap_mixed_model() -> None:
     x, y = _coupled_pull_map()
     # Linear cubic-spline moments give x*y/8 on this grid, with no taps left at x=40.

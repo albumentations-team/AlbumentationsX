@@ -1326,6 +1326,9 @@ class GridElasticDeform(DualTransform):
     Number of channels:
         Any
 
+    Note:
+        Raster targets repeat the edge pixel where a cell samples past the source frame.
+
     Examples:
         >>> import numpy as np
         >>> import albumentations as A

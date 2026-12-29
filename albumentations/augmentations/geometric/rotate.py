@@ -19,7 +19,7 @@ from pydantic import model_validator
 from albumentations.augmentations.crops import functional as fcrops
 from albumentations.augmentations.geometric.transforms import Affine
 from albumentations.augmentations.utils import fit_fill
-from albumentations.core.invocation import SamplingContext
+from albumentations.core.invocation import SamplingContext, get_current_invocation
 from albumentations.core.transform_params import SampledParams, TargetSet
 from albumentations.core.transforms_interface import (
     BaseTransformInitSchema,
@@ -31,6 +31,7 @@ from albumentations.core.type_definitions import (
     CV2_BORDER_CONSTANT,
     CV2_INTER_LINEAR,
     CV2_INTER_NEAREST,
+    TILED_BORDER_MODES,
     BorderModeType,
     InterpolationType,
     VolumeType,
@@ -39,6 +40,7 @@ from albumentations.core.type_definitions import (
 
 from . import functional as fgeometric
 from ._border_copies import BorderCopyInstances, bbox_copy_id_stride, keypoint_copy_id_stride
+from ._functional_keypoints import keypoints_safe_rotate, recover_safe_rotate_input
 from ._functional_vector_fields import transform_vector_field_symmetry
 
 __all__ = ["RandomRotate90", "Rotate", "SafeRotate"]
@@ -737,6 +739,37 @@ class SafeRotate(Affine):
             p=p,
         )
         self.angle_range = angle_range
+
+    def _recover_keypoint_overflow(self, data: np.ndarray, spatial_columns: int) -> np.ndarray | None:
+        """Recover unlabelled coordinates only when this tiled rotation is guaranteed to run first."""
+        applied = self.applied_in_replay if self.replay_mode else self.p == 1
+        if not applied or self.border_mode not in TILED_BORDER_MODES:
+            return None
+        return recover_safe_rotate_input(data, spatial_columns)
+
+    def apply_to_keypoints(
+        self,
+        keypoints: np.ndarray,
+        matrix: np.ndarray,
+        scale: dict[str, float],
+        shape: tuple[int, int],
+        output_shape: tuple[int, int],
+        **params: Any,
+    ) -> np.ndarray:
+        invocation = get_current_invocation()
+        keep_originals = invocation is not None and invocation.handling_mask_keypoints
+        if self.border_mode not in TILED_BORDER_MODES and not keep_originals:
+            return super().apply_to_keypoints(keypoints, matrix, scale, shape, output_shape)
+        return keypoints_safe_rotate(
+            keypoints,
+            matrix,
+            shape,
+            scale,
+            self.border_mode,
+            copy_id_stride=keypoint_copy_id_stride(),
+            visible_window=(0, 0, output_shape[1], output_shape[0]),
+            keep_originals=keep_originals,
+        )
 
     def _create_safe_rotate_matrix(
         self,

@@ -131,12 +131,23 @@ Where `border_mode` is configurable, `BORDER_CONSTANT` uses `fill` for images an
 default is constant zero. `BORDER_REPLICATE` extends the edge, `BORDER_WRAP` repeats the raster periodically, and
 `BORDER_REFLECT` and `BORDER_REFLECT_101` mirror it with different treatment of the edge sample. PixelSpread and
 WaterRefraction default to `BORDER_REFLECT_101`. LetterBox and GridElasticDeform use fixed constant padding or fill.
-`Pad`, `PadIfNeeded`, `CropAndPad`, pad-before-crop, `Affine`, and `Rotate` add boxes and keypoints for the copies that the reflect
-modes and `BORDER_WRAP` place in the border: mirrored for reflection, shifted without flipping for wrap. Neighboring
+`Pad`, `PadIfNeeded`, `CropAndPad`, pad-before-crop, `Affine`, `Rotate`, and `SafeRotate` copy boxes and keypoints into the
+border. Reflect modes mirror the annotations and `BORDER_WRAP` shifts them without flipping. Neighboring
 copies are one frame size apart, except with `BORDER_REFLECT_101`, where they share an edge pixel and are one pixel
 closer, so an annotation on that pixel appears once from each side. With
 `remove_invisible=False`, keypoints of the source image stay wherever they land, while copies outside the output are
-dropped. When `instance_binding` includes boxes, [every copy is a separate instance](design/instance_binding.md#border-copies).
+dropped. In these three border modes, `SafeRotate` evaluates free keypoints at float32 pixel precision, including copies
+that round onto the closed boundary. If a free keypoint's coordinates are non-finite or overflow float32,
+`SafeRotate` warns and drops only the unrepresentable row while keeping finite copies and labels.
+With NumPy's `over="raise"`, converting unlabelled float64 coordinates can fail before any transform runs.
+With `remove_invisible=False`, a tiled `SafeRotate` first in the pipeline with `p=1` (or recorded as applied on
+replay) lets the input processor discard those rows with a warning. With `remove_invisible=True` and `SafeRotate` first,
+an unlabelled coordinate that is both outside the frame and too large for float32 raises `ValueError` from input
+validation instead, for every `p` and `border_mode`. Other pipelines retain NumPy's overflow policy at input conversion.
+When `instance_binding` includes boxes, [every copy is a separate instance](design/instance_binding.md#border-copies).
+Each surviving box keeps its bound keypoints even when they fall outside the frame.
+With keypoints bound to masks alone, `SafeRotate` warns and keeps a point at its original position if its projected
+coordinates overflow float32. Other points and representable border copies still follow the transform.
 `CropAndPad` crops first, so its copies follow the cropped image. Other annotation paths follow the family's coordinate
 or mask policy, so a raster border mode alone gives no guarantee of copied annotations. [Pad and reflection tests](../tests/test_bbox.py) ·
 [Border copy alignment](../tests/test_border_copy_alignment.py) ·

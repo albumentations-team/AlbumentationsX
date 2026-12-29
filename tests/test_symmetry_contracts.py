@@ -227,6 +227,51 @@ def test_d4_transpose_conjugates_r90_to_r270_for_all_2d_targets(bbox_type: BboxT
     _assert_2d_targets_equal(conjugated(**data), r270(**data), bbox_type)
 
 
+@pytest.mark.parametrize(
+    "transform",
+    [
+        pytest.param(A.HorizontalFlip(p=1), id="horizontal-flip"),
+        pytest.param(A.VerticalFlip(p=1), id="vertical-flip"),
+        pytest.param(A.Transpose(p=1), id="transpose"),
+        pytest.param(A.Rotate(angle_range=(90, 90), p=1), id="rotate"),
+        pytest.param(A.SafeRotate(angle_range=(90, 90), p=1), id="safe-rotate"),
+        pytest.param(A.Affine(rotate=(90, 90), p=1), id="affine"),
+        *[
+            pytest.param(A.RandomRotate90(group_element=element, p=1), id=f"random-rotate90-{element}")
+            for element in ("e", "r90", "r180", "r270")
+        ],
+        *[
+            pytest.param(A.D4(group_element=element, p=1), id=f"d4-{element}")
+            for element in ("e", "r90", "r180", "r270", *D4_REFLECTIONS)
+        ],
+        pytest.param(A.SquareSymmetry(group_element="hvt", p=1), id="square-symmetry-hvt"),
+    ],
+)
+def test_2d_symmetry_keypoint_angles_follow_transformed_directions(transform: BasicTransform) -> None:
+    origins = np.array([[12, 18], [34, 31], [29, 17]], dtype=np.float32)
+    directions = np.array([[8, 0], [4, -3], [-4, 3]], dtype=np.float32)
+    angles = np.arctan2(-directions[:, 1], directions[:, 0])
+    keypoints = np.column_stack((np.concatenate((origins, origins + directions)), np.tile(angles, 2)))
+    compose = A.Compose(
+        [transform],
+        keypoint_params=A.KeypointParams("xya", angle_in_degrees=False),
+        strict=True,
+    )
+
+    result = compose(image=np.zeros((48, 48, 1), dtype=np.uint8), keypoints=keypoints)["keypoints"]
+
+    transformed_origins, transformed_endpoints = np.split(result, 2)
+    dx, dy = (transformed_endpoints - transformed_origins)[:, :2].T
+    expected_directions = np.column_stack((dx, dy)) / np.hypot(dx, dy)[:, None]
+    actual_angles = transformed_origins[:, 2]
+    np.testing.assert_allclose(
+        np.column_stack((np.cos(actual_angles), -np.sin(actual_angles))),
+        expected_directions,
+        atol=1e-6,
+        rtol=0,
+    )
+
+
 def _transform_d4_corners(corners: np.ndarray, group_element: str) -> np.ndarray:
     transformed = corners.copy()
     x_coordinates = corners[:, 0]

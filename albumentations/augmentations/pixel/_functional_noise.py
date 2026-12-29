@@ -690,7 +690,7 @@ def sharpen_gaussian(
     if input_dtype.type is np.float16:
         img = convert_dtype(img, np.float32)
     if img.shape[-1] == 1:
-        blurred = np.empty(img.shape, dtype=img.dtype)
+        blurred = np.empty_like(img, order="C")
         cv2.GaussianBlur(
             img,
             ksize=(kernel_size, kernel_size),

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -158,11 +159,20 @@ def test_ignores_non_object_settings(tmp_path: Path, content: str) -> None:
     assert manager.telemetry_enabled is True
 
 
+@pytest.fixture
+def _default_int_digit_limit() -> Iterator[None]:
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield
+    sys.set_int_max_str_digits(previous)
+
+
+@pytest.mark.usefixtures("_default_int_digit_limit")
 @pytest.mark.parametrize(
-    "content",
+    ("content", "decoder_error"),
     [
-        pytest.param("9" * 4301, id="integer-digit-limit"),
-        pytest.param("[" * 2000 + "]" * 2000, id="array-nesting-limit"),
+        pytest.param("9" * 4301, ValueError, id="integer-digit-limit"),
+        pytest.param("[" * 100_000 + "]" * 100_000, RecursionError, id="array-nesting-limit"),
     ],
 )
 @pytest.mark.parametrize("offline", [False, True], ids=["defaults", "offline"])
@@ -170,9 +180,12 @@ def test_recovers_from_decoder_limits(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     content: str,
+    decoder_error: type[Exception],
     *,
     offline: bool,
 ) -> None:
+    with pytest.raises(decoder_error):
+        json.loads(content)
     monkeypatch.setenv("ALBUMENTATIONS_OFFLINE", str(int(offline)))
     manager = _load_settings(tmp_path, content)
     assert manager._settings == {"telemetry": not offline}

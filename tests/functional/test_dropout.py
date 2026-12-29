@@ -1206,6 +1206,52 @@ def test_dropout_visibility_mask_cells_preserve_last_integer_center() -> None:
     np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, mask), points[:1])
 
 
+@pytest.mark.skipif(np.intp(0).itemsize < 8, reason="Virtual frame requires 64-bit indexing")
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    ("width", "dtype"),
+    [
+        (2**52, np.float64),
+        (2**52 + 1, np.float64),
+        (2**52 + 2, np.float64),
+        (2**53 + 1, np.int64),
+        (2**53 + 1, np.uint64),
+    ],
+)
+def test_dropout_visibility_virtual_frame(width: int, dtype: type[np.generic], transpose: bool) -> None:
+    # The last center is inside, the next center is outside, even if width - 0.5 rounds to width.
+    shape = (width, 1) if transpose else (1, width)
+    visible = np.broadcast_to(False, shape)
+    hidden = np.broadcast_to(True, shape)
+    points = np.zeros((18, 3), dtype=dtype)
+    points[:, 1 if transpose else 0] = np.tile([width, width - 1, width - 2], 6)
+    points[:, 2] = np.arange(len(points))
+    points.flags.writeable = False
+    last = [0, width - 1, 1, width] if transpose else [width - 1, 0, width, 1]
+    holes = np.tile(np.array(last, dtype=np.int64), (9, 1))
+
+    for rows in (points[:1], points[1:2], points[:16], points[:17]):
+        # A mask rejects out-of-frame points. A hole removes only the pixel it covers.
+        inside = rows[rows[:, 2] % 3 != 0]
+        np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(rows, visible), inside, strict=True)
+        assert fdropout.mask_dropout_keypoints(rows, hidden).shape == (0, 3)
+        for rectangles in (holes[:1], holes):
+            result = fdropout._filter_keypoints_in_holes(rows, rectangles, shape=shape)
+            np.testing.assert_array_equal(result, rows[rows[:, 2] % 3 != 1], strict=True)
+
+
+@pytest.mark.skipif(np.finfo(np.longdouble).nmant <= 52 or np.intp(0).itemsize < 8, reason="Requires wider half pixels")
+def test_dropout_visibility_virtual_frame_exact_tie() -> None:
+    width = 2**52 + 2
+    edge = np.longdouble(width) - np.longdouble(0.5)
+    points = np.array([[edge, 0], [np.nextafter(edge, np.longdouble(width)), 0], [np.nan, 0], [np.inf, 0]])
+    mask = np.broadcast_to(False, (1, width))
+    holes = np.array([[width - 1, 0, width, 1]], dtype=np.int64)
+
+    np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, mask), points[:1], strict=True)
+    np.testing.assert_array_equal(fdropout._filter_keypoints_in_holes(points, holes, shape=mask.shape), points[1:])
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize(
     "rectangles",

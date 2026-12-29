@@ -629,12 +629,29 @@ def _dropout_pixel_index(value: float, size: int | None) -> int:
         int: Pixel index, possibly outside the frame.
 
     """
-    if size is not None and value == size - 0.5:
-        return size - 1
-    # Avoid rounding a predecessor of a half pixel up to the tie.
-    # Floor in the original precision, including long double.
+    # Compare the fraction before rounding. For large sizes, size - 0.5 can round up to size.
     lower = int(value // 1)
-    return lower + 1 if value - lower >= 0.5 else lower
+    fraction = value - lower
+    if fraction < 0.5 or (fraction == 0.5 and lower + 1 == size):
+        return lower
+    return lower + 1
+
+
+def _wide_frame_pixels(keypoints: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Resolve pixel indices when float64 cannot represent every half-pixel edge."""
+    xy = keypoints[:, :2].T
+    if xy.dtype.kind in "iu":
+        # Unsigned centers above the signed index range wrap to negative (outside).
+        return xy.astype(np.intp, copy=False)
+    # Keep the fractional part in a private buffer. Never cast NaNs or overflow an index.
+    fraction = np.array(xy, dtype=np.promote_types(xy.dtype, np.float64), order="C")
+    fraction[~((fraction >= -0.5) & (fraction < 2.0**63))] = -1
+    lower = np.floor(fraction)
+    fraction -= lower
+    pixels = lower.astype(np.intp)
+    last = np.array([shape[1] - 1, shape[0] - 1])[:, None]
+    pixels += (fraction > 0.5) | ((fraction == 0.5) & (pixels != last))
+    return pixels
 
 
 @handle_empty_array("keypoints")
@@ -774,9 +791,10 @@ def _covered_by_holes(x: np.ndarray, y: np.ndarray, edges: np.ndarray) -> np.nda
     return inside.any(axis=axis)
 
 
-def _filter_hole_union(keypoints: np.ndarray, edges: np.ndarray) -> np.ndarray:
+def _filter_hole_union(keypoints: np.ndarray, edges: np.ndarray, xy: np.ndarray | None = None) -> np.ndarray:
     """Bound the comparison workspace for large grids without rasterizing holes."""
-    xy = keypoints[:, :2].T
+    if xy is None:
+        xy = keypoints[:, :2].T
     if edges.dtype == np.float32:
         xy = np.ascontiguousarray(xy)
     x, y = xy
@@ -848,12 +866,20 @@ def _filter_keypoints_in_holes(
 
     if shape is None:
         return _filter_literal_holes(keypoints, holes)
+    return _filter_frame_holes(keypoints, holes, shape)
+
+
+def _filter_frame_holes(keypoints: np.ndarray, holes: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    """Compare pixel indices to integer slices if the frame exceeds float64 precision."""
+    if shape[0] > _MAX_FLOAT64_EDGE or shape[1] > _MAX_FLOAT64_EDGE:
+        bounds = np.asarray(_dropout_slices(holes, shape), dtype=np.intp)
+        return _filter_hole_union(keypoints, bounds, _wide_frame_pixels(keypoints, shape))
     if len(holes) == 1:
         return _filter_single_hole(keypoints, holes, shape)
 
     dtype = np.dtype(np.float64) if keypoints.dtype.itemsize <= 8 else np.dtype(keypoints.dtype.type)
     if (
-        count * len(holes) >= _MIN_FLOAT32_COMPARISONS
+        len(keypoints) * len(holes) >= _MIN_FLOAT32_COMPARISONS
         and keypoints.dtype == np.float32
         and max(shape[:2]) <= _MAX_FLOAT32_FRAME
     ):
@@ -1164,6 +1190,15 @@ def mask_dropout_bboxes(
     return bboxes[keep_mask]
 
 
+def _visible_mask_pixel(dropout_mask: np.ndarray, px: float, py: float, width: int, height: int) -> bool:
+    """Check the selected integer pixel before indexing, including on virtual masks."""
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return False
+    col = _dropout_pixel_index(px, width)
+    row = _dropout_pixel_index(py, height)
+    return 0 <= col < width and 0 <= row < height and not dropout_mask[row, col]
+
+
 @handle_empty_array("keypoints")
 def mask_dropout_keypoints(
     keypoints: np.ndarray,
@@ -1187,21 +1222,22 @@ def mask_dropout_keypoints(
         return keypoints[:0].copy()
     if len(keypoints) == 1:
         px, py = keypoints[0, :2].tolist()
-        if not (-0.5 <= px <= width - 0.5 and -0.5 <= py <= height - 0.5):
-            return keypoints[:0].copy()
-        hidden = dropout_mask[_dropout_pixel_index(py, height), _dropout_pixel_index(px, width)]
-        return keypoints[:0].copy() if hidden else keypoints.copy()
+        return keypoints.copy() if _visible_mask_pixel(dropout_mask, px, py, width, height) else keypoints[:0].copy()
 
     if len(keypoints) <= _MAX_SPARSE_MASK_POINTS and keypoints.dtype.itemsize <= 8:
-        keep = [
-            -0.5 <= px <= width - 0.5
-            and -0.5 <= py <= height - 0.5
-            and not dropout_mask[_dropout_pixel_index(py, height), _dropout_pixel_index(px, width)]
-            for px, py in keypoints[:, :2].tolist()
-        ]
+        keep = [_visible_mask_pixel(dropout_mask, px, py, width, height) for px, py in keypoints[:, :2].tolist()]
         if all(keep):
             return keypoints.copy()
         return keypoints[keep] if any(keep) else keypoints[:0].copy()
+
+    if width > _MAX_FLOAT64_EDGE or height > _MAX_FLOAT64_EDGE:
+        cols, rows = _wide_frame_pixels(keypoints, dropout_mask.shape)
+        visible = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
+        if visible.all():
+            visible = dropout_mask[rows, cols] == 0
+        else:
+            visible[visible] = dropout_mask[rows[visible], cols[visible]] == 0
+        return keypoints[visible]
 
     return _filter_mask_keypoints(keypoints, dropout_mask)
 

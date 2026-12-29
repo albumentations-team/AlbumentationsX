@@ -37,7 +37,7 @@ CV2_MAX_CHANNELS = get_opencv_max_channels()
 
 # Sparse lookups can scan all holes for one point.
 _DIRECT_LOOP_LIMIT = 11
-# Dense blocks compare at most this many pairs, or one hole against a longer point list.
+# Limit each broadcast comparison to this many booleans, or one hole against a longer point list.
 _MAX_HOLE_COMPARISONS = 512 * 1024
 _MAX_SPARSE_MASK_POINTS = 16
 # The half-pixel shift is exact for integer edges in (-2**52, 2**52].
@@ -706,16 +706,27 @@ def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tu
 
 
 def _covered_by_holes(xy: np.ndarray, edges: np.ndarray) -> np.ndarray:
-    """Compare x and y together, keeping the longer dimension contiguous."""
-    if xy.shape[1] < edges.shape[1]:
+    """Keep the longer dimension contiguous and bound the size of each comparison."""
+    num_holes = edges.shape[1]
+    if xy.shape[1] < num_holes:
         xy, edges = xy[..., None], edges[:, None]
         hole_axis = 1
     else:
         xy, edges = xy[:, None], edges[..., None]
         hole_axis = 0
-    inside = (xy >= edges[:2]) & (xy < edges[2:])
-    covered = inside[0] & inside[1]
-    return covered.ravel() if covered.shape[hole_axis] == 1 else np.logical_or.reduce(covered, hole_axis)
+
+    # Compare both coordinates together only when they fit in one block.
+    if xy.size * num_holes <= _MAX_HOLE_COMPARISONS:
+        inside = (xy >= edges[:2]) & (xy < edges[2:])
+        covered = inside[0] & inside[1]
+    else:
+        x, y = xy
+        left, top, right, bottom = edges
+        covered = x >= left
+        covered &= x < right
+        covered &= y >= top
+        covered &= y < bottom
+    return covered.ravel() if num_holes == 1 else np.logical_or.reduce(covered, hole_axis)
 
 
 def _filter_keypoints_in_holes(
@@ -774,8 +785,8 @@ def _filter_keypoints_in_holes(
         covered = _covered_by_holes(xy, edges)
     else:
         block_size = max(1, _MAX_HOLE_COMPARISONS // len(keypoints))
-        covered = np.zeros(len(keypoints), dtype=bool)
-        for start in range(0, len(holes), block_size):
+        covered = _covered_by_holes(xy, edges[:, :block_size])
+        for start in range(block_size, len(holes), block_size):
             covered |= _covered_by_holes(xy, edges[:, start : start + block_size])
     # compress would copy a strided input in full before selecting the visible rows.
     keep = ~covered

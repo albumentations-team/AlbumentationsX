@@ -1429,14 +1429,19 @@ def test_dropout_visibility_float32_edges(width: int, stop: int, survivors: list
         np.testing.assert_array_equal(result, expected, strict=True)
 
 
-def test_dropout_visibility_slice_union_removes_first_and_last_hits() -> None:
-    # The last rectangle contributes a new pixel in the next block of comparisons.
-    holes = np.tile(np.array([[0, 0, 1, 1]], dtype=np.int32), (513, 1))
-    holes[-1] = [512, 0, 513, 1]
-    points = np.zeros((1024, 3), dtype=np.float32)
-    points[:, 0] = points[:, 2] = np.arange(1024)
+@pytest.mark.parametrize(("num_holes", "num_points"), [(256, 1024), (257, 1024), (1024, 257), (513, 1024)])
+def test_dropout_visibility_slice_union_removes_first_and_last_hits(num_holes: int, num_points: int) -> None:
+    # Cross the two-axis comparison limit, reverse the broadcast, then put the last hit in a second block.
+    holes = np.tile(np.array([[0, 0, 1, 1]], dtype=np.int32), (num_holes, 1))
+    holes[-1] = [1, 1, 2, 2]
+    labels = np.arange(num_points)
+    points = np.column_stack((labels % 2, labels // 2, labels)).astype(np.float32, order="F")
+    points.flags.writeable = holes.flags.writeable = False
+    # (1, 0) and (0, 1) must survive even though each coordinate matches a different hole.
+    expected = np.delete(points, [0, 3], axis=0)
     for result in (
         fdropout.filter_keypoints_in_holes(points, holes),
-        fdropout._filter_keypoints_in_holes(points, holes, shape=(1, 1024)),
+        fdropout._filter_keypoints_in_holes(points, holes, shape=((num_points + 1) // 2, 2)),
     ):
-        np.testing.assert_array_equal(result, np.delete(points, [0, 512], axis=0), strict=True)
+        np.testing.assert_array_equal(result, expected, strict=True)
+        assert not np.shares_memory(result, points)

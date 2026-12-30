@@ -903,15 +903,21 @@ _Coordinate = NDArray[np.float64]
 _Point2D = tuple[_Coordinate, _Coordinate]
 _HighLow = tuple[_Coordinate, _Coordinate]
 _PullJacobian2D = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
+_PullSlopes2D = tuple[_Coordinate, _Coordinate, _Coordinate]
+_PullStepData2D = tuple[_PullSlopes2D, _PullSlopes2D, _Coordinate, NDArray[np.bool_], NDArray[np.bool_]]
 _PullCells2D = tuple[NDArray[np.intp], NDArray[np.intp], _Coordinate, _Coordinate]
 
 
-def _interpolate_coordinate(start: _Coordinate, end: _Coordinate, fraction: _Coordinate) -> _Coordinate:
+def _interpolate_coordinate(
+    start: _Coordinate, end: _Coordinate, fraction: _Coordinate
+) -> tuple[_Coordinate, _Coordinate]:
+    """Return the value and the same difference used to interpolate it."""
     # Ignore a missing corner only where its weight is exactly zero, including on NaN seams.
-    value = start + fraction * (end - start)
+    delta = end - start
+    value = start + fraction * delta
     np.copyto(value, start, where=fraction == 0)
     np.copyto(value, end, where=fraction == 1)
-    return value
+    return value, delta
 
 
 def _pull_cell_index_2d(point: _Coordinate, shift: _Coordinate, size: int) -> NDArray[np.intp]:
@@ -950,8 +956,8 @@ def _evaluate_pull_cells_2d(
     x: _Coordinate,
     y: _Coordinate,
     shift: _Point2D,
-) -> tuple[_Point2D, _PullJacobian2D, _Coordinate, _PullCells2D]:
-    """Evaluate the continuous pull map and its derivatives from the same four centers.
+) -> tuple[_Point2D, _PullStepData2D, _Coordinate, _PullCells2D]:
+    """Evaluate the pull map and retain the interpolation differences for any later Newton step.
 
     Field sampling quantizes positions and renormalizes border weights. Inverting coordinates
     needs the actual fraction and the nearest cell's slope through the outer half-pixels.
@@ -963,7 +969,7 @@ def _evaluate_pull_cells_2d(
     v, flip_y = _pull_local_axis_2d(y, shift[1], top)
     cx, cy = _pull_corners_2d(map_x, left, top), _pull_corners_2d(map_y, left, top)
 
-    def evaluate(corners: _Coordinate) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]:
+    def evaluate(corners: _Coordinate) -> tuple[_Coordinate, _PullSlopes2D, _Coordinate]:
         tl, tr, br, bl = corners
         if flip_x.any():
             tl, tr = np.where(flip_x, tr, tl), np.where(flip_x, tl, tr)
@@ -971,18 +977,32 @@ def _evaluate_pull_cells_2d(
         if flip_y.any():
             tl, bl = np.where(flip_y, bl, tl), np.where(flip_y, tl, bl)
             tr, br = np.where(flip_y, br, tr), np.where(flip_y, tr, br)
-        upper = _interpolate_coordinate(tl, tr, u)
-        lower = _interpolate_coordinate(bl, br, u)
-        value = _interpolate_coordinate(upper, lower, v)
+        upper, top_dx = _interpolate_coordinate(tl, tr, u)
+        lower, bottom_dx = _interpolate_coordinate(bl, br, u)
+        value, dy = _interpolate_coordinate(upper, lower, v)
         # Bound interpolation roundoff from the inputs, before cancellation.
         scale = np.fmax(np.fmax(np.abs(tl), np.abs(tr)), np.fmax(np.abs(bl), np.abs(br)))
-        dx = _interpolate_coordinate(tr - tl, br - bl, v)
-        dy = lower - upper
-        return value, np.where(flip_x, -dx, dx), np.where(flip_y, -dy, dy), scale
+        return value, (top_dx, bottom_dx, dy), scale
 
-    px, xx, xy, scale_x = evaluate(cx)
-    py, yx, yy, scale_y = evaluate(cy)
-    return (px, py), (xx, xy, yx, yy), scale_x + scale_y, (left, top, cx, cy)
+    # Membership compacts and extends the corners in place. Keep independent differences in query order.
+    px, slopes_x, scale_x = evaluate(cx)
+    py, slopes_y, scale_y = evaluate(cy)
+    return (px, py), (slopes_x, slopes_y, v, flip_x, flip_y), scale_x + scale_y, (left, top, cx, cy)
+
+
+def _pull_step_jacobian_2d(data: _PullStepData2D, step: NDArray[np.bool_]) -> _PullJacobian2D:
+    """Finish derivatives only for unresolved rows, after membership has reused the corner buffers."""
+    slopes_x, slopes_y, v, flip_x, flip_y = data
+    selected = slice(None) if step.all() else np.flatnonzero(step)
+    position, reverse_x, reverse_y = v[selected], flip_x[selected], flip_y[selected]
+
+    def derivatives(slopes: _PullSlopes2D) -> _Point2D:
+        top_dx, bottom_dx, dy = slopes
+        dx, _ = _interpolate_coordinate(top_dx[selected], bottom_dx[selected], position)
+        vertical = dy[selected]
+        return np.where(reverse_x, -dx, dx), np.where(reverse_y, -vertical, vertical)
+
+    return *derivatives(slopes_x), *derivatives(slopes_y)
 
 
 def _inside_pull_map_2d(
@@ -2261,7 +2281,7 @@ def _newton_inverse_pull_map_2d(
                 dx, dy = dx[inside], dy[inside]
                 inside = inside[inside]
 
-        (px, py), (xx, xy, yx, yy), scale, cells = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
+        (px, py), step_data, scale, cells = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
         tx, ty = target[0][active], target[1][active]
         rx, ry = tx - px, ty - py
         del px, py
@@ -2276,7 +2296,6 @@ def _newton_inverse_pull_map_2d(
             cells,
             trial_cells,
         )
-        del cells
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
         retry = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)
@@ -2286,13 +2305,15 @@ def _newton_inverse_pull_map_2d(
         step = np.isfinite(error) & (error > 0) & ~done
         if not (step | retry | other).any():
             break
-        jacobian = xx[step], xy[step], yx[step], yy[step]
+        jacobian = _pull_step_jacobian_2d(step_data, step)
+        del cells, step_data
         proposal, stable = _solve_pull_step_2d(
             jacobian,
             (rx[step], ry[step]),
             cell=((map_x, map_y), (x[step], y[step]), (dx[step], dy[step]), scale[step], (tx[step], ty[step])),
             absorbed=None if absorbed is None else (absorbed[0][active[step]], absorbed[1][active[step]]),
         )
+        del jacobian
         valid[active[step]] = stable
         # Two different shifts can round to the same absolute coordinate.
         # Compare proposals and projected probes in displacement space.
@@ -2405,6 +2426,7 @@ def _push_displacements_through_pull_map_2d(
                 yy[rows, cols].astype(np.float64),
             )
             shift, valid = _solve_pull_step_2d(jacobian, (dx, dy))
+            del jacobian
             valid &= np.isfinite(target[0]) & np.isfinite(target[1])
             shift, valid, converged = _newton_inverse_pull_map_2d(
                 target,

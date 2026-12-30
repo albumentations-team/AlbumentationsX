@@ -422,6 +422,29 @@ def test_subpixel_remap_inverse_cell_two_by_two(outward: float) -> None:
     np.testing.assert_array_equal(got, expected)
 
 
+def test_subpixel_remap_mixed_newton_steps() -> None:
+    # P(x, y) = (x + xy, y + xy). Mix exact hits with nonconsecutive steps
+    # in all four directions, including a step into the outer half-pixel.
+    y, x = np.indices((5, 6))
+    map_x, map_y = x + x * y, y + x * y
+    expected = np.zeros((*x.shape, 2), dtype=np.float32)
+    expected[::2, ::2] = (0.25, 0)
+    expected[1, 1], expected[1, 3] = (0.875, 0.75), (-0.75, 0.625)
+    expected[2, 2], expected[2, 4] = (0.5, -0.625), (-0.875, -0.75)
+    expected[2, 0] = (-0.375, 0.625)
+
+    # Push the known endpoints through P independently of the inverse solver.
+    field = np.full((26, 26, 2), np.nan, dtype=np.float32)
+    ex, ey = x + expected[..., 0], y + expected[..., 1]
+    field[map_y, map_x] = np.stack((ex + ex * ey - map_x, ey + ex * ey - map_y), axis=-1)
+    got = _solve_xy(field, map_x.astype(np.float32), map_y.astype(np.float32))
+
+    np.testing.assert_allclose(got, expected, rtol=0, atol=0.001)
+    px, py = x + got[..., 0], y + got[..., 1]
+    residual = np.hypot(px + px * py - ex - ex * ey, py + px * py - ey - ex * ey)
+    assert residual.max() <= 0.001 + 1e-6
+
+
 @pytest.mark.parametrize("transpose", (False, True))
 def test_subpixel_remap_cells(transpose: bool) -> None:
     y, x = np.mgrid[:5, :8].astype(np.float32)

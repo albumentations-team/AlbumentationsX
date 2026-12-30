@@ -887,8 +887,8 @@ def distort_image(
             shift @ matrix,
             dsize=(x_max - x_min, y_max - y_min),
             flags=interpolation,
-            border_mode=cv2.BORDER_CONSTANT,
-            border_value=0,
+            # Cell contours include boundary pixels, whose source can lie just past the frame.
+            border_mode=cv2.BORDER_REPLICATE,
         )
 
         mask = np.zeros((y_max - y_min, x_max - x_min), dtype=np.uint8)

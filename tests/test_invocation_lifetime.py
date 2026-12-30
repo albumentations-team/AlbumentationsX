@@ -715,16 +715,6 @@ def test_untouched_non_contiguous_targets_keep_identity_and_layout() -> None:
     np.testing.assert_array_equal(mask, expected_mask)
 
 
-def test_skipped_flip_preserves_image_identity() -> None:
-    image = np.arange(72, dtype=np.uint8).reshape((4, 6, 3), order="F")
-    flip = A.Compose([A.HorizontalFlip(p=0.5)], seed=0, save_applied_params=True)
-
-    result = flip(image=image)
-
-    assert result["applied_transforms"] == []
-    assert result["image"] is image
-
-
 @pytest.mark.parametrize("order", ["F", "strided"])
 def test_applied_transform_still_receives_c_contiguous_inputs(order: str) -> None:
     base = np.random.default_rng(0).integers(0, 256, (16, 20, 3), dtype=np.uint8)

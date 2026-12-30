@@ -1031,6 +1031,10 @@ def _bounds_of_transformed_boxes(
     return result
 
 
+# Below this count a mask warp per box costs less than one warp of the two coordinate planes.
+_MAX_BOXES_WARPED_ALONE = 3
+
+
 @handle_empty_array("bboxes")
 def bbox_distort_image(
     bboxes: np.ndarray,
@@ -1039,23 +1043,49 @@ def bbox_distort_image(
 ) -> np.ndarray:
     """Fit horizontal boxes around their binary masks warped through an elastic grid.
 
+    Up to three boxes warp their own masks. More boxes share one warp of the pixel coordinates, and each selects
+    the output pixels sampled from inside it, so the cost of the cells does not grow with the number of boxes.
+
     Args:
         bboxes (np.ndarray): The bounding boxes to distort.
         generated_mesh (np.ndarray | GridElasticGeometry): The sampled mesh or its prepared geometry.
         image_shape (tuple[int, int]): The shape of the image as (height, width).
 
     Returns:
-        np.ndarray: The distorted bounding boxes.
+        np.ndarray: The distorted bounding boxes, -1 in all four coordinates when nothing is left.
 
     """
     geometry = prepare_grid_elastic_geometry(generated_mesh)
     height, width = image_shape[:2]
-    return _bounds_of_transformed_boxes(
-        bboxes,
-        image_shape,
-        (width, height),
-        lambda mask: distort_image(mask, geometry, cv2.INTER_NEAREST),
-    )
+    if len(bboxes) <= _MAX_BOXES_WARPED_ALONE:
+        return _bounds_of_transformed_boxes(
+            bboxes,
+            image_shape,
+            (width, height),
+            lambda mask: distort_image(mask, geometry, cv2.INTER_NEAREST),
+        )
+
+    # One-based pixel coordinates: 0 stays for output pixels that no cell covers.
+    coordinates = np.empty((height, width, 2), dtype=np.float32)
+    coordinates[..., 0] = np.arange(1, width + 1, dtype=np.float32)
+    coordinates[..., 1] = np.arange(1, height + 1, dtype=np.float32)[:, None]
+    sources = distort_image(coordinates, geometry, cv2.INTER_NEAREST)
+    # No output pixel farther than this from a box samples it.
+    offsets = cv2.absdiff(sources, coordinates)
+    offsets[sources == 0] = 0
+    reach_x, reach_y = (int(cv2.minMaxLoc(offsets[..., axis])[1]) for axis in (0, 1))
+
+    result = bboxes.copy()
+    rects = np.clip(bboxes[:, :4].astype(int), 0, (width, height, width, height)).tolist()
+    for index, (x_min, y_min, x_max, y_max) in enumerate(rects):
+        x = y = box_width = box_height = 0
+        if x_min < x_max and y_min < y_max:
+            left, top = max(x_min - reach_x, 0), max(y_min - reach_y, 0)
+            region = sources[top : y_max + reach_y, left : x_max + reach_x]
+            x, y, box_width, box_height = cv2.boundingRect(cv2.inRange(region, (x_min + 1, y_min + 1), (x_max, y_max)))
+            x, y = x + left, y + top
+        result[index, :4] = (x, y, x + box_width, y + box_height) if box_width else -1
+    return result
 
 
 def is_valid_component(

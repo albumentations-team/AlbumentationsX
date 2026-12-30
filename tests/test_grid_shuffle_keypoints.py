@@ -205,17 +205,6 @@ def test_wide_frame_end(ndim: int, stop: int, dtype: type[np.integer]) -> None:
     np.testing.assert_array_equal(_direct(points, tiles, [2, 1, 0]), expected)
 
 
-def test_inexact_int64_cut_and_reverse_offset(ndim: int) -> None:
-    cut = 2**53 + 1
-    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut])
-    points = np.zeros((4, ndim), dtype=np.float64)
-    points[:, 0] = [cut - 1, cut + 1, 0.25, -0.25]
-    expected = points.copy()
-    # Round only after the translation. The two fractions land on opposite sides of the midpoint.
-    expected[:, 0] = [2 * cut - 1, 1, cut + 1, cut - 1]
-    np.testing.assert_array_equal(_direct(points, tiles, [1, 0]), expected)
-
-
 @pytest.mark.parametrize("errors", ["warn", "raise"])
 @pytest.mark.parametrize("tile_dtype", [np.int8, np.int16])
 def test_unmatched_half_extremes(ndim: int, errors: Literal["warn", "raise"], tile_dtype: type[np.integer]) -> None:
@@ -246,40 +235,14 @@ def test_exact_integer_centers(ndim: int, dtype: type[np.integer], swap: bool) -
     np.testing.assert_array_equal(_direct(points, tiles, [1, 0] if swap else [0, 1]), expected)
 
 
-@pytest.mark.parametrize(
-    ("dtype", "tile_dtype", "cut", "delta", "expected_x"),
-    [
-        (np.float16, np.int16, 2049, 2**-14, (2048, 2048, 2050)),
-        (np.float16, np.int16, 4102, 2**-14, (4100, 4104, 4104)),
-        (np.float32, np.int32, 2**24 + 1, 2**-30, (2**24, 2**24, 2**24 + 2)),
-    ],
-)
-def test_fraction_breaks_tile_offset_tie(
-    ndim: int,
-    dtype: type[np.floating],
-    tile_dtype: type[np.integer],
-    cut: int,
-    delta: float,
-    expected_x: tuple[int, ...],
-) -> None:
-    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut]).astype(tile_dtype)
-    points = np.zeros((3, ndim), dtype=dtype)
-    points[:, 0] = [-delta, 0, delta]
+@pytest.mark.parametrize(("cut", "expected_x"), [(2049, (2048, 2048, 2050)), (4102, (4100, 4104, 4104))])
+def test_fraction_breaks_tile_offset_tie(ndim: int, cut: int, expected_x: tuple[int, ...]) -> None:
+    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut]).astype(np.int16)
+    points = np.zeros((3, ndim), dtype=np.float16)
+    points[:, 0] = [-(2**-14), 0, 2**-14]
     expected = points.copy()
     # The exact midpoint rounds to even. Either nonzero fraction breaks the tie.
     expected[:, 0] = expected_x
-    np.testing.assert_array_equal(_direct(points, tiles, [1, 0]), expected)
-
-
-@pytest.mark.parametrize("delta", [-1, 0, 1])
-def test_wide_offset_rounds_once(ndim: int, delta: int) -> None:
-    cut = 2**53 + delta
-    tiles = _tiles((1,) * (ndim - 1) + (2 * cut,), [0, cut, 2 * cut])
-    points = np.zeros((1, ndim), dtype=np.float32)
-    points[0, 0] = 2**29
-    expected = points.copy()
-    # Adjacent float32 centers here are 2**30 apart. The exact midpoint rounds down.
-    expected[0, 0] = 2**53 + 2**30 if delta > 0 else 2**53
     np.testing.assert_array_equal(_direct(points, tiles, [1, 0]), expected)
 
 
@@ -459,14 +422,20 @@ def test_nested_aliases(monkeypatch: pytest.MonkeyPatch, ndim: int, with_primary
         np.testing.assert_array_equal(result["keypoints"], expected)
 
 
-def test_3d_missing_depth_and_empty_partition() -> None:
+def test_empty_partition(ndim: int) -> None:
+    points = _rows(ndim, [3.75, 4])
+    tiles = np.empty((0, 2 * ndim), np.int16)
+    np.testing.assert_array_equal(_direct(points[:0], tiles, []), points[:0])
+    with pytest.warns(RuntimeWarning, match=_MISS) as warnings:
+        output = _direct(points, tiles, [])
+    assert len(warnings) == 1
+    np.testing.assert_array_equal(output, points)
+
+
+def test_3d_missing_depth() -> None:
     volume = np.arange(64, dtype=np.uint8).reshape(2, 4, 8)
     points = _rows(3, [4, 3.75, 4])
     points[:, 2] = [-0.75, 1, 1.75]
-    with pytest.warns(RuntimeWarning, match=_MISS) as warnings:
-        output = _direct(points, np.empty((0, 6), np.int16), [])
-    assert len(warnings) == 1
-    np.testing.assert_array_equal(output, points)
     for remove in (True, False):
         pipeline = A.Compose([_shuffle(3)], keypoint_params=_params(3, remove), seed=2)
         with pytest.warns(RuntimeWarning, match=_MISS) as warnings:

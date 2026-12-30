@@ -1294,37 +1294,7 @@ def _keypoint_tile_bounds(tiles: np.ndarray, point_dtype: np.dtype) -> np.ndarra
     # Close only the last face on each axis. Move starts there too, so empty slices stay empty.
     edges = bounds.reshape(-1, axes)
     np.nextafter(edges, np.inf, out=edges, where=tiles.reshape(-1, axes) == limits)
-
-    if tiles.dtype.itemsize >= np.dtype(np.int64).itemsize and limits.max() > 2**52:
-        # Beyond half-step precision the threshold is the first representable center >= the integer cut.
-        # The outer half-step is then unrepresentable, so it needs no extra increment.
-        for index in zip(*np.nonzero(tiles > 1 << np.finfo(bounds.dtype).nmant), strict=True):
-            cut = int(tiles[index])
-            rounded = bounds.dtype.type(cut)
-            bounds[index] = np.nextafter(rounded, np.inf) if int(rounded) < cut else rounded
     return bounds
-
-
-def _translate_wide_coordinates(points: np.ndarray, source: np.ndarray, destination: np.ndarray) -> np.ndarray:
-    """Move integer centers exactly, then round once at the keypoint precision."""
-    # A point just left of its first center has a negative fraction relative to that center.
-    source = source.astype(np.uint64, copy=False)
-    centers = np.maximum(np.trunc(points).astype(np.uint64), source)
-    fraction = points - centers.astype(points.dtype)
-    shifted = (centers - source) + destination.astype(np.uint64, copy=False)
-
-    # Once floats are spaced at least two units apart, a fraction can only break a tie.
-    # Midpoints are odd for spacing two and even for all larger spacings. Moving one unit
-    # in the fraction's direction on that parity cannot cross any other midpoint.
-    limit = 1 << (np.finfo(points.dtype).nmant + 1)
-    large = shifted > limit
-    odd = (shifted & 1) != 0
-    can_be_tie = large & np.where(shifted <= 2 * limit, odd, ~odd)
-    shifted += can_be_tie & (fraction > 0)
-    shifted -= can_be_tie & (fraction < 0)
-    result = shifted.astype(points.dtype)
-    np.add(result, fraction, out=result, where=~large)
-    return result
 
 
 def _translate_tile_keypoints(
@@ -1350,17 +1320,9 @@ def _translate_tile_keypoints(
         tile_indices = tile_indices[rows]
 
     axes = tiles.shape[1] // 2
-    origins = tiles[:, axes - 1 :: -1]
-    # Smaller integer types fit exactly in the floating coordinate dtype (e.g. int16 in float32).
-    if keypoints.dtype.kind == "f" and origins.dtype.itemsize >= keypoints.dtype.itemsize:
-        result[rows, :axes] = _translate_wide_coordinates(
-            keypoints[rows, :axes], origins[tile_indices], origins[destinations][tile_indices]
-        )
-        return result
-
-    # Keep integer arithmetic in one dtype. Mixing uint64 centers with signed offsets loses bits.
-    if keypoints.dtype.kind in "iu" or origins.dtype.kind == "u":
-        origins = origins.astype(keypoints.dtype, copy=False)
+    # Use float64 for fractional shifts, including float16 ties. Keep integer centers in their own dtype.
+    dtype = np.float64 if keypoints.dtype.kind == "f" else keypoints.dtype
+    origins = tiles[:, axes - 1 :: -1].astype(dtype, copy=False)
     offsets = origins[destinations] - origins
     # Gather one column at a time to avoid two dense N-by-axes arrays.
     for axis, displacement in enumerate(offsets.T):
@@ -1393,6 +1355,9 @@ def swap_tiles_on_keypoints(
     """
     if not keypoints.size:
         return keypoints
+    if not tiles.size:
+        tile_indices = np.full(len(keypoints), -1, dtype=np.intp)
+        return _translate_tile_keypoints(keypoints, tiles, mapping, tile_indices, tile_indices < 0)
 
     kp_x = keypoints[:, 0, None]
     kp_y = keypoints[:, 1, None]

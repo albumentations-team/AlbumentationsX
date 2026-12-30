@@ -578,14 +578,24 @@ class DataProcessor(ABC, Generic[ParamsT]):
         if not self.params.label_fields:
             return data
 
+        data_names = self._present_data_fields(data)
+        if self.label_data is not None:
+            self._share_label_encodings(data_names, self.label_data)
         processed = False
-        for data_name in self._present_data_fields(data):
+        for data_name in data_names:
             data[data_name] = self._process_label_fields(data, data_name)
             processed |= len(data[data_name]) > 0
         if processed and self.label_data is None:
             for label_field in self.params.label_fields:
                 del data[label_field]
         return data
+
+    def _share_label_encodings(self, data_names: list[str], label_data: dict[str, dict[str, Any]]) -> None:
+        """With frame binding, a donor row is pasted into every target, so all of them must decode its label."""
+        for label_field in self.params.label_fields or []:
+            labels = [label for data_name in data_names for label in label_data[data_name][label_field]]
+            if labels:
+                self.label_manager.share_field({self.default_data_name, *data_names}, label_field, labels)
 
     def restore_replay_labels(self, data: dict[str, Any], recorded: LabelReplayState) -> None:
         """Move this call's encoded labels to the encoding of a replay record. Call after preprocess.

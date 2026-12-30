@@ -1649,7 +1649,12 @@ def _pull_checked_cells_2d(cells: _PullCells2D, check: NDArray[np.bool_]) -> _Pu
         return cells
     left, top, cx, cy = cells
     indices = np.flatnonzero(check)
-    return left[indices], top[indices], cx.take(indices, axis=1), cy.take(indices, axis=1)
+    # The block owns these arrays. Compact each one before allocating the
+    # side products so both full and filtered corners do not stay live.
+    n = indices.size
+    for values in cells:
+        values[..., :n] = values.take(indices, axis=-1)
+    return left[:n], top[:n], cx[:, :n], cy[:, :n]
 
 
 def _pull_trial_cells_2d(
@@ -2256,6 +2261,7 @@ def _newton_inverse_pull_map_2d(
         (px, py), (xx, xy, yx, yy), scale, cells = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
         tx, ty = target[0][active], target[1][active]
         rx, ry = tx - px, ty - py
+        del px, py
         done, other, error = _pull_convergence_2d(
             (map_x, map_y),
             (x, y),

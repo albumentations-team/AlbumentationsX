@@ -440,6 +440,12 @@ def test_subpixel_remap_cells(transpose: bool) -> None:
     expected[[0, 4], 5] = np.nan
     np.testing.assert_allclose(_solve_xy(field, x, y, transpose=transpose), expected, rtol=0, atol=1e-5)
 
+    # Doubling the map and displacements forces the general solver. Exact interior
+    # hits skip membership checks, leaving nonconsecutive cells from the same block.
+    scaled = np.full((9, 15, 2), np.nan, dtype=np.float32)
+    scaled[::2, ::2] = 2 * field
+    np.testing.assert_allclose(_solve_xy(scaled, 2 * x, 2 * y, transpose=transpose), expected, rtol=0, atol=1e-5)
+
 
 @pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize("local_identity", (False, True))

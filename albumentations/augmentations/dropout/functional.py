@@ -39,9 +39,7 @@ CV2_MAX_CHANNELS = get_opencv_max_channels()
 _DIRECT_LOOP_LIMIT = 11
 # Limit each broadcast comparison to this many booleans, or one hole against a longer point list.
 _MAX_HOLE_COMPARISONS = 512 * 1024
-_MAX_SPARSE_MASK_POINTS = 16
-# The half-pixel shift is exact for integer edges in (-2**52, 2**52].
-_MAX_FLOAT64_EDGE = 2**52
+_MAX_SPARSE_MASK_POINTS = 28
 
 FillValueLiteral = Literal["random", "random_uniform", "inpaint_telea", "inpaint_ns", "grayscale"]
 
@@ -608,40 +606,11 @@ def cutout_on_volume(
     return fill_volume_holes_with_value(volume, holes, fill_array)
 
 
-def _dropout_pixel_index(value: float, size: int | None) -> int:
-    """Select the nearest pixel for one coordinate, including a known outer edge.
-
-    Args:
-        value (float): Coordinate along one axis.
-        size (int | None): Length of this axis, if known.
-
-    Returns:
-        int: Pixel index, possibly outside the frame.
-
-    """
-    # Compare the fraction before rounding. For large sizes, size - 0.5 can round up to size.
-    lower = int(value // 1)
-    fraction = value - lower
-    if fraction < 0.5 or (fraction == 0.5 and lower + 1 == size):
-        return lower
-    return lower + 1
-
-
-def _wide_frame_pixels(keypoints: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
-    """Resolve pixel indices when float64 cannot represent every half-pixel edge."""
-    xy = keypoints[:, :2].T
-    if xy.dtype.kind in "iu":
-        # Unsigned centers above the signed index range wrap to negative (outside).
-        return xy.astype(np.intp, copy=False)
-    # Use a private buffer for rounding. The caller rejects out-of-frame indices before mask lookup.
-    fraction = np.array(xy, dtype=np.promote_types(xy.dtype, np.float64), order="C")
-    fraction[~((fraction >= -0.5) & (fraction < 2.0**63))] = -1
-    lower = np.floor(fraction)
-    fraction -= lower
-    pixels = lower.astype(np.intp)
-    last = np.array([shape[1] - 1, shape[0] - 1])[:, None]
-    pixels += (fraction > 0.5) | ((fraction == 0.5) & (pixels != last))
-    return pixels
+def _dropout_pixel_index(value: float, last_edge: float | None) -> int:
+    """Round ties up, except at the outer edge of a known frame."""
+    # Adding 0.5 first would round the float just below 0.5 up to 1.
+    lower = math.floor(value)
+    return lower + (value >= lower + 0.5 and value != last_edge)
 
 
 @handle_empty_array("keypoints")
@@ -654,55 +623,67 @@ def filter_keypoints_in_holes(keypoints: np.ndarray, holes: np.ndarray) -> np.nd
     Args:
         keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 2+).
                                 The first two columns are x and y coordinates.
-        holes (np.ndarray): Integer rectangles [x1, y1, x2, y2] with exclusive upper bounds, shape (num_holes, 4).
+        holes (np.ndarray): Rectangles [x1, y1, x2, y2] of shape (num_holes, 4). Each covers pixel centers
+            in [x1, x2) and [y1, y2), including when the bounds are fractional.
 
     Returns:
         np.ndarray: Array of keypoints that are not inside any hole.
 
     """
+    # An integer center belongs to [a, b) exactly when it belongs to [ceil(a), ceil(b)).
+    if holes.dtype.kind == "f":
+        holes = np.ceil(holes)
     return _filter_keypoints_in_holes(keypoints, holes)
 
 
-def _pixel_bounds(holes: np.ndarray, shape: tuple[int, ...] | None) -> list[list[int]] | np.ndarray:
-    """Keep large grids in NumPy unless they contain frame-relative bounds."""
-    if len(holes) > _DIRECT_LOOP_LIMIT and (shape is None or holes.min() >= 0):
-        return holes
-    bounds: list[list[int]] = holes.tolist()
+def _slice_bounds(holes: np.ndarray, shape: tuple[int, ...] | None) -> list[list[int]]:
+    """Resolve negative slice bounds in a short list of holes."""
+    bounds = holes.tolist()
     if shape is not None:
+        height, width = shape[:2]
         for box in bounds:
             if box[0] < 0 or box[2] < 0:
-                box[0], box[2], _ = slice(box[0], box[2]).indices(shape[1])
+                box[0], box[2], _ = slice(box[0], box[2]).indices(width)
             if box[1] < 0 or box[3] < 0:
-                box[1], box[3], _ = slice(box[1], box[3]).indices(shape[0])
+                box[1], box[3], _ = slice(box[1], box[3]).indices(height)
     return bounds
 
 
 def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tuple[int, ...] | None) -> np.ndarray:
-    """Use integer pixel indices for short lists or edges that cannot represent a half pixel."""
-    height, width = shape[:2] if shape is not None else (None, None)
-    bounds = _pixel_bounds(holes, shape)
+    """Compare integer pixel centers for sparse inputs or large float32 coordinates."""
+    right_edge = bottom_edge = None
+    if shape is not None:
+        right_edge, bottom_edge = shape[1] - 0.5, shape[0] - 0.5
+    # Avoid building a Python list per rectangle on a large grid.
+    grid = len(holes) > _DIRECT_LOOP_LIMIT and (shape is None or holes.min() >= 0)
+    bounds = None if grid else _slice_bounds(holes, shape)
     keep = []
     for px, py in keypoints[:, :2].tolist():
         if not (math.isfinite(px) and math.isfinite(py)):
             keep.append(True)
             continue
-        col = _dropout_pixel_index(px, width)
-        row = _dropout_pixel_index(py, height)
+        col = _dropout_pixel_index(px, right_edge)
+        row = _dropout_pixel_index(py, bottom_edge)
         if shape is not None and (col >= shape[1] or row >= shape[0]):
             keep.append(True)
-        elif isinstance(bounds, np.ndarray):
-            left, top, right, bottom = bounds.T
-            keep.append(not ((left <= col) & (col < right) & (top <= row) & (row < bottom)).any())
+            continue
+        if bounds is None:
+            left, top, right, bottom = holes.T
+            inside = (left <= col) & (col < right) & (top <= row) & (row < bottom)
+            keep.append(not inside.any())
+            continue
+        for left, top, right, bottom in bounds:
+            if left <= col < right and top <= row < bottom:
+                keep.append(False)
+                break
         else:
-            for left, top, right, bottom in bounds:
-                if left <= col < right and top <= row < bottom:
-                    keep.append(False)
-                    break
-            else:
-                keep.append(True)
-    if all(keep):
-        return keypoints.copy()
-    return keypoints[keep] if any(keep) else keypoints[:0].copy()
+            keep.append(True)
+    return keypoints.copy() if all(keep) else _select_keypoints(keypoints, keep)
+
+
+def _select_keypoints(keypoints: np.ndarray, keep: np.ndarray | list[bool]) -> np.ndarray:
+    """Avoid the full copy that compress makes for a strided input."""
+    return keypoints.compress(keep, 0) if keypoints.flags.c_contiguous else keypoints[keep]
 
 
 def _covered_by_holes(xy: np.ndarray, edges: np.ndarray) -> np.ndarray:
@@ -760,8 +741,9 @@ def _filter_keypoints_in_holes(
     lower = edges.item(edges.argmin())
     upper = edges.item(edges.argmax())
     extent = max(shape[:2]) if shape is not None else max(-lower, upper)
-    # Even float32 represents every half pixel below 2**23. Check wider types only for larger extents.
-    if extent >= 2**23 and extent >= 1 << np.finfo(dtype).nmant:
+    if extent >= 2**23 and dtype == np.float32:
+        # Float32 loses half pixels here. Release the grid before comparing integer centers.
+        del edges
         return _filter_sparse_keypoints(keypoints, holes, shape)
 
     xy = keypoints.T[:2].astype(dtype, order="C", copy=False)
@@ -788,9 +770,7 @@ def _filter_keypoints_in_holes(
         covered = _covered_by_holes(xy, edges[:, :block_size])
         for start in range(block_size, len(holes), block_size):
             covered |= _covered_by_holes(xy, edges[:, start : start + block_size])
-    # compress would copy a strided input in full before selecting the visible rows.
-    keep = ~covered
-    return keypoints.compress(keep, 0) if keypoints.flags.c_contiguous else keypoints[keep]
+    return _select_keypoints(keypoints, ~covered)
 
 
 @handle_empty_array("bboxes")
@@ -1096,13 +1076,13 @@ def mask_dropout_bboxes(
     return bboxes[keep_mask]
 
 
-def _visible_mask_pixel(dropout_mask: np.ndarray, px: float, py: float, width: int, height: int) -> bool:
-    """Check the selected integer pixel before indexing, including on virtual masks."""
-    if not (math.isfinite(px) and math.isfinite(py)):
-        return False
-    col = _dropout_pixel_index(px, width)
-    row = _dropout_pixel_index(py, height)
-    return 0 <= col < width and 0 <= row < height and not dropout_mask[row, col]
+def _visible_mask_pixel(dropout_mask: np.ndarray, px: float, py: float, right: float, bottom: float) -> bool:
+    """Reject out-of-frame and non-finite coordinates before indexing the mask."""
+    return (
+        -0.5 <= px <= right
+        and -0.5 <= py <= bottom
+        and not dropout_mask[_dropout_pixel_index(py, bottom), _dropout_pixel_index(px, right)]
+    )
 
 
 @handle_empty_array("keypoints")
@@ -1126,26 +1106,16 @@ def mask_dropout_keypoints(
     height, width = dropout_mask.shape
     if not (width and height):
         return keypoints[:0].copy()
+    if len(keypoints) > _MAX_SPARSE_MASK_POINTS:
+        return _filter_mask_keypoints(keypoints, dropout_mask)
+
+    right, bottom = width - 0.5, height - 0.5
     if len(keypoints) == 1:
         px, py = keypoints[0, :2].tolist()
-        return keypoints.copy() if _visible_mask_pixel(dropout_mask, px, py, width, height) else keypoints[:0].copy()
+        return keypoints.copy() if _visible_mask_pixel(dropout_mask, px, py, right, bottom) else keypoints[:0].copy()
 
-    if len(keypoints) <= _MAX_SPARSE_MASK_POINTS and keypoints.dtype.itemsize <= 8:
-        keep = [_visible_mask_pixel(dropout_mask, px, py, width, height) for px, py in keypoints[:, :2].tolist()]
-        if all(keep):
-            return keypoints.copy()
-        return keypoints[keep] if any(keep) else keypoints[:0].copy()
-
-    if width > _MAX_FLOAT64_EDGE or height > _MAX_FLOAT64_EDGE:
-        cols, rows = _wide_frame_pixels(keypoints, dropout_mask.shape)
-        visible = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
-        if visible.all():
-            visible = dropout_mask[rows, cols] == 0
-        else:
-            visible[visible] = dropout_mask[rows[visible], cols[visible]] == 0
-        return keypoints[visible]
-
-    return _filter_mask_keypoints(keypoints, dropout_mask)
+    keep = [_visible_mask_pixel(dropout_mask, px, py, right, bottom) for px, py in keypoints[:, :2].tolist()]
+    return keypoints.copy() if all(keep) else _select_keypoints(keypoints, keep)
 
 
 def _filter_mask_keypoints(keypoints: np.ndarray, dropout_mask: np.ndarray) -> np.ndarray:
@@ -1153,13 +1123,13 @@ def _filter_mask_keypoints(keypoints: np.ndarray, dropout_mask: np.ndarray) -> n
     height, width = dropout_mask.shape
     # Widen before adding the half pixel. A float32 addition rounds the
     # predecessor of 0.5 up to 1. Keep the original rows untouched.
-    coords = np.array(keypoints[:, :2].T, dtype=np.promote_types(keypoints.dtype, np.float64), order="C")
+    coords = np.array(keypoints[:, :2].T, dtype=np.float64, order="C")
     x, y = coords
-    visible = (x >= -0.5) & (x <= width - 0.5) & (y >= -0.5) & (y <= height - 0.5)
-    all_visible = visible.all()
-    if not all_visible:
+    visible = None
+    if not (coords.min() >= -0.5 and x.max() <= width - 0.5 and y.max() <= height - 0.5):
+        visible = (x >= -0.5) & (x <= width - 0.5) & (y >= -0.5) & (y <= height - 0.5)
         coords = coords[:, visible]
-    if keypoints.dtype == np.float32:
+    if keypoints.dtype.itemsize < coords.dtype.itemsize:
         # All coordinates are now nonnegative after the shift, so casting floors them.
         coords += 0.5
     else:
@@ -1178,10 +1148,10 @@ def _filter_mask_keypoints(keypoints: np.ndarray, dropout_mask: np.ndarray) -> n
     else:
         hidden = dropout_mask[rows, cols]
     keep_mask = np.logical_not(hidden, out=hidden) if hidden.dtype == np.bool_ else hidden == 0
-    if all_visible:
-        return keypoints[keep_mask]
-    visible[visible] = keep_mask
-    return keypoints[visible]
+    if visible is not None:
+        visible[visible] = keep_mask
+        keep_mask = visible
+    return _select_keypoints(keypoints, keep_mask)
 
 
 def label(mask: np.ndarray, return_num: bool = False, connectivity: int = 2) -> np.ndarray | tuple[np.ndarray, int]:

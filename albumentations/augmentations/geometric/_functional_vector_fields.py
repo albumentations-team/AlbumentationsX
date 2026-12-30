@@ -2298,6 +2298,13 @@ def _resolve_elastic_pull_endpoints_2d(
     return shift, resolved
 
 
+def _is_pull_translation_axis_2d(grid: NDArray[np.float32], centers: _Coordinate) -> bool:
+    # A rounded sum can hide a small change in slope at the first
+    # segment. Only an exact translation preserves both outer bounds.
+    translated, error = _two_sum(centers, grid[:1, :1].astype(np.float64))
+    return not error.any() and bool((grid == translated).all())
+
+
 def _push_displacements_through_pull_map_2d(
     sampled: NDArray[np.float32],
     map_x: NDArray[np.float32],
@@ -2320,7 +2327,7 @@ def _push_displacements_through_pull_map_2d(
         height, width = map_x.shape
         x = np.arange(width, dtype=np.float64)[None, :]
         y = np.arange(height, dtype=np.float64)[:, None]
-        if inverse_model is None and (map_x == x + map_x[0, 0]).all() and (map_y == y + map_y[0, 0]).all():
+        if inverse_model is None and _is_pull_translation_axis_2d(map_x, x) and _is_pull_translation_axis_2d(map_y, y):
             displacement = (sampled[..., 0].astype(np.float64), sampled[..., 1].astype(np.float64))
             supported &= _inside_pull_map_2d((x, y), displacement, map_x.shape)
             sampled[~supported] = np.nan

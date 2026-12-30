@@ -461,6 +461,35 @@ def test_subpixel_remap_translation_requires_exact_map_and_support() -> None:
     np.testing.assert_allclose(got[2, 2], (0.25 / 0.875, 0), rtol=0, atol=1e-6)
 
 
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("col", (0, 1))
+@pytest.mark.parametrize("e", (2**-53, 2**-54, 0.0, -(2**-54)))
+def test_subpixel_remap_translation_rounding(e: float, col: int, *, transpose: bool) -> None:
+    # Adding e to 1 and 2 rounds back to those same centers. But the
+    # first segment sends -0.5 to -0.5 + 1.5*e. At the nominal low
+    # edge the target is -0.5 + e for col=0 and -0.5 for col=1.
+    y, x = np.mgrid[:3, :3].astype(np.float32)
+    x[:, 0] = e
+    edge = np.float32(-0.5 - col)
+    for dx, valid in (
+        (np.nextafter(edge, np.float32(-2)), False),
+        (edge, e <= 0),
+        (np.nextafter(edge, np.float32(0)), True),
+        (np.float32(0.25), True),
+        (np.float32(2.75 - col), False),
+    ):
+        field = np.full((3, 3, 2), (dx, 0.25), np.float32)
+        # The distant perturbation forces ordinary inversion without
+        # changing either segment at the target row.
+        for x_corner in (2.0, 2.125):
+            x[0, 2] = x_corner
+            got = _solve_xy(field, x, y, transpose=transpose)[1, col]
+            if valid:
+                np.testing.assert_array_equal(got, (dx, 0.25))
+            else:
+                assert np.isnan(got).all()
+
+
 def _coupled_pull_map() -> tuple[np.ndarray, np.ndarray]:
     y, x = np.mgrid[:7, :9].astype(np.float32)
     return x * (1 + y / 8), y
@@ -2155,6 +2184,41 @@ def _checked_displacement(result: np.ndarray | torch.Tensor, source: np.ndarray 
         assert result.device.type == "cpu"
         return np.moveaxis(result.numpy(), 0, -1)
     return result
+
+
+@pytest.mark.parametrize("tensor", (False, True))
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("col", (0, 1))
+@pytest.mark.parametrize("e", (2**-53, 2**-54, 0.0, -(2**-54)))
+def test_subpixel_route_translation_rounding(
+    monkeypatch: pytest.MonkeyPatch, e: float, col: int, dtype: type[np.generic], *, tensor: bool
+) -> None:
+    y, x = np.mgrid[:3, :3].astype(np.float32)
+    x[:, 0] = e
+    compose = _fixed_piecewise(monkeypatch, x, y)
+    image = np.arange(9, dtype=np.uint8).reshape(3, 3, 1)
+    offset = (-0.5 - col, 0.25)
+    field = np.full((3, 3, 2), offset, dtype=dtype)
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    result = compose(image=image, displacement=source)
+    np.testing.assert_array_equal(result["image"], image)
+    got = _checked_displacement(result["displacement"], source)
+    expected = np.array([offset, offset], dtype=dtype)
+    if e > 0:
+        expected[0] = np.nan
+    np.testing.assert_array_equal(got[1, col : col + 2], expected)
+
+    volume = np.stack((image, image))
+    lifted = np.empty((2, 3, 3, 3), dtype=dtype)
+    lifted[0], lifted[1] = (*offset, 1), (*offset, -2)
+    source = torch.from_numpy(np.moveaxis(lifted, -1, 0)) if tensor else lifted
+    result = compose(volume=volume, displacement3d=source)
+    slices = _checked_displacement(result["displacement3d"], source)
+    np.testing.assert_array_equal(slices[:, 1, col + 1], [(*offset, 1), (*offset, -2)])
+    if e > 0:
+        assert np.isnan(slices[:, 1, col]).all()
+    else:
+        np.testing.assert_array_equal(slices[:, 1, col], [(*offset, 1), (*offset, -2)])
 
 
 _CANCELLATION_CORNERS = {

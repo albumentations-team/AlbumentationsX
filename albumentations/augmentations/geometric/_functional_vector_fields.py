@@ -1693,12 +1693,15 @@ def _pull_cell_contains_target_2d(
     left, top, cx, cy = cells
     right_edge, bottom_edge = _extend_pull_corners_2d(cells, map_x.shape)
     convex, turns, sides = _pull_quad_geometry_2d((cx, cy), target)
-    # The scale only selects which products to recompute. Never widen the domain
-    # by a tolerance, even when the computed product appears to be exactly zero.
     scale_x = np.max(np.abs(cx), axis=0)
     scale_y = np.max(np.abs(cy), axis=0)
+    # Residual expansions omit nonfinite samples on supported seams. Their
+    # refined turns cannot certify a rectangle that needs the missing corner.
+    complete = np.isfinite(scale_x) & np.isfinite(scale_y)
+    convex &= complete
+    # Roundoff selects products to recompute without widening the domain.
     eps = 64 * np.finfo(np.float64).eps
-    uncertain = np.min(np.abs(turns), axis=0) <= eps * scale_x * scale_y
+    uncertain = complete & (np.min(np.abs(turns), axis=0) <= eps * scale_x * scale_y)
     if uncertain.any():
         precise = _pull_cell_turns_2d(maps, left[uncertain], top[uncertain])
         turns[:, uncertain] = precise
@@ -1725,7 +1728,7 @@ def _pull_cell_contains_target_2d(
             (target[0][verify], target[1][verify]),
             repeated_only=~exact[verify],
         )
-    local = ~convex & ~exact & ~accepted & np.isfinite(turns).all(axis=0)
+    local = complete & ~convex & ~exact & ~accepted
     if local.any():
         accepted[local] = _inside_local_pull_quad_2d(
             maps,

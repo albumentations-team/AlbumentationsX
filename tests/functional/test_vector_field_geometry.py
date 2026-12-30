@@ -2201,6 +2201,71 @@ def _fixed_piecewise(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, y: np.ndarr
     return A.Compose([transform], seed=137)
 
 
+def _nonfinite_corner_inputs(case: str, t: float, corner: float) -> tuple[np.ndarray, np.ndarray]:
+    size = 6 if case == "rising" else 4
+    grid = np.full((size, size, 2), np.nan, dtype=np.float32)
+    field = np.full_like(grid, np.nan)
+    if case == "vertex":
+        # The complete cell maps (x, y) to (x - txy, y - txy). On its diagonal the maximum is 1 - t.
+        # The two outgoing segments meet the diagonal only at the shared vertex.
+        grid[0, 0], grid[0, 1], grid[1, 0] = (0, 0), (1, 0), (0, 1)
+        grid[1, 1], grid[1, 2], grid[2, 1], grid[2, 2] = (1 - t, 1 - t), (2, 1.25), (1.25, 2), (corner, 1.5)
+        field[0, 0] = (1, 1)
+    else:
+        # Both initial shifts are (0.5, 0). With a missing corner, only X = Y reaches the target X.
+        # A positive t moves the target off it by less than the residual limit.
+        grid[1, 1], grid[1, 2] = (2, 2), (3, 3)
+        if case == "rising":
+            grid[2, 1], grid[2, 2], grid[1, 0], grid[0, 1] = (2, 5), (corner, 4), (1, 1 - 4 * t), (2, -1)
+            field[2, 2] = (0.5, 0.5 + t)
+        else:
+            grid[2, 1], grid[2, 2], grid[1, 0], grid[0, 1] = (2, 1), (corner, 2), (1 + 6 * t, 1 + 4 * t), (2, 3)
+            field[2, 2] = (0.5 - 1.5 * t, 0.5 - t)
+    return grid, field
+
+
+@pytest.mark.parametrize("case", ("falling", "rising", "vertex"))
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(
+    ("t", "corner"), ((2**-11, np.inf), (2**-11, -np.inf), (2**-11, np.nan), (0, np.inf), (2**-11, 0))
+)
+def test_subpixel_remap_inverse_cell_nonfinite_corner(
+    monkeypatch: pytest.MonkeyPatch, case: str, transpose: bool, t: float, corner: float
+) -> None:
+    grid, field = _nonfinite_corner_inputs(case, t, corner)
+    origin, source = (0, 0) if case == "vertex" else (1, 2)
+    expected = np.array((1, 1) if case == "vertex" else (0.5, 0), dtype=np.float32)
+    if t and not np.isfinite(corner):
+        expected[:] = np.nan
+    if transpose:
+        grid, field = grid.transpose(1, 0, 2)[..., ::-1], field.transpose(1, 0, 2)[..., ::-1]
+        expected = expected[::-1]
+    direct = _solve_xy(field, grid[..., 0], grid[..., 1])
+
+    # Mix the same query with a disjoint identity patch containing exact and fractional hits.
+    padding = ((0, 3), (0, 3), (0, 0))
+    grid = np.pad(grid, padding, constant_values=np.nan)
+    field = np.pad(field, padding, constant_values=np.nan)
+    size = len(grid)
+    y, x = np.mgrid[size - 3 : size, size - 3 : size]
+    grid[-3:, -3:] = np.stack((x, y), axis=-1)
+    field[-3:, -3:] = (0.25, -0.25)
+    field[-2, -2] = 0
+    compose = _fixed_piecewise(monkeypatch, grid[..., 0], grid[..., 1])
+    image = np.zeros((size, size, 1), dtype=np.uint8)
+    mixed = compose(image=image, displacement=field)["displacement"]
+    lifted = np.full((2, size, size, 3), np.nan, dtype=np.float32)
+    lifted[0, source, source] = (*field[source, source], 1)
+    lifted[1, source, source] = (0, 0, -2)
+    slices = compose(volume=np.stack((image, image)), displacement3d=lifted)["displacement3d"]
+
+    np.testing.assert_array_equal(mixed[-2:, -2:], field[-2:, -2:])
+    np.testing.assert_array_equal(slices[1, origin, origin], (0, 0, -2))
+    np.testing.assert_array_equal(direct[origin, origin], expected)
+    np.testing.assert_array_equal(mixed[origin, origin], expected)
+    np.testing.assert_array_equal(slices[0, origin, origin], (*expected, 1 if np.isfinite(expected[0]) else np.nan))
+
+
 def _checked_displacement(result: np.ndarray | torch.Tensor, source: np.ndarray | torch.Tensor) -> np.ndarray:
     assert type(result) is type(source)
     assert result.shape == source.shape

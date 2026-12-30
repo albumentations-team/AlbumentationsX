@@ -2004,6 +2004,9 @@ class Compose(BaseCompose, HubMixin):
         self._requested_instance_binding = None if requested_binding is None else tuple(sorted(set(requested_binding)))
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
+        if self._frame_binding is not None and self._adds_instances:
+            # Pasted instances have no frame to belong to, so their annotations cannot be split per frame.
+            raise ValueError("transforms that add instances cannot use frame_binding")
 
         self._shared_label_fields = self._find_shared_label_fields()
         self.add_targets(additional_targets)

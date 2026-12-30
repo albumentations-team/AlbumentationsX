@@ -1197,13 +1197,23 @@ def test_dropout_visibility_mask_cells(dtype: type[np.floating], transpose: bool
         np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(inside, support), expected, strict=True)
 
 
-def test_dropout_visibility_mask_cells_preserve_last_integer_center() -> None:
-    # In float16 the edge at 1024.5 would round down to the last center.
-    mask = np.zeros((1, 1025), dtype=bool)
-    mask[0, -1] = True
-    points = np.array([[1023, 0], [1024, 0]], dtype=np.float16)
+@pytest.mark.parametrize("width", [1025, 1026])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_mask_cells_preserve_last_integer_center(width: int, transpose: bool) -> None:
+    # In float16, 1024.5 rounds to 1024. An extra column prevents clamping from hiding a step to 1025.
+    mask = np.zeros((2, width), dtype=bool)
+    mask[0, 1024] = True
+    points = np.array([[1023, 0], [1023.5, 0], [1024, 0], [1024, 0.5], [1024, 1.5]], dtype=np.float16)
+    if transpose:
+        mask = mask.T
+        points = points[:, ::-1]
 
-    np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, mask), points[:1])
+    sparse = fdropout.mask_dropout_keypoints(points, mask)
+    np.testing.assert_array_equal(sparse, points[[0, 3, 4]], strict=True)
+
+    # Four copies cross the 16-point limit for the sparse lookup.
+    dense = fdropout.mask_dropout_keypoints(np.tile(points, (4, 1)), mask)
+    np.testing.assert_array_equal(dense, np.tile(sparse, (4, 1)), strict=True)
 
 
 @pytest.mark.skipif(np.intp(0).itemsize < 8, reason="Virtual frame requires 64-bit indexing")

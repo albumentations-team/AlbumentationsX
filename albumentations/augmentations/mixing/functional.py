@@ -821,7 +821,12 @@ def _preprocess_item_annotations(
         if field in item:
             temp_data[field] = item[field]
 
-    processor.preprocess(temp_data)
+    # With `frame_binding` the processor reads labels from the frames; a donor brings its own.
+    frame_labels, processor.label_data = processor.label_data, None
+    try:
+        processor.preprocess(temp_data)
+    finally:
+        processor.label_data = frame_labels
     return temp_data.get(data_key)
 
 
@@ -1359,6 +1364,9 @@ def _remap_one_mosaic_cell_instance_ids(
         bbox_id_idx,
         kp_id_idx,
     )
+    # Without bbox IDs the mask rows are the instances, also those that have no keypoint.
+    if not need_bbox_remap and (masks := cell.get("masks")) is not None:
+        local_ids.update(range(len(masks)))
     local_to_global = {lid: global_next + idx for idx, lid in enumerate(sorted(local_ids))}
     next_global = global_next + len(local_to_global)
 

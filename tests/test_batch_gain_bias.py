@@ -697,11 +697,13 @@ def test_cpu_odd_storage_offsets(mode: str, dtype: torch.dtype) -> None:
         assert torch.equal(parameters, before_parameters)
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(("mode", "channels"), [("rgb", 3), ("image", 3), ("channel", 1), ("channel", 3)])
 @pytest.mark.parametrize("mixed", [False, True])
-def test_cpu_byte_identity_rows_avoid_promotion(mode: str, mixed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    images = torch._neg_view(-_images(torch.uint8)).expand(3, -1, -1, -1).transpose(2, 3)
-    fields = torch.full((3,) if mode == "image" else (3, 3), 0.5 / 255 if mode == "rgb" else 1.0)
+def test_cpu_byte_identity_rows_avoid_promotion(
+    mode: str, channels: int, mixed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    images = torch._neg_view(-_images(torch.uint8, channels)).expand(3, -1, -1, -1).transpose(2, 3)
+    fields = torch.full((3,) if mode == "image" else (3, channels), 0.5 / 255 if mode == "rgb" else 1.0)
     expected = images.clone()
     if mixed:
         fields[1] = 1 if mode == "rgb" else 0
@@ -715,7 +717,7 @@ def test_cpu_byte_identity_rows_avoid_promotion(mode: str, mixed: bool, monkeypa
         return copy(destination, source)
 
     monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
-    result = _apply(mode, images, _plan(mode, fields))
+    result = _apply(mode, images, _plan(mode, torch._neg_view(-fields)))
     assert promoted == ([images[0].numel()] if mixed else [])
     assert result.is_contiguous() and result.data_ptr() != images.data_ptr()
     assert torch.equal(result, expected)

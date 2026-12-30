@@ -315,10 +315,10 @@ def _active_byte_rows(controls: torch.Tensor, *, shift: bool) -> list[bool] | No
         or is_in_torch_dispatch_mode()
     ):
         return None
-    active = controls != (0 if shift else 1)
-    if active.ndim > 1:
-        active = active.any(dim=1)
-    return active.tolist()
+    # A single gain per row needs no reduction, including per-channel plans for grayscale images.
+    if controls.ndim == 1 or controls.size(1) == 1:
+        return [gain != 1.0 for gain in controls.flatten().tolist()]
+    return (controls != (0 if shift else 1)).any(dim=1).tolist()
 
 
 def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:

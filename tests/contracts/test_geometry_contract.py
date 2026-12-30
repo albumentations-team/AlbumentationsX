@@ -7,6 +7,7 @@ import torch
 
 import albumentations as A
 from albumentations.augmentations.geometric import _functional_images
+from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.core.transform_params import SampledParams, SampledParamsError
 from tests.helpers import obb_corners_equivalent
 
@@ -523,15 +524,14 @@ def test_grid_elastic_shares_cell_matrices_across_targets(mocker, legacy_replay)
     assert fit_matrix.call_count == 4
 
 
-def test_grid_elastic_recovers_cells_without_a_homography():
+def test_grid_elastic_maps_a_collinear_cell_as_its_remaining_triangle():
     image = np.arange(1, 65, dtype=np.uint8).reshape(8, 8)
-    mask = np.zeros_like(image)
-    mask[2:6, 2:6] = 3
-    data = {"image": image, "mask": mask, "keypoints": _rows([(4, 4)])}
+    data = {"image": image, "keypoints": _rows([(0, 4), (6, 2)])}
     pipeline = A.ReplayCompose(
         [A.GridElasticDeform((2, 2), 2, interpolation=cv2.INTER_NEAREST)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
     )
+    # Three destination corners lie on the top edge. The second cell has no source area.
     mesh = np.array(
         [
             [0, 0, 8, 8, 0, 0, 8, 0, 4, 0, 0, 8],
@@ -542,9 +542,51 @@ def test_grid_elastic_recovers_cells_without_a_homography():
 
     result = _replay_with_params(pipeline, data, {"generated_mesh": mesh, "shape": (8, 8, 1)})
 
-    np.testing.assert_array_equal(result["image"], image)
-    np.testing.assert_array_equal(result["mask"], mask)
-    np.testing.assert_array_equal(result["keypoints"], [[4, 4]])
+    rows, cols = np.indices(image.shape)
+    assert not result["image"][cols > 5 - rows // 2].any()
+    assert set(np.unique(result["image"][result["image"] > 0])) <= set(image.ravel().tolist())
+    # The lower-left source triangle (0, 0), (8, 8), (0, 8) lands on (0, 0), (4, 0), (0, 8).
+    np.testing.assert_allclose(result["keypoints"][0], (0, 4), atol=1e-6)
+    # The other triangle is flat on the top edge.
+    assert result["keypoints"][1][1] == 0
+
+
+@pytest.mark.parametrize(
+    ("grid", "magnitude", "side"),
+    [
+        pytest.param((4, 4), 40, 224, id="concave"),
+        pytest.param((10, 10), 10, 100, id="collinear"),
+        pytest.param((8, 8), 8, 64, id="folded"),
+    ],
+)
+def test_grid_elastic_covers_the_frame_with_any_cell_shape(grid, magnitude, side):
+    ones = np.ones((side, side), dtype=np.uint8)
+    pipeline = A.Compose([A.GridElasticDeform(grid, magnitude, p=1)], seed=137, strict=True)
+
+    for _ in range(50):
+        result = pipeline(image=ones, mask=ones)
+
+        np.testing.assert_array_equal(result["mask"], ones)
+        np.testing.assert_array_equal(result["image"], ones)
+
+
+@pytest.mark.parametrize("reflex", range(4))
+@pytest.mark.parametrize("turned", [False, True], ids=["straight", "reflex"])
+def test_grid_elastic_split_cell_keeps_keypoints_with_pixels(reflex, turned):
+    corners = np.array([(0, 0), (40, 0), (40, 40), (0, 40)], dtype=np.float32)
+    destination = corners.copy()
+    # Pull one corner to the other diagonal (straight) or past it (reflex).
+    destination[reflex] += (np.array((20, 20)) - corners[reflex]) * (1.5 if turned else 1)
+    mesh = np.array([[0, 0, 40, 40, *destination.ravel()]], dtype=np.float32)
+    points = np.array([(10, 6), (30, 12), (28, 34), (8, 27)], dtype=np.float32)
+    image = np.zeros((40, 40), dtype=np.uint8)
+    for value, (x, y) in enumerate(points.astype(int), start=1):
+        image[y - 2 : y + 3, x - 2 : x + 3] = value * 50
+
+    warped = fgeometric.distort_image(image, mesh, cv2.INTER_NEAREST)
+    moved = fgeometric.distort_image_keypoints(points, mesh, image.shape)
+
+    np.testing.assert_array_equal([warped[y, x] for x, y in np.rint(moved).astype(int)], [50, 100, 150, 200])
 
 
 def test_grid_elastic_warps_bbox_masks_on_wide_images():
@@ -721,3 +763,55 @@ def test_crop_removes_all_annotations_and_label_fields(bbox_type, check_each_tra
     assert result["box_labels"] == []
     assert len(result["box_scores"]) == 0
     assert result["point_labels"] == []
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"rotate": (10, 10)},
+        {"rotate": (-42, -42)},
+        {"scale": (0.5, 0.5)},
+        {"scale": (1.3, 0.7)},
+        {"shear": {"x": (14, 14), "y": (0, 0)}},
+        {"rotate": (27, 27), "scale": (0.8, 0.8), "shear": (5, 5), "translate_px": (7, 7)},
+    ],
+)
+@pytest.mark.parametrize("shape", [(64, 64), (101, 77)])
+def test_affine_fit_output_boxes_follow_transformed_corners(shape, params):
+    corners = np.array([[20, 30], [29, 30], [29, 39], [20, 39]], dtype=np.float32)
+    transform = A.Compose(
+        [A.Affine(**params, fit_output=True, p=1)],
+        bbox_params=A.BboxParams(coord_format="pascal_voc"),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+
+    result = transform(
+        image=np.zeros((*shape, 1), np.uint8),
+        bboxes=np.array([[20, 30, 29, 39]], dtype=np.float32),
+        keypoints=corners - 0.5,
+    )
+
+    moved = result["keypoints"] + 0.5
+    np.testing.assert_allclose(result["bboxes"][0], [*moved.min(axis=0), *moved.max(axis=0)], atol=1e-4)
+
+
+@pytest.mark.parametrize(("angle", "turns"), [(0, 0), (90, 1), (180, 2), (270, 3)])
+def test_affine_fit_output_right_angles_keep_every_pixel(angle, turns):
+    image = np.random.default_rng(137).integers(0, 256, (64, 95, 3), np.uint8)
+
+    result = A.Compose([A.Affine(rotate=(angle, angle), fit_output=True, p=1)])(image=image)
+
+    np.testing.assert_array_equal(result["image"], np.rot90(image, turns))
+
+
+def test_affine_fit_output_grows_for_a_fraction_of_a_pixel():
+    transform = A.Compose(
+        [A.Affine(scale=(1.00001, 1.00001), fit_output=True, p=1)],
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+    )
+
+    result = transform(image=np.zeros((64, 64, 1), np.uint8), keypoints=np.array([[-0.5, 20]], np.float32))
+
+    assert result["image"].shape == (65, 65, 1)
+    assert len(result["keypoints"]) == 1

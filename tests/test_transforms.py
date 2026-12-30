@@ -271,7 +271,8 @@ def test_pipeline_runs_in_spawned_worker():
     """One real spawn round trip covers unpickling and executing a pipeline in a fresh interpreter."""
     pipeline = A.Compose([A.Affine(rotate=(-30, 30), p=1)], strict=True)
     with multiprocessing.get_context("spawn").Pool(1) as pool:
-        actual = pool.map(_spawned_call, [(pipeline, SQUARE_UINT8_IMAGE, 137)])[0]
+        # A worker that dies loses its task, and `Pool.map` then waits forever.
+        actual = pool.map_async(_spawned_call, [(pipeline, SQUARE_UINT8_IMAGE, 137)]).get(timeout=120)[0]
 
     np.testing.assert_array_equal(actual, pipeline(image=SQUARE_UINT8_IMAGE, invocation_seed=137)["image"])
 

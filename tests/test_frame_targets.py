@@ -4,6 +4,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
 import albumentations as A
 
@@ -174,15 +175,6 @@ def test_grayscale_target_takes_a_two_dimensional_donor(transform: Any, extra: d
     assert (result["image"] != gray).any()
 
 
-@pytest.mark.parametrize("annotations", ["masks", "frame_annotations"])
-@pytest.mark.parametrize(
-    "transform", [lambda: A.Mosaic(p=1), lambda: A.CopyAndPaste(p=1)], ids=["mosaic", "copy_paste"]
-)
-def test_instance_adding_transforms_reject_frame_binding(transform: Any, annotations: str) -> None:
-    with pytest.raises(ValueError, match="add instances"):
-        A.Compose([A.OneOf([transform()])], frame_binding=["images", annotations])
-
-
 @pytest.mark.parametrize("other", ["images", "alias"])
 @pytest.mark.parametrize(
     ("transform", "extra"),
@@ -267,3 +259,340 @@ def test_mosaic_alias_named_like_a_frame_keeps_its_own_pixels() -> None:
     np.testing.assert_array_equal(result["images"][0], result["image"], strict=True)
     direct = _run(_mosaic, {"mosaic_metadata": [{**DONOR, "image": alias_donor}]}, image=alias, mask=MASK)
     np.testing.assert_array_equal(result["images:0"], direct["image"], strict=True)
+
+
+def _rectangle_mask(top: int, left: int, height: int, width: int) -> np.ndarray:
+    mask = np.zeros((24, 32), dtype=np.uint8)
+    mask[top : top + height, left : left + width] = 1
+    return mask
+
+
+# Rectangles (top, left, height, width) per frame: different counts and positions, so occlusion and crops differ.
+OBJECTS = [[(1, 1, 10, 12), (12, 16, 10, 14)], [(4, 6, 16, 18)], []]
+BOUND_DONOR = {
+    **DONOR,
+    "semantic_mask": DONOR_MASK * 7,
+    "mask": DONOR_MASK,
+    "bbox_labels": {"classes": "donor"},
+    "keypoints": np.array([[6, 5]], dtype=np.float32),
+    "keypoint_labels": {"joints": ["tip"]},
+}
+MOSAIC_DONOR = {
+    "image": DONOR["image"],
+    "mask": DONOR_MASK * 7,
+    "masks": DONOR_MASK[None],
+    "bboxes": np.array([[3, 2, 13, 10]], dtype=np.float32),
+    "bbox_labels": {"classes": ["donor"]},
+    "keypoints": np.array([[6, 5]], dtype=np.float32),
+    "keypoint_labels": {"joints": ["tip"]},
+}
+
+
+def _processors() -> dict[str, Any]:
+    return {
+        "bbox_params": A.BboxParams(coord_format="pascal_voc", label_fields=["classes"]),
+        "keypoint_params": A.KeypointParams(coord_format="xy", label_fields=["joints"]),
+    }
+
+
+def _annotations(frame: int) -> dict[str, Any]:
+    objects = OBJECTS[frame]
+    masks = [_rectangle_mask(*item) for item in objects]
+    return {
+        "masks": np.stack(masks) if masks else np.zeros((0, 24, 32), dtype=np.uint8),
+        "bboxes": np.array(
+            [(left, top, left + width, top + height) for top, left, height, width in objects],
+            dtype=np.float32,
+        ).reshape(-1, 4),
+        "classes": [f"object{frame}{index}" for index in range(len(objects))],
+        "keypoints": np.array(
+            [(left + 1, top + 1) for top, left, _, _ in objects],
+            dtype=np.float32,
+        ).reshape(-1, 2),
+        "joints": [f"joint{frame}{index}" for index in range(len(objects))],
+    }
+
+
+def _instances(frame: int) -> list[dict[str, Any]]:
+    data = _annotations(frame)
+    return [
+        {
+            "mask": data["masks"][index],
+            "bbox": data["bboxes"][index],
+            "bbox_labels": {"classes": data["classes"][index]},
+            "keypoints": data["keypoints"][index : index + 1],
+            "keypoint_labels": {"joints": data["joints"][index : index + 1]},
+        }
+        for index in range(len(data["masks"]))
+    ]
+
+
+def _assert_same(actual: Any, expected: Any, path: str) -> None:
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys(), path
+        for key in expected:
+            _assert_same(actual[key], expected[key], f"{path}.{key}")
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected), path
+        for index, (left, right) in enumerate(zip(actual, expected, strict=True)):
+            _assert_same(left, right, f"{path}[{index}]")
+    elif isinstance(expected, np.ndarray):
+        np.testing.assert_array_equal(actual, expected, err_msg=path, strict=True)
+    else:
+        assert actual == expected, path
+
+
+def _mixing_cases() -> list[Any]:
+    return [
+        pytest.param(
+            lambda: A.Mosaic(grid_yx=(2, 2), target_size=(24, 32), cell_shape=(20, 24), p=1),
+            {"mosaic_metadata": [MOSAIC_DONOR]},
+            id="mosaic",
+        ),
+        pytest.param(lambda: A.CopyAndPaste(p=1), {"copy_paste_metadata": [BOUND_DONOR]}, id="copy_paste"),
+    ]
+
+
+@pytest.mark.parametrize("seed", [1, 137])
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_each_annotated_frame_matches_the_single_image_route(
+    transform: Any,
+    extra: dict[str, Any],
+    seed: int,
+) -> None:
+    def pipeline(**kwargs: Any) -> A.Compose:
+        return A.Compose([transform()], seed=seed, **_processors(), **kwargs)
+
+    frames = [{**_annotations(index), "mask": MASK * (index + 1)} for index in range(len(FRAMES))]
+
+    result = pipeline(frame_binding=["images", "frame_annotations"])(
+        images=FRAMES.copy(),
+        frame_annotations=frames,
+        **extra,
+    )
+
+    for index, frame in enumerate(FRAMES):
+        expected = pipeline()(image=frame.copy(), **_annotations(index), mask=MASK * (index + 1), **extra)
+        for key in extra:
+            del expected[key]
+        np.testing.assert_array_equal(result["images"][index], expected.pop("image"), strict=True)
+        _assert_same(result["frame_annotations"][index], expected, f"frame {index}")
+
+
+@pytest.mark.parametrize("seed", [1, 137])
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_each_frame_of_instances_matches_the_single_image_route(
+    transform: Any,
+    extra: dict[str, Any],
+    seed: int,
+) -> None:
+    def pipeline(**kwargs: Any) -> A.Compose:
+        return A.Compose(
+            [transform()],
+            seed=seed,
+            instance_binding=["masks", "bboxes", "keypoints"],
+            **_processors(),
+            **kwargs,
+        )
+
+    result = pipeline(frame_binding=["images", "frame_annotations"])(
+        images=FRAMES[:2].copy(),
+        frame_annotations=[{"instances": _instances(index)} for index in range(2)],
+        **extra,
+    )
+
+    for index, frame in enumerate(FRAMES[:2]):
+        expected = pipeline()(image=frame.copy(), instances=_instances(index), **extra)
+        np.testing.assert_array_equal(result["images"][index], expected["image"], strict=True)
+        _assert_same(result["frame_annotations"][index]["instances"], expected["instances"], f"frame {index}")
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_each_frame_mask_matches_the_single_mask_route(transform: Any, extra: dict[str, Any]) -> None:
+    masks = np.stack((MASK, MASK * 3, np.zeros_like(MASK)))
+
+    result = A.Compose([transform()], frame_binding=["images", "masks"], seed=137)(
+        images=FRAMES.copy(),
+        masks=masks.copy(),
+        **extra,
+    )
+
+    for index, frame in enumerate(FRAMES):
+        expected = A.Compose([transform()], seed=137)(image=frame.copy(), mask=masks[index].copy(), **extra)
+        np.testing.assert_array_equal(result["images"][index], expected["image"], strict=True)
+        np.testing.assert_array_equal(result["masks"][index], expected["mask"], strict=True)
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_mixing_replays_and_feeds_later_transforms(transform: Any, extra: dict[str, Any]) -> None:
+    pipeline = A.ReplayCompose(
+        [transform(), A.HorizontalFlip(p=1), A.UniformTemporalSubsample(num_frames=2, p=1)],
+        frame_binding=["images", "frame_annotations"],
+        instance_binding=["masks", "bboxes", "keypoints"],
+        seed=137,
+        **_processors(),
+    )
+
+    def sample() -> dict[str, Any]:
+        return {
+            "images": FRAMES.copy(),
+            "frame_annotations": [{"instances": _instances(index)} for index in range(len(FRAMES))],
+            **extra,
+        }
+
+    first = pipeline(**sample())
+    replayed = A.ReplayCompose.replay(first["replay"], **sample())
+
+    np.testing.assert_array_equal(replayed["images"], first["images"], strict=True)
+    _assert_same(replayed["frame_annotations"], first["frame_annotations"], "frame_annotations")
+    assert len(first["frame_annotations"]) == 2
+    for frame in first["frame_annotations"]:
+        assert frame["instances"]
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_instances_bound_without_bboxes_keep_pasted_instances_and_their_keypoints(
+    transform: Any,
+    extra: dict[str, Any],
+) -> None:
+    def pipeline(**kwargs: Any) -> A.Compose:
+        return A.Compose(
+            [transform()],
+            seed=137,
+            instance_binding=["masks", "keypoints"],
+            keypoint_params=A.KeypointParams(coord_format="xy"),
+            **kwargs,
+        )
+
+    def instances(frame: int) -> list[dict[str, Any]]:
+        data = _annotations(frame)
+        # The first instance has no keypoint, so keypoint rows and mask rows are numbered differently.
+        return [
+            {"mask": mask, "keypoints": data["keypoints"][index : index + 1] if index else data["keypoints"][:0]}
+            for index, mask in enumerate(data["masks"])
+        ]
+
+    metadata = {key: [{**donor, "masks": donor["mask"][None] > 0} for donor in value] for key, value in extra.items()}
+    result = pipeline(frame_binding=["images", "frame_annotations"])(
+        images=FRAMES[:2].copy(),
+        frame_annotations=[{"instances": instances(index)} for index in range(2)],
+        **extra,
+    )
+
+    for index, frame in enumerate(FRAMES[:2]):
+        expected = pipeline()(image=frame.copy(), instances=instances(index), **metadata)["instances"]
+        _assert_same(result["frame_annotations"][index]["instances"], expected, f"frame {index}")
+        for instance in expected:
+            for x, y in instance["keypoints"]:
+                assert instance["mask"][int(y), int(x)], "keypoint left its instance mask"
+    assert any(len(instance["keypoints"]) for instance in expected)
+    if "copy_paste_metadata" in extra:
+        assert len(expected) == len(instances(1)) + 1
+
+
+def test_mosaic_ignores_donor_boxes_without_bbox_params() -> None:
+    result = A.Compose([_mosaic()], seed=137)(image=FRAMES[0].copy(), mosaic_metadata=[MOSAIC_DONOR])
+
+    assert result["image"].shape == (24, 32, 3)
+
+
+@pytest.mark.filterwarnings("ignore:CopyAndPaste received a `mask` target")
+@pytest.mark.parametrize("binding", ["masks", "frame_annotations"])
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_semantic_mask_aliases_match_the_single_image_route(
+    transform: Any,
+    extra: dict[str, Any],
+    binding: str,
+) -> None:
+    alias_target = "masks" if binding == "masks" else "mask"
+    if "mosaic_metadata" in extra:
+        extra = {"mosaic_metadata": [{**donor, "aux": donor["mask"] * 3} for donor in extra["mosaic_metadata"]]}
+    masks = np.stack((MASK, MASK * 2, MASK * 4))
+    pipeline = A.Compose(
+        [transform()],
+        frame_binding=["images", binding],
+        additional_targets={"aux": alias_target},
+        seed=137,
+    )
+    bound = (
+        {"masks": masks.copy(), "aux": masks * 5}
+        if binding == "masks"
+        else {"frame_annotations": [{"mask": mask.copy(), "aux": mask * 5} for mask in masks]}
+    )
+
+    result = pipeline(images=FRAMES.copy(), **bound, **extra)
+
+    for index, frame in enumerate(FRAMES):
+        expected = A.Compose([transform()], additional_targets={"aux": "mask"}, seed=137)(
+            image=frame.copy(),
+            mask=masks[index].copy(),
+            aux=masks[index] * 5,
+            **extra,
+        )
+        for name, output in (("mask", "masks"), ("aux", "aux")):
+            actual = result[output][index] if binding == "masks" else result["frame_annotations"][index][name]
+            np.testing.assert_array_equal(actual, expected[name], strict=True)
+
+
+@pytest.mark.parametrize("binding", ["masks", "frame_annotations"])
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_mixing_accepts_tensors(transform: Any, extra: dict[str, Any], binding: str) -> None:
+    images = torch.from_numpy(FRAMES.copy()).permute(0, 3, 1, 2)
+    masks = torch.from_numpy(np.stack((MASK, MASK * 2, MASK * 4)))
+    bound = (
+        {"masks": masks}
+        if binding == "masks"
+        else {"frame_annotations": [{"mask": mask, "masks": mask[None]} for mask in masks]}
+    )
+    pipeline = A.Compose([transform()], frame_binding=["images", binding], seed=137)
+
+    result = pipeline(images=images, **bound, **extra)
+    arrays = A.Compose([transform()], frame_binding=["images", binding], seed=137)(
+        images=FRAMES.copy(),
+        **(
+            {"masks": masks.numpy().copy()}
+            if binding == "masks"
+            else {"frame_annotations": [{"mask": mask.numpy(), "masks": mask.numpy()[None]} for mask in masks]}
+        ),
+        **extra,
+    )
+
+    np.testing.assert_array_equal(result["images"].permute(0, 2, 3, 1).numpy(), arrays["images"], strict=True)
+    if binding == "masks":
+        np.testing.assert_array_equal(result["masks"].numpy(), arrays["masks"], strict=True)
+    else:
+        for actual, expected in zip(result["frame_annotations"], arrays["frame_annotations"], strict=True):
+            for name in ("mask", "masks"):
+                np.testing.assert_array_equal(actual[name].numpy(), expected[name], strict=True)
+
+
+@pytest.mark.filterwarnings("ignore:CopyAndPaste received a `mask` target")
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_frames_given_only_some_targets_match_the_single_image_route(
+    transform: Any,
+    extra: dict[str, Any],
+) -> None:
+    keypoints = np.array([[2, 2]], dtype=np.float32)
+    frames = [
+        {},
+        {"bboxes": np.zeros((0, 4), dtype=np.float32), "classes": []},
+        {"masks": np.zeros((0, 24, 32), dtype=np.uint8)},
+        {"keypoints": keypoints, "joints": ["only"], "mask": MASK},
+    ]
+    images = np.concatenate((FRAMES, FRAMES[:1]))
+
+    result = A.Compose([transform()], frame_binding=["images", "frame_annotations"], seed=137, **_processors())(
+        images=images.copy(),
+        frame_annotations=frames,
+        **extra,
+    )
+
+    for index, frame in enumerate(frames):
+        processors = {
+            name: params
+            for name, params in _processors().items()
+            if ("bboxes" if name == "bbox_params" else "keypoints") in frame
+        }
+        expected = A.Compose([transform()], seed=137, **processors)(image=images[index].copy(), **frame, **extra)
+        np.testing.assert_array_equal(result["images"][index], expected["image"], strict=True)
+        _assert_same(result["frame_annotations"][index], {key: expected[key] for key in frame}, f"frame {index}")

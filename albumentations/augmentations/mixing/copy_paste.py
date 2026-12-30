@@ -1,14 +1,17 @@
 """CopyAndPaste mixing transform."""
 
 from collections.abc import Sequence
+from functools import partial
 from typing import Annotated, Any, Literal, cast
 
 from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_storage
 from numpy.typing import NDArray
 
+from albumentations.core.binding import TargetResult
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetSet
 
+from ._frames import BoundFrames, bound_frames, join_coordinates, join_instance_masks, mask_target_params
 from ._transforms_shared import (
     _BBOX_INSTANCE_ID,
     _KP_INSTANCE_ID,
@@ -123,6 +126,10 @@ class CopyAndPaste(DualTransform):
     Targets:
         image, images, mask, masks, bboxes, keypoints
 
+    Frame binding:
+        With `Compose(frame_binding=...)` the donors and their placement are sampled once. Each frame's annotations
+        are occluded as in a single-image call, and the donor annotations are repeated into every frame.
+
     Boxes vs instance masks:
         Boxes are recomputed from `masks`, so a pipeline without `masks` keeps primary boxes as given.
         Without `instance_binding`, box `i` belongs to mask `i`, and boxes are recomputed only when there is
@@ -199,6 +206,7 @@ class CopyAndPaste(DualTransform):
     _targets = (Targets.IMAGE, Targets.IMAGES, Targets.MASK, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
     _skip_when_vector_fields_present = True
     _adds_instances = True
+    _runtime_generated_params = frozenset({"frame_ids", "instance_ids", "instance_frame_ids", "frame_id_column"})
 
     class InitSchema(BaseTransformInitSchema):
         min_visibility_after_paste: float
@@ -333,6 +341,11 @@ class CopyAndPaste(DualTransform):
         """
         bbox_id_col = self._bbox_instance_id_column(data)
         if bbox_id_col is None:
+            keypoint_processor = self.get_processor("keypoints")
+            if keypoint_processor is not None and _KP_INSTANCE_ID in (keypoint_processor.params.label_fields or []):
+                # Keypoints bound to masks without bboxes: the mask rows are the instance IDs.
+                survivors = [] if surviving_indices is None else surviving_indices.tolist()
+                return survivors, max(survivors, default=-1) + 1
             if surviving_indices is not None and surviving_indices.size > 0:
                 next_paste = int(np.max(surviving_indices)) + 1
             else:
@@ -1145,7 +1158,8 @@ class CopyAndPaste(DualTransform):
         # Wrapped in a 1-element list so `_process_one_donor` can lazily allocate it on first use
         # without forcing a separate plumbing path.
         semantic_canvas_holder: list[np.ndarray | None] = [None]
-        aliases = self._target_aliases()
+        # `data` holds single-image targets, so frame-binding routes do not apply to its names.
+        aliases = self._additional_targets
         mask_channels = {
             1 if value.ndim == 2 else value.shape[-1]
             for name, value in data.items()
@@ -1251,6 +1265,96 @@ class CopyAndPaste(DualTransform):
             return items, footprints, instance_values
         return [items[index] for index in kept], footprints[kept], [instance_values[index] for index in kept]
 
+    @staticmethod
+    def _offset_instance_ids(
+        rows: np.ndarray | None,
+        label_fields: Sequence[str],
+        id_field: str,
+        offset: int,
+    ) -> np.ndarray | None:
+        """Number the pasted instances after the image's own: donor rows are encoded with donor positions as IDs."""
+        if rows is None or id_field not in label_fields:
+            return rows
+        result = rows.copy()
+        result[:, result.shape[1] - len(label_fields) + label_fields.index(id_field)] += offset
+        return result
+
+    def _annotation_params(
+        self,
+        data: dict[str, Any],
+        paste_union_mask: np.ndarray,
+        donor_count: int,
+        donor_bboxes: np.ndarray | None,
+        donor_keypoints: np.ndarray | None,
+    ) -> dict[str, Any]:
+        """Decide what pasting does to the annotations of one image."""
+        masks_3d = self._instance_masks_to_3d(data.get("masks"))
+        surviving_indices, paste_primary_instance_count, occluded_ids = self._compute_surviving_indices(
+            masks_3d,
+            paste_union_mask,
+        )
+        occluded_bboxes = np.empty((0, 4), dtype=np.float32)
+        if "bboxes" in data and occluded_ids.size:
+            occluded_bboxes = fmixing.compute_visible_bboxes(
+                cast("np.ndarray", masks_3d),
+                paste_union_mask,
+                occluded_ids,
+            )
+
+        paste_surviving_ids_ordered, next_paste_instance_id = self._resolve_paste_surviving_ids(
+            data,
+            masks_3d,
+            surviving_indices,
+            paste_primary_instance_count,
+        )
+        pasted_bboxes = None
+        if "bboxes" in data and donor_bboxes is not None:
+            bbox_fields = cast("BboxProcessor", self.get_processor("bboxes")).params.label_fields or []
+            pasted_bboxes = self._offset_instance_ids(
+                donor_bboxes, bbox_fields, _BBOX_INSTANCE_ID, next_paste_instance_id
+            )
+        pasted_keypoints = None
+        if "keypoints" in data and donor_keypoints is not None:
+            keypoint_fields = cast("KeypointsProcessor", self.get_processor("keypoints")).params.label_fields or []
+            pasted_keypoints = self._offset_instance_ids(
+                donor_keypoints, keypoint_fields, _KP_INSTANCE_ID, next_paste_instance_id
+            )
+        return {
+            "paste_surviving_indices": surviving_indices,
+            "paste_surviving_ids_ordered": paste_surviving_ids_ordered,
+            "paste_primary_instance_count": paste_primary_instance_count,
+            "paste_occluded_ids": occluded_ids,
+            "paste_occluded_bboxes": occluded_bboxes,
+            "paste_bboxes": pasted_bboxes,
+            "paste_keypoints": pasted_keypoints,
+            "paste_instance_ids": [next_paste_instance_id + k for k in range(donor_count)],
+        }
+
+    def _frame_annotation_params(
+        self,
+        bound: BoundFrames,
+        data: dict[str, Any],
+        paste_union_mask: np.ndarray,
+        donor_count: int,
+        donor_bboxes: np.ndarray | None,
+        donor_keypoints: np.ndarray | None,
+    ) -> list[dict[str, Any]]:
+        """Decide what pasting does to the annotations of each bound frame."""
+        frame_params = []
+        instance_offset = 0
+        for frame in range(bound.count):
+            view = bound.view(data, frame)
+            own = self._annotation_params(view, paste_union_mask, donor_count, donor_bboxes, donor_keypoints)
+            own["instance_offset"] = instance_offset
+            if "masks" not in view:
+                own["paste_instance_masks"] = None  # a frame without `masks` takes no donor masks
+            survivors = own["paste_surviving_ids_ordered"]
+            if survivors is None:
+                survivors = own["paste_surviving_indices"]
+            instance_offset += donor_count + (0 if survivors is None else len(survivors))
+            frame_params.append(own)
+        return frame_params
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -1271,11 +1375,15 @@ class CopyAndPaste(DualTransform):
             # Donors are prepared against one frame. `apply` puts the pasted pixels onto each frame.
             images = data["images"]
             data = {**data, "image": images[0] if len(images) else np.zeros(images.shape[1:], images.dtype)}
+        bound = bound_frames(data, self._additional_targets)
+        bound_data = data
+        if bound is not None:
+            data = bound.single_image_data(data)
         image_views = (*targets.by_canonical_type("image"), *targets.by_canonical_type("images"))
         image_channels = {view.descriptor.channels or 1 for view in image_views}
         gathered = self._gather_valid_copy_paste_items(data, target_shape, scale_jitter, sampling, image_channels)
         if gathered is None:
-            return SampledParams(params=self._no_op_params())
+            return SampledParams(params=self._no_op_params(), target_params=mask_target_params(targets, bound))
 
         valid_items, footprints, instance_values, labelled, composite_image, donor_mask = gathered
         pasted_footprints = np.stack(footprints, axis=0)
@@ -1286,41 +1394,20 @@ class CopyAndPaste(DualTransform):
 
         alpha = fmixing.create_copy_paste_alpha(paste_union_mask[np.newaxis], self.blend_mode, blend_sigma)
 
-        masks_3d = self._instance_masks_to_3d(data.get("masks"))
-        surviving_indices, paste_primary_instance_count, occluded_ids = self._compute_surviving_indices(
-            masks_3d,
-            paste_union_mask,
-        )
-        occluded_bboxes = np.empty((0, 4), dtype=np.float32)
-        if "bboxes" in data and occluded_ids.size:
-            occluded_bboxes = fmixing.compute_visible_bboxes(
-                cast("np.ndarray", masks_3d),
-                paste_union_mask,
-                occluded_ids,
-            )
-
-        paste_surviving_ids_ordered, next_paste_instance_id = self._resolve_paste_surviving_ids(
-            data,
-            masks_3d,
-            surviving_indices,
-            paste_primary_instance_count,
-        )
         # The union, alpha and semantic canvas above keep every stamped pixel; only annotations change here.
         valid_items, pasted_footprints, instance_values = self._occlude_earlier_donors(
             valid_items,
             pasted_footprints,
             instance_values,
         )
-        paste_instance_ids = [next_paste_instance_id + k for k in range(len(valid_items))]
-
-        pasted_bboxes = (
-            self._prepare_pasted_bboxes(valid_items, pasted_footprints, composite_image, paste_instance_ids)
+        donor_positions = list(range(len(valid_items)))
+        donor_bboxes = (
+            self._prepare_pasted_bboxes(valid_items, pasted_footprints, composite_image, donor_positions)
             if "bboxes" in data
             else None
         )
-
-        pasted_keypoints = (
-            self._prepare_pasted_keypoints(valid_items, composite_image, paste_instance_ids)
+        donor_keypoints = (
+            self._prepare_pasted_keypoints(valid_items, composite_image, donor_positions)
             if "keypoints" in data
             else None
         )
@@ -1335,24 +1422,21 @@ class CopyAndPaste(DualTransform):
                 stacklevel=2,
             )
 
-        return SampledParams(
-            params={
-                "paste_donor_image": composite_image,
-                "paste_alpha": alpha,
-                "paste_instance_masks": self._stack_instance_masks(pasted_footprints, instance_values),
-                "paste_region": paste_union_mask,
-                "paste_surviving_indices": surviving_indices,
-                "paste_surviving_ids_ordered": paste_surviving_ids_ordered,
-                "paste_primary_instance_count": paste_primary_instance_count,
-                "paste_occluded_ids": occluded_ids,
-                "paste_occluded_bboxes": occluded_bboxes,
-                "paste_bboxes": pasted_bboxes,
-                "paste_keypoints": pasted_keypoints,
-                "paste_donor_mask": donor_mask,
-                "paste_semantic_region": semantic_region,
-                "paste_instance_ids": paste_instance_ids,
-            }
-        )
+        result = {
+            **self._no_op_params(),
+            "paste_donor_image": composite_image,
+            "paste_alpha": alpha,
+            "paste_instance_masks": self._stack_instance_masks(pasted_footprints, instance_values),
+            "paste_region": paste_union_mask,
+            "paste_donor_mask": donor_mask,
+            "paste_semantic_region": semantic_region,
+        }
+        donor_annotations = paste_union_mask, len(valid_items), donor_bboxes, donor_keypoints
+        if bound is None:
+            result.update(self._annotation_params(data, *donor_annotations))
+        else:
+            result["frame_params"] = self._frame_annotation_params(bound, bound_data, *donor_annotations)
+        return SampledParams(params=result, target_params=mask_target_params(targets, bound))
 
     @staticmethod
     def _no_op_params() -> dict[str, Any]:
@@ -1371,6 +1455,7 @@ class CopyAndPaste(DualTransform):
             "paste_donor_mask": None,
             "paste_semantic_region": None,
             "paste_instance_ids": None,
+            "frame_params": None,
         }
 
     def apply(
@@ -1461,6 +1546,34 @@ class CopyAndPaste(DualTransform):
         paste_region: np.ndarray | None,
         paste_surviving_indices: np.ndarray | None,
         paste_surviving_ids_ordered: list[int] | None,
+        frame_params: list[dict[str, Any]] | None,
+        frame_ids: np.ndarray | None,
+        instance_ids: np.ndarray | None,
+        semantic_mask: str | None,
+        **params: Any,
+    ) -> StackedMasks4D | TargetResult[StackedMasks4D]:
+        paste = partial(
+            self._paste_instance_masks,
+            paste_instance_masks=paste_instance_masks,
+            paste_region=paste_region,
+            paste_surviving_indices=paste_surviving_indices,
+            paste_surviving_ids_ordered=paste_surviving_ids_ordered,
+        )
+        if frame_params is None or frame_ids is None:
+            return paste(masks)
+        if semantic_mask is None:
+            return join_instance_masks(masks, frame_ids, instance_ids, frame_params, paste)
+        # One semantic mask per frame: each takes the donor classes like a single `mask`.
+        pasted = [self.apply_to_mask(mask, **params) for mask in masks]
+        return StackedMasks4D(np.stack(pasted)) if pasted else masks
+
+    def _paste_instance_masks(
+        self,
+        masks: StackedMasks4D,
+        paste_instance_masks: np.ndarray | None,
+        paste_region: np.ndarray | None,
+        paste_surviving_indices: np.ndarray | None,
+        paste_surviving_ids_ordered: list[int] | None,
         **params: Any,
     ) -> StackedMasks4D:
         if paste_instance_masks is None or paste_region is None:
@@ -1500,10 +1613,26 @@ class CopyAndPaste(DualTransform):
                 self._key2func[alias] = self._apply_to_bbox_alias
 
     def _apply_to_bbox_alias(self, bboxes: np.ndarray, **params: Any) -> np.ndarray:
-        params["paste_occluded_ids"] = np.empty(0, dtype=np.int64)
+        unrefitted = {"paste_occluded_ids": np.empty(0, dtype=np.int64)}
+        params.update(unrefitted)
+        if frame_params := params.get("frame_params"):
+            params["frame_params"] = [{**own, **unrefitted} for own in frame_params]
         return self.apply_to_bboxes(bboxes, **params)
 
     def apply_to_bboxes(
+        self,
+        bboxes: np.ndarray,
+        frame_params: list[dict[str, Any]] | None,
+        frame_id_column: int | None,
+        instance_frame_ids: np.ndarray | None,
+        **params: Any,
+    ) -> np.ndarray:
+        if frame_params is None or frame_id_column is None:
+            return self._paste_bboxes(bboxes, **params)
+        paste = partial(self._paste_bboxes, **params)
+        return join_coordinates(bboxes, frame_id_column, instance_frame_ids, frame_params, paste)
+
+    def _paste_bboxes(
         self,
         bboxes: np.ndarray,
         paste_surviving_indices: np.ndarray | None,
@@ -1531,6 +1660,19 @@ class CopyAndPaste(DualTransform):
         )
 
     def apply_to_keypoints(
+        self,
+        keypoints: np.ndarray,
+        frame_params: list[dict[str, Any]] | None,
+        frame_id_column: int | None,
+        instance_frame_ids: np.ndarray | None,
+        **params: Any,
+    ) -> np.ndarray:
+        if frame_params is None or frame_id_column is None:
+            return self._paste_keypoints(keypoints, **params)
+        paste = partial(self._paste_keypoints, **params)
+        return join_coordinates(keypoints, frame_id_column, instance_frame_ids, frame_params, paste)
+
+    def _paste_keypoints(
         self,
         keypoints: np.ndarray,
         paste_alpha: np.ndarray | None,

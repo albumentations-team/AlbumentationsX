@@ -252,6 +252,12 @@ Instance masks are stacked as `(N, H, W, C)`, with
 separate `frame_id` and `instance_id` arrays. The number of objects can vary by frame. Video instance
 binding uses this representation even when the constructor specifies packed `mask` binding.
 
+`Mosaic` and `CopyAndPaste` sample donors and placement once. Their annotation code then runs once per
+frame with that frame's rows, so donor annotations are repeated into every frame and each frame equals a
+single-image call with the same seed. A frame takes donor annotations only for the targets it was given;
+donor labels are encoded from the donor item. `masks` under `["images", "masks"]`, and `mask` inside
+`frame_annotations`, are one semantic mask per frame.
+
 Temporal transforms sample `frame_indices` as ordinary `SampledParams.params`. Their
 `apply_to_images`, `apply_to_masks`, `apply_to_bboxes`, and `apply_to_keypoints` select the arrays or
 rows and update ownership explicitly. Selecting old frame `i` into output position `j` assigns

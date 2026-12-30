@@ -2004,9 +2004,6 @@ class Compose(BaseCompose, HubMixin):
         self._requested_instance_binding = None if requested_binding is None else tuple(sorted(set(requested_binding)))
         if self._frame_binding == ("images", "masks") and self._instance_binding is not None:
             raise ValueError("instance_binding with frame_binding requires per-frame `frame_annotations`")
-        if self._frame_binding is not None and self._adds_instances:
-            # Pasted instances have no frame to belong to, so their annotations cannot be split per frame.
-            raise ValueError("transforms that add instances cannot use frame_binding")
 
         self._shared_label_fields = self._find_shared_label_fields()
         self.add_targets(additional_targets)
@@ -3756,14 +3753,18 @@ class Compose(BaseCompose, HubMixin):
         bbox_ids = data.pop(_BBOX_INSTANCE_ID, [])
 
         # When bboxes is bound, `bbox_ids` length is the surviving instance count (already rebased
-        # to range(N) by the resync hook). For masks-or-keypoints-only bindings (no bbox-driven
-        # filter exists), fall back to the unpack-time count.
+        # to range(N) by the resync hook). Without bboxes the mask stack holds one row per instance, pasted
+        # ones included; a packed `mask` keeps the unpack-time count.
         invocation_state = self._invocation_state()
-        n = (
-            len(bbox_ids)
-            if "bboxes" in binding
-            else (invocation_state.instance_count if instance_count is None else instance_count)
-        )
+        n: int | None
+        if "bboxes" in binding:
+            n = len(bbox_ids)
+        elif instance_count is not None:
+            n = instance_count
+        elif "masks" in binding:
+            n = len(data["masks"])
+        else:
+            n = invocation_state.instance_count
         if n is None:
             msg = "Instance binding must record its input count before repacking"
             raise RuntimeError(msg)

@@ -1,11 +1,13 @@
 """Mosaic mixing transform."""
 
+from functools import partial
 from typing import Annotated, Any, Literal, Self, cast
 
 from albucore import get_num_channels
 from numpy.typing import NDArray
 
 from albumentations.augmentations.utils import cycle_to_channels
+from albumentations.core.binding import TargetResult
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import (
     SampledParams,
@@ -15,6 +17,7 @@ from albumentations.core.transform_params import (
     requirements_for_views,
 )
 
+from ._frames import BoundFrames, bound_frames, join_coordinates, join_instance_masks, mask_target_params
 from ._transforms_shared import (
     _BBOX_INSTANCE_ID,
     CV2_INTER_LINEAR,
@@ -153,6 +156,11 @@ class Mosaic(DualTransform):
         and the additional image in one cell, with one visible cell selected from these three.
         Stacked instance masks on the `masks` key (N, H, W) are transformed via `apply_to_masks`.
 
+    Frame binding:
+        With `Compose(frame_binding=...)` the donors and the grid are sampled once. Each frame's annotations replace
+        the primary ones in its own mosaic, so donor annotations are repeated into every frame, and each frame equals
+        a single-image call with the same seed.
+
     Targets:
         image, images, mask, masks, bboxes, keypoints
 
@@ -270,6 +278,7 @@ class Mosaic(DualTransform):
     _targets = (Targets.IMAGE, Targets.IMAGES, Targets.MASK, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
     _skip_when_vector_fields_present = True
     _adds_instances = True
+    _runtime_generated_params = frozenset({"frame_ids", "instance_ids", "instance_frame_ids", "frame_id_column"})
     _supported_bbox_types: frozenset[str] = frozenset({"hbb", "obb"})
 
     class InitSchema(BaseTransformInitSchema):
@@ -412,30 +421,21 @@ class Mosaic(DualTransform):
         if "bboxes" in data or "keypoints" in data:
             bbox_processor = cast("BboxProcessor", self.get_processor("bboxes"))
             keypoint_processor = cast("KeypointsProcessor", self.get_processor("keypoints"))
+            # Donor annotations of a type the pipeline has no params for are not part of the sample.
+            processors = (("bboxes", bbox_processor), ("keypoints", keypoint_processor))
+            if unused := {key for key, processor in processors if processor is None}:
+                additional_items = [
+                    {key: value for key, value in item.items() if key not in unused} for item in additional_items
+                ]
             return fmixing.preprocess_selected_mosaic_items(additional_items, bbox_processor, keypoint_processor)
-        if "masks" in data:
-            out: list[fmixing.ProcessedMosaicItem] = []
-            for item in additional_items:
-                if not isinstance(item, dict) or "image" not in item:
-                    continue
-                flat_item = fmixing.unpack_label_wrappers(item)
-                entry: fmixing.ProcessedMosaicItem = {"image": item["image"]}
-                if flat_item.get("mask") is not None:
-                    entry["mask"] = flat_item["mask"]
-                if flat_item.get("masks") is not None:
-                    entry["masks"] = np.copy(np.asarray(flat_item["masks"]))
-                out.append(entry)
-            return out
-        return [
-            {
-                "image": item["image"],
-                "mask": item.get("mask"),
-                "masks": item.get("masks"),
-                "bboxes": item.get("bboxes"),
-                "keypoints": item.get("keypoints"),
-            }
-            for item in additional_items
-        ]
+        # Without `bbox_params` and `keypoint_params` a donor's boxes and keypoints are not part of the sample.
+        out: list[fmixing.ProcessedMosaicItem] = []
+        for item in additional_items:
+            entry: fmixing.ProcessedMosaicItem = {"image": item["image"], "mask": item.get("mask")}
+            if item.get("masks") is not None:
+                entry["masks"] = np.copy(np.asarray(item["masks"]))
+            out.append(entry)
+        return out
 
     def _prepare_final_items(
         self,
@@ -663,12 +663,18 @@ class Mosaic(DualTransform):
     ) -> SampledParams:
         frame_views = targets.by_canonical_type("images")
         data, frames = self._split_frames(data, frame_views)
+        bound = bound_frames(data, self._additional_targets)
+        bound_data = data
+        if bound is not None:
+            data = bound.single_image_data(data)
         aliases = tuple(view.name for view in targets.by_canonical_type("image") if view.name != "image")
         mask_aliases = tuple(
             view.name
             for view in targets.by_canonical_type("mask")
             if view.name != "mask" and 0 not in view.value.shape[:2]  # one without pixels is passed through
         )
+        if bound is not None:
+            mask_aliases = tuple(name for name in bound.semantic.values() if name != "mask")
         valid_items = fmixing.filter_valid_metadata(data.get(self.metadata_key), self.metadata_key, data)
         valid_items = self._skip_items_with_unmatched_instance_masks(valid_items)
         if aliases:
@@ -692,6 +698,7 @@ class Mosaic(DualTransform):
             mask_aliases,
             frames,
         )
+        canonical_key = None if bound is None else self._set_frame_masks(final_items[0], bound, bound_data)
 
         placement_to_item_index = fmixing.assign_items_to_grid_cells(
             num_items=len(final_items),
@@ -714,9 +721,56 @@ class Mosaic(DualTransform):
             bbox_type=bbox_proc.params.bbox_type if isinstance(bbox_proc, BboxProcessor) else "hbb",
         )
 
+        result: dict[str, Any] = {
+            "fill": fill,
+            "fill_mask": fill_mask,
+            "target_shape": self._get_target_shape(data["image"].shape),
+            "additional_image": None,
+            "frame_params": None,
+        }
+        if "mask" in data:
+            result["target_mask_shape"] = self._get_target_shape(data["mask"].shape)
+            result["additional_mask"] = None
+        if bound is None:
+            result.update(self._finalize_cells(processed_cells, data))
+        else:
+            primary_placements = {
+                placement
+                for placement, index in placement_to_item_index.items()
+                if final_items[index] is final_items[0]
+            }
+            result["processed_cells"] = processed_cells
+            result["mosaic_survival"] = None
+            result["frame_params"] = self._frame_annotation_params(
+                processed_cells,
+                primary_placements,
+                canonical_key,
+                bound,
+                bound_data,
+            )
+        target_params: tuple[TargetParams, ...] = ()
+        if aliases:
+            del result["target_shape"]
+            del result["additional_image"]
+            target_params += self._image_target_params(targets)
+        if mask_aliases and bound is None:
+            del result["target_mask_shape"]
+            del result["additional_mask"]
+            target_params += self._mask_target_params(targets)
+        target_params += self._frame_target_params(frame_views)
+        target_params += mask_target_params(targets, bound)
+        return SampledParams(params=result, target_params=target_params)
+
+    def _finalize_cells(
+        self,
+        processed_cells: dict[tuple[int, int, int, int], fmixing.ProcessedMosaicItem],
+        data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Move the annotations of one image's cells to the canvas and decide which instances survive."""
         if "bboxes" in data or "keypoints" in data or "masks" in data:
-            processed_cells = fmixing.shift_all_coordinates(processed_cells, canvas_shape=self.target_size)
+            bbox_proc = self.get_processor("bboxes")
             kp_proc = self.get_processor("keypoints")
+            processed_cells = fmixing.shift_all_coordinates(processed_cells, canvas_shape=self.target_size)
             # Per-cell mask realignment MUST run BEFORE `remap_mosaic_instance_label_ids`:
             # at this point each cell's surviving bbox `_bbox_instance_id` column still holds
             # the LOCAL position of the input mask stack (id k == row k in `cell_data["masks"]`).
@@ -731,41 +785,94 @@ class Mosaic(DualTransform):
                 kp_proc if isinstance(kp_proc, KeypointsProcessor) else None,
             )
             self._record_labels_in_replay(bbox_proc, kp_proc)
+        # One survival decision, shared by `apply_to_{bboxes,masks,keypoints}`: filtering inside `apply_to_bboxes`
+        # would leave masks and keypoints unaligned with the boxes.
+        return {"processed_cells": processed_cells, **self._compute_mosaic_survival(processed_cells, data)}
 
-        result: dict[str, Any] = {
-            "processed_cells": processed_cells,
-            "fill": fill,
-            "fill_mask": fill_mask,
-            "target_shape": self._get_target_shape(data["image"].shape),
-            "additional_image": None,
+    def _set_frame_masks(
+        self,
+        primary: fmixing.ProcessedMosaicItem,
+        bound: BoundFrames,
+        data: dict[str, Any],
+    ) -> str | None:
+        """Give the primary item every frame's semantic mask, so one geometry pass transforms them all.
+
+        Return the key of the mask that stands as `mask`, which the cell pipeline needs beside mask aliases.
+        """
+        masks = {
+            self._frame_key(name, row): mask
+            for name in bound.semantic
+            for row, mask in enumerate(data[name])
+            if 0 not in mask.shape[:2]
         }
-        if "mask" in data:
-            result["target_mask_shape"] = self._get_target_shape(data["mask"].shape)
-            result["additional_mask"] = None
-        if "masks" in data:
-            ms = data["masks"].shape
-            # Stacked instance masks are (N, H, W); do not treat N as spatial dim.
-            if len(ms) >= 3:
-                result["target_masks_shape"] = (int(ms[0]), self.target_size[0], self.target_size[1])
-            else:
-                result["target_masks_shape"] = tuple(self._get_target_shape(ms))
+        canonical_key = next(iter(masks), None)
+        primary["mask"] = None if canonical_key is None else masks.pop(canonical_key)
+        primary["additional_masks"] = masks
+        return canonical_key
 
-        # Compute the survival decision ONCE here so apply_to_{bboxes,masks,keypoints} share it.
-        # Without this, bboxes were filtered inside apply_to_bboxes and masks/keypoints had no
-        # way to mirror the survival, breaking positional alignment on the way to the next
-        # transform (the root cause of the Mosaic+Perspective+CopyAndPaste IndexError).
-        result.update(self._compute_mosaic_survival(processed_cells, data))
-        target_params: tuple[TargetParams, ...] = ()
-        if aliases:
-            del result["target_shape"]
-            del result["additional_image"]
-            target_params += self._image_target_params(targets)
-        if mask_aliases:
-            del result["target_mask_shape"]
-            del result["additional_mask"]
-            target_params += self._mask_target_params(targets)
-        target_params += self._frame_target_params(frame_views)
-        return SampledParams(params=result, target_params=target_params)
+    def _primary_frame_cell(
+        self,
+        cell: fmixing.ProcessedMosaicItem,
+        canonical_key: str | None,
+        bound: BoundFrames,
+        frame: int,
+    ) -> dict[str, Any]:
+        """Cut one frame's annotations out of a transformed primary cell."""
+        result: dict[str, Any] = {**cell, "mask": None, "additional_masks": {}}
+        for name in ("bboxes", "keypoints"):
+            if name in bound.state.frame_columns and result.get(name) is not None:
+                result[name] = bound.coordinates(result[name], name, frame)
+        if "masks" in result:
+            result["masks"] = result["masks"][bound.state.rows["masks"].frame_ids == frame]
+        masks = dict(cell.get("additional_masks", {}))
+        if canonical_key is not None and (canonical_mask := cell["mask"]) is not None:
+            masks[canonical_key] = canonical_mask
+        for name, single in bound.semantic.items():
+            row = bound.semantic_row(name, frame)
+            mask = None if row is None else masks.get(self._frame_key(name, row))
+            if mask is None:
+                continue
+            if single == "mask":
+                result["mask"] = mask
+            else:
+                result["additional_masks"][single] = mask
+        return result
+
+    def _frame_annotation_params(
+        self,
+        processed_cells: dict[tuple[int, int, int, int], fmixing.ProcessedMosaicItem],
+        primary_placements: set[tuple[int, int, int, int]],
+        canonical_key: str | None,
+        bound: BoundFrames,
+        data: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Finalize the cells once per frame, with that frame's annotations in the primary cells."""
+        frame_params = []
+        instance_offset = 0
+        for frame in range(bound.count):
+            view = bound.view(data, frame)
+            cells: dict[tuple[int, int, int, int], fmixing.ProcessedMosaicItem] = {}
+            for placement, cell in processed_cells.items():
+                frame_cell = (
+                    self._primary_frame_cell(cell, canonical_key, bound, frame)
+                    if placement in primary_placements
+                    else dict(cell)
+                )
+                # A target the frame was not given takes no donor annotations either.
+                for name in ("bboxes", "keypoints", "masks"):
+                    if name not in view:
+                        frame_cell.pop(name, None)
+                cells[placement] = cast("fmixing.ProcessedMosaicItem", frame_cell)
+            own = self._finalize_cells(cells, view)
+            own["instance_offset"] = instance_offset
+            survival = own["mosaic_survival"]
+            instance_offset += (
+                len(survival["combined_bboxes"])
+                if survival is not None
+                else sum(len(cell.get("masks", ())) for cell in own["processed_cells"].values())
+            )
+            frame_params.append(own)
+        return frame_params
 
     @staticmethod
     def _record_labels_in_replay(*processors: Any) -> None:
@@ -975,13 +1082,51 @@ class Mosaic(DualTransform):
         self,
         masks: StackedMasks4D,
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
-        target_masks_shape: tuple[int, ...],
+        mosaic_survival: dict[str, Any] | None,
+        fill_mask: float | tuple[float, ...],
+        frame_params: list[dict[str, Any]] | None,
+        frame_ids: np.ndarray | None,
+        instance_ids: np.ndarray | None,
+        semantic_mask: str | None,
+        **params: Any,
+    ) -> StackedMasks4D | TargetResult[StackedMasks4D]:
+        if frame_params is None or frame_ids is None:
+            return self._assemble_instance_masks(masks, processed_cells, mosaic_survival, fill_mask)
+        if semantic_mask is not None:
+            return self._assemble_frame_masks(masks, frame_params, frame_ids, semantic_mask, fill_mask)
+        assemble = partial(self._assemble_instance_masks, fill_mask=fill_mask)
+        return join_instance_masks(masks, frame_ids, instance_ids, frame_params, assemble)
+
+    def _assemble_frame_masks(
+        self,
+        masks: StackedMasks4D,
+        frame_params: list[dict[str, Any]],
+        frame_ids: np.ndarray,
+        semantic_mask: str,
+        fill_mask: float | tuple[float, ...],
+    ) -> StackedMasks4D:
+        """Build one semantic mosaic per row from the cells of the frame that owns it."""
+        frame_shape = (*self.target_size, *masks.shape[3:])
+        result = np.empty((len(masks), *frame_shape), dtype=masks.dtype)
+        for row, frame in enumerate(frame_ids):
+            result[row] = fmixing.assemble_mosaic_from_processed_cells(
+                processed_cells=frame_params[frame]["processed_cells"],
+                target_shape=frame_shape,
+                dtype=masks.dtype,
+                data_key="mask",
+                fill=fill_mask,
+                additional_mask=None if semantic_mask == "mask" else semantic_mask,
+            )
+        return StackedMasks4D(result)
+
+    def _assemble_instance_masks(
+        self,
+        masks: StackedMasks4D,
+        processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         mosaic_survival: dict[str, Any] | None,
         fill_mask: float | tuple[float, ...],
         **params: Any,
     ) -> StackedMasks4D:
-        height, width = target_masks_shape[1:3]
-        canvas_hw = (height, width)
         dtype = masks.dtype
         # The zero-size placeholder of an empty instance binding has no dtype of its own: take the donors'.
         if masks.shape[1:3] == (0, 0):
@@ -995,7 +1140,7 @@ class Mosaic(DualTransform):
             keep_mask = mosaic_survival["keep_mask"]
         assembled = fmixing.assemble_mosaic_instance_masks_stack(
             processed_cells=processed_cells,
-            canvas_hw=canvas_hw,
+            canvas_hw=self.target_size,
             dtype=dtype,
             fill=fill_mask,
             channels=masks.shape[-1],
@@ -1007,6 +1152,19 @@ class Mosaic(DualTransform):
         self,
         bboxes: np.ndarray,  # Original bboxes - ignored
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
+        mosaic_survival: dict[str, Any] | None,
+        frame_params: list[dict[str, Any]] | None,
+        frame_id_column: int | None,
+        instance_frame_ids: np.ndarray | None,
+        **params: Any,
+    ) -> np.ndarray:
+        if frame_params is None or frame_id_column is None:
+            return self._assemble_bboxes(bboxes, mosaic_survival)
+        return join_coordinates(bboxes, frame_id_column, instance_frame_ids, frame_params, self._assemble_bboxes)
+
+    def _assemble_bboxes(
+        self,
+        bboxes: np.ndarray,
         mosaic_survival: dict[str, Any] | None,
         **params: Any,
     ) -> np.ndarray:
@@ -1026,6 +1184,20 @@ class Mosaic(DualTransform):
     def apply_to_keypoints(
         self,
         keypoints: np.ndarray,  # Original keypoints - ignored
+        processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
+        mosaic_survival: dict[str, Any] | None,
+        frame_params: list[dict[str, Any]] | None,
+        frame_id_column: int | None,
+        instance_frame_ids: np.ndarray | None,
+        **params: Any,
+    ) -> np.ndarray:
+        if frame_params is None or frame_id_column is None:
+            return self._assemble_keypoints(keypoints, processed_cells, mosaic_survival)
+        return join_coordinates(keypoints, frame_id_column, instance_frame_ids, frame_params, self._assemble_keypoints)
+
+    def _assemble_keypoints(
+        self,
+        keypoints: np.ndarray,
         processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
         mosaic_survival: dict[str, Any] | None,
         **params: Any,

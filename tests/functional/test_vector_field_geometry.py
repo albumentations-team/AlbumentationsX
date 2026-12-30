@@ -1498,6 +1498,99 @@ def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:
     np.testing.assert_allclose(got[:, 0, 0], ((3, 2.5, 1), (3, 2.5, -2)), rtol=0, atol=1e-5)
 
 
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("row", ("flat", "missing", "rising", "unsupported"))
+@pytest.mark.parametrize("dx", (-0.5, 0.5, 0.75))
+def test_subpixel_remap_inverse_cell_grid_plateau_fraction(dx: float, row: str, transpose: bool) -> None:
+    knots = np.array([0, 1.5, 1.5, 3], dtype=np.float32)
+    x, y = np.meshgrid(knots, knots)
+    if row == "missing":
+        x[2] = y[2] = np.nan
+    elif row == "rising":
+        y[2] = 2
+    elif row == "unsupported":
+        x[1, 1] = y[1, 1] = np.nan
+        x[2] = y[2] = np.nan
+    field = np.full((4, 4, 2), (dx, 1.5), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    if row == "unsupported":
+        assert np.isnan(got).all()
+    else:
+        # At y=1 the full supported segment is (1.5x, 1.5), including x=-1/3.
+        np.testing.assert_array_equal(got, np.array((dx / 1.5, 1), dtype=np.float32))
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("t", (-(2**-60), 0.0, 2**-60))
+def test_subpixel_remap_inverse_cell_repeated_fraction(t: float, transpose: bool) -> None:
+    # At t=0 the first cell gives x+y=2/3, xy=1/9 and a repeated root at (1/3, 1/3).
+    # Raising X at (0, 0) makes the goal impossible. Lowering it splits the root.
+    # All three ordinary queries round to the same mapped value.
+    x = 0.75 * np.indices((3, 3), dtype=np.float32).sum(axis=0)
+    x[0, 0] = t
+    y = np.array([[0.375] * 3, [0.375, 1.5, 2.625], [0.375, 1.125, 1.125]], dtype=np.float32)
+    field = np.full((3, 3, 2), -1, dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[1, 1]
+    if t > 0:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, np.full(2, -2 / 3, dtype=np.float32))
+
+
+def test_subpixel_route_inverse_cell_grid_plateau_raster() -> None:
+    grid = A.GridDistortion(num_steps=2, normalized=False, distort_range=(-0.25, -0.25), p=1)
+    image = np.broadcast_to(16 * np.arange(4, dtype=np.uint8), (4, 4)).copy()
+    field = np.full((4, 4, 2), (0.5, 1.5), dtype=np.float32)
+    result = A.Compose([grid], seed=137)(image=image, displacement=field)
+    # Both axes use identical steps. The ramp records their quarter-pixel knots
+    # exactly, whether consecutive grid intervals share their boundary sample or not.
+    knots = result["image"][0].astype(np.float64) / 16
+    endpoint = result["displacement"][0, 0]
+    np.testing.assert_allclose(np.interp(endpoint, np.arange(4), knots), (0.5, 1.5), rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize("tensor", (False, True))
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("dx", (-0.5, 0.5, 0.75))
+def test_subpixel_route_inverse_cell_grid_plateau_fraction(
+    monkeypatch: pytest.MonkeyPatch,
+    dx: float,
+    dtype: type[np.generic],
+    *,
+    tensor: bool,
+) -> None:
+    # Keep the shared plateau in this test even if the grid generator changes.
+    grid = A.GridDistortion(num_steps=2, normalized=False, distort_range=(-0.25, -0.25), p=1)
+    knots = np.array([0, 1.5, 1.5, 3], dtype=np.float32)
+    x, y = np.meshgrid(knots, knots)
+    monkeypatch.setattr(
+        grid,
+        "sample_parameters",
+        lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
+    )
+    compose = A.Compose([grid], seed=137)
+    image = np.broadcast_to(16 * np.arange(4, dtype=np.uint8), (4, 4)).copy()
+    field = np.full((4, 4, 2), (dx, 1.5), dtype=dtype)
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    result = compose(image=image, displacement=source)
+    assert result["image"][0, 1] == 24
+    got = _checked_displacement(result["displacement"], source)
+    np.testing.assert_array_equal(got[0, 0], np.array((dx / 1.5, 1), dtype=dtype))
+
+    volume = np.stack((image, image))[..., None]
+    planes = np.empty((2, 4, 4, 3), dtype=dtype)
+    planes[0], planes[1] = (dx, 1.5, 1), (dx, 1.5, -2)
+    slices = torch.from_numpy(np.moveaxis(planes, -1, 0)) if tensor else planes
+    result = compose(volume=volume, displacement3d=slices)
+    np.testing.assert_array_equal(result["volume"][:, 0, 1, 0], (24, 24))
+    expected = np.array([(dx / 1.5, 1, 1), (dx / 1.5, 1, -2)], dtype=dtype)
+    np.testing.assert_array_equal(_checked_displacement(result["displacement3d"], slices)[:, 0, 0], expected)
+    planes[0, 0, 0] = np.nan
+    masked = _checked_displacement(compose(volume=volume, displacement3d=slices)["displacement3d"], slices)
+    assert np.isnan(masked[0, 0, 0]).all()
+    np.testing.assert_array_equal(masked[1, 0, 0], expected[1])
+
+
 _PLATEAU_GRIDS = (
     (0, 16, 16, 31, 31, 241, 241, 257, 257, 279, 279, 305),
     (0, 16, 16, 31, 31, 56, 56, 312, 312, 344, 344, 408),

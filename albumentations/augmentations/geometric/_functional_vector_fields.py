@@ -1049,35 +1049,102 @@ def _inside_local_pull_quad_2d(
     return stable & convex & inside
 
 
-def _exact_pull_hits_2d(
+def _pull_zero_corners_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    point: _Point2D,
+    target: _Point2D,
+) -> tuple[list[_Coordinate], list[_Coordinate]]:
+    """Expand the four supported corner residuals in winding order, including the outer half-cells."""
+    height, width = maps[0].shape
+    rows = np.stack((top, top, top + 1, top + 1))
+    cols = np.stack((left, left + 1, left + 1, left))
+    dx = 0.5 * ((cols == 0) | (cols == width - 1))
+    dy = 0.5 * ((rows == 0) | (rows == height - 1))
+    # At a finite seam value, only zero-weight neighbors can be missing. Collapse
+    # the cell onto the supported segment (or vertex) before taking any products.
+    incomplete = ~(np.isfinite(maps[0][rows, cols]) & np.isfinite(maps[1][rows, cols])).all(axis=0)
+    if incomplete.any():
+        x, y = point
+        rows = np.where(incomplete & (y == np.floor(y)), y.astype(np.intp), rows)
+        cols = np.where(incomplete & (x == np.floor(x)), x.astype(np.intp), cols)
+
+    def residual(grid: NDArray[np.float32], goal: _Coordinate) -> list[_Coordinate]:
+        # Each product of a float32 sample with these dyadic weights is exact in float64.
+        values = grid[rows, cols].astype(np.float64)
+        return _pull_expansion(
+            [
+                (1 + dx) * (1 + dy) * values,
+                -dx * (1 + dy) * values[[1, 0, 3, 2]],
+                -dy * (1 + dx) * values[[3, 2, 1, 0]],
+                dx * dy * values[[2, 3, 0, 1]],
+                -goal,
+            ],
+        )
+
+    return residual(maps[0], target[0]), residual(maps[1], target[1])
+
+
+def _pull_zero_attainable_2d(
     maps: tuple[NDArray[np.float32], NDArray[np.float32]],
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     point: _Point2D,
     target: _Point2D,
 ) -> NDArray[np.bool_]:
-    """Verify an apparent zero against the supported cell polynomial before using the exact-hit rule."""
-    u, v = point[0] - left, point[1] - top
-    uv = _two_product(u, v)
-    rows = np.stack((top, top, top + 1, top + 1))
-    cols = np.stack((left, left + 1, left, left + 1))
-    hits = np.ones_like(u, dtype=bool)
-    for grid, goal in zip(maps, target, strict=True):
-        # A finite ordinary value already requires every nonzero-weight sample.
-        # Zero the unused seam samples before expanding products such as 0 * NaN.
-        values = grid[rows, cols].astype(np.float64)
-        values[~np.isfinite(values)] = 0
-        a, b, c, d = values
-        # a + u(b-a) + v(c-a) + uv(a-b-c+d) - goal. Keep the terms
-        # separate until cancellation, including the rounding error of uv.
-        terms = [a, -goal]
-        for weight, value in ((u, b), (u, -a), (v, c), (v, -a)):
-            terms.extend(_two_product(weight, value))
-        for weight in uv:
-            for value in (a, -b, -c, d):
-                terms.extend(_two_product(weight, value))
-        hits &= _sum_pull_products_2d(terms)[0] == 0
-    return hits
+    """Prove a zero on a seam or folded cell without requiring its inverse to be exactly representable."""
+    x, y = _pull_zero_corners_2d(maps, left, top, point, target)
+    height, width = maps[0].shape
+    closed = np.stack((left != width - 2, top != height - 2))
+
+    # As in _pull_cell_quadratics_2d, eliminate each coordinate by crossing
+    # opposite residuals. Compute both pairs of end coefficients and the two
+    # diagonals together. Retain cancellation through the discriminant sign.
+    start, end = [0, 1, 1, 2, 0, 1], [3, 2, 0, 3, 2, 3]
+    products: list[_Coordinate] = []
+    for px in x:
+        for py in y:
+            products.extend(_two_product(px[start], py[end]))
+            products.extend(_two_product(-px[end], py[start]))
+    crosses = _pull_expansion(products)
+    mixed = _pull_expansion([np.stack((c[4], -c[4])) for c in crosses] + [np.stack((c[5], c[5])) for c in crosses])
+    sides = np.sum(crosses, axis=0)
+    first, last = sides[[0, 2]], sides[[1, 3]]
+    middle = np.sum(mixed, axis=0)
+    # The two quadratics share the discriminant, the squared Jacobian at a root.
+    terms: list[_Coordinate] = []
+    for a in mixed:
+        for b in mixed:
+            terms.extend(_two_product(a[0], b[0]))
+    for a in crosses:
+        for b in crosses:
+            terms.extend(_two_product(-4 * a[0], b[1]))
+    real = _sum_pull_products_2d(terms)[0] >= 0
+
+    # In r=t/(1-t), the polynomial is first + middle*r + last*r².
+    # With real roots, a minus before a plus gives an increasing crossing,
+    # including a repeated root. At a solution both derivatives have the
+    # same Jacobian sign. Pair the directions and exclude open high ends.
+    def paired(sign: int) -> NDArray[np.bool_]:
+        a, b, c = sign * first, sign * middle, sign * last
+        interior = ((a < 0) & ((b > 0) | (c > 0))) | ((b < 0) & (c > 0))
+        return (interior | ((a == 0) & (b >= 0)) | (closed & (c == 0) & (b <= 0))).all(axis=0)
+
+    inside = real & (paired(1) | paired(-1))
+    # If every cross vanishes, the entire patch lies on a line through the
+    # target. A scalar bilinear function takes its extrema at the corners.
+    collinear = (sides == 0).all(axis=0)
+    if collinear.any():
+        rx, ry = np.sum(x, axis=0), np.sum(y, axis=0)
+        zero = (rx == 0) & (ry == 0)
+        zero[[1, 2]] &= closed[0]
+        zero[[2, 3]] &= closed[1]
+        segment = zero.any(axis=0)
+        for values in (rx, ry):
+            segment |= (values < 0).any(axis=0) & (values > 0).any(axis=0)
+        inside[collinear] = segment[collinear]
+    return inside
 
 
 def _pull_cell_contains_target_2d(
@@ -1135,18 +1202,18 @@ def _pull_cell_contains_target_2d(
         sides[:, close] = _pull_cell_sides_2d(map_x, map_y, left[close], top[close], goal)[0]
     inside = _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
     accepted = convex & inside
-    # A genuine exact hit needs no regular neighborhood. A rounded zero still
-    # needs the ordinary membership proof, including when the local fold is singular.
+    # A rounded zero can be a real exit or a reachable non-dyadic inverse.
+    # Prove attainability on the supported cell before accepting it.
     verify = ~convex & exact
     if verify.any():
-        accepted[verify] = _exact_pull_hits_2d(
+        accepted[verify] = _pull_zero_attainable_2d(
             (map_x, map_y),
             left[verify],
             top[verify],
             (x[verify], y[verify]),
             (target[0][verify], target[1][verify]),
         )
-    local = ~convex & ~accepted & np.isfinite(turns).all(axis=0)
+    local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
     if local.any():
         x0 = left[local] - 0.5 * (left[local] == 0)
         y0 = top[local] - 0.5 * (top[local] == 0)
@@ -1299,8 +1366,8 @@ def _pull_cell_residuals_2d(
     return residual(map_x, target[0]), residual(map_y, target[1])
 
 
-def _sum_pull_products_2d(terms: list[_Coordinate]) -> _HighLow:
-    """Accumulate a short floating-point expansion before rounding the determinant.
+def _pull_expansion(terms: list[_Coordinate]) -> list[_Coordinate]:
+    """Accumulate a short floating-point expansion without rounding away cancellation.
 
     A two-part running total can lose the whole answer when larger terms cancel.
     Grow the expansion from least to most significant, keeping each addition's
@@ -1315,6 +1382,12 @@ def _sum_pull_products_2d(terms: list[_Coordinate]) -> _HighLow:
             if error.any():
                 remainder.append(error)
         parts = [*remainder, total]
+    return parts
+
+
+def _sum_pull_products_2d(terms: list[_Coordinate]) -> _HighLow:
+    """Round the expansion only after combining all terms of a determinant."""
+    parts = _pull_expansion(terms)
 
     low = np.zeros_like(parts[-1])
     for part in parts[:-1]:

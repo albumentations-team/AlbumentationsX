@@ -3081,6 +3081,59 @@ def test_subpixel_route_fields(dtype: type[np.generic], tensor: bool, volume: bo
 
 
 @pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("dx", "count"), ((1.8828125, 53), (1.953125, 51)))
+def test_subpixel_estimate_tile_exits(mocker: MockerFixture, dx: float, count: int, *, transpose: bool) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    evaluations = mocker.spy(fields, "_evaluate_pull_cells_2d")
+    x, y = _coupled_pull_map()
+    field = np.full((7, 16, 2), (dx, 1.25), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)
+    ty = y.astype(np.float64) + 1.25
+    tx = x.astype(np.float64) + dx
+    inside = (ty < 6.5) & (tx / (1 + ty / 8) < 8.5)
+    assert inside.sum() == count
+    assert np.isnan(got[~inside]).all()
+    qx = np.arange(9) + got[..., 0]
+    qy = y.astype(np.float64) + got[..., 1]
+    assert np.all(np.hypot(qx * (1 + qy / 8) - tx, qy - ty)[inside] <= 0.001)
+    # Only the nine targets at Y=7.25 would need further probes. The tree already excludes them.
+    assert evaluations.call_count <= 2
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("missing", (False, True))
+def test_subpixel_estimate_tile_limit(mocker: MockerFixture, *, missing: bool, reflect: bool, transpose: bool) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    bounds = mocker.spy(fields, "_pull_tile_bounds_2d")
+    y, x = np.mgrid[:5, :7].astype(np.float32)
+    field = np.full((*x.shape, 2), np.nan, dtype=np.float32)
+    # A separate stalled probe requests the tree while the first point still needs verification.
+    field[4, 6] = (1, 0)
+    if missing:
+        # The supported first row reaches X=-0.5. Its missing neighbor hides it in the tile bounds.
+        x[1, 0], x[2:, 0], x[:, 3] = np.nan, 1, 2.5
+        field[0, 2] = (-2.5, 0)
+        row, col, shift = 0, 2, -2.5
+    else:
+        # X=0 is the exact minimum at an interior knot. The initial estimate lands at x=5/3.
+        x[:, :4] = (1, 0, 1, 2)
+        x[[0, -1], 1] = 0.5  # Keep the minimum away from the outward-rounded perimeter.
+        field[2, 2] = (-2, 0)
+        row, col, shift = 2, 3, -2
+    if reflect:
+        x = 6 - x
+        field = field[:, ::-1].copy()
+        field[..., 0] *= -1
+    got = _solve_xy(field, x, y, transpose=transpose)
+    bounds.assert_called_once()
+    np.testing.assert_array_equal(got[row, col], (shift, 0))
+    assert np.isnan(got[4, 6]).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize("dx", (1.8828125, 1.953125, 2.12890625))
 def test_subpixel_estimate_exit(dx: float, transpose: bool) -> None:
     x, y = _coupled_pull_map()

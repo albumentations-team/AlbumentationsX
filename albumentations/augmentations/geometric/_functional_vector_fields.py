@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import numpy as np
@@ -2192,12 +2193,28 @@ def _pull_cell_trial_2d(
     return dx, dy, np.maximum(scores[0], scores[1])
 
 
+@dataclass(slots=True)
+class _PullCellTree2D:
+    """Share the lazy trial index and its conservative extent across blocks of one plane."""
+
+    levels: list[_PullBounds] = field(default_factory=list)
+    extent: tuple[float, float, float, float] | None = None
+
+    def build(self, map_x: NDArray[np.float32], map_y: NDArray[np.float32]) -> None:
+        self.levels = _pull_tile_bounds_2d(map_x, map_y)
+        # Extending the perimeter past a missing neighbor can hide a supported
+        # seam. Only complete maps guarantee that the tiles bound every hit.
+        if np.isfinite(map_x).all() and np.isfinite(map_y).all():
+            x0, x1, y0, y1 = self.levels[-1]
+            self.extent = x0.min(), x1.max(), y0.min(), y1.max()
+
+
 def _select_pull_trial_2d(
     maps: tuple[NDArray[np.float32], NDArray[np.float32]],
     target: _Point2D,
     origin: _Point2D,
     trial: _Point2D,
-    levels: list[_PullBounds],
+    tree: _PullCellTree2D,
     search: NDArray[np.bool_],
     rejected: _Point2D | None = None,
     previous: NDArray[np.intp] | None = None,
@@ -2206,13 +2223,13 @@ def _select_pull_trial_2d(
     indices = np.flatnonzero(search)
     if not indices.size:
         return indices, None
-    if not levels:
-        levels.extend(_pull_tile_bounds_2d(*maps))
+    if not tree.levels:
+        tree.build(*maps)
     subset = target[0][indices], target[1][indices]
     selected = np.zeros_like(indices, dtype=bool)
     best = np.zeros_like(indices, dtype=np.int8)
     cells = np.full((2, search.size), -1, dtype=np.intp)
-    for rows, top, left in _pull_cell_candidates_2d(levels, subset, maps[0].shape, selected):
+    for rows, top, left in _pull_cell_candidates_2d(tree.levels, subset, maps[0].shape, selected):
         points = indices[rows]
         starts = origin[0][points], origin[1][points]
         skip = None if rejected is None else (rejected[0][points], rejected[1][points])
@@ -2248,6 +2265,28 @@ def _stalled_pull_probes_2d(
     return (projected[0] == probe[0]) & (projected[1] == probe[1]) & ~_inside_pull_map_2d(origin, shift, shape)
 
 
+def _pull_evaluation_points_2d(
+    origin: _Point2D,
+    shift: _Point2D,
+    active: NDArray[np.intp],
+    shape: tuple[int, int],
+    *,
+    allow_edge_probe: bool,
+) -> tuple[NDArray[np.intp], _Point2D, _Point2D, NDArray[np.bool_]]:
+    """Project outside probes for ordinary maps and leave model exits for the elastic inverse."""
+    dx, dy = shift[0][active], shift[1][active]
+    inside = _inside_pull_map_2d(origin, (dx, dy), shape)
+    x, y = origin[0] + dx, origin[1] + dy
+    # Probe the physical edges, including the open high edge, only to propose a Newton step.
+    # At a corner a probe at the nearest pixel center could repeat the rejected initial estimate.
+    if not inside.all():
+        if allow_edge_probe:
+            _project_pull_probe_2d(origin, (dx, dy), (x, y), shape)
+        else:
+            return active[inside], (x[inside], y[inside]), (dx[inside], dy[inside]), inside[inside]
+    return active, (x, y), (dx, dy), inside
+
+
 def _newton_inverse_pull_map_2d(
     target: _Point2D,
     origin: _Point2D,
@@ -2257,30 +2296,21 @@ def _newton_inverse_pull_map_2d(
     map_y: NDArray[np.float32],
     *,
     allow_edge_probe: bool,
-    levels: list[_PullBounds],
+    tree: _PullCellTree2D,
     absorbed: _Point2D | None = None,
 ) -> tuple[_Point2D, NDArray[np.bool_], NDArray[np.bool_]]:
     """Keep map-search activity separate from eligibility for the elastic inverse."""
     height, width = map_x.shape
     converged, active = np.zeros_like(valid), np.flatnonzero(valid)
+    checked_extent = False
     trial_cells: NDArray[np.intp] | None = None
     for remaining in reversed(range(12)):
         if not active.size:
             break
         ox, oy = origin[0][active], origin[1][active]
-        dx, dy = shift[0][active], shift[1][active]
-        inside = _inside_pull_map_2d((ox, oy), (dx, dy), map_x.shape)
-        x, y = ox + dx, oy + dy
-        # Probe the physical edges, including the open high edge, only to propose a Newton step.
-        # At a corner a probe at the nearest pixel center could repeat the rejected initial estimate.
-        if not inside.all():
-            if allow_edge_probe:
-                _project_pull_probe_2d((ox, oy), (dx, dy), (x, y), map_x.shape)
-            else:
-                active, x, y = active[inside], x[inside], y[inside]
-                dx, dy = dx[inside], dy[inside]
-                inside = inside[inside]
-
+        active, (x, y), (dx, dy), inside = _pull_evaluation_points_2d(
+            (ox, oy), shift, active, map_x.shape, allow_edge_probe=allow_edge_probe
+        )
         (px, py), step_data, scale, cells = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
         tx, ty = target[0][active], target[1][active]
         rx, ry = tx - px, ty - py
@@ -2335,7 +2365,7 @@ def _newton_inverse_pull_map_2d(
                 (tx, ty),
                 (ox, oy),
                 (dx, dy),
-                levels,
+                tree,
                 search,
                 rejected,
                 trial_cells,
@@ -2343,6 +2373,12 @@ def _newton_inverse_pull_map_2d(
             valid[active[found]] = True
             moving[found] = True
         keep = moving | retry
+        # Targets stay fixed. Check each block once, including points still
+        # moving by Newton steps when another point requested the tree.
+        if allow_edge_probe and tree.extent is not None and not checked_extent:
+            x0, x1, y0, y1 = tree.extent
+            keep &= (x0 <= tx) & (tx <= x1) & (y0 <= ty) & (ty <= y1)
+            checked_extent = True
         if trial_cells is not None:
             trial_cells = trial_cells[:, keep]
         active = active[keep]
@@ -2410,7 +2446,7 @@ def _push_displacements_through_pull_map_2d(
 
         # Bound the per-point arrays and share the lazily built tile bounds across blocks.
         row_indices, col_indices = np.nonzero(supported)
-        levels: list[_PullBounds] = []
+        tree = _PullCellTree2D()
         block_size = 16384
         for start in range(0, row_indices.size, block_size):
             rows = row_indices[start : start + block_size]
@@ -2436,7 +2472,7 @@ def _push_displacements_through_pull_map_2d(
                 map_x,
                 map_y,
                 allow_edge_probe=inverse_model is None,
-                levels=levels,
+                tree=tree,
                 absorbed=(np.where(target[0] == px, dx, 0.0), np.where(target[1] == py, dy, 0.0)),
             )
             shift, resolved = _resolve_elastic_pull_endpoints_2d(

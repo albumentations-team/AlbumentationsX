@@ -252,17 +252,18 @@ def test_mosaic_float_frames_take_a_uint8_donor_like_the_image_route() -> None:
 
 
 def test_mosaic_alias_named_like_a_frame_keeps_its_own_pixels() -> None:
-    alias = np.full_like(FRAMES[0], 200)
+    alias = FRAMES[1].copy()
+    alias_donor = np.full((12, 16, 3), 50, dtype=np.uint8)
     pipeline = A.Compose([_mosaic()], additional_targets={"images:0": "image"}, seed=137)
 
     result = pipeline(
         image=FRAMES[0].copy(),
         images=FRAMES.copy(),
         mask=MASK.copy(),
-        mosaic_metadata=[{**DONOR, "images:0": alias[:12, :16].copy()}],
+        mosaic_metadata=[{**DONOR, "images:0": alias_donor}],
         **{"images:0": alias},
     )
 
     np.testing.assert_array_equal(result["images"][0], result["image"], strict=True)
-    direct = _run(_mosaic, {"mosaic_metadata": [{**DONOR, "image": alias[:12, :16].copy()}]}, image=alias, mask=MASK)
+    direct = _run(_mosaic, {"mosaic_metadata": [{**DONOR, "image": alias_donor}]}, image=alias, mask=MASK)
     np.testing.assert_array_equal(result["images:0"], direct["image"], strict=True)

@@ -901,6 +901,7 @@ def _inverse_elastic_pull_points_2d(
 
 _Coordinate = NDArray[np.float64]
 _Point2D = tuple[_Coordinate, _Coordinate]
+_HighLow = tuple[_Coordinate, _Coordinate]
 _PullJacobian2D = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
 
 
@@ -945,7 +946,7 @@ def _evaluate_pull_cells_2d(
 
 def _inside_pull_map_2d(
     origin: _Point2D,
-    shift: _Point2D,
+    shift: _Point2D | tuple[NDArray[np.float32], NDArray[np.float32]],
     shape: tuple[int, int],
 ) -> NDArray[np.bool_]:
     # Check both representations before storage. Adding the origin can round up onto an open edge.
@@ -977,30 +978,45 @@ def _solve_pull_step_2d(
     return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
 
 
-def _classify_pull_quad_2d(
+def _pull_quad_geometry_2d(
     corners: _Point2D,
     target: _Point2D,
-    right_edge: NDArray[np.bool_],
-    bottom_edge: NDArray[np.bool_],
-) -> tuple[NDArray[np.bool_], NDArray[np.bool_], _Coordinate]:
-    """Test strict convexity and target membership, leaving the two high image edges open."""
+) -> tuple[NDArray[np.bool_], _Coordinate, _Coordinate]:
+    """Return strict convexity, signed turns and target side products in winding order."""
     cx, cy = corners
     ex, ey = np.roll(cx, -1, axis=0) - cx, np.roll(cy, -1, axis=0) - cy
     turns = ex * np.roll(ey, -1, axis=0) - ey * np.roll(ex, -1, axis=0)
     convex = np.asarray((turns > 0).all(axis=0) | (turns < 0).all(axis=0), dtype=np.bool_)
     sides = ex * (target[1] - cy) - ey * (target[0] - cx)
+    return convex, turns, sides
+
+
+def _inside_pull_quad_2d(
+    turns: _Coordinate,
+    sides: _Coordinate,
+    right_edge: NDArray[np.bool_],
+    bottom_edge: NDArray[np.bool_],
+) -> NDArray[np.bool_]:
+    """Normalize the winding, leaving only the high image edges open."""
     sides *= np.sign(turns[0])
     inside = (sides >= 0).all(axis=0)
     inside &= ~(right_edge & (sides[1] == 0)) & ~(bottom_edge & (sides[2] == 0))
-    return convex, inside, turns
+    return inside
+
+
+def _pull_cell_sides_2d(rx: _HighLow, ry: _HighLow) -> _Coordinate:
+    """Cross successive target-relative corners without dropping a small target offset."""
+    xy = _multiply_parts(rx, (np.roll(ry[0], -1, axis=0), np.roll(ry[1], -1, axis=0)))
+    yx = _multiply_parts(ry, (np.roll(rx[0], -1, axis=0), np.roll(rx[1], -1, axis=0)))
+    return _subtract_parts(xy, yx)[0]
 
 
 def _inside_local_pull_quad_2d(
-    corners: _Point2D,
+    rx: _HighLow,
+    ry: _HighLow,
     turns: _Coordinate,
     position: _Point2D,
     extent: _Point2D,
-    target: _Point2D,
     right_edge: NDArray[np.bool_],
     bottom_edge: NDArray[np.bool_],
 ) -> NDArray[np.bool_]:
@@ -1025,9 +1041,15 @@ def _inside_local_pull_quad_2d(
         lower = _interpolate_coordinate(bl, br, horizontal)
         return _interpolate_coordinate(upper, lower, vertical)
 
-    convex, inside, _ = _classify_pull_quad_2d(
-        (restrict(corners[0]), restrict(corners[1])),
-        target,
+    zero = np.zeros_like(u)
+    convex, local_turns, sides = _pull_quad_geometry_2d((restrict(rx[0]), restrict(ry[0])), (zero, zero))
+    # Shortening an edge preserves its supporting line. Rebuilding that line from
+    # two rounded points can put an included boundary and a true exit on the same side.
+    inherited = np.stack((v0 == 0, u1 == 1, v1 == 1, u0 == 0))
+    np.copyto(sides, _pull_cell_sides_2d(rx, ry), where=inherited)
+    inside = _inside_pull_quad_2d(
+        local_turns,
+        sides,
         right_edge & (u1 == 1),
         bottom_edge & (v1 == 1),
     )
@@ -1078,7 +1100,16 @@ def _pull_cell_contains_target_2d(
         return np.stack((tl, tr, br, bl))
 
     cx, cy = corners(map_x), corners(map_y)
-    convex, inside, turns = _classify_pull_quad_2d((cx, cy), target, right_edge, bottom_edge)
+    convex, turns, sides = _pull_quad_geometry_2d((cx, cy), target)
+    # The scale only selects which products to recompute. Never widen the domain
+    # by a tolerance, even when the computed product appears to be exactly zero.
+    scale_x = np.max(np.abs(cx), axis=0) + np.abs(target[0])
+    scale_y = np.max(np.abs(cy), axis=0) + np.abs(target[1])
+    close = convex & (np.min(np.abs(sides), axis=0) <= 64 * np.finfo(np.float64).eps * scale_x * scale_y)
+    if close.any():
+        goal = target[0][close], target[1][close]
+        sides[:, close] = _pull_cell_sides_2d(*_pull_cell_residuals_2d(map_x, map_y, left[close], top[close], goal))
+    inside = _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
     # A seam can leave a known value at a pixel but no complete quadrilateral.
     accepted = np.where(convex, inside, exact)
     local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
@@ -1090,13 +1121,12 @@ def _pull_cell_contains_target_2d(
         # Restrict the residual polynomial around zero. Rounding a large mapped
         # corner before subtracting the target can move an exact hit outside.
         rx, ry = _pull_cell_residuals_2d(map_x, map_y, left[local], top[local], (target[0][local], target[1][local]))
-        zero = np.zeros_like(x0)
         accepted[local] = _inside_local_pull_quad_2d(
-            (rx[0], ry[0]),
+            rx,
+            ry,
             turns[:, local],
             (x[local] - x0, y[local] - y0),
             (span_x, span_y),
-            (zero, zero),
             right_edge[local],
             bottom_edge[local],
         )
@@ -1171,9 +1201,6 @@ def _pull_cell_candidates_2d(
         for start in range(0, keep.size, 4096):
             idx = keep[start : start + 4096]
             pending.append((depth - 1, rows[idx], top[idx], left[idx]))
-
-
-_HighLow = tuple[_Coordinate, _Coordinate]
 
 
 def _two_sum(x: _Coordinate, y: _Coordinate) -> _HighLow:
@@ -1339,12 +1366,19 @@ def _pull_cell_trial_2d(
         cells = np.stack((left[both], top[both]))
         goal = target[0][both], target[1][both]
         exact = np.zeros_like(goal[0], dtype=bool)
+        starts = origin[0][both], origin[1][both]
 
-        def proven(sx: _Coordinate, sy: _Coordinate) -> NDArray[np.bool_]:
-            x, y = origin[0][both] + sx[both], origin[1][both] + sy[both]
-            return _pull_cell_contains_target_2d(map_x, map_y, x, y, goal, exact, cells)
+        def rank(sx: _Coordinate, sy: _Coordinate) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+            x, y = starts[0] + sx[both], starts[1] + sy[both]
+            proven = _pull_cell_contains_target_2d(map_x, map_y, x, y, goal, exact, cells)
+            # Prefer an equally proven shift that still lies inside after field storage.
+            # Only the next ordinary float64 evaluation decides acceptance.
+            stored = sx[both].astype(np.float32), sy[both].astype(np.float32)
+            return proven, _inside_pull_map_2d(starts, stored, map_x.shape)
 
-        use[both] = ~proven(dx, dy) & proven(other_x, other_y)
+        proven, stored = rank(dx, dy)
+        other_proven, other_stored = rank(other_x, other_y)
+        use[both] = other_proven & (~proven | (~stored & other_stored))
 
     dx[use], dy[use] = other_x[use], other_y[use]
     return dx, dy, keep | other

@@ -1065,6 +1065,43 @@ def test_subpixel_remap_inverse_cell_overlapping_rows(transpose: bool) -> None:
     np.testing.assert_array_equal(got, (58.5, 0))
 
 
+def _side_map(*, late: bool, folded: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    # In row 1 let u=(x+0.5)/2 and v=y-1. The left side is (3v-1, 3*(3v-1)).
+    # The other sides give Y=3X+4u for late lookup and Y=3X-4u for an immediate check.
+    x = np.array([[-0.5, 0.5], [-0.5, 0.5], [1, -1], [1, 3], [1, 3], [1, 3]], dtype=np.float32)
+    y = np.array([[-2.5, -1.5], [-2.5, -1.5], [2, -6], [-6, -28], [-3, -25], [0, -22]], dtype=np.float32)
+    if late:
+        x[3:] = (1, 1), (0.5, 0.5), (1, 1)
+        y[:3] = (-0.5, 4.5), (-0.5, 4.5), (4, 0)
+        y[3:] = (0, 1)
+    elif not folded:
+        x[2], y[2] = (2.5, 3.5), (6.5, 7.5)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("late", "folded"), ((True, True), (False, True), (False, False)))
+@pytest.mark.parametrize("epsilon", (0.0, -(2**-60), 2**-60))
+def test_subpixel_remap_inverse_cell_inherited_side(
+    epsilon: float,
+    late: bool,
+    folded: bool,
+    transpose: bool,
+) -> None:
+    x, y = _side_map(late=late, folded=folded)
+    field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[5, 0]
+    # At X=0 the sign of u decides membership, even when the shift rounds to -0.5.
+    if (epsilon if late else -epsilon) < 0:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, np.array((-0.5, -11 / 3), dtype=np.float32))
+    if epsilon == 0:
+        # Reflection puts the same exact preimage on the excluded side.
+        flipped = _solve_xy(field, x[:, ::-1].copy(), y[:, ::-1].copy(), transpose=transpose)
+        assert np.isnan(flipped[5, 1]).all()
+
+
 def _two_root_map(*, late: bool = False) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[-7 / 8, -5 / 8], [1 / 8, 3 / 8], [1, 2], [1, 2], [1, 2]], dtype=np.float32)
     y = np.array([[0, -0.5], [0, 0.5], [1, 1], [1, 1], [0, 0]], dtype=np.float32)
@@ -1073,6 +1110,17 @@ def _two_root_map(*, late: bool = False) -> tuple[np.ndarray, np.ndarray]:
         x[2:] = (1, 1), (0.5, 0.5), (1, 1)
         y[2:] = (0, 1)
     return x, y
+
+
+def _two_root_volume_map() -> tuple[np.ndarray, np.ndarray, float]:
+    # Keep the perturbation in the float32 map even for float16 fields.
+    x, y = _two_root_map()
+    tiny = 2**-60
+    y[:2, 0], y[2:4], y[4] = tiny, 2, 1
+    # Along X = 0 solve u*(1.5 - 4*tiny - u) = -4*tiny for the small root.
+    slope = 1.5 - 4 * tiny
+    u = -8 * tiny / (slope + np.sqrt(slope**2 + 16 * tiny))
+    return x, y, u
 
 
 def _two_root_shift(epsilon: float) -> tuple[float, float]:
@@ -1155,7 +1203,17 @@ _CANCELLATION_CORNERS = {
 
 @pytest.mark.parametrize(
     "case",
-    ("derivative", "shared", "edge", "plateau", "corner", "narrow", "two_roots", *_CANCELLATION_CORNERS),
+    (
+        "derivative",
+        "shared",
+        "edge",
+        "plateau",
+        "corner",
+        "narrow",
+        "inherited_side",
+        "two_roots",
+        *_CANCELLATION_CORNERS,
+    ),
 )
 @pytest.mark.parametrize("dtype", (np.float16, np.float32))
 @pytest.mark.parametrize("tensor", (False, True))
@@ -1171,14 +1229,12 @@ def test_subpixel_route_inverse_cell_recovery(
         dx, shift = (9 / 16, 17 / 12) if shared else (5 / 8, 1.5)
         origin, offset, expected = (2, 2), (dx, 0), (shift, 0)
         source_rows, pixel, ramp = slice(2, 3), origin, 4
+    elif case == "inherited_side":
+        x, y = _side_map(late=True)
+        origin, offset, expected = (5, 0), (-1, 0), (-0.5, -11 / 3)
+        source_rows, pixel, ramp = slice(0, 1), origin, 16
     elif case == "two_roots":
-        # Keep the perturbation in the float32 map even for float16 fields.
-        x, y = _two_root_map()
-        tiny = 2**-60
-        y[:2, 0], y[2:4], y[4] = tiny, 2, 1
-        # Along X = 0 solve u*(1.5 - 4*tiny - u) = -4*tiny for the small root.
-        slope = 1.5 - 4 * tiny
-        u = -8 * tiny / (slope + np.sqrt(slope**2 + 16 * tiny))
+        x, y, u = _two_root_volume_map()
         origin, offset, expected = (4, 0), (-1, -1), (u, 7 / 8 - u / 4 - 4)
         source_rows, pixel, ramp = slice(1, 2), origin, 16
     elif case in _CANCELLATION_CORNERS:
@@ -1222,24 +1278,39 @@ def test_subpixel_route_inverse_cell_recovery(
     np.testing.assert_array_equal(masked[1, origin[0], origin[1]], stored[1])
 
 
-@pytest.mark.parametrize("epsilon", (2**-60, 2**-54))
-@pytest.mark.parametrize("late", (False, True))
+@pytest.mark.parametrize(
+    ("case", "late", "epsilon"),
+    [
+        ("two_roots", False, 2**-60),
+        ("two_roots", False, 2**-54),
+        ("two_roots", True, 2**-60),
+        ("two_roots", True, 2**-54),
+        ("inherited_side", True, 0.0),
+        ("inherited_side", False, 2**-60),
+    ],
+)
 @pytest.mark.parametrize("tensor", (False, True))
-def test_subpixel_route_inverse_cell_recovery_two_roots(
+def test_subpixel_route_inverse_cell_recovery_image(
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
     epsilon: float,
     late: bool,
     tensor: bool,
 ) -> None:
-    x, y = _two_root_map(late=late)
+    if case == "two_roots":
+        x, y = _two_root_map(late=late)
+        expected = _two_root_shift(epsilon)
+    else:
+        x, y = _side_map(late=late)
+        expected = (-0.5, -11 / 3) if late else (np.nan, np.nan)
     compose = _fixed_piecewise(monkeypatch, x, y)
     image = np.broadcast_to(np.array([0, 16], dtype=np.uint8), x.shape).copy()
     field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
     source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
     result = compose(image=image, displacement=source)
-    assert result["image"][4, 0] == 16
+    assert result["image"][-1, 0] == 16
     got = _checked_displacement(result["displacement"], source)
-    np.testing.assert_array_equal(got[4, 0], np.array(_two_root_shift(epsilon), dtype=np.float32))
+    np.testing.assert_array_equal(got[-1, 0], np.array(expected, dtype=np.float32))
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:

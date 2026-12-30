@@ -10,6 +10,7 @@ import torch
 
 import albumentations as A
 from albumentations.augmentations.geometric import _functional_images
+from albumentations.augmentations.geometric import functional as fgeometric
 from albumentations.core.transform_params import SampledParams, SampledParamsError
 from tests.helpers import obb_corners_equivalent
 from tests.helpers.contract_assertions import assert_contract_values_equal
@@ -629,29 +630,39 @@ def test_grid_elastic_rectangular_replay(mocker):
 
 
 @pytest.mark.parametrize("strict", [False, True])
-def test_grid_elastic_rectangular_recovery(mocker, strict):
-    for grid, magnitude in [((0, 2), 3), ((3, 0), 3), ((3, 2), 0)]:
+@pytest.mark.parametrize(("shape", "grid"), [((5, 2), (3, 2)), ((2, 5), (2, 3))], ids=["zero-width", "zero-height"])
+def test_grid_elastic_rectangular_recovery(mocker, strict, shape, grid):
+    for invalid_grid, magnitude in [((0, 2), 3), ((3, 0), 3), ((3, 2), 0)]:
         with pytest.raises(ValueError, match="num_grid_xy" if magnitude else "magnitude"):
-            A.GridElasticDeform(grid, magnitude, strict=strict)
+            A.GridElasticDeform(invalid_grid, magnitude, strict=strict)
 
-    image = np.arange(10, dtype=np.uint8).reshape(5, 2, 1)
+    image = np.arange(10, dtype=np.uint8).reshape(*shape, 1)
     data = {"image": image, "mask": image % 2}
     original = deepcopy(data)
-    pipeline = A.ReplayCompose([A.GridElasticDeform((3, 2), 1, strict=strict)], seed=137)
-    fit = mocker.spy(cv2, "getPerspectiveTransform")
+    pipeline = A.ReplayCompose([A.GridElasticDeform(grid, 1, strict=strict)], seed=137)
+    perspective = mocker.spy(cv2, "getPerspectiveTransform")
+    affine = mocker.spy(cv2, "getAffineTransform")
     result = pipeline(**data)
     mesh = _grid_elastic_mesh(result)
     assert mesh.shape == (6, 12)
-    widths = (mesh[:, 2] - mesh[:, 0]).reshape(2, 3)
-    np.testing.assert_array_equal(np.sort(widths), [[0, 1, 1], [0, 1, 1]])
-    np.testing.assert_array_equal(widths[0], widths[1])
-    assert np.all(mesh[:, 3] > mesh[:, 1])
-    assert fit.call_count == 4
-    mocker.stop(fit)
+    widths = mesh[:, 2] - mesh[:, 0]
+    heights = mesh[:, 3] - mesh[:, 1]
+    intervals = widths.reshape(2, 3) if grid == (3, 2) else heights.reshape(3, 2).T
+    np.testing.assert_array_equal(np.sort(intervals[0]), [0, 1, 1])
+    np.testing.assert_array_equal(intervals[0], intervals[1])
 
-    direct = A.GridElasticDeform((3, 2), 1, strict=strict)
+    # Both triangles of a split cell span the same source rectangle.
+    nonempty = mesh[(widths > 0) & (heights > 0), :4]
+    assert len(nonempty) == 4
+    pieces = [call.args[0] for call in (*perspective.call_args_list, *affine.call_args_list)]
+    fitted = {(*piece.min(axis=0), *piece.max(axis=0)) for piece in pieces}
+    assert fitted == {tuple(rectangle) for rectangle in nonempty}
+    mocker.stop(perspective)
+    mocker.stop(affine)
+
+    direct = A.GridElasticDeform(grid, 1, strict=strict)
     direct.set_random_seed(137)
-    composed = A.Compose([A.GridElasticDeform((3, 2), 1, strict=strict)], seed=137)
+    composed = A.Compose([A.GridElasticDeform(grid, 1, strict=strict)], seed=137)
     replay = A.ReplayCompose.replay(result["replay"], **data)
     np.testing.assert_array_equal(_grid_elastic_mesh(replay), mesh)
     for output in (direct(**data), composed(**data), replay):
@@ -755,15 +766,14 @@ def test_grid_elastic_shares_cell_matrices_across_targets(mocker, legacy_replay)
     assert fit_matrix.call_count == 4
 
 
-def test_grid_elastic_recovers_cells_without_a_homography():
+def test_grid_elastic_maps_a_collinear_cell_as_its_remaining_triangle():
     image = np.arange(1, 65, dtype=np.uint8).reshape(8, 8)
-    mask = np.zeros_like(image)
-    mask[2:6, 2:6] = 3
-    data = {"image": image, "mask": mask, "keypoints": _rows([(4, 4)])}
+    data = {"image": image, "keypoints": _rows([(0, 4), (6, 2)])}
     pipeline = A.ReplayCompose(
         [A.GridElasticDeform((2, 2), 2, interpolation=cv2.INTER_NEAREST)],
         keypoint_params=A.KeypointParams(coord_format="xy"),
     )
+    # Three destination corners lie on the top edge. The second cell has no source area.
     mesh = np.array(
         [
             [0, 0, 8, 8, 0, 0, 8, 0, 4, 0, 0, 8],
@@ -774,9 +784,51 @@ def test_grid_elastic_recovers_cells_without_a_homography():
 
     result = _replay_with_params(pipeline, data, {"generated_mesh": mesh, "shape": (8, 8, 1)})
 
-    np.testing.assert_array_equal(result["image"], image)
-    np.testing.assert_array_equal(result["mask"], mask)
-    np.testing.assert_array_equal(result["keypoints"], [[4, 4]])
+    rows, cols = np.indices(image.shape)
+    assert not result["image"][cols > 5 - rows // 2].any()
+    assert set(np.unique(result["image"][result["image"] > 0])) <= set(image.ravel().tolist())
+    # The lower-left source triangle (0, 0), (8, 8), (0, 8) lands on (0, 0), (4, 0), (0, 8).
+    np.testing.assert_allclose(result["keypoints"][0], (0, 4), atol=1e-6)
+    # The other triangle is flat on the top edge.
+    assert result["keypoints"][1][1] == 0
+
+
+@pytest.mark.parametrize(
+    ("grid", "magnitude", "side"),
+    [
+        pytest.param((4, 4), 40, 224, id="concave"),
+        pytest.param((10, 10), 10, 100, id="collinear"),
+        pytest.param((8, 8), 8, 64, id="folded"),
+    ],
+)
+def test_grid_elastic_covers_the_frame_with_any_cell_shape(grid, magnitude, side):
+    ones = np.ones((side, side), dtype=np.uint8)
+    pipeline = A.Compose([A.GridElasticDeform(grid, magnitude, p=1)], seed=137, strict=True)
+
+    for _ in range(50):
+        result = pipeline(image=ones, mask=ones)
+
+        np.testing.assert_array_equal(result["mask"], ones)
+        np.testing.assert_array_equal(result["image"], ones)
+
+
+@pytest.mark.parametrize("reflex", range(4))
+@pytest.mark.parametrize("turned", [False, True], ids=["straight", "reflex"])
+def test_grid_elastic_split_cell_keeps_keypoints_with_pixels(reflex, turned):
+    corners = np.array([(0, 0), (40, 0), (40, 40), (0, 40)], dtype=np.float32)
+    destination = corners.copy()
+    # Pull one corner to the other diagonal (straight) or past it (reflex).
+    destination[reflex] += (np.array((20, 20)) - corners[reflex]) * (1.5 if turned else 1)
+    mesh = np.array([[0, 0, 40, 40, *destination.ravel()]], dtype=np.float32)
+    points = np.array([(10, 6), (30, 12), (28, 34), (8, 27)], dtype=np.float32)
+    image = np.zeros((40, 40), dtype=np.uint8)
+    for value, (x, y) in enumerate(points.astype(int), start=1):
+        image[y - 2 : y + 3, x - 2 : x + 3] = value * 50
+
+    warped = fgeometric.distort_image(image, mesh, cv2.INTER_NEAREST)
+    moved = fgeometric.distort_image_keypoints(points, mesh, image.shape)
+
+    np.testing.assert_array_equal([warped[y, x] for x, y in np.rint(moved).astype(int)], [50, 100, 150, 200])
 
 
 def test_grid_elastic_warps_bbox_masks_on_wide_images():

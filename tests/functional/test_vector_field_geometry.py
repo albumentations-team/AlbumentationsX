@@ -1215,6 +1215,31 @@ def test_subpixel_remap_inverse_cell_interior_rounded_zero(t: float, seam: bool,
         np.testing.assert_array_equal(got, (-0.5, -4))
 
 
+def _separated_roots_map(scale: float, t: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[1.5, 2.5], [0.5, 1.5], [-0.5, 0.5], [1, 1], [1, 3], [1, 3]], dtype=np.float32)
+    y = np.array([[0, 0], [-t, -2], [1, 1], [2, 2], [0.25, 0.25], [0, 0]], dtype=np.float32)
+    return x, y * scale
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("scale", (1.0, -1.0, 2.0**52, -(2.0**52)))
+@pytest.mark.parametrize("t", (-(2**-60), 0.0, 2**-60))
+def test_subpixel_remap_inverse_cell_separated_roots(t: float, scale: float, transpose: bool) -> None:
+    # With u=x+0.5 and v=y-1 the target needs u=v and (1-v)*(2u+t*(1.5-u))=0.
+    # At positive t the first query rounds to zero residual but only u=v=1 is in bounds.
+    x, y = _separated_roots_map(scale, t)
+    field = np.full((*x.shape, 2), (-1, scale), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[5, 0]
+    if t > 0 or (t < 0 and abs(scale) > 1):
+        # At the larger scale either perturbation exceeds 0.001 px at the initial estimate.
+        np.testing.assert_array_equal(got, (0.5, -3))
+    else:
+        assert tuple(got) in ((-0.5, -4), (0.5, -3))
+    if t > 0:
+        x[2, 1] = y[2, 1] = np.nan
+        assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[5, 0]).all()
+
+
 def _two_root_map(*, late: bool = False) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[-7 / 8, -5 / 8], [1 / 8, 3 / 8], [1, 2], [1, 2], [1, 2]], dtype=np.float32)
     y = np.array([[0, -0.5], [0, 0.5], [1, 1], [1, 1], [0, 0]], dtype=np.float32)
@@ -1433,6 +1458,7 @@ def _check_side_volume(
     expected_y: float | None,
     *,
     tensor: bool,
+    expected_x: float = -0.5,
 ) -> None:
     field = np.empty((2, 6, 2, 3), dtype=dtype)
     field[0], field[1] = (-1, offset_y, 1), (-1, offset_y, -2)
@@ -1444,7 +1470,7 @@ def _check_side_volume(
     if expected_y is None:
         assert np.isnan(got).all()
         return
-    expected = np.array([(-0.5, expected_y, 1), (-0.5, expected_y, -2)], dtype=dtype)
+    expected = np.array([(expected_x, expected_y, 1), (expected_x, expected_y, -2)], dtype=dtype)
     np.testing.assert_array_equal(got, expected)
     field[0, 0, 1] = np.nan
     masked = _checked_displacement(compose(volume=volume, displacement3d=source)["displacement3d"], source)
@@ -1483,6 +1509,20 @@ def test_subpixel_route_inverse_cell_inherited_side_rounded_zero(
         x, y = _rounded_zero_map(scale, delta, t)
         compose = _fixed_piecewise(monkeypatch, x, y)
         _check_side_volume(compose, dtype, -scale, None if t else -4, tensor=tensor)
+
+
+@pytest.mark.parametrize("tensor", (False, True))
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("scale", (-1.0, 1.0))
+def test_subpixel_route_inverse_cell_separated_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    scale: float,
+    dtype: type[np.generic],
+    *,
+    tensor: bool,
+) -> None:
+    x, y = _separated_roots_map(scale, 2**-60)
+    _check_side_volume(_fixed_piecewise(monkeypatch, x, y), dtype, scale, -3, tensor=tensor, expected_x=0.5)
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:

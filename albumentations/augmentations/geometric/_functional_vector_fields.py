@@ -1049,55 +1049,95 @@ def _inside_local_pull_quad_2d(
     return stable & convex & inside
 
 
-def _pull_zero_corners_2d(
+def _pull_zero_axis(
+    index: NDArray[np.intp],
+    size: int,
+    point: _Coordinate,
+    shift: _Coordinate,
+) -> tuple[_Coordinate, NDArray[np.bool_]]:
+    """Bound a candidate by the midpoints between adjacent stored shifts, clipped to its cell."""
+    low, high = -0.5 * (index == 0), 1 + 0.5 * (index == size - 2)
+    # Use the displacement's precision, not the spacing of a large absolute
+    # coordinate. Recover the integral start without changing the actual shift.
+    offset = np.rint(point - shift) - index
+    stored = shift.astype(np.float32)
+    with np.errstate(under="ignore"):
+        prev = np.nextafter(stored, np.float32(-np.inf)).astype(np.float64)
+        following = np.nextafter(stored, np.float32(np.inf)).astype(np.float64)
+    # Adding a very small shift to an integer can round onto a shared edge.
+    # Clip both ends so that even a collapsed interval stays in the chosen cell.
+    local_low = np.clip(offset + (prev + stored) * 0.5, low, high)
+    local_high = np.clip(offset + (following + stored) * 0.5, low, high)
+    return np.stack((low, high, local_low, local_high, point - index)), local_high < 1.5
+
+
+def _verify_pull_zero_2d(
     maps: tuple[NDArray[np.float32], NDArray[np.float32]],
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     point: _Point2D,
+    shift: _Point2D,
     target: _Point2D,
-) -> tuple[list[_Coordinate], list[_Coordinate]]:
-    """Expand the four supported corner residuals in winding order, including the outer half-cells."""
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Distinguish a root at this shift from a different root of the same folded cell."""
     height, width = maps[0].shape
+    xs, closed_x = _pull_zero_axis(left, width, point[0], shift[0])
+    ys, closed_y = _pull_zero_axis(top, height, point[1], shift[1])
     rows = np.stack((top, top, top + 1, top + 1))
-    cols = np.stack((left, left + 1, left + 1, left))
-    dx = 0.5 * ((cols == 0) | (cols == width - 1))
-    dy = 0.5 * ((rows == 0) | (rows == height - 1))
-    # At a finite seam value, only zero-weight neighbors can be missing. Collapse
-    # the cell onto the supported segment (or vertex) before taking any products.
+    cols = np.stack((left, left + 1, left, left + 1))
+    # The ordinary value is finite. At an incomplete seam, restrict the
+    # proof to the supported segment or vertex, ignoring zero-weight samples.
     incomplete = ~(np.isfinite(maps[0][rows, cols]) & np.isfinite(maps[1][rows, cols])).all(axis=0)
     if incomplete.any():
-        x, y = point
-        rows = np.where(incomplete & (y == np.floor(y)), y.astype(np.intp), rows)
-        cols = np.where(incomplete & (x == np.floor(x)), x.astype(np.intp), cols)
+        for axis in (xs, ys):
+            fixed = incomplete & (axis[4] == np.floor(axis[4]))
+            axis[:4, fixed] = axis[4, fixed]
+
+    # Full cell, local rectangle (both in winding order), then the actual
+    # query. Retain all products of a + u(b-a) + v(c-a) + uv(a-b-c+d).
+    u = xs[[0, 1, 1, 0, 2, 3, 3, 2, 4]]
+    v = ys[[0, 0, 1, 1, 2, 2, 3, 3, 4]]
+    uv = _two_product(u, v)
 
     def residual(grid: NDArray[np.float32], goal: _Coordinate) -> list[_Coordinate]:
-        # Each product of a float32 sample with these dyadic weights is exact in float64.
         values = grid[rows, cols].astype(np.float64)
-        return _pull_expansion(
-            [
-                (1 + dx) * (1 + dy) * values,
-                -dx * (1 + dy) * values[[1, 0, 3, 2]],
-                -dy * (1 + dx) * values[[3, 2, 1, 0]],
-                dx * dy * values[[2, 3, 0, 1]],
-                -goal,
-            ],
-        )
+        values[~np.isfinite(values)] = 0
+        a, b, c, d = values
+        terms = [np.broadcast_to(a, u.shape), np.broadcast_to(-goal, u.shape)]
+        for weight, value in ((u, b), (u, -a), (v, c), (v, -a)):
+            terms.extend(_two_product(weight, value))
+        for weight in uv:
+            for value in (a, -b, -c, d):
+                terms.extend(_two_product(weight, value))
+        return _pull_expansion(terms)
 
-    return residual(maps[0], target[0]), residual(maps[1], target[1])
+    x, y = residual(maps[0], target[0]), residual(maps[1], target[1])
+    error = np.hypot(np.sum(x, axis=0)[8], np.sum(y, axis=0)[8])
+    accepted = error == 0
+    other = np.zeros_like(accepted)
+    check = ~accepted & (error <= np.float32(1e-3))
+    if check.any():
+        accepted[check] = _pull_zero_attainable_2d(
+            [part[4:8, check] for part in x],
+            [part[4:8, check] for part in y],
+            np.stack((closed_x[check], closed_y[check])),
+        )
+    retry = ~accepted & ~incomplete
+    if retry.any():
+        other[retry] = _pull_zero_attainable_2d(
+            [part[:4, retry] for part in x],
+            [part[:4, retry] for part in y],
+            np.stack((left[retry] != width - 2, top[retry] != height - 2)),
+        )
+    return accepted, other
 
 
 def _pull_zero_attainable_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
-    left: NDArray[np.intp],
-    top: NDArray[np.intp],
-    point: _Point2D,
-    target: _Point2D,
+    x: list[_Coordinate],
+    y: list[_Coordinate],
+    closed: NDArray[np.bool_],
 ) -> NDArray[np.bool_]:
-    """Prove a zero on a seam or folded cell without requiring its inverse to be exactly representable."""
-    x, y = _pull_zero_corners_2d(maps, left, top, point, target)
-    height, width = maps[0].shape
-    closed = np.stack((left != width - 2, top != height - 2))
-
+    """Prove a zero in the specified rectangle without requiring an exactly representable inverse."""
     # As in _pull_cell_quadratics_2d, eliminate each coordinate by crossing
     # opposite residuals. Compute both pairs of end coefficients and the two
     # diagonals together. Retain cancellation through the discriminant sign.
@@ -1155,7 +1195,8 @@ def _pull_cell_contains_target_2d(
     target: _Point2D,
     exact: NDArray[np.bool_],
     trial_cells: NDArray[np.intp] | None,
-) -> NDArray[np.bool_]:
+    shift: _Point2D,
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
     """A small source residual alone cannot distinguish an inside point from a true exit.
 
     Each side of a bilinear cell maps to a straight segment. Test the target against those
@@ -1203,14 +1244,16 @@ def _pull_cell_contains_target_2d(
     inside = _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
     accepted = convex & inside
     # A rounded zero can be a real exit or a reachable non-dyadic inverse.
-    # Prove attainability on the supported cell before accepting it.
+    # A distant root can justify a trial, never the current shift.
+    other = np.zeros_like(accepted)
     verify = ~convex & exact
     if verify.any():
-        accepted[verify] = _pull_zero_attainable_2d(
+        accepted[verify], other[verify] = _verify_pull_zero_2d(
             (map_x, map_y),
             left[verify],
             top[verify],
             (x[verify], y[verify]),
+            (shift[0][verify], shift[1][verify]),
             (target[0][verify], target[1][verify]),
         )
     local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
@@ -1233,7 +1276,7 @@ def _pull_cell_contains_target_2d(
             right_edge[local],
             bottom_edge[local],
         )
-    return accepted
+    return accepted, other
 
 
 _PullBounds = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
@@ -1545,7 +1588,7 @@ def _pull_cell_trial_2d(
 
         def rank(sx: _Coordinate, sy: _Coordinate) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
             x, y = starts[0] + sx[both], starts[1] + sy[both]
-            proven = _pull_cell_contains_target_2d(map_x, map_y, x, y, goal, exact, cells)
+            proven, _ = _pull_cell_contains_target_2d(map_x, map_y, x, y, goal, exact, cells, (sx[both], sy[both]))
             # Prefer an equally proven shift that still lies inside after field storage.
             # Only the next ordinary float64 evaluation decides acceptance.
             stored = sx[both].astype(np.float32), sy[both].astype(np.float32)
@@ -1657,8 +1700,9 @@ def _newton_inverse_pull_map_2d(
             | (y < 1)
             | (y >= height - 2)
         )
+        other = np.zeros_like(done)
         if check.any():
-            done[check] = _pull_cell_contains_target_2d(
+            done[check], other[check] = _pull_cell_contains_target_2d(
                 map_x,
                 map_y,
                 x[check],
@@ -1666,13 +1710,13 @@ def _newton_inverse_pull_map_2d(
                 (tx[check], ty[check]),
                 error[check] == 0,
                 None if trial_cells is None else trial_cells[:, check],
+                (dx[check], dy[check]),
             )
-        trial_cells = None
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
         retry = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)
         step = np.isfinite(error) & (error > 0) & ~done
-        if not (step | retry).any():
+        if not (step | retry | other).any():
             break
         jacobian = xx[step], xy[step], yx[step], yy[step]
         delta, stable = _solve_pull_step_2d(jacobian, (rx[step], ry[step]))
@@ -1685,7 +1729,9 @@ def _newton_inverse_pull_map_2d(
         if allow_edge_probe and remaining:
             # A finite value can have an unavailable derivative at a seam. Search a separate
             # complete cell without using that derivative or retrying a missing map value.
-            search = step & (~moving | (remaining == 1))
+            # A rounded zero with a proven different inverse has no useful
+            # Newton direction. Verify a joint proposal on the next evaluation.
+            search = other | (step & (~moving | (remaining == 1)))
             found, trial_cells = _select_pull_trial_2d((map_x, map_y), (tx, ty), (ox, oy), (dx, dy), levels, search)
             valid[active[found]] = True
             moving[found] = True

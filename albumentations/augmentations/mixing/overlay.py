@@ -53,7 +53,7 @@ class OverlayElements(DualTransform):
                          be labeled with this identifier in the output mask.
 
     Targets:
-        image, mask
+        image, images, mask, masks
 
     Image types:
         uint8, float16, float32
@@ -134,7 +134,7 @@ class OverlayElements(DualTransform):
 
     """
 
-    _targets = (Targets.IMAGE, Targets.MASK)
+    _targets = (Targets.IMAGE, Targets.IMAGES, Targets.MASK, Targets.MASKS)
     _skip_when_vector_fields_present = True
 
     class InitSchema(BaseTransformInitSchema):

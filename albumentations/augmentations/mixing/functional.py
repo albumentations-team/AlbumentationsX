@@ -58,7 +58,7 @@ def copy_and_paste_blend(
     inplace: bool = False,
 ) -> np.ndarray:
     """Copy overlay pixels onto the base image where mask > 0, at the given (y, x) offset.
-    Same shape as base_image; overlay and mask must match.
+    Overlay and mask must have the same height and width; a grayscale overlay may omit the channel axis.
 
     This function copies pixels from the overlay image to the base image only where
     the mask has non-zero values. The overlay is placed at the specified offset
@@ -82,6 +82,8 @@ def copy_and_paste_blend(
     paste = overlay_mask > 0
     if paste.ndim == 3 and paste.shape[-1] == 1:
         paste = paste[..., 0]
+    if overlay_image.ndim < base_image.ndim:  # a grayscale overlay may be (H, W)
+        overlay_image = overlay_image[..., np.newaxis]
     height, width = paste.shape[:2]
     region = blended_image[y_offset : y_offset + height, x_offset : x_offset + width]
 
@@ -1167,7 +1169,8 @@ def assemble_mosaic_from_processed_cells(
     # Iterate and paste segments onto the pre-filled canvas
     for placement_coords, cell_data in processed_cells.items():
         if additional_image is not None:
-            segment = cell_data["additional_images"][additional_image]
+            # A donor has no frames of its own: its image goes into every frame.
+            segment = cell_data.get("additional_images", {}).get(additional_image, cell_data["image"])
         elif additional_mask is not None:
             segment = cell_data["additional_masks"][additional_mask]
         else:

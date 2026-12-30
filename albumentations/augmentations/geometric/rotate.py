@@ -46,6 +46,8 @@ from ._functional_vector_fields import transform_vector_field_symmetry
 __all__ = ["RandomRotate90", "Rotate", "SafeRotate"]
 
 SMALL_NUMBER = 1e-10
+# Absorbs floating-point error when a crop edge should land on a whole pixel.
+_PIXEL_TOLERANCE = 1e-3
 
 
 class RandomRotate90(DualTransform):
@@ -567,10 +569,10 @@ class Rotate(BorderCopyInstances, DualTransform):
             )
 
         return {
-            "x_min": max(0, int(width / 2 - wr / 2)),
-            "x_max": min(width, int(width / 2 + wr / 2)),
-            "y_min": max(0, int(height / 2 - hr / 2)),
-            "y_max": min(height, int(height / 2 + hr / 2)),
+            "x_min": max(0, int(width / 2 - wr / 2 + _PIXEL_TOLERANCE)),
+            "x_max": min(width, int(width / 2 + wr / 2 + _PIXEL_TOLERANCE)),
+            "y_min": max(0, int(height / 2 - hr / 2 + _PIXEL_TOLERANCE)),
+            "y_max": min(height, int(height / 2 + hr / 2 + _PIXEL_TOLERANCE)),
         }
 
     def sample_parameters(
@@ -592,7 +594,6 @@ class Rotate(BorderCopyInstances, DualTransform):
             out_params = {"x_min": -1, "x_max": -1, "y_min": -1, "y_max": -1}
 
         center = fgeometric.center(image_shape)
-        bbox_center = fgeometric.center_bbox(image_shape)
 
         translate: dict[str, int] = {"x": 0, "y": 0}
         shear: dict[str, float] = {"x": 0, "y": 0}
@@ -606,15 +607,8 @@ class Rotate(BorderCopyInstances, DualTransform):
             rotate,
             center,
         )
-        bbox_matrix = fgeometric.create_affine_transformation_matrix(
-            translate,
-            shear,
-            scale,
-            rotate,
-            bbox_center,
-        )
         out_params["matrix"] = matrix
-        out_params["bbox_matrix"] = bbox_matrix
+        out_params["bbox_matrix"] = fgeometric.pixel_to_bbox_matrix(matrix)
 
         return SampledParams(params=out_params)
 

@@ -9,6 +9,7 @@ from albumentations.augmentations.geometric._functional_distortion import (
     evaluate_control_grid,
 )
 from albumentations.augmentations.geometric._functional_images import is_identity_matrix
+from albumentations.augmentations.geometric._functional_keypoints import _refine_remapped_keypoints
 from albumentations.core import bbox_utils
 from albumentations.core.bbox_utils import (
     bboxes_from_masks,
@@ -17,6 +18,7 @@ from albumentations.core.bbox_utils import (
     masks_from_bboxes,
     obb_to_polygons,
 )
+from albumentations.core.transform_params import SampledParams
 
 
 @pytest.mark.parametrize("bbox_type", ["hbb", "obb"])
@@ -244,6 +246,10 @@ def test_remap_keypoints_via_mask_matches_reference(kind: str, num_keypoints: in
     result = fgeometric.remap_keypoints_via_mask(keypoints, map_x, map_y, shape)
 
     expected = _reference_keypoints_via_mask(keypoints, map_x, map_y, shape)
+    if len(expected):
+        # The reference stops at whole-pixel accuracy. The subpixel refinement runs on top of it.
+        sources = keypoints[np.isin(keypoints[:, 2], expected[:, 2].astype(np.float32))]
+        expected[:, :2], _ = _refine_remapped_keypoints(expected[:, :2], sources[:, :2], map_x, map_y)
     assert result.dtype == expected.dtype
     np.testing.assert_array_equal(result, expected)
 
@@ -460,3 +466,27 @@ def test_bboxes_from_masks_accepts_a_single_mask() -> None:
     np.testing.assert_array_equal(
         bboxes_from_masks(np.zeros((6, 8), dtype=np.uint8)), np.array([[-1, -1, -1, -1]], dtype=np.int32), strict=True
     )
+
+
+@pytest.mark.parametrize("num_boxes", [1, 3, 4, 40])
+@pytest.mark.parametrize("magnitude", [3, 24], ids=["convex", "folded"])
+def test_bbox_distort_image_matches_warped_box_masks(num_boxes: int, magnitude: int) -> None:
+    shape = (96, 96)
+    image = np.zeros(shape, dtype=np.uint8)
+    rng = np.random.default_rng(137)
+    pipeline = A.ReplayCompose([A.GridElasticDeform((6, 6), magnitude, p=1)], seed=137)
+
+    for _ in range(10):
+        replay = pipeline(image=image)["replay"]
+        mesh = SampledParams.from_dict(replay["transforms"][0]["params"]).params_for("image")["generated_mesh"]
+        corners = rng.integers(0, 80, (num_boxes, 2))
+        boxes = np.hstack((corners, corners + rng.integers(0, 17, (num_boxes, 2)))).astype(np.float32)
+        expected = np.full_like(boxes, -1)
+        for index, (x_min, y_min, x_max, y_max) in enumerate(boxes.astype(int)):
+            mask = np.zeros(shape, dtype=np.uint8)
+            mask[y_min:y_max, x_min:x_max] = 1
+            x, y, width, height = cv2.boundingRect(fgeometric.distort_image(mask, mesh, cv2.INTER_NEAREST))
+            if width:
+                expected[index] = (x, y, x + width, y + height)
+
+        np.testing.assert_array_equal(fgeometric.bbox_distort_image(boxes, mesh, shape), expected)

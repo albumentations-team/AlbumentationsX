@@ -1013,57 +1013,26 @@ def _inside_local_pull_quad_2d(
     point: _Point2D,
     target: _Point2D,
 ) -> NDArray[np.bool_]:
-    """Prove membership on a regular subrectangle of a folded or pinched cell."""
+    """Test the smallest rectangle containing the query and a regular inverse."""
+    height, width = maps[0].shape
     rows = np.stack((top, top, top + 1, top + 1))
     cols = np.stack((left, left + 1, left, left + 1))
     u, v = point[0] - left, point[1] - top
-
-    # For P = a + B*u + C*v + D*u*v the Jacobian determinant is
-    # cross(B,C) + u*cross(B,B+D) + v*cross(C+D,C). Form each
-    # chord from the original samples. Rounded turns can erase the
-    # entire determinant when the query lies very close to a fold.
-    def chords(grid: NDArray[np.float32]) -> tuple[_Point2D, _Point2D]:
-        a, b, c, d = grid[rows, cols].astype(np.float64)
-        return (np.stack((b, b, d)), np.stack((-a, -a, -b))), (np.stack((c, d, c)), np.stack((-a, -c, -a)))
-
-    xx, xy = chords(maps[0])
-    yx, yy = chords(maps[1])
-    coefficients = _pull_expansion([x * y for x in xx for y in yy] + [-x * y for x in xy for y in yx])
-    terms = []
-    for constant, horizontal, vertical in coefficients:
-        terms.append(constant)
-        terms.extend(_two_product(u, horizontal))
-        terms.extend(_two_product(v, vertical))
-    determinant, tail = _sum_pull_products_2d(terms)
-    magnitude = np.abs(determinant)
-    limit = np.float32(1e-8)
-    stable = (magnitude > limit) | ((magnitude == limit) & (np.sign(determinant) * tail > 0))
-    _, slope_u, slope_v = np.sum(coefficients, axis=0)
-
-    def interval(t: _Coordinate, slope: _Coordinate, index: NDArray[np.intp], size: int) -> _Point2D:
-        # Bound the determinant change on each axis independently. Even
-        # rounding a radius up to the next coordinate costs at most twice
-        # that radius. Both axes together leave at least half the magnitude.
-        radius = np.divide(magnitude, 8 * np.abs(slope), out=np.full_like(t, 2), where=slope != 0)
-        return np.maximum(-0.5 * (index == 0), t - radius), np.minimum(1 + 0.5 * (index == size - 2), t + radius)
-
-    height, width = maps[0].shape
-    lo_x, hi_x = interval(u, slope_u, left, width)
-    lo_y, hi_y = interval(v, slope_v, top, height)
-    # Evaluate each supporting line over the full unit segment along
-    # its direction. Its sign is unchanged, even if the local radius
-    # rounds to zero. Opposite tests then require equality on that line.
-    zero, one = np.zeros_like(u), np.ones_like(u)
+    x0, x1 = -0.5 * (left == 0), 1 + 0.5 * (left == width - 2)
+    y0, y1 = -0.5 * (top == 0), 1 + 0.5 * (top == height - 2)
+    # Four corners in winding order, then the vertical and horizontal
+    # segments through the query. Keep the original samples through
+    # cancellation, even when the inverse and query round to one point.
     rx, ry = _pull_residual_expansion_2d(
         maps,
         rows,
         cols,
-        np.stack((zero, hi_x, one, lo_x, one, hi_x, zero, lo_x)),
-        np.stack((lo_y, zero, hi_y, one, lo_y, one, hi_y, zero)),
+        np.stack((x0, x1, x1, x0, u, u, x1, x0)),
+        np.stack((y0, y0, y1, y1, y0, y1, v, v)),
         target,
     )
-    sides = _pull_crosses_2d(rx, ry, [0, 1, 2, 3], [4, 5, 6, 7])
-    return stable & _inside_pull_quad_2d(determinant[None], np.sum(sides, axis=0), hi_x == 1.5, hi_y == 1.5)
+    closed = np.stack((x1 == 1, y1 == 1))
+    return _pull_zero_attainable_2d(rx, ry, closed, regular_area=(x1 - x0) * (y1 - y0))
 
 
 def _pull_zero_axis(
@@ -1178,10 +1147,54 @@ def _pull_crosses_2d(
     return _pull_expansion(products)
 
 
+def _pull_rectangle_winding_2d(
+    x: list[_Coordinate],
+    y: list[_Coordinate],
+    area: _Coordinate,
+    curvature: _Coordinate,
+) -> _Coordinate:
+    """Return the permitted root orientation, or zero if a fold separates the query and root."""
+    # For the two elimination quadratics f and g on the unit square,
+    # 2*det(u,v) = f'(u) + g'(v). At the inverse both derivatives equal
+    # its determinant. The determinant is affine, so only the four corners
+    # of the rectangle joining the query and root need the same strict sign.
+    # Each pair of indices gives the vertical and horizontal segment
+    # endpoints. Differentiate cross(start, end) by moving one endpoint
+    # at a time from its low to its high corner.
+    start, end = [4, 6], [5, 7]
+    start_low, start_high = [0, 1], [1, 2]
+    end_low, end_high = [3, 0], [2, 3]
+    values = _pull_crosses_2d(
+        x,
+        y,
+        start + start_high + start_low + start + start,
+        end + end + end + end_high + end_low,
+    )
+    derivatives = _pull_expansion(
+        [sign * part[i : i + 2] for part in values for i, sign in ((2, 1), (4, -1), (6, 1), (8, -1))]
+    )
+    total, tail = _sum_pull_products_2d([term for part in derivatives for term in part])
+    magnitude = np.abs(total)
+    limit = 2 * np.float32(1e-8) * area
+    winding = np.sign(total)
+    stable = (magnitude > limit) | ((magnitude == limit) & (winding * tail > 0))
+
+    # At a mixed corner, twice the determinant is one query derivative
+    # plus the signed square root of the shared discriminant. If the signs
+    # oppose, the root must dominate strictly. For f with leading term a,
+    # discriminant - f'(u)**2 = -4*a*f(u). No rounded root is needed.
+    slope = np.sum(derivatives, axis=0)
+    residual = np.sum(values, axis=0)[:2]
+    regular = (winding * slope >= 0) | (np.sign(curvature) * np.sign(residual) < 0)
+    return np.where(stable & regular.all(axis=0), winding, 0.0)
+
+
 def _pull_zero_attainable_2d(
     x: list[_Coordinate],
     y: list[_Coordinate],
     closed: NDArray[np.bool_],
+    *,
+    regular_area: _Coordinate | None = None,
 ) -> NDArray[np.bool_]:
     """Prove a zero in the specified rectangle without requiring an exactly representable inverse."""
     # As in _pull_cell_quadratics_2d, eliminate each coordinate by crossing
@@ -1201,7 +1214,7 @@ def _pull_zero_attainable_2d(
     for a in crosses:
         for b in crosses:
             terms.extend(_two_product(-4 * a[0], b[1]))
-    real = _sum_pull_products_2d(terms)[0] >= 0
+    discriminant = _sum_pull_products_2d(terms)[0]
 
     # In r=t/(1-t), the polynomial is first + middle*r + last*r².
     # With real roots, a minus before a plus gives an increasing crossing,
@@ -1212,7 +1225,14 @@ def _pull_zero_attainable_2d(
         interior = ((a < 0) & ((b > 0) | (c > 0))) | ((b < 0) & (c > 0))
         return (interior | ((a == 0) & (b >= 0)) | (closed & (c == 0) & (b <= 0))).all(axis=0)
 
-    inside = real & (paired(1) | paired(-1))
+    if regular_area is not None:
+        # Leading coefficients in the original normalized coordinates.
+        terms = [c[indices] for c in crosses for indices in ([0, 2], [1, 3])]
+        curvature = _sum_pull_products_2d([*terms, *(-part for part in mixed)])[0]
+        winding = _pull_rectangle_winding_2d(x, y, regular_area, curvature)
+        return (discriminant > 0) & (((winding > 0) & paired(1)) | ((winding < 0) & paired(-1)))
+
+    inside = (discriminant >= 0) & (paired(1) | paired(-1))
     # If every cross vanishes, the entire patch lies on a line through the
     # target. A scalar bilinear function takes its extrema at the corners.
     collinear = (sides == 0).all(axis=0)
@@ -1654,6 +1674,7 @@ def _pull_cell_trial_2d(
     target: _Point2D,
     origin: _Point2D,
     rejected: _Point2D | None = None,
+    previous: NDArray[np.intp] | None = None,
 ) -> tuple[_Coordinate, _Coordinate, NDArray[np.int8]]:
     """Choose a representable shift from the two paired roots of a complete cell."""
     height, width = map_x.shape
@@ -1693,22 +1714,36 @@ def _pull_cell_trial_2d(
         sx = np.stack((dx, other_x))[pairs, indices]
         sy = np.stack((dy, other_y))[pairs, indices]
         starts = origin[0][indices], origin[1][indices]
-        proven, _, error = _verify_pull_zero_2d(
-            (map_x, map_y),
-            left[indices],
-            top[indices],
-            (starts[0] + sx, starts[1] + sy),
-            (sx, sy),
-            (target[0][indices], target[1][indices]),
-        )
+        x, y = starts[0] + sx, starts[1] + sy
+        tx, ty = target[0][indices], target[1][indices]
+        col, row = left[indices], top[indices]
+        proven, _, error = _verify_pull_zero_2d((map_x, map_y), col, row, (x, y), (sx, sy), (tx, ty))
+        # An inverse in the stored shift interval can still straddle a
+        # fold with the query. Give it priority only if the supplying
+        # cell also passes the ordinary nonzero membership test.
+        check = proven & (error > 0)
+        if check.any():
+            proven[check], _ = _pull_cell_contains_target_2d(
+                map_x,
+                map_y,
+                x[check],
+                y[check],
+                (tx[check], ty[check]),
+                np.zeros_like(proven[check]),
+                np.stack((col[check], row[check])),
+                (sx[check], sy[check]),
+            )
         stored = _inside_pull_map_2d(starts, (sx.astype(np.float32), sy.astype(np.float32)), map_x.shape)
         # A provisional trial can still pass the ordinary evaluation. Prefer
         # a proven location, then storage inside the domain and an exact hit.
         rank = 1 + proven + (proven & stored) + ((error == 0) & stored)
         if rejected is not None:
-            # The same coordinates can have a valid proof in the complete
-            # cell next to a failed seam. Never repeat an unproven point.
+            # A complete neighbor can justify the same point on a failed
+            # seam. The cell that just supplied a rejected trial cannot.
             repeated = (starts[0] + sx == rejected[0][indices]) & (starts[1] + sy == rejected[1][indices])
+            if previous is not None:
+                same_cell = (previous[0, indices] == left[indices]) & (previous[1, indices] == top[indices])
+                rank[repeated & same_cell] = 0
             rank[repeated & ~proven] = 0
         scores[pairs, indices] = rank
     use = scores[1] > scores[0]
@@ -1724,6 +1759,7 @@ def _select_pull_trial_2d(
     levels: list[_PullBounds],
     search: NDArray[np.bool_],
     rejected: _Point2D | None = None,
+    previous: NDArray[np.intp] | None = None,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp] | None]:
     """Propose a coupled trial and remember its cell for the next ordinary evaluation."""
     indices = np.flatnonzero(search)
@@ -1739,7 +1775,8 @@ def _select_pull_trial_2d(
         points = indices[rows]
         starts = origin[0][points], origin[1][points]
         skip = None if rejected is None else (rejected[0][points], rejected[1][points])
-        dx, dy, score = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]), starts, skip)
+        prior = None if previous is None else previous[:, points]
+        dx, dy, score = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]), starts, skip, prior)
         # The same point can occur more than once in one tile batch.
         np.maximum.at(best, rows, score)
         keep = (score > 0) & (score == best[rows])
@@ -1836,7 +1873,8 @@ def _newton_inverse_pull_map_2d(
             # After a failed location or precision check, avoid proposing
             # the same point again. Confirm each proposal on the next evaluation.
             search = other | (step & (~moving | (remaining == 1)))
-            rejected = (np.where(other, x, np.nan), np.where(other, y, np.nan)) if other.any() else None
+            failed = other if trial_cells is None else other | (trial_cells[0] >= 0)
+            rejected = (np.where(failed, x, np.nan), np.where(failed, y, np.nan)) if failed.any() else None
             found, trial_cells = _select_pull_trial_2d(
                 (map_x, map_y),
                 (tx, ty),
@@ -1845,6 +1883,7 @@ def _newton_inverse_pull_map_2d(
                 levels,
                 search,
                 rejected,
+                trial_cells,
             )
             valid[active[found]] = True
             moving[found] = True

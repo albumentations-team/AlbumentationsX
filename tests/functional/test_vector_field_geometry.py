@@ -1448,6 +1448,54 @@ def test_subpixel_remap_inverse_cell_fractional_cancellation(
         np.testing.assert_array_equal(got, (np.float32(1 / 3), -4.5))
 
 
+def _varying_axis_map(scale: float, t: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.repeat(np.array([scale, scale, -2 * scale, 0.5, 1, 0.5, 1], np.float32)[:, None], 2, axis=1)
+    y = np.array([[0, 3], [-scale, t], [2 * scale, t], [4 * scale, 4 * scale], [0, 1], [0, 1], [0, 1]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("early", (False, True))
+@pytest.mark.parametrize("orientation", (1, -1))
+@pytest.mark.parametrize("factor", (3, 5, -5, 16))
+def test_subpixel_remap_inverse_cell_varying_axis(
+    factor: int, orientation: int, *, early: bool, transpose: bool
+) -> None:
+    # In rows 1-2, X=M*(1-3v) and Y=-X*(1-u)+t*u. Only u=1/2,
+    # v=1/3 works. Rounding the vertical shift changes the determinant.
+    scale, t = 1024.0, factor * 2**-40
+    x, y = _varying_axis_map(scale, t)
+    if early:
+        x[4] = 0.5
+    field = np.full((*x.shape, 2), (-1, orientation * t / 2), dtype=np.float32)
+    got = _solve_xy(field, x, orientation * y, transpose=transpose)[6, 0]
+    if abs(3 * scale * t) <= 1e-8:
+        assert np.isnan(got).all()
+        return
+    np.testing.assert_array_equal(got, (0.5, np.float32(-14 / 3)))
+    u, dy = got.astype(np.float64)
+    px = scale * (1 - 3 * (5 + dy))
+    np.testing.assert_equal(np.hypot(px, -px * (1 - u) + t * u - t / 2), np.sqrt(5) / 4096)
+    x[1, 1] = y[1, 1] = np.nan
+    assert np.isnan(_solve_xy(field, x, orientation * y, transpose=transpose)[6, 0]).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("early", (False, True))
+def test_subpixel_remap_inverse_cell_varying_axis_alternative(*, early: bool, transpose: bool) -> None:
+    # The root at y=4/3 is stable, but the determinant drops below
+    # the gate at the query reconstructed from its rounded shift.
+    # The distinct inverse in row zero must still get verified.
+    t = -(2**-38)
+    x, y = _varying_axis_map(1024, t)
+    x[0] = 0
+    if early:
+        x[4] = 0.5
+    field = np.full((*x.shape, 2), (-1, t / 2), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[6, 0]
+    np.testing.assert_array_equal(got, (np.float32(t / 6), -6))
+
+
 def _tile_corner_map(scale: float) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[scale, 1, 1], [3 * scale, 0, 0], [3 * scale, 0, 0]] + [[0, 4, 8]] * 4, np.float32)
     y = np.broadcast_to(np.array([1, 3, 3, 1, 1, 0.5, 1], np.float32)[:, None], x.shape).copy()
@@ -1854,6 +1902,7 @@ def test_subpixel_route_inverse_cell_shifted_seam(
         ("same", np.float32),
         ("cancel", np.float32),
         ("third", np.float32),
+        ("varying", np.float32),
         ("corner", np.float16),
         ("corner", np.float32),
         ("closed", np.float32),
@@ -1884,6 +1933,9 @@ def test_subpixel_route_inverse_cell_shifted_pair(
         x, y = _late_cancellation_map(2.0**32, 3 * 2**-26)
         x[0] = 0.5
         row, col, offset, expected = 6, 0, (-1, 2**-26), (np.float32(1 / 3), -4.5)
+    elif case == "varying":
+        x, y = _varying_axis_map(1024, 5 * 2**-40)
+        row, col, offset, expected = 6, 0, (-1, 5 * 2**-41), (0.5, np.float32(-14 / 3))
     elif case == "corner":
         x, y = _tile_corner_map(2.0**60)
         row, col, offset, expected = 6, 0, (-0.75, -1), (-0.5, -6.5)

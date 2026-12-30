@@ -2,6 +2,7 @@
 
 from typing import Annotated, Any, Literal, Self, cast
 
+from albucore import get_num_channels
 from numpy.typing import NDArray
 
 from albumentations.augmentations.utils import cycle_to_channels
@@ -522,6 +523,23 @@ class Mosaic(DualTransform):
             if defect:
                 raise ValueError(f"Mosaic target {name!r} {defect}")
 
+    def _image_targets_defect(
+        self,
+        item: dict[str, Any],
+        data: dict[str, Any],
+        aliases: tuple[str, ...],
+        frame_references: dict[str, np.ndarray],
+    ) -> str | None:
+        for name in aliases:
+            defect = self._additional_image_defect(item.get(name), data[name], item["image"].shape)
+            if defect:
+                return f"target {name!r} {defect}"
+        # A donor has no frames of its own, so its `image` must have the channels of every `images` target.
+        for name, frame in frame_references.items():
+            if get_num_channels(item["image"]) != get_num_channels(frame):
+                return f"`image` must have the channels of target {name!r}"
+        return None
+
     def _donor_defect(
         self,
         item: dict[str, Any],
@@ -531,13 +549,9 @@ class Mosaic(DualTransform):
         frame_references: dict[str, np.ndarray],
     ) -> str | None:
         """Say why a donor cannot join this mosaic, or return None."""
-        # A donor has no frames of its own, so its `image` must also fit every `images` target.
-        image_checks = [(f"target {name!r}", item.get(name), data[name]) for name in aliases]
-        image_checks += [(f"`image` for {name!r}", item["image"], frame) for name, frame in frame_references.items()]
-        for subject, value, reference in image_checks:
-            defect = self._additional_image_defect(value, reference, item["image"].shape)
-            if defect:
-                return f"{subject} {defect}"
+        image_defect = self._image_targets_defect(item, data, aliases, frame_references)
+        if image_defect:
+            return image_defect
         if mask_aliases and item.get("mask") is None:
             return f"requires a non-None canonical mask for active semantic mask aliases {mask_aliases}"
         for name in mask_aliases:
@@ -611,13 +625,19 @@ class Mosaic(DualTransform):
         return fill, fill_mask, fill_mask
 
     @staticmethod
+    def _frame_key(name: str, index: int) -> str:
+        return f"\0{name}:{index}"  # the NUL keeps frame keys apart from user target names
+
+    @staticmethod
     def _split_frames(
         data: dict[str, Any],
         frame_views: tuple[TargetView, ...],
     ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         """Name each frame of the `images` targets and give the primary item an `image` when it has none."""
         # Each frame shares the primary cell geometry, so it is processed like one more image of that cell.
-        frames = {f"{view.name}:{index}": frame for view in frame_views for index, frame in enumerate(view.value)}
+        frames = {
+            Mosaic._frame_key(view.name, index): frame for view in frame_views for index, frame in enumerate(view.value)
+        }
         if "image" not in data:
             images = data[frame_views[0].name]
             data = {**data, "image": images[0] if len(images) else np.zeros(images.shape[1:], images.dtype)}
@@ -929,7 +949,7 @@ class Mosaic(DualTransform):
                 dtype=images.dtype,
                 data_key="image",
                 fill=fill,
-                additional_image=f"{frames_name}:{index}",
+                additional_image=self._frame_key(frames_name, index),
             )
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result)
 

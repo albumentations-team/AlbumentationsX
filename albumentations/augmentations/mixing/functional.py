@@ -55,7 +55,8 @@ def donors_fitting_channels(donors: list[Any], image_channels: set[int], transfo
     for donor in donors:
         image = donor.get("image") if isinstance(donor, dict) else None
         channels = None if image is None else 1 if image.ndim == 2 else image.shape[-1]
-        if channels is None or image_channels <= {channels}:  # a donor without an image is judged by the caller
+        # A donor without an image is judged by the caller; a grayscale donor broadcasts over one channel count.
+        if channels is None or image_channels <= {channels} or (channels == 1 and len(image_channels) == 1):
             fitting.append(donor)
         else:
             warn(

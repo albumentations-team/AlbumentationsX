@@ -104,8 +104,9 @@ def test_each_mask_in_a_stack_matches_the_single_mask_route(transform: Any) -> N
 
     # The one sampled from `mask` geometry applies to every plane.
     for plane, output in zip(masks, result["masks"], strict=True):
-        single = A.Compose([transform()], seed=137)(image=FRAMES[0].copy(), mask=MASK.copy(), masks=plane[None])
-        np.testing.assert_array_equal(output, single["masks"][0], strict=True)
+        single = A.Compose([transform()], additional_targets={"probe": "mask"}, seed=137)
+        expected = single(image=FRAMES[0].copy(), mask=MASK.copy(), probe=plane.copy())["probe"]
+        np.testing.assert_array_equal(output, expected, strict=True)
     np.testing.assert_array_equal(result["masks"][0], result["mask"], strict=True)
 
 
@@ -216,3 +217,50 @@ def test_donor_that_does_not_fit_every_image_target_is_skipped(
 
     assert result["image"].shape == FRAMES[0].shape
     assert result["images" if other == "images" else "other"].shape == data[next(iter(data))].shape
+
+
+@pytest.mark.parametrize(
+    ("transform", "metadata_key"),
+    [
+        pytest.param(lambda: A.CopyAndPaste(p=1), "copy_paste_metadata", id="copy_paste"),
+        pytest.param(lambda: A.OverlayElements(p=1), "overlay_metadata", id="overlay"),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:CopyAndPaste received a `mask` target")
+def test_grayscale_donor_broadcasts_over_rgb_frames(transform: Any, metadata_key: str) -> None:
+    donor = {"image": np.zeros((6, 6, 1), dtype=np.uint8), "mask": np.ones((6, 6), dtype=np.uint8)}
+    extra = {metadata_key: [donor] if metadata_key == "copy_paste_metadata" else {"image": donor["image"]}}
+
+    result = _run(transform, extra, image=FRAMES[0], images=FRAMES, mask=MASK)
+
+    assert (result["image"] == 0).any()
+    np.testing.assert_array_equal(result["images"][0], result["image"], strict=True)
+
+
+def _mosaic() -> A.Mosaic:
+    return A.Mosaic(grid_yx=(1, 2), target_size=(24, 32), cell_shape=(24, 24), p=1)
+
+
+def test_mosaic_float_frames_take_a_uint8_donor_like_the_image_route() -> None:
+    frames = FRAMES.astype(np.float32) / 255
+    extra = {"mosaic_metadata": [DONOR]}
+
+    single = _run(_mosaic, extra, image=frames[0], mask=MASK)
+    batch = _run(_mosaic, extra, images=frames, mask=MASK)
+
+    np.testing.assert_array_equal(batch["images"][0], single["image"], strict=True)
+
+
+def test_mosaic_alias_named_like_a_frame_keeps_its_own_pixels() -> None:
+    alias = np.full_like(FRAMES[0], 200)
+    pipeline = A.Compose([_mosaic()], additional_targets={"images:0": "image"}, seed=137)
+
+    result = pipeline(
+        image=FRAMES[0].copy(),
+        images=FRAMES.copy(),
+        mask=MASK.copy(),
+        mosaic_metadata=[{**DONOR, "images:0": alias[:12, :16].copy()}],
+        **{"images:0": alias},
+    )
+
+    np.testing.assert_array_equal(result["images"][0], result["image"], strict=True)

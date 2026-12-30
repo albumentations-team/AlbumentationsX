@@ -160,6 +160,8 @@ class Mosaic(DualTransform):
         With `Compose(frame_binding=...)` the donors and the grid are sampled once. Each frame's annotations replace
         the primary ones in its own mosaic, so donor annotations are repeated into every frame, and each frame equals
         a single-image call with the same seed.
+        Donors are checked once against the targets of all frames, so a frame given fewer targets can skip a donor
+        that its own single-image call would take.
 
     Targets:
         image, images, mask, masks, bboxes, keypoints

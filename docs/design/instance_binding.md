@@ -255,7 +255,9 @@ binding uses this representation even when the constructor specifies packed `mas
 `Mosaic` and `CopyAndPaste` sample donors and placement once. Their annotation code then runs once per
 frame with that frame's rows, so donor annotations are repeated into every frame and each frame equals a
 single-image call with the same seed. A frame takes donor annotations only for the targets it was given;
-donor labels are encoded from the donor item. `masks` under `["images", "masks"]`, and `mask` inside
+donor labels are encoded from the donor item. Donors are checked
+once against the targets of all frames, so a frame given fewer targets can skip a donor that its own
+single-image call would take. `masks` under `["images", "masks"]`, and `mask` inside
 `frame_annotations`, are one semantic mask per frame.
 
 Temporal transforms sample `frame_indices` as ordinary `SampledParams.params`. Their

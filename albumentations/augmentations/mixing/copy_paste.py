@@ -1,6 +1,6 @@
 """CopyAndPaste mixing transform."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal, cast
 
@@ -129,6 +129,8 @@ class CopyAndPaste(DualTransform):
     Frame binding:
         With `Compose(frame_binding=...)` the donors and their placement are sampled once. Each frame's annotations
         are occluded as in a single-image call, and the donor annotations are repeated into every frame.
+        Donors are checked once against the targets of all frames, so a frame given fewer targets can skip a donor
+        that its own single-image call would take.
 
     Boxes vs instance masks:
         Boxes are recomputed from `masks`, so a pipeline without `masks` keeps primary boxes as given.
@@ -1134,6 +1136,7 @@ class CopyAndPaste(DualTransform):
         scale_jitter: float,
         sampling: SamplingContext,
         image_channels: set[int],
+        aliases: Mapping[str, str],
     ) -> (
         tuple[
             list[dict[str, Any]], list[np.ndarray], list[np.ndarray | None], list[bool], np.ndarray, np.ndarray | None
@@ -1158,8 +1161,6 @@ class CopyAndPaste(DualTransform):
         # Wrapped in a 1-element list so `_process_one_donor` can lazily allocate it on first use
         # without forcing a separate plumbing path.
         semantic_canvas_holder: list[np.ndarray | None] = [None]
-        # `data` holds single-image targets, so frame-binding routes do not apply to its names.
-        aliases = self._additional_targets
         mask_channels = {
             1 if value.ndim == 2 else value.shape[-1]
             for name, value in data.items()
@@ -1377,11 +1378,16 @@ class CopyAndPaste(DualTransform):
             data = {**data, "image": images[0] if len(images) else np.zeros(images.shape[1:], images.dtype)}
         bound = bound_frames(data, self._additional_targets)
         bound_data = data
+        # `data` holds single-image targets, so frame-binding routes do not apply to its names.
+        aliases = self._additional_targets
         if bound is not None:
             data = bound.single_image_data(data)
+            aliases = {**aliases, **dict.fromkeys(bound.semantic.values(), "mask")}
         image_views = (*targets.by_canonical_type("image"), *targets.by_canonical_type("images"))
         image_channels = {view.descriptor.channels or 1 for view in image_views}
-        gathered = self._gather_valid_copy_paste_items(data, target_shape, scale_jitter, sampling, image_channels)
+        gathered = self._gather_valid_copy_paste_items(
+            data, target_shape, scale_jitter, sampling, image_channels, aliases
+        )
         if gathered is None:
             return SampledParams(params=self._no_op_params(), target_params=mask_target_params(targets, bound))
 

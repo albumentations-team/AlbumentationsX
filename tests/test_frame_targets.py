@@ -534,6 +534,41 @@ def test_bound_semantic_mask_aliases_match_the_single_image_route(
             np.testing.assert_array_equal(actual, expected[name], strict=True)
 
 
+def test_copy_paste_skips_a_donor_that_does_not_fit_a_bound_mask_alias() -> None:
+    masks = np.repeat(np.stack((MASK, MASK * 2, MASK * 4))[..., None], 3, axis=-1)
+    donor = {**BOUND_DONOR, "semantic_mask": np.repeat(DONOR_MASK[..., None], 3, axis=-1) * 7}
+    pipeline = A.Compose(
+        [A.CopyAndPaste(p=1)],
+        frame_binding=["images", "masks"],
+        additional_targets={"aux": "masks"},
+        seed=137,
+    )
+
+    with pytest.warns(UserWarning, match="`semantic_mask` has 3 channels"):
+        result = pipeline(
+            images=FRAMES.copy(),
+            masks=masks.copy(),
+            aux=masks[..., :1].copy(),
+            copy_paste_metadata=[donor],
+        )
+
+    np.testing.assert_array_equal(result["images"], FRAMES, strict=True)
+    np.testing.assert_array_equal(result["masks"], masks, strict=True)
+    np.testing.assert_array_equal(result["aux"], masks[..., :1], strict=True)
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_mixing_treats_none_masks_as_omitted(transform: Any, extra: dict[str, Any]) -> None:
+    pipeline = A.Compose([transform()], frame_binding=["images", "masks"], seed=137, strict=False)
+    omitted = pipeline(images=FRAMES.copy(), **extra)
+    pipeline.set_random_seed(137)
+
+    result = pipeline(images=FRAMES.copy(), masks=None, **extra)
+
+    assert result["masks"] is None
+    np.testing.assert_array_equal(result["images"], omitted["images"], strict=True)
+
+
 @pytest.mark.parametrize("binding", ["masks", "frame_annotations"])
 @pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
 def test_bound_mixing_accepts_tensors(transform: Any, extra: dict[str, Any], binding: str) -> None:

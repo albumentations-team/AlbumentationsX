@@ -2792,7 +2792,7 @@ class Compose(BaseCompose, HubMixin):
         state = FrameBinding(frames=[], sources=np.arange(len(data["images"])))
         for name, value in data.items():
             canonical = self._additional_targets.get(name, name)
-            if canonical == "masks":
+            if canonical == "masks" and value is not None:
                 state.rows[name] = RowIds(np.arange(len(value)))
             elif canonical == "images":
                 state.routes[name] = canonical

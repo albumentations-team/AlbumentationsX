@@ -53,7 +53,7 @@ class OverlayElements(DualTransform):
                          be labeled with this identifier in the output mask.
 
     Targets:
-        image, mask
+        image, images, mask, masks
 
     Image types:
         uint8, float16, float32
@@ -134,7 +134,7 @@ class OverlayElements(DualTransform):
 
     """
 
-    _targets = (Targets.IMAGE, Targets.MASK)
+    _targets = (Targets.IMAGE, Targets.IMAGES, Targets.MASK, Targets.MASKS)
     _skip_when_vector_fields_present = True
 
     class InitSchema(BaseTransformInitSchema):
@@ -250,6 +250,11 @@ class OverlayElements(DualTransform):
         img_shape = cast("tuple[int, int]", reference.raster_shape[-2:])
 
         elements = metadata if isinstance(metadata, list) else [metadata]
+        image_channels = {
+            view.descriptor.channels or 1
+            for view in (*targets.by_canonical_type("image"), *targets.by_canonical_type("images"))
+        }
+        elements = fmixing.donors_fitting_channels(elements, image_channels, "OverlayElements")
         prepared = (self.preprocess_metadata(element, img_shape, sampling.py_random) for element in elements)
         overlay_data = [element for element in prepared if element is not None]
 

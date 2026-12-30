@@ -2,11 +2,18 @@
 
 from typing import Annotated, Any, Literal, Self, cast
 
+from albucore import get_num_channels
 from numpy.typing import NDArray
 
 from albumentations.augmentations.utils import cycle_to_channels
 from albumentations.core.invocation import SamplingContext
-from albumentations.core.transform_params import SampledParams, TargetParams, TargetSet, requirements_for_views
+from albumentations.core.transform_params import (
+    SampledParams,
+    TargetParams,
+    TargetSet,
+    TargetView,
+    requirements_for_views,
+)
 
 from ._transforms_shared import (
     _BBOX_INSTANCE_ID,
@@ -147,7 +154,7 @@ class Mosaic(DualTransform):
         Stacked instance masks on the `masks` key (N, H, W) are transformed via `apply_to_masks`.
 
     Targets:
-        image, mask, masks, bboxes, keypoints
+        image, images, mask, masks, bboxes, keypoints
 
     Image types:
         uint8, float16, float32
@@ -260,7 +267,7 @@ class Mosaic(DualTransform):
 
     """
 
-    _targets = (Targets.IMAGE, Targets.MASK, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
+    _targets = (Targets.IMAGE, Targets.IMAGES, Targets.MASK, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
     _skip_when_vector_fields_present = True
     _adds_instances = True
     _supported_bbox_types: frozenset[str] = frozenset({"hbb", "obb"})
@@ -447,6 +454,7 @@ class Mosaic(DualTransform):
         num_needed: int,
         image_aliases: tuple[str, ...],
         mask_aliases: tuple[str, ...],
+        frames: dict[str, np.ndarray],
     ) -> list[fmixing.ProcessedMosaicItem]:
         preprocessed = self._preprocess_additional_items(additional_items, data)
         primary = self.get_primary_data(data)
@@ -454,6 +462,8 @@ class Mosaic(DualTransform):
             primary["additional_images"] = {name: data[name] for name in image_aliases}
             for processed, raw in zip(preprocessed, additional_items, strict=True):
                 processed["additional_images"] = {name: raw[name] for name in image_aliases}
+        if frames:
+            primary["additional_images"] = {**primary.get("additional_images", {}), **frames}
         if mask_aliases:
             primary["additional_masks"] = {name: data[name] for name in mask_aliases}
             for processed, raw in zip(preprocessed, additional_items, strict=True):
@@ -513,18 +523,35 @@ class Mosaic(DualTransform):
             if defect:
                 raise ValueError(f"Mosaic target {name!r} {defect}")
 
+    def _image_targets_defect(
+        self,
+        item: dict[str, Any],
+        data: dict[str, Any],
+        aliases: tuple[str, ...],
+        frame_references: dict[str, np.ndarray],
+    ) -> str | None:
+        for name in aliases:
+            defect = self._additional_image_defect(item.get(name), data[name], item["image"].shape)
+            if defect:
+                return f"target {name!r} {defect}"
+        # A donor has no frames of its own, so its `image` must have the channels of every `images` target.
+        for name, frame in frame_references.items():
+            if get_num_channels(item["image"]) != get_num_channels(frame):
+                return f"`image` must have the channels of target {name!r}"
+        return None
+
     def _donor_defect(
         self,
         item: dict[str, Any],
         data: dict[str, Any],
         aliases: tuple[str, ...],
         mask_aliases: tuple[str, ...],
+        frame_references: dict[str, np.ndarray],
     ) -> str | None:
         """Say why a donor cannot join this mosaic, or return None."""
-        for name in aliases:
-            defect = self._additional_image_defect(item.get(name), data[name], item["image"].shape)
-            if defect:
-                return f"target {name!r} {defect}"
+        image_defect = self._image_targets_defect(item, data, aliases, frame_references)
+        if image_defect:
+            return image_defect
         if mask_aliases and item.get("mask") is None:
             return f"requires a non-None canonical mask for active semantic mask aliases {mask_aliases}"
         for name in mask_aliases:
@@ -546,10 +573,11 @@ class Mosaic(DualTransform):
         data: dict[str, Any],
         aliases: tuple[str, ...],
         mask_aliases: tuple[str, ...],
+        frame_references: dict[str, np.ndarray],
     ) -> list[dict[str, Any]]:
         usable = []
         for item in items:
-            defect = self._donor_defect(item, data, aliases, mask_aliases)
+            defect = self._donor_defect(item, data, aliases, mask_aliases, frame_references)
             if defect is None:
                 usable.append(item)
             else:
@@ -582,7 +610,8 @@ class Mosaic(DualTransform):
 
     def _fit_fills(self, targets: TargetSet) -> tuple[float | tuple[float, ...], ...]:
         """Return the image fill, the mask canvas fill and the mask padding fill for this call."""
-        image_channels = {view.descriptor.channels or 1 for view in targets.by_canonical_type("image")}
+        image_views = (*targets.by_canonical_type("image"), *targets.by_canonical_type("images"))
+        image_channels = {view.descriptor.channels or 1 for view in image_views}
         mask_channels = {
             view.value.shape[-1] if view.value.ndim == ndim else 1
             for canonical, ndim in (("mask", 3), ("masks", 4))
@@ -595,6 +624,36 @@ class Mosaic(DualTransform):
         fill_mask = self._fit_fill(self.fill_mask, mask_channels, "Mosaic fill_mask")
         return fill, fill_mask, fill_mask
 
+    @staticmethod
+    def _frame_key(name: str, index: int) -> str:
+        return f"\0{name}:{index}"  # the NUL keeps frame keys apart from user target names
+
+    @staticmethod
+    def _split_frames(
+        data: dict[str, Any],
+        frame_views: tuple[TargetView, ...],
+    ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+        """Name each frame of the `images` targets and give the primary item an `image` when it has none."""
+        # Each frame shares the primary cell geometry, so it is processed like one more image of that cell.
+        frames = {
+            Mosaic._frame_key(view.name, index): frame for view in frame_views for index, frame in enumerate(view.value)
+        }
+        if "image" not in data:
+            images = data[frame_views[0].name]
+            data = {**data, "image": images[0] if len(images) else np.zeros(images.shape[1:], images.dtype)}
+        return data, frames
+
+    @staticmethod
+    def _frame_target_params(frame_views: tuple[TargetView, ...]) -> tuple[TargetParams, ...]:
+        return tuple(
+            TargetParams(
+                targets=(view.name,),
+                params={"frames_name": view.name},
+                requirements=requirements_for_views((view,), shape=True, dtype=True),
+            )
+            for view in frame_views
+        )
+
     def sample_parameters(
         self,
         params: dict[str, Any],
@@ -602,6 +661,8 @@ class Mosaic(DualTransform):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
+        frame_views = targets.by_canonical_type("images")
+        data, frames = self._split_frames(data, frame_views)
         aliases = tuple(view.name for view in targets.by_canonical_type("image") if view.name != "image")
         mask_aliases = tuple(
             view.name
@@ -614,7 +675,8 @@ class Mosaic(DualTransform):
             self._validate_additional_images(data, aliases)
         if mask_aliases:
             self._validate_additional_masks(data, mask_aliases)
-        valid_items = self._skip_unusable_donors(valid_items, data, aliases, mask_aliases)
+        frame_references = {view.name: view.value[0] for view in frame_views if len(view.value)}
+        valid_items = self._skip_unusable_donors(valid_items, data, aliases, mask_aliases, frame_references)
         cell_placements = self._calculate_geometry(data, sampling)
 
         num_cells = len(cell_placements)
@@ -622,7 +684,14 @@ class Mosaic(DualTransform):
 
         additional_items = self._select_additional_items(valid_items, num_additional_needed, sampling)
 
-        final_items = self._prepare_mosaic_items(data, additional_items, num_additional_needed, aliases, mask_aliases)
+        final_items = self._prepare_mosaic_items(
+            data,
+            additional_items,
+            num_additional_needed,
+            aliases,
+            mask_aliases,
+            frames,
+        )
 
         placement_to_item_index = fmixing.assign_items_to_grid_cells(
             num_items=len(final_items),
@@ -695,6 +764,7 @@ class Mosaic(DualTransform):
             del result["target_mask_shape"]
             del result["additional_mask"]
             target_params += self._mask_target_params(targets)
+        target_params += self._frame_target_params(frame_views)
         return SampledParams(params=result, target_params=target_params)
 
     @staticmethod
@@ -861,6 +931,27 @@ class Mosaic(DualTransform):
             fill=fill,
             additional_image=additional_image,
         )
+
+    def apply_to_images(
+        self,
+        images: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
+        processed_cells: dict[tuple[int, int, int, int], dict[str, Any]],
+        frames_name: str,
+        fill: float | tuple[float, ...],
+        **params: Any,
+    ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
+        frame_shape = (*self.target_size, *images.shape[3:])
+        result = np.empty((len(images), *frame_shape), dtype=images.dtype)
+        for index in range(len(images)):
+            result[index] = fmixing.assemble_mosaic_from_processed_cells(
+                processed_cells=processed_cells,
+                target_shape=frame_shape,
+                dtype=images.dtype,
+                data_key="image",
+                fill=fill,
+                additional_image=self._frame_key(frames_name, index),
+            )
+        return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result)
 
     def apply_to_mask(
         self,

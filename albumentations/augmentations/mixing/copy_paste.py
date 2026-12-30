@@ -121,7 +121,7 @@ class CopyAndPaste(DualTransform):
               the object has multiple keypoints.
 
     Targets:
-        image, mask, masks, bboxes, keypoints
+        image, images, mask, masks, bboxes, keypoints
 
     Boxes vs instance masks:
         Boxes are recomputed from `masks`, so a pipeline without `masks` keeps primary boxes as given.
@@ -196,7 +196,7 @@ class CopyAndPaste(DualTransform):
 
     """
 
-    _targets = (Targets.IMAGE, Targets.MASK, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
+    _targets = (Targets.IMAGE, Targets.IMAGES, Targets.MASK, Targets.MASKS, Targets.BBOXES, Targets.KEYPOINTS)
     _skip_when_vector_fields_present = True
     _adds_instances = True
 
@@ -1120,6 +1120,7 @@ class CopyAndPaste(DualTransform):
         target_shape: tuple[int, int],
         scale_jitter: float,
         sampling: SamplingContext,
+        image_channels: set[int],
     ) -> (
         tuple[
             list[dict[str, Any]], list[np.ndarray], list[np.ndarray | None], list[bool], np.ndarray, np.ndarray | None
@@ -1165,7 +1166,8 @@ class CopyAndPaste(DualTransform):
         labelled: list[bool] = []
         dropped_no_footprint = 0
 
-        for item in self._skip_unlabelled_donors(metadata, data, bbox_processor, kp_processor):
+        donors = fmixing.donors_fitting_channels(metadata, image_channels, "CopyAndPaste")
+        for item in self._skip_unlabelled_donors(donors, data, bbox_processor, kp_processor):
             outcome = self._process_one_donor(
                 item,
                 target_shape,
@@ -1265,7 +1267,13 @@ class CopyAndPaste(DualTransform):
         sampling.applied_overrides["scale_range"] = scale_jitter
 
         target_shape = targets.require_aligned_spatial_shape(2)
-        gathered = self._gather_valid_copy_paste_items(data, target_shape, scale_jitter, sampling)
+        if "image" not in data:
+            # Donors are prepared against one frame. `apply` puts the pasted pixels onto each frame.
+            images = data["images"]
+            data = {**data, "image": images[0] if len(images) else np.zeros(images.shape[1:], images.dtype)}
+        image_views = (*targets.by_canonical_type("image"), *targets.by_canonical_type("images"))
+        image_channels = {view.descriptor.channels or 1 for view in image_views}
+        gathered = self._gather_valid_copy_paste_items(data, target_shape, scale_jitter, sampling, image_channels)
         if gathered is None:
             return SampledParams(params=self._no_op_params())
 
@@ -1370,10 +1378,14 @@ class CopyAndPaste(DualTransform):
         img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32],
         paste_donor_image: np.ndarray | None,
         paste_alpha: np.ndarray | None,
+        paste_region: np.ndarray | None,
         **params: Any,
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-        if paste_donor_image is None or paste_alpha is None:
+        if paste_donor_image is None or paste_alpha is None or paste_region is None:
             return img
+        # A soft alpha reaches past the pasted pixels, where the composite must hold this image's own pixels.
+        if self.blend_mode == "gaussian":
+            paste_donor_image = fmixing.copy_and_paste_blend(img, paste_donor_image, paste_region, (0, 0))
         return fmixing.blend_images_using_alpha(img, paste_donor_image, paste_alpha)
 
     def apply_to_mask(

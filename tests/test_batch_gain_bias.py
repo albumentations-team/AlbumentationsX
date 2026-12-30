@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
@@ -15,7 +16,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import albumentations as A
 from albumentations import batch
-from albumentations.batch import gamma
+from albumentations.batch import _sampling, gamma
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
@@ -194,14 +195,14 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
     rand = torch.rand
 
     def clone() -> torch.Generator:
-        assert gamma._CUDA_SAMPLE_LOCK.locked()
+        assert _sampling._CUDA_SAMPLE_LOCK.locked()
         steps.append("clone")
         return source.clone_state()
 
     def draw(
         size: int | tuple[int, ...], *, generator: torch.Generator, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
-        assert gamma._CUDA_SAMPLE_LOCK.locked()
+        assert _sampling._CUDA_SAMPLE_LOCK.locked()
         assert device == handle.device
         steps.append("draw")
         if steps.count("draw") == fail_at:
@@ -209,7 +210,7 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
         return rand(size, generator=generator, dtype=dtype)
 
     def commit(state: torch.Generator) -> None:
-        assert gamma._CUDA_SAMPLE_LOCK.locked()
+        assert _sampling._CUDA_SAMPLE_LOCK.locked()
         steps.append("commit")
         source.set_state(state.get_state())
 
@@ -220,15 +221,59 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
         with pytest.raises(torch.OutOfMemoryError, match="draw failed"):
             _draw(mode, handle, p=p)
         assert steps == ["clone"] + ["draw"] * fail_at
-        assert not gamma._CUDA_SAMPLE_LOCK.locked()
+        assert not _sampling._CUDA_SAMPLE_LOCK.locked()
         assert torch.equal(source.get_state(), _generator("cpu").get_state())
         steps.clear()
         fail_at = None
     actual = _draw(mode, handle, p=p)
     assert steps == ["clone"] + ["draw"] * (2 if p < 1 else 1) + ["commit"]
-    assert not gamma._CUDA_SAMPLE_LOCK.locked()
+    assert not _sampling._CUDA_SAMPLE_LOCK.locked()
     assert torch.equal(_field(actual), _field(expected))
     assert torch.equal(source.get_state(), peer.get_state())
+
+
+@pytest.mark.parametrize("propagate", [False, True])
+def test_cuda_sampling_reentry_on_cpu(propagate: bool) -> None:
+    # Exercise the actual critical sections without allocating on CUDA.
+    outer = Mock(spec=torch.Generator)
+    inner = Mock(spec=torch.Generator, device=torch.device("cuda:0"))
+    exponents = Mock(spec=torch.Tensor)
+
+    def sample() -> None:
+        gamma._sample_cuda_draws(exponents, 0.8, 1.2, 1.0, outer)
+
+    def available() -> bool:
+        if not _sampling._CUDA_SAMPLE_LOCK.acquire(False):
+            return False
+        _sampling._CUDA_SAMPLE_LOCK.release()
+        return True
+
+    def callback(*_args: object, **_kwargs: object) -> None:
+        assert not worker.submit(available).result(timeout=5)
+        with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
+            _draw("rgb", inner)
+        # Handling one rejection must not clear the outer guard.
+        if propagate:
+            _draw("image", inner)
+        else:
+            with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
+                _draw("channel", inner)
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        exponents.uniform_.side_effect = callback
+        if propagate:
+            with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
+                sample()
+        else:
+            sample()
+        inner.clone_state.assert_not_called()
+        inner.graphsafe_set_state.assert_not_called()
+        assert worker.submit(available).result(timeout=5)
+        exponents.uniform_.side_effect = None
+        sample()
+        worker.submit(sample).result(timeout=5)
+    assert exponents.uniform_.call_count == 3
+    assert not _sampling._CUDA_SAMPLE_LOCK.locked()
 
 
 @pytest.mark.parametrize("device", DEVICES)

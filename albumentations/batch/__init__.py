@@ -1,4 +1,13 @@
-"""Operations on collated PyTorch batches."""
+"""Operations on collated PyTorch batches.
+
+RGB shift, multiplicative noise and gamma serialize their CUDA draws across threads.
+During a draw, a callback may sample on CPU or request a plan with p=0. A nested CUDA
+draw from these samplers raises RuntimeError, even with a different generator. Never
+wait in that callback for another thread to perform one of these draws.
+
+Coordinate other uses of a shared generator yourself, including CPU sampling, other
+batch operations such as flip, and direct PyTorch calls.
+"""
 
 from .brightness_contrast import BrightnessContrastPlan, apply_brightness_contrast, sample_brightness_contrast
 from .cutmix import CutMixPlan, apply_cutmix, sample_cutmix

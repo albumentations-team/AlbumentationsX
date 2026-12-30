@@ -13,7 +13,7 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from torch.autograd import forward_ad
 from torch.utils.dlpack import from_dlpack
 
-from ._sampling import _CUDA_SAMPLE_LOCK
+from ._sampling import _cuda_sampling_lock
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -134,7 +134,7 @@ def _sample_cuda_draws(
     generator: torch.Generator,
 ) -> torch.Tensor | None:
     # Serialize CUDA state cloning/rebind and draws so concurrent callers sharing a handle cannot roll back RNG.
-    with _CUDA_SAMPLE_LOCK:
+    with _cuda_sampling_lock():
         generator.graphsafe_set_state(generator.clone_state())
         exponents.uniform_(low, high, generator=generator)
         if probability < 1:
@@ -160,6 +160,8 @@ def sample_gamma(
             including the one returned by torch.manual_seed, are rejected. Before drawing on CUDA, the
             supplied generator takes a private copy of its current state. Other generators that shared
             the state stop following it. Validation errors and p=0 leave these links intact.
+            If CUDA sampling fails after a draw, that draw remains consumed.
+            Serialize other uses of the same CUDA generator outside the RGB shift, gain and gamma samplers.
         gamma_range (tuple[float, float]): Ordered bounds in the same units as RandomGamma. Divide by 100 for
             the uniform exponent range. Both must be real scalars without gradients, at least 1
             and within float32 range. Defaults to (80, 120).
@@ -172,6 +174,8 @@ def sample_gamma(
     Raises:
         ValueError: If the batch size, range, probability or generator device is invalid or the generator is global.
         TypeError: If the generator is missing or has the wrong type.
+        RuntimeError: If a callback during a CUDA draw for RGB shifts, gains or gamma requests another
+            such draw on the same thread, even with a different generator.
 
     Examples:
         >>> import torch

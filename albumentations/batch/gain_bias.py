@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 from torch.autograd.forward_ad import unpack_dual
 
-from ._sampling import _CUDA_SAMPLE_LOCK
+from ._sampling import _cuda_sampling_lock
 
 _Bounds = tuple[float, float] | list[float]
 _IMAGE_RANK = 4
@@ -125,7 +125,7 @@ def _sample(
         return _draw_controls(shape, target, generator, p, ranges, shift=shift)
 
     # A graphsafe alias may share the default generator's state. Keep that link intact on failure.
-    with _CUDA_SAMPLE_LOCK:
+    with _cuda_sampling_lock():
         private = generator.clone_state()
         controls = _draw_controls(shape, target, private, p, ranges, shift=shift)
         generator.graphsafe_set_state(private)
@@ -173,7 +173,7 @@ def sample_rgb_shift(
         generator (torch.Generator): Generator for offsets and selection. Default generators, including the
             one returned by torch.manual_seed, are rejected. After successful CUDA sampling with p > 0,
             the generator advances independently of other handles that shared its state.
-            Serialize any other use of this generator outside the RGB shift, gain and gamma samplers.
+            Serialize other uses of the same CUDA generator outside the RGB shift, gain and gamma samplers.
         r_shift_range (_Bounds): Ordered red bounds as a tuple or list. Use normalized units in [-1, 1]
             unless either magnitude exceeds 1. Then both endpoints use pixel units in [-255, 255].
         g_shift_range (_Bounds): Green bounds follow the same rule. Each pair defaults to (-20, 20).
@@ -182,6 +182,10 @@ def sample_rgb_shift(
 
     Returns:
         RGBShiftPlan: Normalized float32 offsets of shape (B, 3), zero for skipped rows.
+
+    Raises:
+        RuntimeError: If a callback during a CUDA draw for RGB shifts, gains or gamma requests another
+            such draw on the same thread, even with a different generator.
 
     Examples:
         >>> import torch
@@ -216,7 +220,7 @@ def sample_multiplicative_noise(
         generator (torch.Generator): Generator for gains and selection. Default generators, including the
             one returned by torch.manual_seed, are rejected. After successful CUDA sampling with p > 0,
             the generator advances independently of other handles that shared its state.
-            Serialize any other use of this generator outside the RGB shift, gain and gamma samplers.
+            Serialize other uses of the same CUDA generator outside the RGB shift, gain and gamma samplers.
         multiplier_range (_Bounds): Tuple or list of ordered, finite nonnegative bounds within float32
             range. Defaults to (0.9, 1.1).
         per_channel (bool): Draw a factor per channel if True, otherwise one per image. Defaults to False.
@@ -224,6 +228,10 @@ def sample_multiplicative_noise(
 
     Returns:
         MultiplicativeNoisePlan: Float32 gains of shape (B,) or (B, C). Skipped rows contain ones.
+
+    Raises:
+        RuntimeError: If a callback during a CUDA draw for RGB shifts, gains or gamma requests another
+            such draw on the same thread, even with a different generator.
 
     Examples:
         >>> import torch

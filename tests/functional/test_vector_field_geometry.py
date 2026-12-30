@@ -3080,6 +3080,85 @@ def test_subpixel_route_fields(dtype: type[np.generic], tensor: bool, volume: bo
         np.testing.assert_array_equal(np.asarray(original), snapshots[name])
 
 
+@pytest.mark.parametrize("depth", (1, 2, 8))
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+def test_subpixel_route_shared_pull_geometry(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, depth: int, dtype: type[np.generic]
+) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    x, y = _coupled_pull_map()
+    x *= 0.5
+    volume = np.zeros((depth, 7, 9, 1), dtype=np.uint8)
+    source = np.empty((depth, 7, 18, 3), dtype=dtype)[:, :, ::2]
+    for z, plane in enumerate(source):
+        plane[...] = (1.953125 / 2 if z % 2 else 1.8828125 / 2, 1.25, z - 4)
+        plane[z % 7, 0, 2] = np.nan
+    if depth == 8:
+        source[0] = np.nan  # The first plane with support must still initialize the geometry.
+    source.flags.writeable = False
+    before = source.copy()
+    expected = np.stack([warp_vector_field_from_pull_map_2d(p, x, y, semantics="displacement3d") for p in source])
+    jacobian = mocker.spy(fields, "_pull_jacobian_2d")
+    tree = mocker.spy(fields, "_pull_tile_bounds_2d")
+    compose = _fixed_piecewise(monkeypatch, x, y)
+    result = compose(volume=volume, displacement3d=source)["displacement3d"]
+    np.testing.assert_array_equal(result, expected, strict=True)
+    # At (8, 2) the exact X endpoints are 8.45 and 8.5. Z comes from this plane only.
+    for z in range(depth):
+        if z % 2 or (depth == 8 and z == 0):
+            assert np.isnan(result[z, 2, 8]).all()
+        else:
+            np.testing.assert_allclose(result[z, 2, 8], (0.45, 1.25, z - 4), atol=2e-4, rtol=0)
+        assert np.isnan(result[z, z % 7, 0]).all()
+    result.fill(0)
+    np.testing.assert_array_equal(source, before)
+    jacobian.assert_called_once()
+    tree.assert_called_once()
+
+
+def test_subpixel_remap_slice_geometry_lifetime(mocker: MockerFixture) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    y, x = np.mgrid[:5, :7].astype(np.float32)
+    source = np.full((2, 5, 7, 3), np.nan, dtype=np.float32)
+    translation = mocker.spy(fields, "_is_pull_translation_axis_2d")
+    jacobian = mocker.spy(fields, "_pull_jacobian_2d")
+    assert np.isnan(warp_vector_field_from_pull_map_2d(source, x, y, semantics="displacement3d")).all()
+    translation.assert_not_called()
+    source[0] = (0.25, 0, 1)
+    source[1] = (0.25, 0, -2)
+    np.testing.assert_array_equal(warp_vector_field_from_pull_map_2d(source, x, y, semantics="displacement3d"), source)
+    assert translation.call_count == 2
+    jacobian.assert_not_called()
+
+    # The same map buffers can describe a different transform on the next call.
+    x *= 0.5
+    got = warp_vector_field_from_pull_map_2d(source, x, y, semantics="displacement3d")
+    np.testing.assert_array_equal(got[:, 2, 2], ((0.5, 0, 1), (0.5, 0, -2)))
+    assert np.isnan(got[:, :, -1]).all()
+    jacobian.assert_called_once()
+
+
+def test_subpixel_remap_slice_model_exits(mocker: MockerFixture) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    y, x = np.mgrid[:5, :7].astype(np.float32)
+    model = np.zeros((4, 4, 2), dtype=np.float32)
+    field = np.full((3, 5, 7, 3), np.nan, dtype=np.float32)
+    field[0, 2, 2] = (20, 0, 1)
+    field[1, 2, 2] = (0, 0, np.nan)
+    field[2, 2, 2] = (-20, 0, -2)
+    expected = field.copy()
+    expected[1, 2, 2] = np.nan
+    jacobian = mocker.spy(fields, "_pull_jacobian_2d")
+    tree = mocker.spy(fields, "_pull_tile_bounds_2d")
+    got = warp_vector_field_from_pull_map_2d(field, x, y, semantics="displacement3d", inverse_model=model)
+    np.testing.assert_array_equal(got, expected)
+    jacobian.assert_called_once()
+    tree.assert_not_called()
+
+
 @pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize(("dx", "count"), ((1.8828125, 53), (1.953125, 51)))
 def test_subpixel_estimate_tile_exits(mocker: MockerFixture, dx: float, count: int, *, transpose: bool) -> None:

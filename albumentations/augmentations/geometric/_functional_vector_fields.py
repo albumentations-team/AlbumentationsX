@@ -2195,7 +2195,7 @@ def _pull_cell_trial_2d(
 
 @dataclass(slots=True)
 class _PullCellTree2D:
-    """Share the lazy trial index and its conservative extent across blocks of one plane."""
+    """Share the lazy trial index and its conservative extent across blocks using the same map."""
 
     levels: list[_PullBounds] = field(default_factory=list)
     extent: tuple[float, float, float, float] | None = None
@@ -2416,12 +2416,47 @@ def _is_pull_translation_axis_2d(grid: NDArray[np.float32], centers: _Coordinate
     return not error.any() and bool((grid == translated).all())
 
 
+@dataclass(slots=True)
+class _PullDifferential2D:
+    xx: NDArray[np.float32]
+    xy: NDArray[np.float32]
+    yx: NDArray[np.float32]
+    yy: NDArray[np.float32]
+    stable: NDArray[np.bool_]
+    tree: _PullCellTree2D = field(default_factory=_PullCellTree2D)
+
+
+@dataclass(slots=True)
+class _DisplacementGeometry2D:
+    """Map-only state for one warp, initialized by the first plane with source support."""
+
+    start: _Point2D | _PullDifferential2D | None = None
+
+
+def _prepare_displacement_map_2d(
+    map_x: NDArray[np.float32], map_y: NDArray[np.float32], *, allow_translation: bool
+) -> _Point2D | _PullDifferential2D:
+    if allow_translation:
+        height, width = map_x.shape
+        x = np.arange(width, dtype=np.float64)[None, :]
+        y = np.arange(height, dtype=np.float64)[:, None]
+        if _is_pull_translation_axis_2d(map_x, x) and _is_pull_translation_axis_2d(map_y, y):
+            return x, y
+
+    xx, xy, yx, yy = _pull_jacobian_2d(map_x, map_y)
+    determinant = xx * yy - xy * yx
+    stable = np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
+    return _PullDifferential2D(xx, xy, yx, yy, stable)
+
+
 def _push_displacements_through_pull_map_2d(
     sampled: NDArray[np.float32],
     map_x: NDArray[np.float32],
     map_y: NDArray[np.float32],
     supported: NDArray[np.bool_],
     inverse_model: NDArray[np.float32] | None = None,
+    *,
+    geometry: _DisplacementGeometry2D | None = None,
 ) -> NDArray[np.float32]:
     """Solve P(o + shift) = P(o) + d. Keep the shift itself so tiny offsets survive large origins."""
     if min(map_x.shape) < 2 or not supported.any():
@@ -2429,24 +2464,23 @@ def _push_displacements_through_pull_map_2d(
         return sampled
 
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        initial = geometry.start if geometry is not None else None
+        if initial is None:
+            initial = _prepare_displacement_map_2d(map_x, map_y, allow_translation=inverse_model is None)
+            if geometry is not None:
+                geometry.start = initial
         # An exact translation has unit determinant and P(o + d) - P(o) = d in every extended cell.
         # Keep the source support and both endpoint bounds. A model can still resolve real exits.
-        height, width = map_x.shape
-        x = np.arange(width, dtype=np.float64)[None, :]
-        y = np.arange(height, dtype=np.float64)[:, None]
-        if inverse_model is None and _is_pull_translation_axis_2d(map_x, x) and _is_pull_translation_axis_2d(map_y, y):
+        if isinstance(initial, tuple):
             displacement = (sampled[..., 0].astype(np.float64), sampled[..., 1].astype(np.float64))
-            supported &= _inside_pull_map_2d((x, y), displacement, map_x.shape)
+            supported &= _inside_pull_map_2d(initial, displacement, map_x.shape)
             sampled[~supported] = np.nan
             return sampled
 
-        xx, xy, yx, yy = _pull_jacobian_2d(map_x, map_y)
-        determinant = xx * yy - xy * yx
-        supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
+        supported &= initial.stable
 
         # Bound the per-point arrays and share the lazily built tile bounds across blocks.
         row_indices, col_indices = np.nonzero(supported)
-        tree = _PullCellTree2D()
         block_size = 16384
         for start in range(0, row_indices.size, block_size):
             rows = row_indices[start : start + block_size]
@@ -2456,10 +2490,10 @@ def _push_displacements_through_pull_map_2d(
             px, py = map_x[rows, cols], map_y[rows, cols]
             target = (px + dx, py + dy)
             jacobian = (
-                xx[rows, cols].astype(np.float64),
-                xy[rows, cols].astype(np.float64),
-                yx[rows, cols].astype(np.float64),
-                yy[rows, cols].astype(np.float64),
+                initial.xx[rows, cols].astype(np.float64),
+                initial.xy[rows, cols].astype(np.float64),
+                initial.yx[rows, cols].astype(np.float64),
+                initial.yy[rows, cols].astype(np.float64),
             )
             shift, valid = _solve_pull_step_2d(jacobian, (dx, dy))
             del jacobian
@@ -2472,7 +2506,7 @@ def _push_displacements_through_pull_map_2d(
                 map_x,
                 map_y,
                 allow_edge_probe=inverse_model is None,
-                tree=tree,
+                tree=initial.tree,
                 absorbed=(np.where(target[0] == px, dx, 0.0), np.where(target[1] == py, dy, 0.0)),
             )
             shift, resolved = _resolve_elastic_pull_endpoints_2d(
@@ -2500,27 +2534,31 @@ def warp_vector_field_from_pull_map_2d(
     inverse_model: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float16] | NDArray[np.float32]:
     """Resample fields through a pixel-coordinate pull map and apply its local differential."""
-    if field.ndim == 4:
-        transformed = np.stack(
-            [
-                warp_vector_field_from_pull_map_2d(
-                    field[z],
-                    map_x,
-                    map_y,
-                    semantics=semantics,
-                    inverse_model=inverse_model,
-                )
-                for z in range(field.shape[0])
-            ],
-            axis=0,
-        )
-        return cast("NDArray[np.float16] | NDArray[np.float32]", transformed)
-
     map_x = np.asarray(map_x, dtype=np.float32)
     map_y = np.asarray(map_y, dtype=np.float32)
+    if field.ndim == 4:
+        geometry = _DisplacementGeometry2D() if semantics in {"displacement", "displacement3d"} else None
+        planes = [
+            _warp_vector_field_plane_2d(plane, map_x, map_y, semantics, inverse_model, geometry) for plane in field
+        ]
+        del geometry  # Release map-sized arrays before stacking the results.
+        return cast("NDArray[np.float16] | NDArray[np.float32]", np.stack(planes, axis=0))
+    return _warp_vector_field_plane_2d(field, map_x, map_y, semantics, inverse_model, None)
+
+
+def _warp_vector_field_plane_2d(
+    field: NDArray[np.float16] | NDArray[np.float32],
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    semantics: str,
+    inverse_model: NDArray[np.float32] | None,
+    geometry: _DisplacementGeometry2D | None,
+) -> NDArray[np.float16] | NDArray[np.float32]:
     sampled, supported = resample_field_2d(field, map_x, map_y)
     if semantics in {"displacement", "displacement3d"}:
-        result = _push_displacements_through_pull_map_2d(sampled, map_x, map_y, supported, inverse_model)
+        result = _push_displacements_through_pull_map_2d(
+            sampled, map_x, map_y, supported, inverse_model, geometry=geometry
+        )
         return restore_vector_field_dtype(result, field.dtype)
 
     map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy = _pull_jacobian_2d(map_x, map_y)

@@ -1414,10 +1414,11 @@ class GridElasticDeform(DualTransform):
     ) -> SampledParams:
         image_shape = targets.require_aligned_spatial_shape(2)
 
-        # Replace calculate_grid_dimensions with split_uniform_grid
+        columns, rows = self.num_grid_xy
+        grid_shape = (rows, columns)
         tiles = fgeometric.split_uniform_grid(
             image_shape,
-            self.num_grid_xy,
+            grid_shape,
             sampling.random_generator,
         )
 
@@ -1431,9 +1432,7 @@ class GridElasticDeform(DualTransform):
                 ]  # Reorder to [x_min, y_min, x_max, y_max]
                 for tile in tiles
             ],
-        ).reshape(
-            (*self.num_grid_xy[::-1], 4),
-        )  # Reshape to (grid_height, grid_width, 4)
+        ).reshape((*grid_shape, 4))
 
         polygons = fgeometric.generate_distorted_grid_polygons(
             dimensions,

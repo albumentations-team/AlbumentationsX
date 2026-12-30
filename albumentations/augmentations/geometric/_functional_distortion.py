@@ -417,22 +417,27 @@ def generate_distorted_grid_polygons(
         size=(internal_points_height, internal_points_width, 2),
     ).astype(np.float32)
 
-    # Apply displacements to internal polygon vertices
+    # A zero-width column or zero-height row can put an interior grid index on the frame.
+    left, top = dimensions[0, 0, :2]
+    right, bottom = dimensions[-1, -1, 2:]
     for i in range(1, grid_height):
         for j in range(1, grid_width):
-            dx, dy = displacements[i - 1, j - 1]
+            x, y = dimensions[i, j, :2]
+            if x in (left, right) or y in (top, bottom):
+                continue
+            displacement = displacements[i - 1, j - 1]
 
             # Bottom-right of cell (i-1, j-1)
-            polygons[(i - 1) * grid_width + (j - 1), 4:6] += [dx, dy]
+            polygons[(i - 1) * grid_width + (j - 1), 4:6] += displacement
 
             # Bottom-left of cell (i-1, j)
-            polygons[(i - 1) * grid_width + j, 6:8] += [dx, dy]
+            polygons[(i - 1) * grid_width + j, 6:8] += displacement
 
             # Top-right of cell (i, j-1)
-            polygons[i * grid_width + (j - 1), 2:4] += [dx, dy]
+            polygons[i * grid_width + (j - 1), 2:4] += displacement
 
             # Top-left of cell (i, j)
-            polygons[i * grid_width + j, 0:2] += [dx, dy]
+            polygons[i * grid_width + j, 0:2] += displacement
 
     return polygons
 

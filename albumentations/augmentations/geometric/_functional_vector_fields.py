@@ -1007,14 +1007,13 @@ def _inside_pull_quad_2d(
 def _inside_local_pull_quad_2d(
     corners: _Point2D,
     original_sides: _Coordinate,
-    exact: NDArray[np.bool_],
     turns: _Coordinate,
     position: _Point2D,
     extent: _Point2D,
     right_edge: NDArray[np.bool_],
     bottom_edge: NDArray[np.bool_],
 ) -> NDArray[np.bool_]:
-    """Test membership on a regular subrectangle, preserving supported exact hits."""
+    """Test the target against a regular subrectangle of a folded or pinched cell."""
     width, height = extent
     u, v = position[0] / width, position[1] / height
     # On the unit square the determinant is affine. Each turn is its value at
@@ -1040,9 +1039,6 @@ def _inside_local_pull_quad_2d(
     # Shortening an edge preserves its supporting line. Rebuilding that line from
     # two rounded points can put an included boundary and a true exit on the same side.
     inherited = np.stack((v0 == 0, u1 == 1, v1 == 1, u0 == 0))
-    # An exact hit needs no proof against artificial interior cuts. On a narrow
-    # fold those cuts can collapse numerically. Real sides still decide exits.
-    sides[:, exact] = 0
     np.copyto(sides, original_sides, where=inherited)
     inside = _inside_pull_quad_2d(
         local_turns,
@@ -1050,7 +1046,38 @@ def _inside_local_pull_quad_2d(
         right_edge & (u1 == 1),
         bottom_edge & (v1 == 1),
     )
-    return np.where(stable & convex, inside, exact)
+    return stable & convex & inside
+
+
+def _exact_pull_hits_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    point: _Point2D,
+    target: _Point2D,
+) -> NDArray[np.bool_]:
+    """Verify an apparent zero against the supported cell polynomial before using the exact-hit rule."""
+    u, v = point[0] - left, point[1] - top
+    uv = _two_product(u, v)
+    rows = np.stack((top, top, top + 1, top + 1))
+    cols = np.stack((left, left + 1, left, left + 1))
+    hits = np.ones_like(u, dtype=bool)
+    for grid, goal in zip(maps, target, strict=True):
+        # A finite ordinary value already requires every nonzero-weight sample.
+        # Zero the unused seam samples before expanding products such as 0 * NaN.
+        values = grid[rows, cols].astype(np.float64)
+        values[~np.isfinite(values)] = 0
+        a, b, c, d = values
+        # a + u(b-a) + v(c-a) + uv(a-b-c+d) - goal. Keep the terms
+        # separate until cancellation, including the rounding error of uv.
+        terms = [a, -goal]
+        for weight, value in ((u, b), (u, -a), (v, c), (v, -a)):
+            terms.extend(_two_product(weight, value))
+        for weight in uv:
+            for value in (a, -b, -c, d):
+                terms.extend(_two_product(weight, value))
+        hits &= _sum_pull_products_2d(terms)[0] == 0
+    return hits
 
 
 def _pull_cell_contains_target_2d(
@@ -1107,11 +1134,19 @@ def _pull_cell_contains_target_2d(
         goal = target[0][close], target[1][close]
         sides[:, close] = _pull_cell_sides_2d(map_x, map_y, left[close], top[close], goal)[0]
     inside = _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
-    # A seam can leave a known value at a pixel but no complete quadrilateral.
-    accepted = np.where(convex, inside, exact)
-    # A rounded zero residual can hide a true exit even in a folded cell.
-    # Use the side proof wherever a regular subrectangle is available.
-    local = ~convex & np.isfinite(turns).all(axis=0)
+    accepted = convex & inside
+    # A genuine exact hit needs no regular neighborhood. A rounded zero still
+    # needs the ordinary membership proof, including when the local fold is singular.
+    verify = ~convex & exact
+    if verify.any():
+        accepted[verify] = _exact_pull_hits_2d(
+            (map_x, map_y),
+            left[verify],
+            top[verify],
+            (x[verify], y[verify]),
+            (target[0][verify], target[1][verify]),
+        )
+    local = ~convex & ~accepted & np.isfinite(turns).all(axis=0)
     if local.any():
         x0 = left[local] - 0.5 * (left[local] == 0)
         y0 = top[local] - 0.5 * (top[local] == 0)
@@ -1125,7 +1160,6 @@ def _pull_cell_contains_target_2d(
         accepted[local] = _inside_local_pull_quad_2d(
             (rx[0], ry[0]),
             original_sides[0],
-            exact[local],
             turns[:, local],
             (x[local] - x0, y[local] - y0),
             (span_x, span_y),
@@ -1539,7 +1573,17 @@ def _newton_inverse_pull_map_2d(
         rx, ry = tx - px, ty - py
         error = np.hypot(rx, ry)
         done = inside & (error <= np.float32(1e-3))
-        check = done & ((error != 0) | (x < 1) | (x >= width - 2) | (y < 1) | (y >= height - 2))
+        # At an interior integer center a zero is the sample itself. Interpolated
+        # values can round to the target even when there is no preimage.
+        check = done & (
+            (error != 0)
+            | (x != np.floor(x))
+            | (y != np.floor(y))
+            | (x < 1)
+            | (x >= width - 2)
+            | (y < 1)
+            | (y >= height - 2)
+        )
         if check.any():
             done[check] = _pull_cell_contains_target_2d(
                 map_x,

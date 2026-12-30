@@ -500,7 +500,9 @@ def test_bound_coordinate_aliases_given_no_rows_take_donor_labels(transform: Any
     _assert_same(result["frame_annotations"][0], {key: expected[key] for key in annotations}, "frame")
 
 
-@pytest.mark.parametrize(("canonical_label", "alias_label"), [(1, "primary"), ("primary", 1), (1, 2)])
+@pytest.mark.parametrize(
+    ("canonical_label", "alias_label"), [(1, "primary"), ("primary", 1), (1, 2), (0.1, 0.5), (0.5, 0.1)]
+)
 @pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
 def test_bound_coordinate_aliases_of_another_label_type_keep_donor_labels(
     transform: Any,

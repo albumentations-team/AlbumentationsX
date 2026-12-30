@@ -2,26 +2,42 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from functools import wraps
 from threading import Lock, local
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar, TypeVarTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable
+
+_Args = TypeVarTuple("_Args")
+_Result = TypeVar("_Result")
+
+
+class _SamplingState(local):
+    active = False
+
 
 # A single handle may be shared across different operations.
 _CUDA_SAMPLE_LOCK = Lock()
-_sampling_state = local()
+_sampling_state = _SamplingState()
 
 
-@contextmanager
-def _cuda_sampling_lock() -> Iterator[None]:
-    # A PyTorch callback can reenter on this thread, even with a distinct handle sharing the same state.
-    if getattr(_sampling_state, "active", False):
-        raise RuntimeError("Reentrant CUDA sampling is not supported.")
-    try:
-        _sampling_state.active = True
-        with _CUDA_SAMPLE_LOCK:
-            yield
-    finally:
-        _sampling_state.active = False
+def _cuda_sampling(draw: Callable[[*_Args], _Result]) -> Callable[[*_Args], _Result]:
+    # Keep the native lock context and avoid a generator context manager on each short draw.
+    @wraps(draw)
+    def guarded(*args: *_Args) -> _Result:
+        # A callback can reenter even with a distinct handle sharing the same state.
+        if _sampling_state.active:
+            raise RuntimeError("Reentrant CUDA sampling is not supported.")
+        try:
+            _sampling_state.active = True
+            # CPython 3.11 traces a multiline with again before __exit__, outside its cleanup handler.
+            with _CUDA_SAMPLE_LOCK: result = draw(*args)  # noqa: E701  # fmt: skip
+            # Protect the normal reset too, in case an interrupt arrives just after unlock.
+            _sampling_state.active = False
+        except BaseException:
+            _sampling_state.active = False
+            raise
+        return result
+
+    return guarded

@@ -13,7 +13,7 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from torch.autograd import forward_ad
 from torch.utils.dlpack import from_dlpack
 
-from ._sampling import _cuda_sampling_lock
+from ._sampling import _cuda_sampling
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -22,6 +22,7 @@ _IMAGE_RANK = 4
 _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
+_DEFAULT_GAMMA_RANGE = (80, 120)
 _CUDA_DEVICES: dict[int, torch.device] = {}
 # Below 2 MiB of input elements, direct broadcast pow is competitive with launching the custom half kernel.
 _HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
@@ -109,6 +110,9 @@ def _scaled_bounds(bounds: tuple[float, float]) -> tuple[float, float]:
     return float(low_value) / 100, float(high_value) / 100
 
 
+_DEFAULT_EXPONENT_RANGE = _scaled_bounds(_DEFAULT_GAMMA_RANGE)
+
+
 def _mask_exponents(
     exponents: torch.Tensor, draws: torch.Tensor, threshold: float, device: torch.device | str, is_cuda: bool
 ) -> None:
@@ -126,6 +130,7 @@ def _mask_exponents(
     exponents.masked_fill_(draws >= threshold, 1)
 
 
+@_cuda_sampling
 def _sample_cuda_draws(
     exponents: torch.Tensor,
     low: float,
@@ -133,12 +138,10 @@ def _sample_cuda_draws(
     probability: float | np.longdouble,
     generator: torch.Generator,
 ) -> torch.Tensor | None:
-    # Serialize CUDA state cloning/rebind and draws so concurrent callers sharing a handle cannot roll back RNG.
-    with _cuda_sampling_lock():
-        generator.graphsafe_set_state(generator.clone_state())
-        exponents.uniform_(low, high, generator=generator)
-        if probability < 1:
-            return torch.rand(exponents.size(0), device=exponents.device, dtype=torch.float32, generator=generator)
+    generator.graphsafe_set_state(generator.clone_state())
+    exponents.uniform_(low, high, generator=generator)
+    if probability < 1:
+        return torch.rand(exponents.size(0), device=exponents.device, dtype=torch.float32, generator=generator)
     return None
 
 
@@ -147,7 +150,7 @@ def sample_gamma(
     batch_size: int,
     device: torch.device | str,
     generator: torch.Generator,
-    gamma_range: tuple[float, float] = (80, 120),
+    gamma_range: tuple[float, float] = _DEFAULT_GAMMA_RANGE,
     p: float = 0.5,
 ) -> GammaPlan:
     """Vary exposure independently across a batch of images or volumes. Each selected item uses the same power curve
@@ -205,7 +208,8 @@ def sample_gamma(
     probability = p if isinstance(p, (float, int)) else _scalar_probability(p, generator.device)
     if not 0 <= probability <= 1:
         raise ValueError("Gamma requires a scalar probability in [0, 1].")
-    low, high = _scaled_bounds(gamma_range)
+    # Only the immutable default can skip scalar validation without inspecting user values.
+    low, high = _DEFAULT_EXPONENT_RANGE if gamma_range is _DEFAULT_GAMMA_RANGE else _scaled_bounds(gamma_range)
 
     exponents = torch.empty(batch_size, device=device, dtype=torch.float32)
     if probability == 0:

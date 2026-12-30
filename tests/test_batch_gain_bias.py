@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, cast
 from unittest.mock import Mock
@@ -21,6 +23,7 @@ from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from pathlib import Path
     from typing import Any, Never
 
@@ -232,8 +235,16 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
     assert torch.equal(source.get_state(), peer.get_state())
 
 
-@pytest.mark.parametrize("propagate", [False, True])
-def test_cuda_sampling_reentry_on_cpu(propagate: bool) -> None:
+@pytest.mark.parametrize(
+    ("inner_check", "outer_check"),
+    [
+        pytest.param(pytest.raises(RuntimeError, match="Reentrant CUDA sampling"), nullcontext(), id="caught"),
+        pytest.param(nullcontext(), pytest.raises(RuntimeError, match="Reentrant CUDA sampling"), id="propagated"),
+    ],
+)
+def test_cuda_sampling_reentry_on_cpu(
+    inner_check: AbstractContextManager[object], outer_check: AbstractContextManager[object]
+) -> None:
     # Exercise the actual critical sections without allocating on CUDA.
     outer = Mock(spec=torch.Generator)
     inner = Mock(spec=torch.Generator, device=torch.device("cuda:0"))
@@ -253,18 +264,14 @@ def test_cuda_sampling_reentry_on_cpu(propagate: bool) -> None:
         with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
             _draw("rgb", inner)
         # Handling one rejection must not clear the outer guard.
-        if propagate:
+        with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
+            _draw("channel", inner)
+        with inner_check:
             _draw("image", inner)
-        else:
-            with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
-                _draw("channel", inner)
 
     with ThreadPoolExecutor(max_workers=1) as worker:
         exponents.uniform_.side_effect = callback
-        if propagate:
-            with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
-                sample()
-        else:
+        with outer_check:
             sample()
         inner.clone_state.assert_not_called()
         inner.graphsafe_set_state.assert_not_called()
@@ -274,6 +281,65 @@ def test_cuda_sampling_reentry_on_cpu(propagate: bool) -> None:
         worker.submit(sample).result(timeout=5)
     assert exponents.uniform_.call_count == 3
     assert not _sampling._CUDA_SAMPLE_LOCK.locked()
+
+
+def test_interrupted_cuda_sampling_can_retry_on_cpu() -> None:
+    generator = Mock(spec=torch.Generator)
+    exponents = Mock(spec=torch.Tensor)
+    exponents.uniform_.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        gamma._sample_cuda_draws(exponents, 0.8, 1.2, 1.0, generator)
+    assert not _sampling._CUDA_SAMPLE_LOCK.locked()
+    exponents.uniform_.side_effect = None
+    gamma._sample_cuda_draws(exponents, 0.8, 1.2, 1.0, generator)
+    assert exponents.uniform_.call_count == 2
+
+
+def test_interrupt_after_cuda_draw_releases_lock_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Isolate a potential leaked lock so a regression cannot block the rest of the suite.
+    from threading import Lock
+
+    lock = Lock()
+    monkeypatch.setattr(_sampling, "_CUDA_SAMPLE_LOCK", lock)
+    monkeypatch.setattr(_sampling, "_sampling_state", _sampling._SamplingState())
+    finished = False
+
+    @_sampling._cuda_sampling
+    def draw() -> None:
+        nonlocal finished
+        assert lock.locked()
+        finished = True
+
+    def interrupt(frame: Any, event: str, _arg: Any) -> Any:
+        if finished and frame.f_code is draw.__code__ and event == "line":
+            raise KeyboardInterrupt
+        return interrupt
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            draw()
+    finally:
+        sys.settrace(previous)
+    assert not lock.locked()
+    draw()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("p", [0.5, 1.0])
+def test_rgb_ranges_preserve_independent_draws_and_rounding(device: str, p: float) -> None:
+    generator, reference = _generator(device), _generator(device)
+    raw = torch.rand((9, 3), device=device, dtype=torch.float64, generator=reference)
+    # A fused multiply-add can leave a residual where the two rounded operations cancel.
+    low = -float(raw[0, 0]) * 0.7
+    bounds = (low, low + 0.7)
+    expected = (raw * (bounds[1] - bounds[0]) + low).float()
+    if p < 1:
+        expected[torch.rand(9, device=device, dtype=torch.float64, generator=reference) >= p] = 0
+    plan = _draw("rgb", generator, p=p, r_shift_range=bounds, g_shift_range=bounds, b_shift_range=bounds)
+    assert torch.equal(_field(plan), expected)
+    assert torch.equal(generator.get_state(), reference.get_state())
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -629,6 +695,30 @@ def test_cpu_odd_storage_offsets(mode: str, dtype: torch.dtype) -> None:
         assert torch.equal(second[1], view[1])
         assert torch.equal(pixels, before_pixels)
         assert torch.equal(parameters, before_parameters)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cpu_byte_identity_rows_avoid_promotion(mode: str, mixed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    images = torch._neg_view(-_images(torch.uint8)).expand(3, -1, -1, -1).transpose(2, 3)
+    fields = torch.full((3,) if mode == "image" else (3, 3), 0.5 / 255 if mode == "rgb" else 1.0)
+    expected = images.clone()
+    if mixed:
+        fields[1] = 1 if mode == "rgb" else 0
+        expected[1].fill_(255 if mode == "rgb" else 0)
+    copy = torch.Tensor.copy_
+    promoted: list[int] = []
+
+    def record_copy(destination: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+        if destination.dtype == torch.float32 and source.dtype == torch.uint8:
+            promoted.append(source.numel())
+        return copy(destination, source)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", record_copy)
+    result = _apply(mode, images, _plan(mode, fields))
+    assert promoted == ([images[0].numel()] if mixed else [])
+    assert result.is_contiguous() and result.data_ptr() != images.data_ptr()
+    assert torch.equal(result, expected)
 
 
 class _CheckPromotion(TorchDispatchMode):

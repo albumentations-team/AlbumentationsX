@@ -7,8 +7,9 @@ from dataclasses import dataclass
 
 import torch
 from torch.autograd.forward_ad import unpack_dual
+from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
-from ._sampling import _cuda_sampling_lock
+from ._sampling import _cuda_sampling
 
 _Bounds = tuple[float, float] | list[float]
 _IMAGE_RANK = 4
@@ -110,9 +111,21 @@ def _sample(
     _number(p)
     if not 0 <= p <= 1:
         raise ValueError("Probability must be in [0, 1].")
-    target = _sampling_device(device, generator)
+    # An exact device match needs no parsing or current-device lookup.
+    if (
+        type(device) is torch.device
+        and type(generator) is torch.Generator
+        and device == generator.device
+        and ((device.type == "cpu" and device.index is None) or (device.type == "cuda" and device.index is not None))
+    ):
+        target = device
+    else:
+        target = _sampling_device(device, generator)
     if generator is torch.default_generator or (
-        target.type == "cuda" and any(generator is default for default in torch.cuda.default_generators)
+        target.type == "cuda"
+        and target.index is not None
+        and torch.cuda.default_generators
+        and generator is torch.cuda.default_generators[target.index]
     ):
         raise ValueError("Sampling requires a private torch.Generator. Default generators are global.")
     # Reject impossible storage before changing CUDA state. Identity plans need no float64 draw.
@@ -124,12 +137,23 @@ def _sample(
     if target.type == "cpu":
         return _draw_controls(shape, target, generator, p, ranges, shift=shift)
 
+    return _sample_cuda_controls(shape, target, generator, p, ranges, shift)
+
+
+@_cuda_sampling
+def _sample_cuda_controls(
+    shape: tuple[int, ...],
+    target: torch.device,
+    generator: torch.Generator,
+    p: float,
+    ranges: tuple[tuple[float, float], ...],
+    shift: bool,
+) -> torch.Tensor:
     # A graphsafe alias may share the default generator's state. Keep that link intact on failure.
-    with _cuda_sampling_lock():
-        private = generator.clone_state()
-        controls = _draw_controls(shape, target, private, p, ranges, shift=shift)
-        generator.graphsafe_set_state(private)
-        return controls
+    private = generator.clone_state()
+    controls = _draw_controls(shape, target, private, p, ranges, shift=shift)
+    generator.graphsafe_set_state(private)
+    return controls
 
 
 def _draw_controls(
@@ -143,9 +167,12 @@ def _draw_controls(
 ) -> torch.Tensor:
     # Scale before rounding. Narrow intervals can straddle a byte transition.
     draws = torch.rand(shape, device=target, generator=generator, dtype=torch.float64)
-    columns = draws.unbind(1) if shift else (draws,)
-    for column, (low, high) in zip(columns, ranges, strict=True):
-        column.mul_(high - low).add_(low)
+    if not shift or ranges[0] == ranges[1] == ranges[2]:
+        low, high = ranges[0]
+        draws.mul_(high - low).add_(low)
+    else:
+        for column, (low, high) in zip(draws.unbind(1), ranges, strict=True):
+            column.mul_(high - low).add_(low)
     controls = draws.float()
     if p < 1:
         decisions = torch.rand(shape[0], device=target, generator=generator, dtype=torch.float64)
@@ -278,11 +305,31 @@ def _validate(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> N
         raise ValueError("Controls must match the batch and channel dimensions.")
 
 
+def _active_byte_rows(controls: torch.Tensor, *, shift: bool) -> list[bool] | None:
+    # Reading the plan is cheap on CPU. Traces and tensor transforms need data-independent control flow.
+    if (
+        type(controls) is not torch.Tensor
+        or torch.compiler.is_compiling()
+        or torch._C._is_tracing()  # noqa: SLF001 - avoid specializing a trace on the example plan.
+        or torch._C._are_functorch_transforms_active()  # noqa: SLF001 - vmap can hide the underlying storage.
+        or is_in_torch_dispatch_mode()
+    ):
+        return None
+    active = controls != (0 if shift else 1)
+    if active.ndim > 1:
+        active = active.any(dim=1)
+    return active.tolist()
+
+
 def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
     output = torch.empty_like(values, memory_format=torch.contiguous_format)
     byte = values.dtype == torch.uint8
     if shift and byte:
         controls = (controls * _MAX_CODE).trunc_()
+    # Byte identities need neither clipping nor a float32 workspace, even for sub-code shifts.
+    active = _active_byte_rows(controls, shift=shift) if byte and values.device.type == "cpu" else None
+    if active is not None and not any(active):
+        return output.copy_(values)
     weights = controls.resolve_neg().view(values.size(0), -1, 1, 1)
     if values.dtype == torch.float32:
         if values.is_neg():
@@ -302,6 +349,9 @@ def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> t
     tile = torch.empty_like(values.narrow(axis, 0, length), memory_format=torch.contiguous_format, dtype=torch.float32)
     broadcast = weights.expand_as(values)
     for start in range(0, values.size(axis), length):
+        if active is not None and axis == 0 and not active[start]:
+            output[start].copy_(values[start])
+            continue
         extent = min(length, values.size(axis) - start)
         work = tile.narrow(axis, 0, extent)
         # CPU half-to-float copy can read the physical sign of an unresolved negative view.

@@ -1970,7 +1970,9 @@ class DualTransform(BasicTransform):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", self.apply(mask, *args, **params))
 
-    def apply_to_masks(self, masks: StackedMasks4D, *args: Any, **params: Any) -> StackedMasks4D:
+    def apply_to_masks(
+        self, masks: StackedMasks4D, *args: Any, **params: Any
+    ) -> StackedMasks4D | TargetResult[StackedMasks4D]:
         """Apply the per-row mask transform to a `StackedMasks4D` `(N, H, W, C)` and return a
         stack that upholds the row-alignment contract with bboxes and keypoints.
 

@@ -678,7 +678,9 @@ def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tu
                 break
         else:
             keep.append(True)
-    return keypoints.copy() if all(keep) else _select_keypoints(keypoints, keep)
+    if all(keep):
+        return keypoints.copy()
+    return _select_keypoints(keypoints, keep) if any(keep) else keypoints[:0].copy()
 
 
 def _select_keypoints(keypoints: np.ndarray, keep: np.ndarray | list[bool]) -> np.ndarray:
@@ -1128,7 +1130,7 @@ def _filter_mask_keypoints(keypoints: np.ndarray, dropout_mask: np.ndarray) -> n
     visible = None
     if not (coords.min() >= -0.5 and x.max() <= width - 0.5 and y.max() <= height - 0.5):
         visible = (x >= -0.5) & (x <= width - 0.5) & (y >= -0.5) & (y <= height - 0.5)
-        coords = coords[:, visible]
+        coords = coords.compress(visible, axis=1)
     if keypoints.dtype.itemsize < coords.dtype.itemsize:
         # All coordinates are now nonnegative after the shift, so casting floors them.
         coords += 0.5

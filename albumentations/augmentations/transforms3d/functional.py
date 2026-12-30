@@ -32,6 +32,10 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
+from albumentations.augmentations.geometric._functional_keypoints import (
+    _keypoint_tile_bounds,
+    _translate_tile_keypoints,
+)
 from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array, round_fill
 from albumentations.core.memory_layout import c_order_copy
 from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
@@ -1545,76 +1549,36 @@ def swap_tiles_on_keypoints_3d(
     tiles: np.ndarray,
     mapping: list[int],
 ) -> np.ndarray:
-    """Swap 3D keypoint positions by tile mapping. keypoints (N,3+); tiles (M,6); mapping (M,). Each
-    keypoint moves with its tile. For CubicSymmetry.
+    """Move keypoints with the voxels shuffled by GridShuffle3D.
+
+    Each cell owns voxel centers from half a voxel before its start to half a voxel before
+    its stop. A shared face belongs to the cell starting there. The outer faces are included.
 
     Args:
-        keypoints (np.ndarray): A 2D numpy array of shape (N, 3+) where N is the number of keypoints.
-                                Each row represents a keypoint's (x, y, z) coordinates plus other data.
-        tiles (np.ndarray): A 2D numpy array of shape (M, 6) where M is the number of tiles.
-                            Each row represents a tile's (z_start, y_start, x_start, z_end, y_end, x_end).
-        mapping (list[int]): A list where each element i contains the index of the tile that tile i should be swapped
-            with.
+        keypoints (np.ndarray): Rows beginning with (x, y, z). Extra columns are preserved.
+        tiles (np.ndarray): Volume partition with rows (z_start, y_start, x_start, z_end, y_end, x_end).
+        mapping (list[int]): Source tile index for each destination tile.
 
     Returns:
-        np.ndarray: A 2D numpy array of the same shape as the input keypoints, containing the new positions
-                    of the keypoints after the tile swap.
+        np.ndarray: Translated rows in their original order, shape and dtype.
+
+    Warns:
+        RuntimeWarning: Points outside the partition keep their original coordinates.
 
     """
     if not keypoints.size:
         return keypoints
 
-    # Initialize tile indices for each keypoint (-1 means not in any tile)
+    # Scan one cell at a time to avoid allocating a points-by-tiles matrix for volumes.
     tile_indices = np.full(len(keypoints), -1, dtype=np.int32)
+    bounds = _keypoint_tile_bounds(tiles, keypoints.dtype)
+    x, y, z = keypoints[:, :3].T
+    for index, (z_start, y_start, x_start, z_end, y_end, x_end) in enumerate(bounds):
+        mask = (z >= z_start) & (z < z_end) & (y >= y_start) & (y < y_end) & (x >= x_start) & (x < x_end)
+        tile_indices[mask] = index
 
-    # Sequential tile processing - O(k) per tile instead of O(k*t) matrix
-    # This avoids memory explosion with large numbers of keypoints and tiles
-    for i, (z_start, y_start, x_start, z_end, y_end, x_end) in enumerate(tiles):
-        mask = (
-            (keypoints[:, 2] >= z_start)
-            & (keypoints[:, 2] < z_end)
-            & (keypoints[:, 1] >= y_start)
-            & (keypoints[:, 1] < y_end)
-            & (keypoints[:, 0] >= x_start)
-            & (keypoints[:, 0] < x_end)
-        )
-        tile_indices[mask] = i
-
-    not_in_any_tile = tile_indices < 0
-    if np.any(not_in_any_tile):
-        from warnings import warn
-
-        warn(
-            "Some keypoints are not in any tile. They will be returned unchanged. This is unexpected and should be "
-            "investigated.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
-    # Vectorized coordinate transformation
-    new_keypoints = keypoints.copy()
-    valid_mask = tile_indices >= 0
-
-    if np.any(valid_mask):
-        # Create inverse mapping: inverse[j] = i means tile j's content goes to position i
-        inverse_mapping = np.zeros(len(mapping), dtype=np.int32)
-        for dest_idx, src_idx in enumerate(mapping):
-            inverse_mapping[src_idx] = dest_idx
-
-        valid_tile_indices = tile_indices[valid_mask]
-        # For each keypoint in tile i, it moves to wherever tile i's content goes
-        new_tile_indices = inverse_mapping[valid_tile_indices]
-
-        # Calculate the offsets (tiles are in z,y,x order)
-        old_starts_z = tiles[valid_tile_indices, 0]
-        old_starts_y = tiles[valid_tile_indices, 1]
-        old_starts_x = tiles[valid_tile_indices, 2]
-        new_starts_z = tiles[new_tile_indices, 0]
-        new_starts_y = tiles[new_tile_indices, 1]
-        new_starts_x = tiles[new_tile_indices, 2]
-
-        new_keypoints[valid_mask, 0] += new_starts_x - old_starts_x
-        new_keypoints[valid_mask, 1] += new_starts_y - old_starts_y
-        new_keypoints[valid_mask, 2] += new_starts_z - old_starts_z
-
-    return new_keypoints
+    # The volume handler reads a source for each destination. Points need the inverse.
+    destinations = np.empty(len(mapping), dtype=np.intp)
+    for destination, source in enumerate(mapping):
+        destinations[source] = destination
+    return _translate_tile_keypoints(keypoints, tiles, destinations, tile_indices, tile_indices < 0)

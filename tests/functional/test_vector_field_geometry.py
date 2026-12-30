@@ -1448,6 +1448,88 @@ def test_subpixel_remap_inverse_cell_fractional_cancellation(
         np.testing.assert_array_equal(got, (np.float32(1 / 3), -4.5))
 
 
+def _rational_seam_map() -> tuple[np.ndarray, np.ndarray]:
+    a, b = 1 / 32, 23 / 32
+    x = np.array([[a, b], [np.nan, b], [a, b], [np.nan, np.nan]], np.float32)
+    y = np.array([[0, 0], [np.nan, 1], [2, 2], [np.nan, np.nan]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("scale", (1, -1))
+@pytest.mark.parametrize("neighbor", ("missing", "rising", "flat"))
+def test_subpixel_remap_inverse_cell_rational_seam(
+    neighbor: str, scale: int, *, reflect: bool, transpose: bool
+) -> None:
+    # The segment (1+22*x)/32 = 1/4 fixes x=7/22. Evaluating from
+    # the right sample gives 1/4 + 2**-54 at the first estimate.
+    x, y = _rational_seam_map()
+    if neighbor != "missing":
+        x[3], y[3] = x[2], 3 if neighbor == "rising" else 2
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    if scale < 0:
+        x = 1 - x
+    col = 0 if reflect else 1
+    field = np.full((*x.shape, 2), (-15 * scale / 32, 2), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, col]
+    np.testing.assert_array_equal(got, (np.float32((15 if reflect else -15) / 22), 2))
+    if neighbor == "missing":
+        field[..., 1] += 2**-12
+        assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, col]).all()
+        field[..., 1] = 2
+    x[2, 1 - col] = y[2, 1 - col] = np.nan
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, col]).all()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("slope", (3 / 4, 7 / 8))
+def test_subpixel_remap_inverse_cell_rational_strip(slope: float, transpose: bool) -> None:
+    # The entire final cell maps to the same segment. Both coordinates
+    # of the initial inverse now fall between samples.
+    x, y = _rational_seam_map()
+    x[3], y[3], y[1, 1] = x[2], 2, slope
+    field = np.full((*x.shape, 2), (-15 / 32, 2), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 1]
+    np.testing.assert_array_equal(got, np.float32((-15 / 22, 2 / slope)))
+    y[2:] -= 2**-12
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, 1]).all()
+
+
+def _cancelling_slope_map(delta: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.tile(np.arange(2, dtype=np.float32), (7, 1))
+    m, b = 2**27, 5 * 2**-28
+    y = np.array([[0, 0], [1, 1], [6, 6], [m, b], [b + 2 * delta, m], [5, 5], [4, 4]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("swap", (False, True))
+@pytest.mark.parametrize("sign", (1, -1))
+@pytest.mark.parametrize("delta", (0.0, 2**-27, 2**-26))
+def test_subpixel_remap_inverse_cell_cancelling_slope(
+    delta: float, sign: int, *, swap: bool, reflect: bool, transpose: bool
+) -> None:
+    # At x=0.5 the difference between knots 3 and 4 is ±delta.
+    # Only y=1.5 reaches 3.5 inside the image. The other hit at 6.5 is excluded.
+    x, y = _cancelling_slope_map(delta)
+    if swap:
+        y[[3, 4]] = y[[4, 3]]
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    col = 0 if reflect else 1
+    field = np.full((*x.shape, 2), (-0.5, sign * 3.5), np.float32)
+    got = _solve_xy(field, x, sign * y, transpose=transpose)[0, col]
+    np.testing.assert_array_equal(got, (0.5 - col, 1.5))
+    if not delta:
+        y[2] = np.nan
+        assert np.isnan(_solve_xy(field, x, sign * y, transpose=transpose)[0, col]).all()
+        y[2], y[1] = 6, 0
+        assert np.isnan(_solve_xy(field, x, sign * y, transpose=transpose)[0, col]).all()
+
+
 def _turn_map(height: float) -> tuple[np.ndarray, np.ndarray]:
     x = np.full((7, 4), np.nan, dtype=np.float32)
     y = np.full_like(x, np.nan)
@@ -2049,6 +2131,10 @@ def _shifted_pair_case(
         x, y = _late_cancellation_map(2.0**32, 3 * 2**-26)
         x[0] = 0.5
         row, col, offset, expected = 6, 0, (-1, 2**-26), (np.float32(1 / 3), -4.5)
+    elif case == "rational":
+        return (*_rational_seam_map(), 0, 1, (-15 / 32, 2), (dtype(np.float32(-15 / 22)), 2))
+    elif case == "slope":
+        return (*_cancelling_slope_map(0), 0, 1, (-0.5, 3.5), (-0.5, 1.5))
     elif case == "turn":
         x, y = _turn_map(15 * 2**-57)
         row, col, offset, expected = 6, 0, (-1, 1.5), (2, -5)
@@ -2093,6 +2179,10 @@ def _shifted_pair_case(
         ("cancel", np.float32),
         ("third", np.float32),
         ("varying", np.float32),
+        ("rational", np.float16),
+        ("rational", np.float32),
+        ("slope", np.float16),
+        ("slope", np.float32),
         ("turn", np.float16),
         ("turn", np.float32),
         ("steep", np.float16),
@@ -2124,7 +2214,7 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     result = compose(image=image, displacement=source)
     np.testing.assert_array_equal(_checked_displacement(result["displacement"], source)[row, col], expected)
     source_y, source_x = int(y[row, col]), int(x[row, col])
-    assert result["image"][row, col, 0] == image[source_y, source_x, 0]
+    assert result["image"][row, col, 0] == cv2.remap(image, x, y, cv2.INTER_LINEAR)[row, col]
     volume = np.stack((image, image))
     lifted = np.empty((2, *x.shape, 3), dtype=dtype)
     lifted[0], lifted[1] = (*offset, 1), (*offset, -2)
@@ -2132,9 +2222,8 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     result = compose(volume=volume, displacement3d=source)
     got = _checked_displacement(result["displacement3d"], source)[:, row, col]
     np.testing.assert_array_equal(got, [(*expected, 1), (*expected, -2)])
-    # The float16 midpoint fixture samples just above row zero. Remove
-    # both contributing rows for a genuinely unsupported first plane.
-    lifted[0, source_y : int(np.ceil(y[row, col])) + 1, source_x] = np.nan
+    # Mask every contributor to the fractional sample on just the first plane.
+    lifted[0, source_y : int(np.ceil(y[row, col])) + 1, source_x : int(np.ceil(x[row, col])) + 1] = np.nan
     masked = _checked_displacement(compose(volume=volume, displacement3d=source)["displacement3d"], source)
     assert np.isnan(masked[0, row, col]).all()
     np.testing.assert_array_equal(masked[1, row, col], (*expected, -2))

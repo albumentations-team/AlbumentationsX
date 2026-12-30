@@ -993,16 +993,75 @@ def _inside_pull_map_2d(
     )
 
 
+def _pull_step_terms_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    point: _Point2D,
+    shift: _Point2D,
+    residual: _Point2D,
+) -> _HighLow:
+    """Form the Jacobian determinant and both Cramer numerators before rounding."""
+    height, width = maps[0].shape
+    left = _pull_cell_index_2d(point[0], shift[0], width)
+    top = _pull_cell_index_2d(point[1], shift[1], height)
+    u, flip_x = _pull_local_axis_2d(point[0], shift[0], left)
+    v, flip_y = _pull_local_axis_2d(point[1], shift[1], top)
+    rows, cols = _pull_corner_indices_2d(left, top, flip_x, flip_y)
+    # Differentiate the bilinear polynomial in both directions. Keep the
+    # four original samples separate until the mixed terms have cancelled.
+    # Subtracting rounded interpolants can turn a zero slope into a stable step.
+    sx, sy = np.where(flip_x, -1.0, 1.0), np.where(flip_y, -1.0, 1.0)
+    weights = np.stack((sx * v, sy * u))
+    zero = np.zeros_like(u)
+
+    def columns(grid: NDArray[np.float32], error: _Coordinate) -> list[_Coordinate]:
+        values = grid[rows, cols].astype(np.float64)
+        # Both ordinary partials are finite. Only zero-weight corners may be missing.
+        values[~np.isfinite(values)] = 0
+        a, b, c, d = values
+        terms = [np.stack((sx * b, sy * c, error)), np.stack((-sx * a, -sy * a, zero))]
+        for corner in (a, -b, -c, d):
+            terms.extend(np.vstack((part, zero)) for part in _two_product(weights, corner))
+        return _pull_expansion(terms)
+
+    # Use the same residual as the convergence check, including its refinement.
+    x, y = columns(maps[0], residual[0]), columns(maps[1], residual[1])
+    return _sum_pull_products_2d(_pull_crosses_2d(x, y, [0, 2, 0], [1, 1, 2]))
+
+
 def _solve_pull_step_2d(
     jacobian: _PullJacobian2D,
     residual: _Point2D,
+    *,
+    cell: tuple[tuple[NDArray[np.float32], NDArray[np.float32]], _Point2D, _Point2D, _Coordinate] | None = None,
 ) -> tuple[_Point2D, NDArray[np.bool_]]:
     xx, xy, yx, yy = jacobian
     rx, ry = residual
     determinant = xx * yy - xy * yx
-    stable = np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-    dx = np.divide(yy * rx - xy * ry, determinant, out=np.zeros_like(rx), where=stable)
-    dy = np.divide(xx * ry - yx * rx, determinant, out=np.zeros_like(ry), where=stable)
+    nx, ny = yy * rx - xy * ry, xx * ry - yx * rx
+    limit = np.float32(1e-8)
+    stable = np.isfinite(determinant) & (np.abs(determinant) > limit)
+    if cell is not None:
+        maps, point, shift, scale = cell
+        # Recompute when cancellation can cost half the binary64 bits,
+        # before it affects a float32 shift. This selects arithmetic only.
+        # A missing derivative and the separate start gate stay unchanged.
+        bound = np.sqrt(np.finfo(np.float64).eps) * scale
+        small = bound * (np.abs(rx) + np.abs(ry))
+        refine = np.isfinite(determinant) & (
+            (np.abs(np.abs(determinant) - limit) <= bound * scale) | (np.minimum(np.abs(nx), np.abs(ny)) <= small)
+        )
+        if refine.any():
+            terms, tail = _pull_step_terms_2d(
+                maps,
+                (point[0][refine], point[1][refine]),
+                (shift[0][refine], shift[1][refine]),
+                (rx[refine], ry[refine]),
+            )
+            determinant[refine], nx[refine], ny[refine] = terms
+            mag = np.abs(terms[0])
+            stable[refine] = (mag > limit) | ((mag == limit) & (np.sign(terms[0]) * tail[0] > 0))
+    dx = np.divide(nx, determinant, out=np.zeros_like(rx), where=stable)
+    dy = np.divide(ny, determinant, out=np.zeros_like(ry), where=stable)
     return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
 
 
@@ -1157,6 +1216,8 @@ def _verify_pull_zero_2d(
     point: _Point2D,
     shift: _Point2D,
     target: _Point2D,
+    *,
+    segment_only: NDArray[np.bool_] | None = None,
 ) -> tuple[NDArray[np.bool_], NDArray[np.bool_], _Coordinate]:
     """Distinguish a root at this shift from a different root of the same folded cell."""
     height, width = maps[0].shape
@@ -1174,9 +1235,12 @@ def _verify_pull_zero_2d(
     # The ordinary value is finite. At an incomplete seam, restrict the
     # proof to the supported segment or vertex, ignoring zero-weight samples.
     incomplete = ~(np.isfinite(maps[0][rows, cols]) & np.isfinite(maps[1][rows, cols])).all(axis=0)
-    if incomplete.any():
+    # At nonzero error a segment proof must stay on that segment,
+    # even when a complete folded cell has a second root nearby.
+    restrict = incomplete if segment_only is None else incomplete | segment_only
+    if restrict.any():
         for axis in (xs, ys):
-            fixed = incomplete & (axis[4] == np.floor(axis[4]))
+            fixed = restrict & (axis[4] == np.floor(axis[4]))
             axis[:4, fixed] = axis[4, fixed]
 
     # Full cell, local rectangle (both in winding order), then the actual
@@ -1400,12 +1464,15 @@ def _pull_cell_contains_target_2d(
     if close.any():
         goal = target[0][close], target[1][close]
         sides[:, close] = _pull_cell_sides_2d(map_x, map_y, left[close], top[close], goal)[0]
-    inside = _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
-    accepted = convex & inside
-    # A rounded zero can be a real exit or a reachable non-dyadic inverse.
-    # A distant root can justify a trial, never the current shift.
+    accepted = convex & _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
+    # A supported segment can reach the target at a non-dyadic fraction.
+    # Its ordinary value can round to either side of zero. Prove the root
+    # in the returned shift's interval before requiring a cell derivative.
     other = np.zeros_like(accepted)
-    verify = ~convex & exact
+    on_segment = (shift[0] == np.rint(shift[0])) | (shift[1] == np.rint(shift[1]))
+    # If all four turns vanish, the entire patch maps to a line.
+    # The same interval proof works between sample lines there.
+    verify = ~convex & (exact | on_segment | (turns == 0).all(axis=0))
     if verify.any():
         accepted[verify], other[verify], _ = _verify_pull_zero_2d(
             (map_x, map_y),
@@ -1414,8 +1481,9 @@ def _pull_cell_contains_target_2d(
             (x[verify], y[verify]),
             (shift[0][verify], shift[1][verify]),
             (target[0][verify], target[1][verify]),
+            segment_only=~exact[verify] & on_segment[verify],
         )
-    local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
+    local = ~convex & ~exact & ~accepted & np.isfinite(turns).all(axis=0)
     if local.any():
         accepted[local] = _inside_local_pull_quad_2d(
             (map_x, map_y),
@@ -1428,7 +1496,7 @@ def _pull_cell_contains_target_2d(
     # A floor-selected cell may miss a solution off the shared edge of its
     # neighbor. A finite query can still request a regular joint trial there.
     seam = ((x == np.floor(x)) & (x > 0) & (x < width - 1)) | ((y == np.floor(y)) & (y > 0) & (y < height - 1))
-    return accepted, other | (~accepted & exact & seam)
+    return accepted, ~accepted & (other | (exact & seam))
 
 
 def _pull_convergence_2d(
@@ -1950,11 +2018,18 @@ def _newton_inverse_pull_map_2d(
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
         retry = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)
+        # An exact hit on an excluded edge cannot advance the probe.
+        # Reject it, but allow an independently verified interior solution.
+        other |= ~inside & (error == 0) & ~retry
         step = np.isfinite(error) & (error > 0) & ~done
         if not (step | retry | other).any():
             break
         jacobian = xx[step], xy[step], yx[step], yy[step]
-        delta, stable = _solve_pull_step_2d(jacobian, (rx[step], ry[step]))
+        delta, stable = _solve_pull_step_2d(
+            jacobian,
+            (rx[step], ry[step]),
+            cell=((map_x, map_y), (x[step], y[step]), (dx[step], dy[step]), scale[step]),
+        )
         valid[active[step]] = stable
         # Two different shifts can round to the same absolute coordinate.
         # Compare proposals and projected probes in displacement space.

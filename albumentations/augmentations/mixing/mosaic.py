@@ -931,7 +931,7 @@ class Mosaic(DualTransform):
                 fill=fill,
                 additional_image=f"{frames_name}:{index}",
             )
-        return result
+        return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", result)
 
     def apply_to_mask(
         self,

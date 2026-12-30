@@ -1518,6 +1518,39 @@ def test_subpixel_remap_inverse_cell_diagonal_fold(e: float, *, reflect: bool, t
         np.testing.assert_array_equal(got, expected)
 
 
+def _initial_seam_map(m: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[0, 1, 2, 3, np.nan], [m, 1, 2, 3, np.nan]], np.float32)
+    y = np.array([[0, 0.25, 0.5, 0.75, np.nan], [1, 1, 1, 1, np.nan]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("finite", (False, True))
+@pytest.mark.parametrize("m", (5 * 2**-54, 0.0, -6 * 2**-54))
+@pytest.mark.parametrize("t", (3 - 2**-22, 3.0, 3 + 2**-22))
+def test_subpixel_remap_inverse_cell_initial_seam(
+    t: float, m: float, *, finite: bool, reflect: bool, transpose: bool
+) -> None:
+    # J has rows (1, m) and (1/4, 1). The numerator t*(1-m/4)
+    # divided by 1-m/4 gives t exactly. Rounding both first can
+    # put the initial query one binary64 spacing past column 3.
+    x, y = _initial_seam_map(m)
+    if finite:
+        x[:, 4], y[:, 4] = 4, 1
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    col = 4 if reflect else 0
+    field = np.full((*x.shape, 2), (t, t / 4), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, col]
+    if not finite and t > 3:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, (-t if reflect else t, 0))
+    x[0, 1 if reflect else 3] = np.nan
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, col]).all()
+
+
 def _step_seam_map(h: float) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[0, 1.5, np.nan]] * 2 + [[7 / 16, 0.5, np.nan]] * 2, np.float32)
     y = np.array([[0, 0, np.nan], [1, 1, np.nan], [2 + h, 2 + h, np.nan], [3 + h, 3 + h, np.nan]], np.float32)
@@ -2369,6 +2402,8 @@ def _shifted_pair_search_case(
     case: str, dtype: type[np.generic]
 ) -> tuple[np.ndarray, np.ndarray, int, int, tuple[float, float], tuple[float, float]]:
     scale = 2.0**52
+    if case == "initial":
+        return (*_initial_seam_map(5 * 2**-54), 0, 0, (3, 0.75), (3, 0))
     if case == "residual":
         return (*_step_residual_map(2.0**14, 2**-40), 0, 0, (-3 / 16, 0.75), (0.75, dtype(2.5 + 3 * 2**-17)))
     if case == "late":
@@ -2439,6 +2474,8 @@ def _shifted_pair_search_case(
         ("incident", np.float32),
         ("diagonal", np.float16),
         ("diagonal", np.float32),
+        ("initial", np.float16),
+        ("initial", np.float32),
         ("step", np.float16),
         ("step", np.float32),
         ("sum", np.float16),

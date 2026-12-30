@@ -1040,12 +1040,67 @@ def _pull_step_terms_2d(
     return _pull_crosses_2d(x, y, [0, 2, 0], [1, 1, 2])
 
 
+def _divide_pull_proposal_2d(
+    numerators: list[_Coordinate],
+    determinants: list[_Coordinate],
+    denominator: _HighLow,
+    stable: NDArray[np.bool_],
+) -> _Coordinate:
+    """Divide both components, retaining low terms that can change the supplying cell."""
+    numerator = _sum_pull_products_2d(numerators)
+    det = denominator[0]
+    value = np.divide(numerator[0], det, out=np.zeros_like(numerator[0]), where=stable)
+    residual, _ = _subtract_parts(numerator, _multiply_parts((value, np.zeros_like(value)), denominator))
+    correction = np.divide(residual, det, out=np.zeros_like(value), where=stable)
+    proposal, tail = _two_sum(value, correction)
+
+    # A correction can round onto the midpoint between a seam and its
+    # neighbor. Resolve close ties against the original products. The
+    # guard only selects arithmetic, it never moves a point to the seam.
+    near = proposal + tail * (1 + 2**-32) != proposal
+    if near.any():
+        axis, index = np.nonzero(near)
+        q = proposal[near]
+        adjacent = np.nextafter(q, np.copysign(np.inf, tail[near]))
+        half = (adjacent - q) * 0.5
+        terms = [part[axis, index] for part in numerators]
+        for part in determinants:
+            terms.extend(_two_product(-q, part[index]))
+            terms.extend(_two_product(-half, part[index]))
+        difference, _ = _sum_pull_products_2d(terms)
+        # On an exact tie binary64 addition chooses the even neighbor.
+        direction = np.sign(difference) * np.sign(det[index]) * np.sign(half)
+        proposal[near] = np.where(direction == 0, q + half, np.where(direction > 0, adjacent, q))
+    return proposal
+
+
+def _pull_initial_shift_2d(jacobian: _PullJacobian2D, displacement: _Point2D) -> tuple[_Point2D, NDArray[np.bool_]]:
+    """Solve the start system from promoted float32 entries, before any cell is available."""
+    xx, xy, yx, yy = jacobian
+    rx, ry = displacement
+    # Each product is exact in binary64. Keep the subtraction errors:
+    # dividing two independently rounded differences can cross a seam.
+    det, tail = _two_sum(xx * yy, -xy * yx)
+    nx, ex = _two_sum(yy * rx, -xy * ry)
+    ny, ey = _two_sum(xx * ry, -yx * rx)
+    stable = np.isfinite(det) & (np.abs(det) > np.float32(1e-8))
+    dx = np.divide(nx, det, out=np.zeros_like(rx), where=stable)
+    dy = np.divide(ny, det, out=np.zeros_like(ry), where=stable)
+    refine = stable & ((tail != 0) | (ex != 0) | (ey != 0))
+    if refine.any():
+        denominator = det[refine], tail[refine]
+        numerators = [np.stack((ex[refine], ey[refine])), np.stack((nx[refine], ny[refine]))]
+        dx[refine], dy[refine] = _divide_pull_proposal_2d(numerators, list(denominator), denominator, stable[refine])
+    return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
+
+
 def _pull_step_proposal_2d(
     terms: list[_Coordinate],
     shift: _Point2D,
 ) -> tuple[_Point2D, NDArray[np.bool_]]:
     """Round the proposed shift only after adding the correction to the current shift."""
-    det, tail = _sum_pull_products_2d([part[0] for part in terms])
+    determinants = [part[0] for part in terms]
+    det, tail = _sum_pull_products_2d(determinants)
     limit = np.float32(1e-8)
     stable = (np.abs(det) > limit) | ((np.abs(det) == limit) & (np.sign(det) * tail > 0))
     # Even rounding the exact correction first can move the shifted
@@ -1054,10 +1109,7 @@ def _pull_step_proposal_2d(
     products = [part[1:] for part in terms]
     for part in terms:
         products.extend(_two_product(offsets, part[0]))
-    numerator = _sum_pull_products_2d(products)
-    proposal = np.divide(numerator[0], det, out=np.zeros_like(offsets), where=stable)
-    residual, _ = _subtract_parts(numerator, _multiply_parts((proposal, np.zeros_like(proposal)), (det, tail)))
-    proposal += np.divide(residual, det, out=np.zeros_like(offsets), where=stable)
+    proposal = _divide_pull_proposal_2d(products, determinants, (det, tail), stable)
     return (proposal[0], proposal[1]), stable
 
 
@@ -1070,6 +1122,9 @@ def _solve_pull_step_2d(
     absorbed: _Point2D | None = None,
 ) -> tuple[_Point2D, NDArray[np.bool_]]:
     """Return the initial shift or the complete next Newton proposal in displacement space."""
+    if cell is None:
+        return _pull_initial_shift_2d(jacobian, residual)
+
     xx, xy, yx, yy = jacobian
     rx, ry = residual
     determinant = xx * yy - xy * yx
@@ -1078,47 +1133,43 @@ def _solve_pull_step_2d(
     stable = np.isfinite(determinant) & (np.abs(determinant) > limit)
     dx = np.divide(nx, determinant, out=np.zeros_like(rx), where=stable)
     dy = np.divide(ny, determinant, out=np.zeros_like(ry), where=stable)
-    if cell is not None:
-        maps, point, shift, scale, target = cell
-        # Recompute when cancellation can cost half the binary64 bits,
-        # before it affects a float32 shift. This selects arithmetic only.
-        # A missing derivative and the separate start gate stay unchanged.
-        bound = np.sqrt(np.finfo(np.float64).eps) * scale
-        # Derivative errors multiply the residual. Interpolation errors
-        # multiply the opposite Jacobian column in each Cramer numerator.
-        # Unlike sample magnitudes, these factors are small on smooth maps.
-        small = bound * (np.abs(rx) + np.abs(ry))
-        # A well-resolved correction can still put the next query on the
-        # wrong side of a sample or outer edge. Bound the accumulated error
-        # in determinant units. Use the distance only to choose precision.
-        step = np.maximum(np.abs(dx), np.abs(dy))
-        dx += shift[0]
-        dy += shift[1]
-        distance = np.minimum(np.abs(dx - 0.5 * np.rint(2 * dx)), np.abs(dy - 0.5 * np.rint(2 * dy)))
-        uncertainty = (
-            128
-            * np.finfo(np.float64).eps
-            * (
-                scale * (np.abs(rx) + np.abs(ry) + scale * (1 + step))
-                + np.abs(determinant) * (max(maps[0].shape) + step)
-            )
+    maps, point, shift, scale, target = cell
+    # Recompute when cancellation can cost half the binary64 bits,
+    # before it affects a float32 shift. This selects arithmetic only.
+    # A missing derivative and the separate start gate stay unchanged.
+    bound = np.sqrt(np.finfo(np.float64).eps) * scale
+    # Derivative errors multiply the residual. Interpolation errors
+    # multiply the opposite Jacobian column in each Cramer numerator.
+    # Unlike sample magnitudes, these factors are small on smooth maps.
+    small = bound * (np.abs(rx) + np.abs(ry))
+    # A well-resolved correction can still put the next query on the
+    # wrong side of a sample or outer edge. Bound the accumulated error
+    # in determinant units. Use the distance only to choose precision.
+    step = np.maximum(np.abs(dx), np.abs(dy))
+    dx += shift[0]
+    dy += shift[1]
+    distance = np.minimum(np.abs(dx - 0.5 * np.rint(2 * dx)), np.abs(dy - 0.5 * np.rint(2 * dy)))
+    uncertainty = (
+        128
+        * np.finfo(np.float64).eps
+        * (scale * (np.abs(rx) + np.abs(ry) + scale * (1 + step)) + np.abs(determinant) * (max(maps[0].shape) + step))
+    )
+    refine = np.isfinite(determinant) & (
+        (distance * np.abs(determinant) <= uncertainty)
+        | (np.abs(np.abs(determinant) - limit) <= bound * scale)
+        | (np.abs(nx) <= small + bound * (np.abs(xy) + np.abs(yy)))
+        | (np.abs(ny) <= small + bound * (np.abs(xx) + np.abs(yx)))
+    )
+    if refine.any():
+        previous = shift[0][refine], shift[1][refine]
+        terms = _pull_step_terms_2d(
+            maps,
+            (point[0][refine], point[1][refine]),
+            previous,
+            (target[0][refine], target[1][refine]),
+            None if absorbed is None else (absorbed[0][refine], absorbed[1][refine]),
         )
-        refine = np.isfinite(determinant) & (
-            (distance * np.abs(determinant) <= uncertainty)
-            | (np.abs(np.abs(determinant) - limit) <= bound * scale)
-            | (np.abs(nx) <= small + bound * (np.abs(xy) + np.abs(yy)))
-            | (np.abs(ny) <= small + bound * (np.abs(xx) + np.abs(yx)))
-        )
-        if refine.any():
-            previous = shift[0][refine], shift[1][refine]
-            terms = _pull_step_terms_2d(
-                maps,
-                (point[0][refine], point[1][refine]),
-                previous,
-                (target[0][refine], target[1][refine]),
-                None if absorbed is None else (absorbed[0][refine], absorbed[1][refine]),
-            )
-            (dx[refine], dy[refine]), stable[refine] = _pull_step_proposal_2d(terms, previous)
+        (dx[refine], dy[refine]), stable[refine] = _pull_step_proposal_2d(terms, previous)
     return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
 
 

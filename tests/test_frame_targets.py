@@ -451,6 +451,56 @@ def test_bound_mixing_replays_and_feeds_later_transforms(transform: Any, extra: 
 
 
 @pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_coordinate_aliases_keep_donor_labels(transform: Any, extra: dict[str, Any]) -> None:
+    canonical, alias = ("bboxes", "keypoints"), ("boxes", "points")
+
+    def frame(index: int, *names: str) -> dict[str, Any]:
+        data = _annotations(index)
+        aliased = {**data, "boxes": data["bboxes"].copy(), "points": data["keypoints"].copy()}
+        return {key: aliased[key] for key in (*names, "classes", "joints")}
+
+    # The targets see different primary labels, so their label codes would differ without a shared table.
+    frames = [frame(0, *canonical), frame(1, *canonical, *alias), frame(2, *canonical, *alias)]
+    aliases = {"boxes": "bboxes", "points": "keypoints"}
+
+    def pipeline(**kwargs: Any) -> Any:
+        return A.ReplayCompose([transform()], additional_targets=aliases, seed=137, **_processors(), **kwargs)
+
+    bound = pipeline(frame_binding=["images", "frame_annotations"])
+    result = bound(images=FRAMES.copy(), frame_annotations=frames, **extra)
+    replayed = A.ReplayCompose.replay(result["replay"], images=FRAMES.copy(), frame_annotations=frames, **extra)
+
+    _assert_same(replayed["frame_annotations"], result["frame_annotations"], "replay")
+    for index, annotations in enumerate(frames):
+        expected = pipeline()(image=FRAMES[index].copy(), **annotations, **extra)
+        _assert_same(
+            result["frame_annotations"][index],
+            {key: expected[key] for key in annotations},
+            f"frame {index}",
+        )
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_coordinate_aliases_given_no_rows_take_donor_labels(transform: Any, extra: dict[str, Any]) -> None:
+    empty = _annotations(2)
+    annotations = {**empty, "boxes": empty["bboxes"], "points": empty["keypoints"]}
+    del annotations["masks"]
+    aliases = {"boxes": "bboxes", "points": "keypoints"}
+
+    def pipeline(**kwargs: Any) -> A.Compose:
+        return A.Compose([transform()], additional_targets=aliases, seed=137, **_processors(), **kwargs)
+
+    result = pipeline(frame_binding=["images", "frame_annotations"])(
+        images=FRAMES[:1].copy(),
+        frame_annotations=[annotations],
+        **extra,
+    )
+
+    expected = pipeline()(image=FRAMES[0].copy(), **annotations, **extra)
+    _assert_same(result["frame_annotations"][0], {key: expected[key] for key in annotations}, "frame")
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
 def test_instances_bound_without_bboxes_keep_pasted_instances_and_their_keypoints(
     transform: Any,
     extra: dict[str, Any],

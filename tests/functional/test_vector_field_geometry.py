@@ -403,6 +403,25 @@ def _solve_xy(field: np.ndarray, x: np.ndarray, y: np.ndarray, *, transpose: boo
     return result.transpose(1, 0, 2)[..., ::-1] if transpose else result
 
 
+@pytest.mark.parametrize("outward", (0.25, 0.5))
+def test_subpixel_remap_inverse_cell_two_by_two(outward: float) -> None:
+    # The sole cell must extend in both directions on both axes. P(x, y) = (2x + y, 2y)
+    # maps its four samples to distinct integer positions in the source field.
+    map_x = np.array([[0, 2], [1, 3]], dtype=np.float32)
+    map_y = np.array([[0, 0], [2, 2]], dtype=np.float32)
+    expected = np.array([[[-0.5, -0.5], [outward, -0.25]], [[-0.25, outward], [0.25, 0.25]]], dtype=np.float32)
+    dx, dy = expected[..., 0], expected[..., 1]
+    field = np.full((3, 4, 2), np.nan, dtype=np.float32)
+    field[map_y.astype(np.intp), map_x.astype(np.intp)] = np.stack((2 * dx + dy, 2 * dy), axis=-1)
+    if outward == 0.5:
+        expected[0, 1] = expected[1, 0] = np.nan
+    for array in (field, map_x, map_y):
+        array.flags.writeable = False
+
+    got = _solve_xy(field, map_x, map_y)
+    np.testing.assert_array_equal(got, expected)
+
+
 @pytest.mark.parametrize("transpose", (False, True))
 def test_subpixel_remap_cells(transpose: bool) -> None:
     y, x = np.mgrid[:5, :8].astype(np.float32)

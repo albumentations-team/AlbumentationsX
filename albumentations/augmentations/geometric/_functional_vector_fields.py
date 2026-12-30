@@ -903,6 +903,7 @@ _Coordinate = NDArray[np.float64]
 _Point2D = tuple[_Coordinate, _Coordinate]
 _HighLow = tuple[_Coordinate, _Coordinate]
 _PullJacobian2D = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
+_PullCells2D = tuple[NDArray[np.intp], NDArray[np.intp], _Coordinate, _Coordinate]
 
 
 def _interpolate_coordinate(start: _Coordinate, end: _Coordinate, fraction: _Coordinate) -> _Coordinate:
@@ -933,13 +934,23 @@ def _pull_local_axis_2d(
     return np.where(reverse, -shift, offset + shift), reverse
 
 
+def _pull_corners_2d(grid: NDArray[np.float32], left: NDArray[np.intp], top: NDArray[np.intp]) -> _Coordinate:
+    """Gather owned corners in winding order, independent of the interpolation origin."""
+    corners = np.empty((4, left.size), dtype=np.float64)
+    corners[0] = grid[top, left]
+    corners[1] = grid[top, left + 1]
+    corners[2] = grid[top + 1, left + 1]
+    corners[3] = grid[top + 1, left]
+    return corners
+
+
 def _evaluate_pull_cells_2d(
     map_x: NDArray[np.float32],
     map_y: NDArray[np.float32],
     x: _Coordinate,
     y: _Coordinate,
     shift: _Point2D,
-) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate]:
+) -> tuple[_Point2D, _PullJacobian2D, _Coordinate, _PullCells2D]:
     """Evaluate the continuous pull map and its derivatives from the same four centers.
 
     Field sampling quantizes positions and renormalizes border weights. Inverting coordinates
@@ -950,14 +961,16 @@ def _evaluate_pull_cells_2d(
     top = _pull_cell_index_2d(y, shift[1], height)
     u, flip_x = _pull_local_axis_2d(x, shift[0], left)
     v, flip_y = _pull_local_axis_2d(y, shift[1], top)
-    x0, x1 = left + flip_x, left + ~flip_x
-    y0, y1 = top + flip_y, top + ~flip_y
+    cx, cy = _pull_corners_2d(map_x, left, top), _pull_corners_2d(map_y, left, top)
 
-    def evaluate(grid: NDArray[np.float32]) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]:
-        tl = grid[y0, x0].astype(np.float64)
-        tr = grid[y0, x1].astype(np.float64)
-        bl = grid[y1, x0].astype(np.float64)
-        br = grid[y1, x1].astype(np.float64)
+    def evaluate(corners: _Coordinate) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]:
+        tl, tr, br, bl = corners
+        if flip_x.any():
+            tl, tr = np.where(flip_x, tr, tl), np.where(flip_x, tl, tr)
+            bl, br = np.where(flip_x, br, bl), np.where(flip_x, bl, br)
+        if flip_y.any():
+            tl, bl = np.where(flip_y, bl, tl), np.where(flip_y, tl, bl)
+            tr, br = np.where(flip_y, br, tr), np.where(flip_y, tr, br)
         upper = _interpolate_coordinate(tl, tr, u)
         lower = _interpolate_coordinate(bl, br, u)
         value = _interpolate_coordinate(upper, lower, v)
@@ -967,9 +980,9 @@ def _evaluate_pull_cells_2d(
         dy = lower - upper
         return value, np.where(flip_x, -dx, dx), np.where(flip_y, -dy, dy), scale
 
-    px, xx, xy, scale_x = evaluate(map_x)
-    py, yx, yy, scale_y = evaluate(map_y)
-    return px, py, xx, xy, yx, yy, scale_x + scale_y
+    px, xx, xy, scale_x = evaluate(cx)
+    py, yx, yy, scale_y = evaluate(cy)
+    return (px, py), (xx, xy, yx, yy), scale_x + scale_y, (left, top, cx, cy)
 
 
 def _inside_pull_map_2d(
@@ -1179,10 +1192,16 @@ def _pull_quad_geometry_2d(
 ) -> tuple[NDArray[np.bool_], _Coordinate, _Coordinate]:
     """Return strict convexity, signed turns and target side products in winding order."""
     cx, cy = corners
-    ex, ey = np.roll(cx, -1, axis=0) - cx, np.roll(cy, -1, axis=0) - cy
-    turns = ex * np.roll(ey, -1, axis=0) - ey * np.roll(ex, -1, axis=0)
+    turns, sides = np.empty_like(cx), np.empty_like(cx)
+    # Walk four edges in winding order, vectorizing each product over all cells.
+    prev_x, prev_y = cx[0] - cx[-1], cy[0] - cy[-1]
+    for i in range(4):
+        j = (i + 1) % 4
+        ex, ey = cx[j] - cx[i], cy[j] - cy[i]
+        turns[i - 1] = prev_x * ey - prev_y * ex
+        sides[i] = ex * (target[1] - cy[i]) - ey * (target[0] - cx[i])
+        prev_x, prev_y = ex, ey
     convex = np.asarray((turns > 0).all(axis=0) | (turns < 0).all(axis=0), dtype=np.bool_)
-    sides = ex * (target[1] - cy) - ey * (target[0] - cx)
     return convex, turns, sides
 
 
@@ -1594,39 +1613,68 @@ def _pull_incident_roots_2d(
     return accepted
 
 
-def _pull_extended_corners_2d(
-    grid: NDArray[np.float32],
-    left: NDArray[np.intp],
-    top: NDArray[np.intp],
-) -> _Coordinate:
-    """Extend the bilinear polynomial through the outer half-pixels, also on length-two axes."""
-    height, width = grid.shape
+def _extend_pull_corners_2d(
+    cells: _PullCells2D,
+    shape: tuple[int, int],
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Extend only the outer cells in place and identify the two open edges."""
+    height, width = shape
+    left, top, cx, cy = cells
     right_edge, bottom_edge = left == width - 2, top == height - 2
-    tl = grid[top, left].astype(np.float64)
-    tr = grid[top, left + 1].astype(np.float64)
-    bl = grid[top + 1, left].astype(np.float64)
-    br = grid[top + 1, left + 1].astype(np.float64)
-    upper, lower = (tr - tl) * 0.5, (br - bl) * 0.5
-    tl -= upper * (left == 0)
-    tr += upper * right_edge
-    bl -= lower * (left == 0)
-    br += lower * right_edge
-    west, east = (bl - tl) * 0.5, (br - tr) * 0.5
-    tl -= west * (top == 0)
-    tr -= east * (top == 0)
-    bl += west * bottom_edge
-    br += east * bottom_edge
-    return np.stack((tl, tr, br, bl))
+    edge = np.flatnonzero((left == 0) | right_edge | (top == 0) | bottom_edge)
+    if edge.size:
+        west, east = left[edge] == 0, right_edge[edge]
+        north, south = top[edge] == 0, bottom_edge[edge]
+        for corners in (cx, cy):
+            outer = corners[:, edge]
+            tl, tr, br, bl = outer
+            # On a length-two axis both ends extend from the same original difference.
+            upper, lower = (tr - tl) * 0.5, (br - bl) * 0.5
+            tl -= upper * west
+            tr += upper * east
+            bl -= lower * west
+            br += lower * east
+            left_half, right_half = (bl - tl) * 0.5, (br - tr) * 0.5
+            tl -= left_half * north
+            tr -= right_half * north
+            bl += left_half * south
+            br += right_half * south
+            corners[:, edge] = outer
+    return right_edge, bottom_edge
+
+
+def _pull_checked_cells_2d(cells: _PullCells2D, check: NDArray[np.bool_]) -> _PullCells2D:
+    """Reuse entire blocks when possible and keep filtered corner rows contiguous."""
+    if check.all():
+        return cells
+    left, top, cx, cy = cells
+    indices = np.flatnonzero(check)
+    return left[indices], top[indices], cx.take(indices, axis=1), cy.take(indices, axis=1)
+
+
+def _pull_trial_cells_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    point: _Point2D,
+    shift: _Point2D,
+    trial_cells: tuple[NDArray[np.intp], NDArray[np.intp]],
+) -> _PullCells2D:
+    """At a shared edge the supplying cell can be complete even if evaluation used a missing neighbor."""
+    height, width = maps[0].shape
+    x, y = point
+    col, row = trial_cells
+    left = _pull_cell_index_2d(x, shift[0], width)
+    top = _pull_cell_index_2d(y, shift[1], height)
+    left = np.where((col >= 0) & (x == col + 1) & (shift[0] == np.rint(shift[0])), col, left)
+    top = np.where((row >= 0) & (y == row + 1) & (shift[1] == np.rint(shift[1])), row, top)
+    return left, top, _pull_corners_2d(maps[0], left, top), _pull_corners_2d(maps[1], left, top)
 
 
 def _pull_cell_contains_target_2d(
-    map_x: NDArray[np.float32],
-    map_y: NDArray[np.float32],
-    x: _Coordinate,
-    y: _Coordinate,
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    cells: _PullCells2D,
+    point: _Point2D,
     target: _Point2D,
     exact: NDArray[np.bool_],
-    trial_cells: NDArray[np.intp] | None,
     shift: _Point2D,
 ) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
     """A small source residual alone cannot distinguish an inside point from a true exit.
@@ -1634,19 +1682,11 @@ def _pull_cell_contains_target_2d(
     Each side of a bilinear cell maps to a straight segment. Test the target against those
     segments in winding order, excluding only the high image edges for either orientation.
     """
+    map_x, map_y = maps
     height, width = map_x.shape
-    left = _pull_cell_index_2d(x, shift[0], width)
-    top = _pull_cell_index_2d(y, shift[1], height)
-    if trial_cells is not None:
-        # At a shared edge either polynomial evaluates the same samples. Verify a joint
-        # trial in the complete cell that supplied it, even if floor picks a missing neighbor.
-        col, row = trial_cells
-        left = np.where((col >= 0) & (x == col + 1) & (shift[0] == np.rint(shift[0])), col, left)
-        top = np.where((row >= 0) & (y == row + 1) & (shift[1] == np.rint(shift[1])), row, top)
-    right_edge, bottom_edge = left == width - 2, top == height - 2
-
-    cx = _pull_extended_corners_2d(map_x, left, top)
-    cy = _pull_extended_corners_2d(map_y, left, top)
+    x, y = point
+    left, top, cx, cy = cells
+    right_edge, bottom_edge = _extend_pull_corners_2d(cells, map_x.shape)
     convex, turns, sides = _pull_quad_geometry_2d((cx, cy), target)
     # The scale only selects which products to recompute. Never widen the domain
     # by a tolerance, even when the computed product appears to be exactly zero.
@@ -1655,7 +1695,7 @@ def _pull_cell_contains_target_2d(
     eps = 64 * np.finfo(np.float64).eps
     uncertain = np.min(np.abs(turns), axis=0) <= eps * scale_x * scale_y
     if uncertain.any():
-        precise = _pull_cell_turns_2d((map_x, map_y), left[uncertain], top[uncertain])
+        precise = _pull_cell_turns_2d(maps, left[uncertain], top[uncertain])
         turns[:, uncertain] = precise
         convex[uncertain] = (precise > 0).all(axis=0) | (precise < 0).all(axis=0)
     scale_x += np.abs(target[0])
@@ -1672,7 +1712,7 @@ def _pull_cell_contains_target_2d(
     verify = ~convex
     if verify.any():
         accepted[verify], other[verify], _ = _verify_pull_zero_2d(
-            (map_x, map_y),
+            maps,
             left[verify],
             top[verify],
             (x[verify], y[verify]),
@@ -1683,7 +1723,7 @@ def _pull_cell_contains_target_2d(
     local = ~convex & ~exact & ~accepted & np.isfinite(turns).all(axis=0)
     if local.any():
         accepted[local] = _inside_local_pull_quad_2d(
-            (map_x, map_y),
+            maps,
             left[local],
             top[local],
             (x[local], y[local]),
@@ -1693,7 +1733,7 @@ def _pull_cell_contains_target_2d(
     on_line = ~accepted & ((shift[0] == np.rint(shift[0])) | (shift[1] == np.rint(shift[1])))
     if on_line.any():
         accepted[on_line] = _pull_incident_roots_2d(
-            (map_x, map_y),
+            maps,
             left[on_line],
             top[on_line],
             (x[on_line], y[on_line]),
@@ -1714,6 +1754,7 @@ def _pull_convergence_2d(
     inside: NDArray[np.bool_],
     residual: _Point2D,
     scale: _Coordinate,
+    cells: _PullCells2D,
     trial_cells: NDArray[np.intp] | None,
 ) -> tuple[NDArray[np.bool_], NDArray[np.bool_], _Coordinate]:
     """Refine the residual in place for both membership and the next Newton step, including probes."""
@@ -1759,14 +1800,20 @@ def _pull_convergence_2d(
         | (y >= height - 2)
     )
     if check.any():
+        checked_point = x[check], y[check]
+        checked_shift = shift[0][check], shift[1][check]
+        if trial_cells is None:
+            checked_cells = _pull_checked_cells_2d(cells, check)
+        else:
+            supplied = trial_cells[0, check], trial_cells[1, check]
+            checked_cells = _pull_trial_cells_2d(maps, checked_point, checked_shift, supplied)
         done[check], other[check] = _pull_cell_contains_target_2d(
-            *maps,
-            x[check],
-            y[check],
+            maps,
+            checked_cells,
+            checked_point,
             (target[0][check], target[1][check]),
             check_zero[check],
-            None if trial_cells is None else trial_cells[:, check],
-            (shift[0][check], shift[1][check]),
+            checked_shift,
         )
     # A rejected rounded hit has no reliable ordinary direction. An
     # independently located trial can still be verified at the next step.
@@ -2093,15 +2140,11 @@ def _pull_cell_trial_2d(
         # cell also passes the ordinary nonzero membership test.
         check = proven & (error > 0)
         if check.any():
+            point = x[check], y[check]
+            shift = sx[check], sy[check]
+            cells = _pull_trial_cells_2d((map_x, map_y), point, shift, (col[check], row[check]))
             proven[check], _ = _pull_cell_contains_target_2d(
-                map_x,
-                map_y,
-                x[check],
-                y[check],
-                (tx[check], ty[check]),
-                np.zeros_like(proven[check]),
-                np.stack((col[check], row[check])),
-                (sx[check], sy[check]),
+                (map_x, map_y), cells, point, (tx[check], ty[check]), np.zeros_like(proven[check]), shift
             )
         stored = _inside_pull_map_2d(starts, (sx.astype(np.float32), sy.astype(np.float32)), map_x.shape)
         # A provisional trial can still pass the ordinary evaluation. Prefer
@@ -2210,7 +2253,7 @@ def _newton_inverse_pull_map_2d(
                 dx, dy = dx[inside], dy[inside]
                 inside = inside[inside]
 
-        px, py, xx, xy, yx, yy, scale = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
+        (px, py), (xx, xy, yx, yy), scale, cells = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
         tx, ty = target[0][active], target[1][active]
         rx, ry = tx - px, ty - py
         done, other, error = _pull_convergence_2d(
@@ -2221,8 +2264,10 @@ def _newton_inverse_pull_map_2d(
             inside,
             (rx, ry),
             scale,
+            cells,
             trial_cells,
         )
+        del cells
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
         retry = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)

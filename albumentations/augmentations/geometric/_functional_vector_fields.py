@@ -1004,23 +1004,17 @@ def _inside_pull_quad_2d(
     return inside
 
 
-def _pull_cell_sides_2d(rx: _HighLow, ry: _HighLow) -> _Coordinate:
-    """Cross successive target-relative corners without dropping a small target offset."""
-    xy = _multiply_parts(rx, (np.roll(ry[0], -1, axis=0), np.roll(ry[1], -1, axis=0)))
-    yx = _multiply_parts(ry, (np.roll(rx[0], -1, axis=0), np.roll(rx[1], -1, axis=0)))
-    return _subtract_parts(xy, yx)[0]
-
-
 def _inside_local_pull_quad_2d(
-    rx: _HighLow,
-    ry: _HighLow,
+    corners: _Point2D,
+    original_sides: _Coordinate,
+    exact: NDArray[np.bool_],
     turns: _Coordinate,
     position: _Point2D,
     extent: _Point2D,
     right_edge: NDArray[np.bool_],
     bottom_edge: NDArray[np.bool_],
 ) -> NDArray[np.bool_]:
-    """Prove membership on a regular part of a folded or pinched bilinear cell."""
+    """Test membership on a regular subrectangle, preserving supported exact hits."""
     width, height = extent
     u, v = position[0] / width, position[1] / height
     # On the unit square the determinant is affine. Each turn is its value at
@@ -1042,18 +1036,21 @@ def _inside_local_pull_quad_2d(
         return _interpolate_coordinate(upper, lower, vertical)
 
     zero = np.zeros_like(u)
-    convex, local_turns, sides = _pull_quad_geometry_2d((restrict(rx[0]), restrict(ry[0])), (zero, zero))
+    convex, local_turns, sides = _pull_quad_geometry_2d((restrict(corners[0]), restrict(corners[1])), (zero, zero))
     # Shortening an edge preserves its supporting line. Rebuilding that line from
     # two rounded points can put an included boundary and a true exit on the same side.
     inherited = np.stack((v0 == 0, u1 == 1, v1 == 1, u0 == 0))
-    np.copyto(sides, _pull_cell_sides_2d(rx, ry), where=inherited)
+    # An exact hit needs no proof against artificial interior cuts. On a narrow
+    # fold those cuts can collapse numerically. Real sides still decide exits.
+    sides[:, exact] = 0
+    np.copyto(sides, original_sides, where=inherited)
     inside = _inside_pull_quad_2d(
         local_turns,
         sides,
         right_edge & (u1 == 1),
         bottom_edge & (v1 == 1),
     )
-    return stable & convex & inside
+    return np.where(stable & convex, inside, exact)
 
 
 def _pull_cell_contains_target_2d(
@@ -1108,11 +1105,13 @@ def _pull_cell_contains_target_2d(
     close = convex & (np.min(np.abs(sides), axis=0) <= 64 * np.finfo(np.float64).eps * scale_x * scale_y)
     if close.any():
         goal = target[0][close], target[1][close]
-        sides[:, close] = _pull_cell_sides_2d(*_pull_cell_residuals_2d(map_x, map_y, left[close], top[close], goal))
+        sides[:, close] = _pull_cell_sides_2d(map_x, map_y, left[close], top[close], goal)[0]
     inside = _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
     # A seam can leave a known value at a pixel but no complete quadrilateral.
     accepted = np.where(convex, inside, exact)
-    local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
+    # A rounded zero residual can hide a true exit even in a folded cell.
+    # Use the side proof wherever a regular subrectangle is available.
+    local = ~convex & np.isfinite(turns).all(axis=0)
     if local.any():
         x0 = left[local] - 0.5 * (left[local] == 0)
         y0 = top[local] - 0.5 * (top[local] == 0)
@@ -1120,10 +1119,13 @@ def _pull_cell_contains_target_2d(
         span_y = top[local] + 1 + 0.5 * bottom_edge[local] - y0
         # Restrict the residual polynomial around zero. Rounding a large mapped
         # corner before subtracting the target can move an exact hit outside.
-        rx, ry = _pull_cell_residuals_2d(map_x, map_y, left[local], top[local], (target[0][local], target[1][local]))
+        goal = target[0][local], target[1][local]
+        rx, ry = _pull_cell_residuals_2d(map_x, map_y, left[local], top[local], goal)
+        original_sides = _pull_cell_sides_2d(map_x, map_y, left[local], top[local], goal)
         accepted[local] = _inside_local_pull_quad_2d(
-            rx,
-            ry,
+            (rx[0], ry[0]),
+            original_sides[0],
+            exact[local],
             turns[:, local],
             (x[local] - x0, y[local] - y0),
             (span_x, span_y),
@@ -1215,17 +1217,22 @@ def _subtract_parts(x: _HighLow, y: _HighLow) -> _HighLow:
     return _two_sum(high, error + (x[1] - y[1]))
 
 
-def _multiply_parts(x: _HighLow, y: _HighLow) -> _HighLow:
+def _two_product(x: _Coordinate, y: _Coordinate) -> _HighLow:
     def split(value: _Coordinate) -> _HighLow:
         # Dekker splitting for the 53-bit significand of binary64.
         scaled = (2**27 + 1) * value
         high = scaled - (scaled - value)
         return high, value - high
 
-    product = x[0] * y[0]
-    xh, xl = split(x[0])
-    yh, yl = split(y[0])
+    product = x * y
+    xh, xl = split(x)
+    yh, yl = split(y)
     error = ((xh * yh - product + xh * yl) + xl * yh) + xl * yl
+    return product, error
+
+
+def _multiply_parts(x: _HighLow, y: _HighLow) -> _HighLow:
+    product, error = _two_product(x[0], y[0])
     return _two_sum(product, error + (x[0] * y[1] + x[1] * y[0]))
 
 
@@ -1258,6 +1265,66 @@ def _pull_cell_residuals_2d(
     return residual(map_x, target[0]), residual(map_y, target[1])
 
 
+def _sum_pull_products_2d(terms: list[_Coordinate]) -> _HighLow:
+    """Accumulate a short floating-point expansion before rounding the determinant.
+
+    A two-part running total can lose the whole answer when larger terms cancel.
+    Grow the expansion from least to most significant, keeping each addition's
+    rounding error. The loops are over a fixed number of terms, never pixels.
+    """
+    parts: list[_Coordinate] = []
+    for term in terms:
+        total = term
+        remainder = []
+        for part in parts:
+            total, error = _two_sum(total, part)
+            if error.any():
+                remainder.append(error)
+        parts = [*remainder, total]
+
+    low = np.zeros_like(parts[-1])
+    for part in parts[:-1]:
+        low += part
+    return _two_sum(parts[-1], low)
+
+
+def _pull_cell_sides_2d(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    target: _Point2D,
+) -> _HighLow:
+    """Cross directed sides using the original float32 samples and the float64 target."""
+    height, width = map_x.shape
+    rows = np.stack((top, top, top + 1, top + 1))
+    cols = np.stack((left, left + 1, left + 1, left))
+    # Extend perpendicular to each side without adding the two terms yet.
+    # Extending along it only multiplies the cross product by its positive span.
+    outer = np.stack((top == 0, left == width - 2, top == height - 2, left == 0))
+    distance = 0.5 * outer
+    span = 1 + np.roll(distance, 1, axis=0) + np.roll(distance, -1, axis=0)
+
+    def endpoints(grid: NDArray[np.float32]) -> tuple[_Point2D, _Point2D]:
+        values = grid[rows, cols].astype(np.float64)
+        start = (1 + distance) * values, -distance * np.roll(values, 1, axis=0)
+        end = (1 + distance) * np.roll(values, -1, axis=0), -distance * np.roll(values, -2, axis=0)
+        return start, end
+
+    ax, bx = endpoints(map_x)
+    ay, by = endpoints(map_y)
+    # cross(A-T, B-T) = cross(A, B) + cross(B-A, T). Products of two
+    # float32 samples scaled by 1, 1.5 or 0.5 are exact in float64.
+    terms = [x * y for x in ax for y in by]
+    terms.extend(-x * y for x in ay for y in bx)
+    for start, end, goal in ((ax, bx, target[1]), (by, ay, target[0])):
+        for value in end:
+            terms.extend(_two_product(value, goal))
+        for value in start:
+            terms.extend(_two_product(-value, goal))
+    return _multiply_parts(_sum_pull_products_2d(terms), (span, np.zeros_like(span)))
+
+
 def _pull_cell_quadratics_2d(
     map_x: NDArray[np.float32],
     map_y: NDArray[np.float32],
@@ -1276,8 +1343,9 @@ def _pull_cell_quadratics_2d(
     # In normalized coordinates the U equation is the cross product of the
     # upper and lower residuals. Reverse the V order to pair determinant signs.
     diagonal, other = cross(0, 2), cross(3, 1)
-    u = cross(0, 3), _subtract_parts(diagonal, other), cross(1, 2)
-    v = cross(1, 0), _subtract_parts((-other[0], -other[1]), diagonal), cross(2, 3)
+    high, low = _pull_cell_sides_2d(map_x, map_y, left, top, target)
+    u = (-high[3], -low[3]), _subtract_parts(diagonal, other), (high[1], low[1])
+    v = (-high[0], -low[0]), _subtract_parts((-other[0], -other[1]), diagonal), (high[2], low[2])
 
     # Both discriminants equal the squared Jacobian in the normalized cell.
     use_u = np.abs(u[1][0]) <= np.abs(v[1][0])

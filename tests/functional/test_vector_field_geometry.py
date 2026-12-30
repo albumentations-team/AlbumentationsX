@@ -858,6 +858,16 @@ def test_subpixel_remap_inverse_cell_narrow_fold(
 
 
 @pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_narrow_exact_hit(transpose: bool) -> None:
+    # Row 2 has a unique solution at x=3/4. A small artificial rectangle around
+    # that point can lose its side signs, even though the ordinary hit is exact.
+    x, y = _narrow_fold_map(8, 2**-23)
+    y[1, 1] += 1 / 32
+    field = np.full((*x.shape, 2), (-0.5 + 2**-25, 0.5), dtype=np.float32)
+    np.testing.assert_array_equal(_solve_xy(field, x, y, transpose=transpose)[0, 0], (0.75, 2))
+
+
+@pytest.mark.parametrize("transpose", (False, True))
 def test_subpixel_remap_inverse_cell_narrow_pinch(transpose: bool) -> None:
     # The determinant stays positive. Near the pinch the first interval is only e wide,
     # and the second interval is flat. The target bisects the first interval.
@@ -1102,6 +1112,56 @@ def test_subpixel_remap_inverse_cell_inherited_side(
         assert np.isnan(flipped[5, 1]).all()
 
 
+def _side_product_map(t: float, factor: int, *, folded: bool, late: bool) -> tuple[np.ndarray, np.ndarray]:
+    x, y = _side_map(late=late)
+    x[:2], y[:2] = (-1, 2 * t), (-2, -3)
+    x[2] = (2.5, 1.5) if folded else (3, 3)
+    y[2] = (2, factor * t)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.parametrize("folded", (False, True))
+@pytest.mark.parametrize("late", (False, True))
+@pytest.mark.parametrize(
+    ("t", "factor", "goal"),
+    (
+        (0.0, 4, 0.0),
+        (2**-60, 2, 0.0),
+        (2**-60, 4, 0.0),
+        (2**-60, 6, 0.0),
+        (-(2**-60), 4, 0.0),
+        (2**-60, 4, -(2**-121)),  # An even smaller target changes the sign.
+        (2**-29, 4, 0.0),  # The ordinary residual can round to zero after one correction.
+    ),
+)
+def test_subpixel_remap_inverse_cell_inherited_side_product(
+    t: float,
+    factor: int,
+    goal: float,
+    *,
+    late: bool,
+    folded: bool,
+    reverse: bool,
+    transpose: bool,
+) -> None:
+    x, y = _side_product_map(t, factor, folded=folded, late=late)
+    y = -y if reverse else y
+    field = np.full((*x.shape, 2), (-1, -goal if reverse else goal), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[5, 0]
+    # At x=-0.5 the directed endpoints are (3, 3-factor*t/2) and (-1.5-t, -1.5).
+    # At goal zero the only surviving term for factor=4 is -2*t², for either sign of t.
+    side = (3 - 0.75 * factor) * t - 0.5 * factor * t**2 - (4.5 + t) * goal
+    if side < 0:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, np.array((-0.5, -11 / 3), dtype=np.float32))
+    if t == 0:
+        reflected = _solve_xy(field, x[:, ::-1].copy(), y[:, ::-1].copy(), transpose=transpose)
+        assert np.isnan(reflected[5, 1]).all()
+
+
 def _two_root_map(*, late: bool = False) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[-7 / 8, -5 / 8], [1 / 8, 3 / 8], [1, 2], [1, 2], [1, 2]], dtype=np.float32)
     y = np.array([[0, -0.5], [0, 0.5], [1, 1], [1, 1], [0, 0]], dtype=np.float32)
@@ -1311,6 +1371,37 @@ def test_subpixel_route_inverse_cell_recovery_image(
     assert result["image"][-1, 0] == 16
     got = _checked_displacement(result["displacement"], source)
     np.testing.assert_array_equal(got[-1, 0], np.array(expected, dtype=np.float32))
+
+
+@pytest.mark.parametrize("tensor", (False, True))
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("folded", (False, True))
+def test_subpixel_route_inverse_cell_inherited_side_product(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: type[np.generic],
+    *,
+    tensor: bool,
+    folded: bool,
+) -> None:
+    field = np.empty((2, 6, 2, 3), dtype=dtype)
+    field[0], field[1] = (-1, 0, 1), (-1, 0, -2)
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    volume = np.broadcast_to(np.array([0, 16], dtype=np.uint8)[None, None, :, None], (2, 6, 2, 1)).copy()
+    for factor in (4, 2):
+        x, y = _side_product_map(2**-60, factor, folded=folded, late=True)
+        compose = _fixed_piecewise(monkeypatch, x, y)
+        result = compose(volume=volume, displacement3d=source)
+        np.testing.assert_array_equal(result["volume"][:, 5, 0, 0], (16, 16))
+        got = _checked_displacement(result["displacement3d"], source)[:, 5, 0]
+        if factor == 4:
+            assert np.isnan(got).all()
+        else:
+            expected = np.array([(-0.5, -11 / 3, 1), (-0.5, -11 / 3, -2)], dtype=dtype)
+            np.testing.assert_array_equal(got, expected)
+            field[0, 0, 1] = np.nan
+            masked = _checked_displacement(compose(volume=volume, displacement3d=source)["displacement3d"], source)
+            assert np.isnan(masked[0, 5, 0]).all()
+            np.testing.assert_array_equal(masked[1, 5, 0], expected[1])
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:

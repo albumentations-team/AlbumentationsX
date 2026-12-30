@@ -606,6 +606,10 @@ class DataProcessor(ABC, Generic[ParamsT]):
 
         """
         label_fields = self.params.label_fields or []
+        if self.label_data is not None:
+            # With frame binding all targets share one encoding, so a target that the record lacks takes it too.
+            shared = recorded.get(self.default_data_name) or next(iter(recorded.values()))
+            recorded = {**dict.fromkeys(self._present_data_fields(data), shared), **recorded}
         for data_name, fields in recorded.items():
             rows = data.get(data_name)
             for label_field, saved in fields.items():

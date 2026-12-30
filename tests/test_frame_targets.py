@@ -537,6 +537,44 @@ def test_bound_coordinate_aliases_of_another_label_type_keep_donor_labels(
 
 
 @pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
+def test_bound_replay_of_empty_targets_decodes_donor_labels_on_aliases(transform: Any, extra: dict[str, Any]) -> None:
+    # Two donor labels against one fresh label: an alias left on the fresh labels has no code for the second donor.
+    ((key, donors),) = extra.items()
+    second = {**donors[0], "keypoint_labels": {"joints": ["second"]}, "bbox_labels": {"classes": "second"}}
+    if key == "mosaic_metadata":
+        second["bbox_labels"] = {"classes": ["second"]}
+    extra = {key: [donors[0], second]}
+
+    def frame(data: dict[str, Any], labels: list[str]) -> dict[str, Any]:
+        aliased = {**data, "boxes": data["bboxes"].copy(), "points": data["keypoints"].copy()}
+        return {
+            **{name: aliased[name] for name in ("bboxes", "keypoints", "boxes", "points")},
+            "classes": labels,
+            "joints": labels,
+        }
+
+    pipeline = A.ReplayCompose(
+        [transform()],
+        frame_binding=["images", "frame_annotations"],
+        additional_targets={"boxes": "bboxes", "points": "keypoints"},
+        seed=137,
+        **_processors(),
+    )
+    recorded = pipeline(images=FRAMES[:1].copy(), frame_annotations=[frame(_annotations(2), [])], **extra)
+
+    replayed = A.ReplayCompose.replay(
+        recorded["replay"],
+        images=FRAMES[:1].copy(),
+        frame_annotations=[frame(_annotations(1), ["fresh"])],
+        **extra,
+    )["frame_annotations"][0]
+
+    donor_labels = set(recorded["frame_annotations"][0]["joints"])
+    assert donor_labels
+    assert donor_labels <= set(replayed["joints"]) <= donor_labels | {"fresh"}
+
+
+@pytest.mark.parametrize(("transform", "extra"), _mixing_cases())
 def test_instances_bound_without_bboxes_keep_pasted_instances_and_their_keypoints(
     transform: Any,
     extra: dict[str, Any],

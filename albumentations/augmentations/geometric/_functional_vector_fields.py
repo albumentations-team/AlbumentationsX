@@ -1060,9 +1060,14 @@ def _solve_pull_step_2d(
         # before it affects a float32 shift. This selects arithmetic only.
         # A missing derivative and the separate start gate stay unchanged.
         bound = np.sqrt(np.finfo(np.float64).eps) * scale
-        small = bound * (np.abs(rx) + np.abs(ry) + scale)
+        # Derivative errors multiply the residual. Interpolation errors
+        # multiply the opposite Jacobian column in each Cramer numerator.
+        # Unlike sample magnitudes, these factors are small on smooth maps.
+        small = bound * (np.abs(rx) + np.abs(ry))
         refine = np.isfinite(determinant) & (
-            (np.abs(np.abs(determinant) - limit) <= bound * scale) | (np.minimum(np.abs(nx), np.abs(ny)) <= small)
+            (np.abs(np.abs(determinant) - limit) <= bound * scale)
+            | (np.abs(nx) <= small + bound * (np.abs(xy) + np.abs(yy)))
+            | (np.abs(ny) <= small + bound * (np.abs(xx) + np.abs(yx)))
         )
         if refine.any():
             terms, tail = _pull_step_terms_2d(

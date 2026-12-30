@@ -630,9 +630,6 @@ def filter_keypoints_in_holes(keypoints: np.ndarray, holes: np.ndarray) -> np.nd
         np.ndarray: Array of keypoints that are not inside any hole.
 
     """
-    # An integer center belongs to [a, b) exactly when it belongs to [ceil(a), ceil(b)).
-    if holes.dtype.kind == "f":
-        holes = np.ceil(holes)
     return _filter_keypoints_in_holes(keypoints, holes)
 
 
@@ -662,12 +659,15 @@ def _filter_sparse_keypoints(keypoints: np.ndarray, holes: np.ndarray, shape: tu
         if not (math.isfinite(px) and math.isfinite(py)):
             keep.append(True)
             continue
-        col = _dropout_pixel_index(px, right_edge)
-        row = _dropout_pixel_index(py, bottom_edge)
+        col: int | np.float64 = _dropout_pixel_index(px, right_edge)
+        row: int | np.float64 = _dropout_pixel_index(py, bottom_edge)
         if shape is not None and (col >= shape[1] or row >= shape[0]):
             keep.append(True)
             continue
         if bounds is None:
+            # NumPy can round a Python int to the grid dtype, e.g. 2051 to 2052 in float16.
+            if holes.dtype.kind == "f":
+                col, row = np.float64(col), np.float64(row)
             left, top, right, bottom = holes.T
             inside = (left <= col) & (col < right) & (top <= row) & (row < bottom)
             keep.append(not inside.any())
@@ -723,7 +723,7 @@ def _filter_keypoints_in_holes(
 
     Args:
         keypoints (np.ndarray): Rows starting with xy coordinates.
-        holes (np.ndarray): Integer rectangles with exclusive upper bounds.
+        holes (np.ndarray): Integer slices for a known frame, otherwise literal half-open rectangles.
         shape (tuple[int, ...] | None): Image shape starting with height and width.
         **params (object): Unused transform parameters.
 
@@ -738,8 +738,10 @@ def _filter_keypoints_in_holes(
     if len(keypoints) == 1 or (len(keypoints) <= _DIRECT_LOOP_LIMIT and len(holes) <= _DIRECT_LOOP_LIMIT):
         return _filter_sparse_keypoints(keypoints, holes, shape)
 
+    # Only the vector path shifts edges. Integer centers in [a, b) occupy [ceil(a), ceil(b)).
+    bounds = np.ceil(holes) if holes.dtype.kind == "f" else holes
     dtype = np.promote_types(keypoints.dtype, np.float32)
-    edges = holes.T.astype(dtype, order="C")
+    edges = bounds.T.astype(dtype, order="C")
     lower = edges.item(edges.argmin())
     upper = edges.item(edges.argmax())
     extent = max(shape[:2]) if shape is not None else max(-lower, upper)

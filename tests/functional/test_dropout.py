@@ -1233,6 +1233,52 @@ def test_dropout_visibility_fractional_holes(num_holes: int, num_points: int) ->
 
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize(
+    ("edge", "hole_dtype", "point_dtype"),
+    [
+        (2052, np.float16, np.float32),
+        (4096, np.float16, np.float32),
+        (2**24 + 4, np.float32, np.float64),
+        (2052, np.float32, np.float32),
+        (2052, np.float64, np.float32),
+        (2052, np.int32, np.float32),
+    ],
+)
+@pytest.mark.parametrize("num_holes", [1, 11, 12])
+@pytest.mark.parametrize("start", [False, True])
+def test_dropout_visibility_mixed_precision_holes(
+    edge: int,
+    hole_dtype: type[np.number],
+    point_dtype: type[np.floating],
+    transpose: bool,
+    num_holes: int,
+    start: bool,
+) -> None:
+    # The center just before the edge can round up to the edge in the rectangle dtype.
+    points = np.zeros((12, 6), dtype=point_dtype)[:, ::2]
+    points[:, 0] = np.tile([edge - 1, edge - 0.5, edge - 2, edge], 3)
+    points[:, 2] = np.arange(137, 149)
+    if transpose:
+        points[:, :2] = points[:, 1::-1]
+    original = points.copy()
+    points.flags.writeable = False
+
+    # The two intervals meet at edge. The tie at edge - 0.5 belongs to the right interval.
+    box = [edge, 0, edge + 4, 1] if start else [0.25, 0, edge, 1]
+    keep = [0, 2] if start else [1, 3]
+    holes = np.tile(np.array(box, dtype=hole_dtype), (num_holes, 1))
+    if transpose:
+        holes = holes[:, [1, 0, 3, 2]]
+    holes.flags.writeable = False
+    for count in (1, 2, 12):
+        result = fdropout.filter_keypoints_in_holes(points[:count], holes)
+        expected = original[:count][np.isin(np.arange(count) % 4, keep)]
+        np.testing.assert_array_equal(result, expected, strict=True)
+        assert not np.shares_memory(result, points)
+    np.testing.assert_array_equal(points, original, strict=True)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
     "rectangles",
     [
         [(4, 1, 5, 2)],

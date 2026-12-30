@@ -264,3 +264,5 @@ def test_mosaic_alias_named_like_a_frame_keeps_its_own_pixels() -> None:
     )
 
     np.testing.assert_array_equal(result["images"][0], result["image"], strict=True)
+    direct = _run(_mosaic, {"mosaic_metadata": [{**DONOR, "image": alias[:12, :16].copy()}]}, image=alias, mask=MASK)
+    np.testing.assert_array_equal(result["images:0"], direct["image"], strict=True)

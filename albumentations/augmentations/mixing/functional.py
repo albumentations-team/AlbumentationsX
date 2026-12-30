@@ -49,6 +49,24 @@ class ProcessedMosaicItem(TypedDict):
     keypoints: NotRequired[np.ndarray | None]
 
 
+def donors_fitting_channels(donors: list[Any], image_channels: set[int], transform_name: str) -> list[Any]:
+    """Drop donors whose image cannot be pasted onto every image target, with a warning for each."""
+    fitting = []
+    for donor in donors:
+        image = donor.get("image") if isinstance(donor, dict) else None
+        channels = None if image is None else 1 if image.ndim == 2 else image.shape[-1]
+        if channels is None or image_channels <= {channels}:  # a donor without an image is judged by the caller
+            fitting.append(donor)
+        else:
+            warn(
+                f"{transform_name} skipped a donor whose image has {channels} channels, "
+                f"image targets have {sorted(image_channels)}.",
+                UserWarning,
+                stacklevel=4,
+            )
+    return fitting
+
+
 def copy_and_paste_blend(
     base_image: np.ndarray,
     overlay_image: np.ndarray,

@@ -180,3 +180,39 @@ def test_grayscale_target_takes_a_two_dimensional_donor(transform: Any, extra: d
 def test_instance_adding_transforms_reject_frame_binding(transform: Any, annotations: str) -> None:
     with pytest.raises(ValueError, match="add instances"):
         A.Compose([A.OneOf([transform()])], frame_binding=["images", annotations])
+
+
+@pytest.mark.parametrize("other", ["images", "alias"])
+@pytest.mark.parametrize(
+    ("transform", "extra"),
+    [
+        pytest.param(
+            lambda: A.Mosaic(grid_yx=(1, 2), target_size=(24, 32), cell_shape=(24, 24), p=1),
+            {"mosaic_metadata": [DONOR]},
+            id="mosaic",
+        ),
+        pytest.param(lambda: A.CopyAndPaste(p=1), {"copy_paste_metadata": [DONOR]}, id="copy_paste"),
+        pytest.param(
+            lambda: A.OverlayElements(p=1),
+            {"overlay_metadata": {"image": np.zeros((6, 6, 3), dtype=np.uint8)}},
+            id="overlay",
+        ),
+    ],
+)
+@pytest.mark.filterwarnings("ignore:CopyAndPaste received a `mask` target")
+def test_donor_that_does_not_fit_every_image_target_is_skipped(
+    transform: Any,
+    extra: dict[str, Any],
+    other: str,
+) -> None:
+    gray = FRAMES[..., 0]
+    if other == "alias" and "mosaic_metadata" in extra:
+        extra = {"mosaic_metadata": [{**DONOR, "other": DONOR["image"]}]}
+    data = {"images": gray.copy()} if other == "images" else {"other": gray[0].copy()}
+    pipeline = A.Compose([transform()], additional_targets={"other": "image"}, seed=137)
+
+    with pytest.warns(UserWarning, match="skipped"):
+        result = pipeline(image=FRAMES[0].copy(), mask=MASK.copy(), **data, **extra)
+
+    assert result["image"].shape == FRAMES[0].shape
+    assert result["images" if other == "images" else "other"].shape == data[next(iter(data))].shape

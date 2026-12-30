@@ -528,12 +528,16 @@ class Mosaic(DualTransform):
         data: dict[str, Any],
         aliases: tuple[str, ...],
         mask_aliases: tuple[str, ...],
+        frame_references: dict[str, np.ndarray],
     ) -> str | None:
         """Say why a donor cannot join this mosaic, or return None."""
-        for name in aliases:
-            defect = self._additional_image_defect(item.get(name), data[name], item["image"].shape)
+        # A donor has no frames of its own, so its `image` must also fit every `images` target.
+        image_checks = [(f"target {name!r}", item.get(name), data[name]) for name in aliases]
+        image_checks += [(f"`image` for {name!r}", item["image"], frame) for name, frame in frame_references.items()]
+        for subject, value, reference in image_checks:
+            defect = self._additional_image_defect(value, reference, item["image"].shape)
             if defect:
-                return f"target {name!r} {defect}"
+                return f"{subject} {defect}"
         if mask_aliases and item.get("mask") is None:
             return f"requires a non-None canonical mask for active semantic mask aliases {mask_aliases}"
         for name in mask_aliases:
@@ -555,10 +559,11 @@ class Mosaic(DualTransform):
         data: dict[str, Any],
         aliases: tuple[str, ...],
         mask_aliases: tuple[str, ...],
+        frame_references: dict[str, np.ndarray],
     ) -> list[dict[str, Any]]:
         usable = []
         for item in items:
-            defect = self._donor_defect(item, data, aliases, mask_aliases)
+            defect = self._donor_defect(item, data, aliases, mask_aliases, frame_references)
             if defect is None:
                 usable.append(item)
             else:
@@ -650,7 +655,8 @@ class Mosaic(DualTransform):
             self._validate_additional_images(data, aliases)
         if mask_aliases:
             self._validate_additional_masks(data, mask_aliases)
-        valid_items = self._skip_unusable_donors(valid_items, data, aliases, mask_aliases)
+        frame_references = {view.name: view.value[0] for view in frame_views if len(view.value)}
+        valid_items = self._skip_unusable_donors(valid_items, data, aliases, mask_aliases, frame_references)
         cell_placements = self._calculate_geometry(data, sampling)
 
         num_cells = len(cell_placements)

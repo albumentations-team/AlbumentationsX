@@ -1120,6 +1120,7 @@ class CopyAndPaste(DualTransform):
         target_shape: tuple[int, int],
         scale_jitter: float,
         sampling: SamplingContext,
+        image_channels: set[int],
     ) -> (
         tuple[
             list[dict[str, Any]], list[np.ndarray], list[np.ndarray | None], list[bool], np.ndarray, np.ndarray | None
@@ -1165,7 +1166,8 @@ class CopyAndPaste(DualTransform):
         labelled: list[bool] = []
         dropped_no_footprint = 0
 
-        for item in self._skip_unlabelled_donors(metadata, data, bbox_processor, kp_processor):
+        donors = fmixing.donors_fitting_channels(metadata, image_channels, "CopyAndPaste")
+        for item in self._skip_unlabelled_donors(donors, data, bbox_processor, kp_processor):
             outcome = self._process_one_donor(
                 item,
                 target_shape,
@@ -1269,7 +1271,9 @@ class CopyAndPaste(DualTransform):
             # Donors are prepared against one frame. `apply` puts the pasted pixels onto each frame.
             images = data["images"]
             data = {**data, "image": images[0] if len(images) else np.zeros(images.shape[1:], images.dtype)}
-        gathered = self._gather_valid_copy_paste_items(data, target_shape, scale_jitter, sampling)
+        image_views = (*targets.by_canonical_type("image"), *targets.by_canonical_type("images"))
+        image_channels = {view.descriptor.channels or 1 for view in image_views}
+        gathered = self._gather_valid_copy_paste_items(data, target_shape, scale_jitter, sampling, image_channels)
         if gathered is None:
             return SampledParams(params=self._no_op_params())
 

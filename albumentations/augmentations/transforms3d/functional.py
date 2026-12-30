@@ -976,54 +976,72 @@ def transform_cube(cube: np.ndarray, index: int) -> np.ndarray:
     return _CUBE_TRANSFORMATIONS[index](cube.copy())
 
 
-@handle_empty_array("keypoints")
 def filter_keypoints_in_holes3d(keypoints: np.ndarray, holes: np.ndarray) -> np.ndarray:
-    """Filter keypoints inside any 3D hole. keypoints (N,3+); holes (K,6). Returns keypoints not in holes.
-    For CoarseDropout3D.
+    """Remove XYZ keypoints whose voxel lies in any of the given cuboids.
+
+    A voxel with index i owns coordinates from i - 0.5 inclusive to i + 0.5 exclusive.
+    Bounds are literal voxel indices. Without a volume shape, every upper face is exclusive.
 
     Args:
-        keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 3+).
-                               The first three columns are x, y, z coordinates.
-        holes (np.ndarray): Array of holes with shape (num_holes, 6).
-                           Each hole is represented as [z1, y1, x1, z2, y2, x2].
+        keypoints (np.ndarray): Rows with x, y, z in the first three columns.
+        holes (np.ndarray): Cuboids with columns [z1, y1, x1, z2, y2, x2] and exclusive stops.
 
     Returns:
-        np.ndarray: Array of keypoints that are not inside any hole.
+        np.ndarray: Visible rows in input order, including any extra columns.
 
     """
-    if holes.size == 0:
+    return _filter_keypoints_in_holes3d(keypoints, holes)
+
+
+def _voxel_edges(holes: np.ndarray, dtype: np.dtype, volume_shape: tuple[int, int, int] | None) -> np.ndarray:
+    """Convert ZYX slice bounds to half-open intervals in the keypoint coordinate system."""
+    limits = None
+    if volume_shape is not None:
+        # Match cutout3d's NumPy slices, including replay on a smaller volume.
+        limits = np.asarray(volume_shape * 2)
+        holes = np.minimum(holes, limits)
+        if holes.min() < 0:
+            np.add(holes, limits, where=holes < 0, out=holes)
+            np.maximum(holes, 0, out=holes)
+
+    # Shift the six bounds per hole. Adding 0.5 to a point can round the predecessor of a tie up.
+    edges = np.subtract(holes, 0.5, dtype=np.result_type(dtype, holes.dtype, np.float64))
+    if limits is not None:
+        # Close only the outer face. Move both ends so an empty slice stays empty.
+        np.nextafter(edges, np.inf, out=edges, where=holes == limits)
+    return edges
+
+
+def _filter_keypoints_in_holes3d(
+    keypoints: np.ndarray,
+    holes: np.ndarray,
+    *,
+    volume_shape: tuple[int, int, int] | None = None,
+    **_params: object,
+) -> np.ndarray:
+    if len(keypoints) == 0 or holes.size == 0:
         return keypoints
 
-    # Broadcast keypoints and holes for vectorized comparison
-    # Convert keypoints from XYZ to ZYX for comparison with holes
-    kp_z = keypoints[:, 2][:, np.newaxis]  # Shape: (num_keypoints, 1)
-    kp_y = keypoints[:, 1][:, np.newaxis]  # Shape: (num_keypoints, 1)
-    kp_x = keypoints[:, 0][:, np.newaxis]  # Shape: (num_keypoints, 1)
+    edges = _voxel_edges(holes, keypoints.dtype, volume_shape)
+    if len(keypoints) == 1 and keypoints.shape[1] >= 3 and edges.shape[1] == 6:
+        # Compare one ZYX view with all starts and stops in two operations.
+        point = keypoints[0, 2::-1]
+        inside = (edges[:, :3] <= point) & (point < edges[:, 3:])
+        return keypoints[:0].copy() if inside.all(axis=1).any() else keypoints.copy()
 
-    # Extract hole coordinates (in ZYX order)
-    hole_z1 = holes[:, 0]  # Shape: (num_holes,)
-    hole_y1 = holes[:, 1]
-    hole_x1 = holes[:, 2]
-    hole_z2 = holes[:, 3]
-    hole_y2 = holes[:, 4]
-    hole_x2 = holes[:, 5]
-
-    inside_hole = (
-        (kp_z >= hole_z1)
-        & (kp_z < hole_z2)
-        & (kp_y >= hole_y1)
-        & (kp_y < hole_y2)
-        & (kp_x >= hole_x1)
-        & (kp_x < hole_x2)
+    x, y, z = keypoints[:, 0], keypoints[:, 1], keypoints[:, 2]
+    edges = edges[:, :, None]
+    # Keep the point dimension contiguous in the comparison results, then reduce across holes.
+    inside = (
+        (z >= edges[:, 0])
+        & (z < edges[:, 3])
+        & (y >= edges[:, 1])
+        & (y < edges[:, 4])
+        & (x >= edges[:, 2])
+        & (x < edges[:, 5])
     )
-
-    # A keypoint is valid if it's not inside any hole
-    valid_keypoints = ~np.any(inside_hole, axis=1)
-
-    result = keypoints[valid_keypoints]
-    if len(result) == 0:
-        return np.array([], dtype=keypoints.dtype).reshape(0, keypoints.shape[1])
-    return result
+    covered = inside[0] if len(holes) == 1 else inside.any(axis=0)
+    return keypoints[~covered]
 
 
 def keypoints_rot90(

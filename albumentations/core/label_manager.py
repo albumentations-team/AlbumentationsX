@@ -568,11 +568,20 @@ class LabelManager:
         # Encode data using the (potentially updated) metadata/encoder
         return self._encode_data(field_data, metadata, from_donor=not first_seen)
 
+    def share_field(self, data_names: Iterable[str], label_field: str, labels: Sequence[Any]) -> None:
+        """Give these targets one encoding of `label_field`, chosen from the labels of all of them."""
+        metadata = self._analyze_input(labels)
+        for data_name in data_names:
+            self.metadata[data_name][label_field] = metadata
+
     def restore_field(self, data_name: str, label_field: str, encoded_data: np.ndarray) -> Any:
         """Restore a label field from encoded array to its original format and type using stored
         metadata and encoder. Inverse of process_field.
         """
-        metadata = self.metadata[data_name][label_field]
+        # A target given no rows has no metadata of its own; rows that donors add to it use a sibling's codes.
+        metadata = self.metadata[data_name].get(label_field) or next(
+            fields[label_field] for fields in self.metadata.values() if label_field in fields
+        )
         if metadata.other_labels and (restored := self._restore_other_labels(encoded_data, metadata)) is not None:
             return restored
         decoded_data = self._decode_data(encoded_data, metadata)

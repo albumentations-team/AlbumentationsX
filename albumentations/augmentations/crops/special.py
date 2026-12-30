@@ -56,8 +56,8 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
         p (float): Probability of applying the transform. Default: 1.0.
 
     Targets:
-        image, mask, bboxes, keypoints, volume, volumes, mask3d, masks3d, gradient, gradient3d, displacement,
-        displacement3d, vector_field, vector_field3d, normal, normal3d
+        image, images, mask, masks, bboxes, keypoints, volume, volumes, mask3d, masks3d, gradient, gradient3d,
+        displacement, displacement3d, vector_field, vector_field3d, normal, normal3d
 
     Image types:
         uint8, float16, float32
@@ -149,7 +149,9 @@ class CropNonEmptyMaskIfExists(BaseCropAndPad):
 
     _targets = (
         Targets.IMAGE,
+        Targets.IMAGES,
         Targets.MASK,
+        Targets.MASKS,
         Targets.BBOXES,
         Targets.KEYPOINTS,
         Targets.VOLUME,

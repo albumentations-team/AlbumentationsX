@@ -13,7 +13,6 @@ from albumentations.augmentations.geometric._functional_keypoints import _refine
 from albumentations.core import bbox_utils
 from albumentations.core.bbox_utils import (
     bboxes_from_masks,
-    bboxes_to_mask,
     mask_to_bboxes,
     masks_from_bboxes,
     obb_to_polygons,
@@ -119,16 +118,83 @@ def _reference_remapped_boxes(
     shape: tuple[int, int],
     bbox_type: str,
 ) -> np.ndarray:
+    height, width = shape
     masks = []
+    bounds = []
     for box in bboxes:
+        mask = np.zeros(shape, dtype=np.uint8)
         if bbox_type == "obb":
-            mask = np.zeros(shape, dtype=np.uint8)
             cv2.fillConvexPoly(mask, np.rint(obb_to_polygons(box[None])[0]).astype(np.int32), 1)
         else:
-            mask = bboxes_to_mask(box[None], shape)[..., 0]
+            left, top, right, bottom = (
+                min(limit, max(0, round(float(value))))
+                for value, limit in zip(box[:4], (width, height, width, height), strict=True)
+            )
+            mask[top:bottom, left:right] = 1
         # Three channels: the rounding the box-count independent fix standardizes on.
-        masks.append(cv2.remap(cv2.merge((mask, mask, mask)), map_x, map_y, cv2.INTER_NEAREST)[..., 0])
-    return mask_to_bboxes(np.stack(masks, axis=-1), bboxes, bbox_type=bbox_type)
+        warped = cv2.remap(cv2.merge((mask, mask, mask)), map_x, map_y, cv2.INTER_NEAREST)[..., 0]
+        if bbox_type == "obb":
+            masks.append(warped)
+        else:
+            ys, xs = np.nonzero(warped)
+            bounds.append([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1] if xs.size else box[:4].tolist())
+    if bbox_type == "obb":
+        return mask_to_bboxes(np.stack(masks, axis=-1), bboxes, bbox_type="obb")
+    return np.column_stack((bounds, bboxes[:, 4:])) if bboxes.shape[1] > 4 else np.array(bounds)
+
+
+@pytest.mark.parametrize("normalized", [False, True])
+def test_remap_bboxes_half_open_support(normalized: bool) -> None:
+    shape = (8, 16)
+    map_x, map_y = np.full((2, *shape), -1, dtype=np.float32)
+    # The last two samples lie exactly on the first box's excluded right and bottom edges.
+    for x, y, source_x, source_y in [(5, 3, 2, 2), (7, 4, 3, 3), (11, 4, 4, 3), (7, 6, 3, 4)]:
+        map_x[y, x], map_y[y, x] = source_x, source_y
+    pixels = np.array([[2, 2, 4, 4, 11], [2, 2, 4, 4, 12], [3, 2, 5, 4, 13]], dtype=np.float32)
+    expected = _reference_remapped_boxes(pixels, map_x, map_y, shape, "hbb")
+    np.testing.assert_array_equal(expected, [[5, 3, 8, 5, 11], [5, 3, 8, 5, 12], [7, 4, 12, 5, 13]])
+
+    storage = np.zeros((3, 10), dtype=np.float32)
+    boxes = storage[:, ::2]
+    scale = np.array([16, 8, 16, 8, 1]) if normalized else 1
+    boxes[:] = pixels / scale
+    boxes.flags.writeable = False
+    original = storage.copy(), map_x.copy(), map_y.copy()
+    result = fgeometric.remap_bboxes(boxes, map_x, map_y, shape, "hbb", normalized=normalized)
+    np.testing.assert_array_equal(result, expected / scale)
+    result[:] = -1
+    for source, before in zip((storage, map_x, map_y), original, strict=True):
+        np.testing.assert_array_equal(source, before)
+    again = fgeometric.remap_bboxes(boxes, map_x, map_y, shape, "hbb", normalized=normalized)
+    np.testing.assert_array_equal(again, expected / scale)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_remap_bboxes_fractional_and_empty(dtype: type[np.floating]) -> None:
+    shape = (8, 16)
+    map_y, map_x = np.indices(shape, dtype=np.float32)
+    boxes = np.array([[2.5, 1.5, 5.5, 4.5, 11], [10, 4, 11, 5, 12]], dtype=dtype)
+    moved = fgeometric.remap_bboxes(boxes, map_x - 1, map_y - 1, shape, "hbb")
+    np.testing.assert_array_equal(moved, [[3, 3, 7, 5, 11], [11, 5, 12, 6, 12]])
+
+    # Only the first box has in-frame pixels. The others retain their original edges and IDs.
+    clipped = np.array(
+        [
+            [-2, 1, 2, 4, 10],
+            [-3, 1, 0, 4, 11],
+            [16, 1, 18, 4, 12],
+            [1, -3, 4, 0, 13],
+            [1, 8, 4, 10, 14],
+            [5.125, 2, 5.375, 4, 15],
+        ],
+        dtype=dtype,
+    )
+    expected = clipped.copy()
+    expected[0, 0] = 0
+    np.testing.assert_array_equal(fgeometric.remap_bboxes(clipped, map_x, map_y, shape, "hbb"), expected)
+    np.testing.assert_array_equal(fgeometric.remap_bboxes(clipped[-1:], map_x, map_y, shape, "hbb"), clipped[-1:])
+    missing = np.full(shape, -1, dtype=np.float32)
+    np.testing.assert_array_equal(fgeometric.remap_bboxes(boxes, missing, missing, shape, "hbb"), boxes)
 
 
 @pytest.mark.parametrize("kind", ["half_pixel", "far", "noise", "non_finite"])

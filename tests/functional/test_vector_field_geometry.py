@@ -1448,6 +1448,134 @@ def test_subpixel_remap_inverse_cell_fractional_cancellation(
         np.testing.assert_array_equal(got, (np.float32(1 / 3), -4.5))
 
 
+def _incident_fold_map(e: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[1, -2 * e, np.nan], [1, 0, np.nan], [np.nan, np.nan, 1], [np.nan, 0, 1]], np.float32)
+    y = np.array([[-1, e, np.nan], [1, -e, np.nan], [np.nan, np.nan, 1.5], [np.nan, 2.5, 2.5]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("flat", (False, True))
+@pytest.mark.parametrize("e", (-(2**-60), 0.0, 2**-60))
+def test_subpixel_remap_inverse_cell_incident_fold(e: float, *, flat: bool, reflect: bool, transpose: bool) -> None:
+    # A = 1-(1+e)*x and t = 2*y-1 give X = A + e*x*t and Y = A*t.
+    # The sole repeated root x = 1/(1+e), y = 1/2 rounds onto the seam.
+    x, y = _incident_fold_map(e)
+    if flat:
+        x[:2, 2], y[:2, 2] = x[:2, 1], y[:2, 1]
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    col = 0 if reflect else 2
+    field = np.full((*x.shape, 2), (-1, -2.5), np.float32)
+    expected = (1 if reflect else -1, -2.5)
+    got = _solve_xy(field, x, y, transpose=transpose)[3, col]
+    if e < 0:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, expected)
+    x[0, 2 - col] = np.nan
+    got = _solve_xy(field, x, y, transpose=transpose)[3, col]
+    if e:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, expected)
+
+
+def _diagonal_fold_map(e: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.full((4, 4), np.nan, np.float32)
+    y = x.copy()
+    # X = A+B and Y = A*B with A = 1-(1+e)*x and B = 1-(1+e)*y.
+    x[:2, :2] = [[2, 1 - e], [1 - e, -2 * e]]
+    y[:2, :2] = [[1, -e], [-e, e * e]]
+    x[3, 3], y[3, 3] = 2, 2
+    x[3, 2], y[3, 2] = 1, 2
+    x[2, 3], y[2, 3] = 2, 1
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("e", (-(2**-23), 0.0, 2**-23))
+def test_subpixel_remap_inverse_cell_diagonal_fold(e: float, *, reflect: bool, transpose: bool) -> None:
+    # Only the diagonal complete cell can prove this solution at the vertex.
+    x, y = _diagonal_fold_map(e)
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    col = 0 if reflect else 3
+    field = np.full((*x.shape, 2), (-2, -2), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[3, col]
+    expected = (2 if reflect else -2, -2)
+    if e < 0:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, expected)
+    y[0, 3 - col] = np.nan
+    got = _solve_xy(field, x, y, transpose=transpose)[3, col]
+    if e:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, expected)
+
+
+def _step_seam_map(h: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[0, 1.5, np.nan]] * 2 + [[7 / 16, 0.5, np.nan]] * 2, np.float32)
+    y = np.array([[0, 0, np.nan], [1, 1, np.nan], [2 + h, 2 + h, np.nan], [3 + h, 3 + h, np.nan]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("finite", (False, True))
+@pytest.mark.parametrize("h", (0.0, 2**-20, -(2**-20), 2**-13))
+@pytest.mark.parametrize("delta", (0.0, 2**-22, -(2**-22)))
+def test_subpixel_remap_inverse_cell_step_seam(
+    h: float, delta: float, *, finite: bool, reflect: bool, transpose: bool
+) -> None:
+    # X=7/16+x/16 and Y=y+h. Adding the ordinary correction to 1/3
+    # can land a single binary64 spacing beyond the supported seam.
+    x, y = _step_seam_map(h)
+    if finite:
+        x[2:, 2], y[2:, 2] = 9 / 16, y[2:, 1]
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    col = 2 if reflect else 0
+    field = np.full((*x.shape, 2), (0.5 + delta, 2.5), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, col]
+    if not finite and delta > 0:
+        assert np.isnan(got).all()
+    else:
+        dx = 1 + 16 * delta
+        np.testing.assert_array_equal(got, (-dx if reflect else dx, 2.5 - h))
+    x[3, 1] = np.nan
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, col]).all()
+
+
+def _step_sum_map() -> tuple[np.ndarray, np.ndarray]:
+    h = 2**-20
+    x = np.array([[0, 25 / 64, 0, -25 / 64, np.nan]] * 2 + [[5 / 16, 6 / 16, 7 / 16, 8 / 16, np.nan]] * 2, np.float32)
+    y = np.array([[0] * 4 + [np.nan], [1] * 4 + [np.nan], [2 + h] * 4 + [np.nan], [3 + h] * 4 + [np.nan]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("delta", (0.0, 2**-22, -(2**-22)))
+def test_subpixel_remap_inverse_cell_step_sum(delta: float, *, reflect: bool, transpose: bool) -> None:
+    # Starting at column 2 gives s = -32/25. Even rounding the exact
+    # correction (1-s) before adding s puts the sum above 1 at delta=0.
+    x, y = _step_sum_map()
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    field = np.full((*x.shape, 2), (0.5 + delta, 2.5), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 2]
+    if delta > 0:
+        assert np.isnan(got).all()
+    else:
+        dx = 1 + 16 * delta
+        np.testing.assert_array_equal(got, (-dx if reflect else dx, 2.5 - 2**-20))
+
+
 def _vertex_segment_map(e: float) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[0, 1], [np.nan, 1], [-e, 1], [np.nan, np.nan]], np.float32)
     y = np.array([[0, 0], [np.nan, 1], [2, 2], [np.nan, np.nan]], np.float32)
@@ -2223,11 +2351,24 @@ def test_subpixel_route_inverse_cell_shifted_seam(
 def _shifted_pair_case(
     case: str, dtype: type[np.generic]
 ) -> tuple[np.ndarray, np.ndarray, int, int, tuple[float, float], tuple[float, float]]:
-    scale = 2.0**52
+    if case == "incident":
+        return (*_incident_fold_map(2**-60), 3, 2, (-1, -2.5), (-1, -2.5))
+    if case == "diagonal":
+        return (*_diagonal_fold_map(2**-23), 3, 3, (-2, -2), (-2, -2))
+    if case in {"step", "sum"}:
+        x, y = _step_seam_map(2**-20) if case == "step" else _step_sum_map()
+        return x, y, 0, 0 if case == "step" else 2, (0.5, 2.5), (1, dtype(2.5 - 2**-20))
     if case == "vertex":
         return (*_vertex_segment_map(2**-60), 0, 1, (-1, 2), (-1, 2))
     if case == "fractional":
         return (*_fractional_fold_map(), 0, 1, (-15 / 32, 2.5), (dtype(np.float32(-15 / 22)), 2.5))
+    return _shifted_pair_search_case(case, dtype)
+
+
+def _shifted_pair_search_case(
+    case: str, dtype: type[np.generic]
+) -> tuple[np.ndarray, np.ndarray, int, int, tuple[float, float], tuple[float, float]]:
+    scale = 2.0**52
     if case == "residual":
         return (*_step_residual_map(2.0**14, 2**-40), 0, 0, (-3 / 16, 0.75), (0.75, dtype(2.5 + 3 * 2**-17)))
     if case == "late":
@@ -2294,6 +2435,14 @@ def _shifted_pair_case(
         ("cancel", np.float32),
         ("third", np.float32),
         ("varying", np.float32),
+        ("incident", np.float16),
+        ("incident", np.float32),
+        ("diagonal", np.float16),
+        ("diagonal", np.float32),
+        ("step", np.float16),
+        ("step", np.float32),
+        ("sum", np.float16),
+        ("sum", np.float32),
         ("vertex", np.float16),
         ("vertex", np.float32),
         ("fractional", np.float16),

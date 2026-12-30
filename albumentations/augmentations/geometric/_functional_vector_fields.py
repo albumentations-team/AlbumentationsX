@@ -999,7 +999,7 @@ def _pull_step_terms_2d(
     shift: _Point2D,
     target: _Point2D,
     absorbed: _Point2D | None,
-) -> _HighLow:
+) -> list[_Coordinate]:
     """Form the Jacobian determinant and both Cramer numerators before rounding."""
     height, width = maps[0].shape
     left = _pull_cell_index_2d(point[0], shift[0], width)
@@ -1037,7 +1037,28 @@ def _pull_step_terms_2d(
         return _pull_expansion(terms)
 
     x, y = columns(maps[0], ex), columns(maps[1], ey)
-    return _sum_pull_products_2d(_pull_crosses_2d(x, y, [0, 2, 0], [1, 1, 2]))
+    return _pull_crosses_2d(x, y, [0, 2, 0], [1, 1, 2])
+
+
+def _pull_step_proposal_2d(
+    terms: list[_Coordinate],
+    shift: _Point2D,
+) -> tuple[_Point2D, NDArray[np.bool_]]:
+    """Round the proposed shift only after adding the correction to the current shift."""
+    det, tail = _sum_pull_products_2d([part[0] for part in terms])
+    limit = np.float32(1e-8)
+    stable = (np.abs(det) > limit) | ((np.abs(det) == limit) & (np.sign(det) * tail > 0))
+    # Even rounding the exact correction first can move the shifted
+    # endpoint across a seam. Divide (shift * det + numerator) by det.
+    offsets = np.stack(shift)
+    products = [part[1:] for part in terms]
+    for part in terms:
+        products.extend(_two_product(offsets, part[0]))
+    numerator = _sum_pull_products_2d(products)
+    proposal = np.divide(numerator[0], det, out=np.zeros_like(offsets), where=stable)
+    residual, _ = _subtract_parts(numerator, _multiply_parts((proposal, np.zeros_like(proposal)), (det, tail)))
+    proposal += np.divide(residual, det, out=np.zeros_like(offsets), where=stable)
+    return (proposal[0], proposal[1]), stable
 
 
 def _solve_pull_step_2d(
@@ -1048,12 +1069,15 @@ def _solve_pull_step_2d(
     | None = None,
     absorbed: _Point2D | None = None,
 ) -> tuple[_Point2D, NDArray[np.bool_]]:
+    """Return the initial shift or the complete next Newton proposal in displacement space."""
     xx, xy, yx, yy = jacobian
     rx, ry = residual
     determinant = xx * yy - xy * yx
     nx, ny = yy * rx - xy * ry, xx * ry - yx * rx
     limit = np.float32(1e-8)
     stable = np.isfinite(determinant) & (np.abs(determinant) > limit)
+    dx = np.divide(nx, determinant, out=np.zeros_like(rx), where=stable)
+    dy = np.divide(ny, determinant, out=np.zeros_like(ry), where=stable)
     if cell is not None:
         maps, point, shift, scale, target = cell
         # Recompute when cancellation can cost half the binary64 bits,
@@ -1064,24 +1088,37 @@ def _solve_pull_step_2d(
         # multiply the opposite Jacobian column in each Cramer numerator.
         # Unlike sample magnitudes, these factors are small on smooth maps.
         small = bound * (np.abs(rx) + np.abs(ry))
+        # A well-resolved correction can still put the next query on the
+        # wrong side of a sample or outer edge. Bound the accumulated error
+        # in determinant units. Use the distance only to choose precision.
+        step = np.maximum(np.abs(dx), np.abs(dy))
+        dx += shift[0]
+        dy += shift[1]
+        distance = np.minimum(np.abs(dx - 0.5 * np.rint(2 * dx)), np.abs(dy - 0.5 * np.rint(2 * dy)))
+        uncertainty = (
+            128
+            * np.finfo(np.float64).eps
+            * (
+                scale * (np.abs(rx) + np.abs(ry) + scale * (1 + step))
+                + np.abs(determinant) * (max(maps[0].shape) + step)
+            )
+        )
         refine = np.isfinite(determinant) & (
-            (np.abs(np.abs(determinant) - limit) <= bound * scale)
+            (distance * np.abs(determinant) <= uncertainty)
+            | (np.abs(np.abs(determinant) - limit) <= bound * scale)
             | (np.abs(nx) <= small + bound * (np.abs(xy) + np.abs(yy)))
             | (np.abs(ny) <= small + bound * (np.abs(xx) + np.abs(yx)))
         )
         if refine.any():
-            terms, tail = _pull_step_terms_2d(
+            previous = shift[0][refine], shift[1][refine]
+            terms = _pull_step_terms_2d(
                 maps,
                 (point[0][refine], point[1][refine]),
-                (shift[0][refine], shift[1][refine]),
+                previous,
                 (target[0][refine], target[1][refine]),
                 None if absorbed is None else (absorbed[0][refine], absorbed[1][refine]),
             )
-            determinant[refine], nx[refine], ny[refine] = terms
-            mag = np.abs(terms[0])
-            stable[refine] = (mag > limit) | ((mag == limit) & (np.sign(terms[0]) * tail[0] > 0))
-    dx = np.divide(nx, determinant, out=np.zeros_like(rx), where=stable)
-    dy = np.divide(ny, determinant, out=np.zeros_like(ry), where=stable)
+            (dx[refine], dy[refine]), stable[refine] = _pull_step_proposal_2d(terms, previous)
     return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
 
 
@@ -1471,6 +1508,41 @@ def _pull_incident_segments_2d(
     return accepted
 
 
+def _pull_incident_roots_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    point: _Point2D,
+    shift: _Point2D,
+    target: _Point2D,
+) -> NDArray[np.bool_]:
+    """Check the same represented shift on the other side of a sample line or vertex."""
+    accepted = _pull_incident_segments_2d(maps, point, shift, target)
+    height, width = maps[0].shape
+    x, y = point
+    # The selected cell can be on either side, including after a joint trial.
+    # At a vertex both faces and the diagonal can contain the repeated root.
+    across_x = (shift[0] == np.rint(shift[0])) & (x > 0) & (x < width - 1)
+    across_y = (shift[1] == np.rint(shift[1])) & (y > 0) & (y < height - 1)
+    side, idx = np.nonzero(np.stack((across_x, across_y, across_x & across_y)) & ~accepted)
+    if idx.size:
+        col = np.where(side == 1, left[idx], 2 * x[idx].astype(np.intp) - left[idx] - 1)
+        row = np.where(side == 0, top[idx], 2 * y[idx].astype(np.intp) - top[idx] - 1)
+        # Regular roots in a neighbor must still be proposed and
+        # independently verified. A repeated root cannot supply a step.
+        solved, _, _ = _verify_pull_zero_2d(
+            maps,
+            col,
+            row,
+            (x[idx], y[idx]),
+            (shift[0][idx], shift[1][idx]),
+            (target[0][idx], target[1][idx]),
+            repeated_only=np.ones(idx.size, dtype=bool),
+        )
+        accepted[idx[solved]] = True
+    return accepted
+
+
 def _pull_extended_corners_2d(
     grid: NDArray[np.float32],
     left: NDArray[np.intp],
@@ -1569,8 +1641,10 @@ def _pull_cell_contains_target_2d(
         )
     on_line = ~accepted & ((shift[0] == np.rint(shift[0])) | (shift[1] == np.rint(shift[1])))
     if on_line.any():
-        accepted[on_line] = _pull_incident_segments_2d(
+        accepted[on_line] = _pull_incident_roots_2d(
             (map_x, map_y),
+            left[on_line],
+            top[on_line],
             (x[on_line], y[on_line]),
             (shift[0][on_line], shift[1][on_line]),
             (target[0][on_line], target[1][on_line]),
@@ -2108,7 +2182,7 @@ def _newton_inverse_pull_map_2d(
         if not (step | retry | other).any():
             break
         jacobian = xx[step], xy[step], yx[step], yy[step]
-        delta, stable = _solve_pull_step_2d(
+        proposal, stable = _solve_pull_step_2d(
             jacobian,
             (rx[step], ry[step]),
             cell=((map_x, map_y), (x[step], y[step]), (dx[step], dy[step]), scale[step], (tx[step], ty[step])),
@@ -2120,8 +2194,7 @@ def _newton_inverse_pull_map_2d(
         failed = other if trial_cells is None else other | (trial_cells[0] >= 0)
         rejected = (np.where(failed, dx, np.nan), np.where(failed, dy, np.nan)) if failed.any() else None
         probe = None if inside.all() else (dx.copy(), dy.copy())
-        dx[step] += delta[0]
-        dy[step] += delta[1]
+        dx[step], dy[step] = proposal
         moving = step & valid[active]
         if probe is not None:
             moving &= inside | ~_stalled_pull_probes_2d((ox, oy), probe, (dx, dy), map_x.shape)

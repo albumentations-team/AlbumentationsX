@@ -1448,6 +1448,63 @@ def test_subpixel_remap_inverse_cell_fractional_cancellation(
         np.testing.assert_array_equal(got, (np.float32(1 / 3), -4.5))
 
 
+def _turn_map(height: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.full((7, 4), np.nan, dtype=np.float32)
+    y = np.full_like(x, np.nan)
+    x[1:3, 1:3] = ((9 * 2**-57, 1), (-4, 0))
+    y[1:3, 1:3] = ((height, 1.5), (-6, 1))
+    x[4:] = np.array([1.5, 1.5, 2], np.float32)[:, None]
+    y[4:] = [0, 1, 2, 3]
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("early", (False, True))
+@pytest.mark.parametrize("sign", (1, -1))
+@pytest.mark.parametrize("height", (0.0, 27 * 2**-58, 15 * 2**-57))
+def test_subpixel_remap_inverse_cell_turn(height: float, sign: int, *, early: bool, transpose: bool) -> None:
+    # The turn at (1,1) and the side D->A at target B both equal
+    # 5*(27*2**-58 - height). Only B reaches the maximum X=1.
+    x, y = _turn_map(height)
+    if not early:
+        x[4] = 2
+    field = np.full((*x.shape, 2), (-1, sign * 1.5), dtype=np.float32)
+    got = _solve_xy(field, x, sign * y, transpose=transpose)[6, 0]
+    np.testing.assert_array_equal(got, (2, -5))
+    x[1, 2] = y[1, 2] = np.nan
+    assert np.isnan(_solve_xy(field, x, sign * y, transpose=transpose)[6, 0]).all()
+
+
+def _steep_seam_map(scale: float, center: int) -> tuple[np.ndarray, np.ndarray]:
+    x = np.tile(np.arange(3, dtype=np.float32), (3, 1))
+    y = np.array([[-scale] * 3, [center, 0, 0], [scale] * 3], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("sign", (1, -1))
+@pytest.mark.parametrize("center", (0, 1))
+@pytest.mark.parametrize("power", (50, 60, 110))
+def test_subpixel_remap_inverse_cell_steep_seam(
+    power: int, center: int, sign: int, *, reflect: bool, transpose: bool
+) -> None:
+    # The first estimate has dy=1/M. At x=0 this is exact for the affine
+    # map. With center=1 the same shift misses the target by 1-1/M.
+    scale = 2.0**power
+    x, y = _steep_seam_map(scale, center)
+    if reflect:
+        y = y[::-1].copy()
+    field = np.full((*x.shape, 2), (-2, sign), dtype=np.float32)
+    got = _solve_xy(field, x, sign * y, transpose=transpose)[1, 2]
+    dy = (-1 if reflect else 1) * (1 - center) / scale
+    np.testing.assert_allclose(got, (-2, dy), atol=2**-40 / scale, rtol=0)
+    assert abs(center + (scale - center) * abs(float(got[1])) - 1) <= 1e-3
+    if not center:
+        y[0 if reflect else 2, 0] = np.nan
+        assert np.isnan(_solve_xy(field, x, sign * y, transpose=transpose)[1, 2]).all()
+
+
 def _midpoint_map(scale: float, epsilon: float) -> tuple[np.ndarray, np.ndarray]:
     x = np.array([[-1.5, -1.5, -0.5, -0.5]] * 2 + [[0.5, 0.5, 1.5, 1.5]] * 2 + [[0.5] * 4] * 2 + [[1] * 4], np.float32)
     x[:4] *= scale
@@ -1593,9 +1650,14 @@ def test_subpixel_remap_inverse_cell_same_seam(t: float, *, complete: bool, tran
         assert np.isnan(got).all()
     else:
         np.testing.assert_array_equal(got, (0.5, 3))
-    if t > 0:
+    if t >= 0:
         x[2, 1] = y[2, 1] = np.nan
-        assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, 0]).all()
+        without_upper = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+        if t > 0:
+            assert np.isnan(without_upper).all()
+        else:
+            # At t=0 the seam itself suffices even with both adjacent cells incomplete.
+            np.testing.assert_array_equal(without_upper, (0.5, 3))
 
 
 def _origin_seam_map(t: float) -> tuple[np.ndarray, np.ndarray]:
@@ -1987,6 +2049,13 @@ def _shifted_pair_case(
         x, y = _late_cancellation_map(2.0**32, 3 * 2**-26)
         x[0] = 0.5
         row, col, offset, expected = 6, 0, (-1, 2**-26), (np.float32(1 / 3), -4.5)
+    elif case == "turn":
+        x, y = _turn_map(15 * 2**-57)
+        row, col, offset, expected = 6, 0, (-1, 1.5), (2, -5)
+    elif case in ("steep", "affine"):
+        center = int(case == "steep")
+        x, y = _steep_seam_map(2.0**60, center)
+        row, col, offset, expected = 1, 2, (-2, 1), (-2, 0 if dtype == np.float16 else (1 - center) * 2**-60)
     elif case == "midpoint":
         x, y = _midpoint_map(2.0**20, 2**-40)
         row, col, offset, expected = 6, 0, (-1, 2**-42), (1.5, -4.5)
@@ -2024,6 +2093,12 @@ def _shifted_pair_case(
         ("cancel", np.float32),
         ("third", np.float32),
         ("varying", np.float32),
+        ("turn", np.float16),
+        ("turn", np.float32),
+        ("steep", np.float16),
+        ("steep", np.float32),
+        ("affine", np.float16),
+        ("affine", np.float32),
         ("midpoint", np.float16),
         ("midpoint", np.float32),
         ("origin", np.float16),

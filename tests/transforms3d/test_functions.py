@@ -5,6 +5,7 @@ import pytest
 
 from albumentations.augmentations.transforms3d import functional as f3d
 from albumentations.augmentations.transforms3d import transforms as transforms3d_module
+from albumentations.augmentations.transforms3d.functional import _filter_keypoints_in_holes3d
 
 
 @pytest.mark.parametrize(
@@ -95,6 +96,95 @@ def test_filter_keypoints_in_holes3d(keypoints, holes, expected):
         expected,
         err_msg=f"Failed with keypoints {keypoints} and holes {holes}",
     )
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2], ids=["x", "y", "z"])
+@pytest.mark.parametrize("bounds_dtype", [np.int64, np.float32])
+def test_filter_keypoints_in_holes3d_cells(axis: int, bounds_dtype: type[np.generic]) -> None:
+    holes = np.array([[1, 2, 3, 2, 3, 4]], dtype=bounds_dtype)
+    points = np.tile(np.array([3, 2, 1, 0], dtype=np.float32), (8, 1))
+    points[:, axis] = np.arange(2.25, 4.25, 0.25) - axis
+    points[:, 3] = np.arange(8)
+    points.setflags(write=False)
+    holes.setflags(write=False)
+    for rows in (points, points[::-1]):
+        result = f3d.filter_keypoints_in_holes3d(rows, holes)
+        expected = points[[0, 5, 6, 7]]
+        np.testing.assert_array_equal(result, expected if rows is points else expected[::-1], strict=True)
+        assert not np.shares_memory(result, rows)
+
+
+def test_filter_keypoints_in_holes3d_union() -> None:
+    holes = np.array(
+        [
+            [0, 0, 0, 2, 2, 2],
+            [1, 1, 1, 3, 3, 3],
+            [1, 1, 3, 3, 3, 4],
+            [0, 0, 4, 4, 5, 4],
+            [3, 4, 5, 4, 5, 6],
+        ]
+    )
+    visible = np.ones((4, 5, 6), dtype=bool)
+    for z1, y1, x1, z2, y2, x2 in holes:
+        visible[z1:z2, y1:y2, x1:x2] = False
+    z, y, x = np.indices(visible.shape)
+    points = np.stack((x - 0.25, y + 0.25, z - 0.25, np.arange(visible.size).reshape(visible.shape)), axis=-1)
+    result = f3d.filter_keypoints_in_holes3d(points.reshape(-1, 4), holes)
+    np.testing.assert_array_equal(result, points[visible], strict=True)
+    # A hit in the last hole and a miss with each axis covered by a different hole.
+    for voxel in ((3, 4, 5), (0, 4, 3)):
+        row = points[voxel][None, :]
+        row.setflags(write=False)
+        selected = f3d.filter_keypoints_in_holes3d(row, holes)
+        np.testing.assert_array_equal(selected, row if visible[voxel] else row[:0], strict=True)
+        assert not np.shares_memory(selected, row)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.longdouble])
+def test_filter_keypoints_in_holes3d_half_step(dtype: type[np.floating]) -> None:
+    half = dtype(0.5)
+    points = np.zeros((3, 3), dtype=dtype)
+    points[:, 0] = [np.nextafter(half, dtype(0)), half, np.nextafter(half, dtype(1))]
+    holes = np.array([[0, 0, 1, 1, 1, 2]])
+    np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points, holes), points[:1], strict=True)
+    for index in range(len(points)):
+        row = points[index : index + 1]
+        expected = row if index == 0 else row[:0]
+        np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(row, holes), expected, strict=True)
+
+
+def test_filter_keypoints_in_holes3d_no_holes() -> None:
+    points = np.array([[1.25, 2.25, 3.25, 137]], dtype=np.float32)
+    assert f3d.filter_keypoints_in_holes3d(points, np.empty((0, 6), dtype=np.int64)) is points
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2], ids=["x", "y", "z"])
+def test_filter_keypoints_in_holes3d_outer_face(axis: int) -> None:
+    holes = np.array([[1, 2, 3, 2, 3, 4]])
+    points = np.array([[3, 2, 1, 137]], dtype=np.float64)
+    points[0, axis] += 0.5
+    shape = [3, 5, 7]
+    shape[2 - axis] = holes[0, 5 - axis]
+    frame = (shape[0], shape[1], shape[2])
+    np.testing.assert_array_equal(_filter_keypoints_in_holes3d(points, holes, volume_shape=frame), points[:0])
+    shape[2 - axis] += 1
+    larger = (shape[0], shape[1], shape[2])
+    np.testing.assert_array_equal(_filter_keypoints_in_holes3d(points, holes, volume_shape=larger), points)
+    np.testing.assert_array_equal(f3d.filter_keypoints_in_holes3d(points, holes), points)
+    holes[0, 2 - axis] = holes[0, 5 - axis]
+    np.testing.assert_array_equal(_filter_keypoints_in_holes3d(points, holes, volume_shape=frame), points)
+
+
+def test_filter_keypoints_in_holes3d_slice_bounds() -> None:
+    holes = np.array([[0, 0, -2, 3, 5, 9], [0, 0, 1, 3, 5, -4], [0, 0, 8, 3, 5, 10]])
+    shape = (3, 5, 7)
+    visible = np.ones(shape, dtype=bool)
+    for z1, y1, x1, z2, y2, x2 in holes:
+        visible[z1:z2, y1:y2, x1:x2] = False
+    points = np.array([[x, 2, 1] for x in [-0.5, 0.75, 1.5, 2.5, 4, 4.5, 6.5, 7]])
+    keep = [*visible[1, 2, [0, 1, 2, 3, 4, 5, 6]], True]
+    filtered = _filter_keypoints_in_holes3d(points, holes, volume_shape=shape)
+    np.testing.assert_array_equal(filtered, points[keep], strict=True)
 
 
 def test_filter_keypoints_in_holes3d_invalid_input():

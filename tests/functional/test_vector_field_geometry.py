@@ -1448,6 +1448,115 @@ def test_subpixel_remap_inverse_cell_fractional_cancellation(
         np.testing.assert_array_equal(got, (np.float32(1 / 3), -4.5))
 
 
+def _vertex_segment_map(e: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[0, 1], [np.nan, 1], [-e, 1], [np.nan, np.nan]], np.float32)
+    y = np.array([[0, 0], [np.nan, 1], [2, 2], [np.nan, np.nan]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("complete", (False, True))
+@pytest.mark.parametrize("e", (-(2**-60), 0.0, 2**-60))
+def test_subpixel_remap_inverse_cell_vertex_segment(
+    e: float, *, complete: bool, reflect: bool, transpose: bool
+) -> None:
+    # The true shift -1/(1+e) rounds to -1. Row 2 supports the
+    # solution even though both represented coordinates are integers.
+    x, y = _vertex_segment_map(e)
+    if complete:
+        x[3], y[3] = x[2], 3
+    if reflect:
+        x, y = x[:, ::-1].copy(), y[:, ::-1].copy()
+    col = 0 if reflect else 1
+    field = np.full((*x.shape, 2), (-1, 2), np.float32)
+    expected = (1 if reflect else -1, 2)
+    np.testing.assert_array_equal(_solve_xy(field, x, y, transpose=transpose)[0, col], expected)
+    if not complete:
+        field[..., 1] += 2**-12
+        assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, col]).all()
+        field[..., 1] = 2
+    x[2, col] = y[2, col] = np.nan
+    got = _solve_xy(field, x, y, transpose=transpose)[0, col]
+    if e:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, expected)
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize(("left", "right"), ((True, False), (False, True), (True, True), (False, False)))
+@pytest.mark.parametrize("e", (-(2**-60), 2**-60))
+def test_subpixel_remap_inverse_cell_vertex_neighbor(e: float, *, left: bool, right: bool, transpose: bool) -> None:
+    # Both adjacent intervals round to the same vertex. Only a finite
+    # segment crossing zero supports the requested endpoint.
+    x = np.array([[0, 0, 1], [np.nan, np.nan, 1], [1, -e, 1], [np.nan] * 3], np.float32)
+    y = np.array([[0, 0, 0], [np.nan, np.nan, 1], [2, 2, 2], [np.nan] * 3], np.float32)
+    if not left:
+        x[2, 0] = np.nan
+    if not right:
+        y[2, 2] = np.nan
+    field = np.full((*x.shape, 2), (-1, 2), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 2]
+    if e > 0 and (left or right):
+        np.testing.assert_array_equal(got, (-1, 2))
+    else:
+        assert np.isnan(got).all()
+
+
+def _fractional_fold_map() -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[1, 23], [1, 23], [0, 22], [2, 24]], np.float32) / 32
+    y = np.array([[0, 0], [32, 32], [87, 65], [73, 95]], np.float32) / 32
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("delta", (-(2**-20), 0.0, 2**-20))
+def test_subpixel_remap_inverse_cell_fractional_fold(delta: float, *, reflect: bool, transpose: bool) -> None:
+    # A=22*x-7 and B=2*(y-2)-1 give A+B=0 and A*B=0 at delta=0.
+    # Decreasing Y leaves no solution, increasing it splits the root.
+    x, y = _fractional_fold_map()
+    y[3, 0] += delta
+    field = np.full((*x.shape, 2), (15 / 32 if reflect else -15 / 32, 2.5), np.float32)
+    got = _solve_xy(field, 1 - x if reflect else x, y, transpose=transpose)[0, 1]
+    if delta < 0:
+        assert np.isnan(got).all()
+    elif delta == 0:
+        np.testing.assert_array_equal(got, (np.float32(-15 / 22), 2.5))
+    else:
+        u, v = got.astype(np.float64) + (1, -2)
+        a, b = 22 * u - 7, 2 * v - 1
+        assert -0.5 <= u < 1.5 and 0 <= v < 1.5
+        assert np.hypot((a + b) / 32, a * b / 32 + delta * (1 - u) * v) <= 1e-3
+
+
+def _step_residual_map(m: float, b: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[3 * b / 4, -0.25, np.nan], [3 * b / 4, np.nan, np.nan], [m, b, np.nan], [-m, b, np.nan]], np.float32)
+    y = np.array([[0, -0.25, np.nan], [0.375, np.nan, np.nan], [-m, -m, np.nan], [m, m, np.nan]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("swap", (False, True))
+@pytest.mark.parametrize("finite", (False, True))
+@pytest.mark.parametrize("b", (2**-38, 2**-40, 2**-41, -(2**-40)))
+def test_subpixel_remap_inverse_cell_step_residual(b: float, *, finite: bool, swap: bool, transpose: bool) -> None:
+    # X=M*(1-u)*(1-2*v)+b*u and Y=M*(2*v-1). The true initial
+    # value (3*b/4,0) makes the horizontal correction exactly zero.
+    m = 2.0**14
+    x, y = _step_residual_map(m, b)
+    if swap:
+        x[[2, 3]], y[[2, 3]] = x[[3, 2]], y[[3, 2]]
+    if finite:
+        x[2:, 2], y[2:, 2] = x[2:, 1], y[2:, 1]
+    field = np.full((*x.shape, 2), (-3 / 16, 0.75), np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    np.testing.assert_array_equal(got, (0.75, 2.5 + (-1 if swap else 1) * 0.375 / m))
+    x[2, 0] = y[2, 0] = np.nan
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, 0]).all()
+
+
 def _rational_seam_map() -> tuple[np.ndarray, np.ndarray]:
     a, b = 1 / 32, 23 / 32
     x = np.array([[a, b], [np.nan, b], [a, b], [np.nan, np.nan]], np.float32)
@@ -2115,6 +2224,12 @@ def _shifted_pair_case(
     case: str, dtype: type[np.generic]
 ) -> tuple[np.ndarray, np.ndarray, int, int, tuple[float, float], tuple[float, float]]:
     scale = 2.0**52
+    if case == "vertex":
+        return (*_vertex_segment_map(2**-60), 0, 1, (-1, 2), (-1, 2))
+    if case == "fractional":
+        return (*_fractional_fold_map(), 0, 1, (-15 / 32, 2.5), (dtype(np.float32(-15 / 22)), 2.5))
+    if case == "residual":
+        return (*_step_residual_map(2.0**14, 2**-40), 0, 0, (-3 / 16, 0.75), (0.75, dtype(2.5 + 3 * 2**-17)))
     if case == "late":
         x, y = _late_shift_bin_map(2**-60)
         row, col, offset, expected = 6, 1, (-1, 3), (-1, -4.25)
@@ -2179,6 +2294,12 @@ def _shifted_pair_case(
         ("cancel", np.float32),
         ("third", np.float32),
         ("varying", np.float32),
+        ("vertex", np.float16),
+        ("vertex", np.float32),
+        ("fractional", np.float16),
+        ("fractional", np.float32),
+        ("residual", np.float16),
+        ("residual", np.float32),
         ("rational", np.float16),
         ("rational", np.float32),
         ("slope", np.float16),

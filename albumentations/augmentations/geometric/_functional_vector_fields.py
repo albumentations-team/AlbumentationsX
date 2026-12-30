@@ -918,7 +918,7 @@ def _evaluate_pull_cells_2d(
     map_y: NDArray[np.float32],
     x: _Coordinate,
     y: _Coordinate,
-) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate]:
+) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate, _Coordinate]:
     """Evaluate the continuous pull map and its derivatives from the same four centers.
 
     Field sampling quantizes positions and renormalizes border weights. Inverting coordinates
@@ -929,7 +929,7 @@ def _evaluate_pull_cells_2d(
     top = np.clip(np.floor(y).astype(np.intp), 0, height - 2)
     u, v = x - left, y - top
 
-    def evaluate(grid: NDArray[np.float32]) -> tuple[_Coordinate, _Coordinate, _Coordinate]:
+    def evaluate(grid: NDArray[np.float32]) -> tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]:
         tl = grid[top, left].astype(np.float64)
         tr = grid[top, left + 1].astype(np.float64)
         bl = grid[top + 1, left].astype(np.float64)
@@ -937,11 +937,13 @@ def _evaluate_pull_cells_2d(
         upper = _interpolate_coordinate(tl, tr, u)
         lower = _interpolate_coordinate(bl, br, u)
         value = _interpolate_coordinate(upper, lower, v)
-        return value, _interpolate_coordinate(tr - tl, br - bl, v), lower - upper
+        # Bound interpolation roundoff from the inputs, before cancellation.
+        scale = np.fmax(np.fmax(np.abs(tl), np.abs(tr)), np.fmax(np.abs(bl), np.abs(br)))
+        return value, _interpolate_coordinate(tr - tl, br - bl, v), lower - upper, scale
 
-    px, xx, xy = evaluate(map_x)
-    py, yx, yy = evaluate(map_y)
-    return px, py, xx, xy, yx, yy
+    px, xx, xy, scale_x = evaluate(map_x)
+    py, yx, yy, scale_y = evaluate(map_y)
+    return px, py, xx, xy, yx, yy, scale_x + scale_y
 
 
 def _inside_pull_map_2d(
@@ -1071,6 +1073,32 @@ def _pull_zero_axis(
     return np.stack((low, high, local_low, local_high, point - index)), local_high < 1.5
 
 
+def _pull_residual_expansion_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    rows: NDArray[np.intp],
+    cols: NDArray[np.intp],
+    u: _Coordinate,
+    v: _Coordinate,
+    target: _Point2D,
+) -> tuple[list[_Coordinate], list[_Coordinate]]:
+    """Keep all products of the original corners until the target and large terms cancel."""
+    uv = _two_product(u, v)
+
+    def residual(grid: NDArray[np.float32], goal: _Coordinate) -> list[_Coordinate]:
+        values = grid[rows, cols].astype(np.float64)
+        values[~np.isfinite(values)] = 0
+        a, b, c, d = values
+        terms = [np.broadcast_to(a, u.shape), np.broadcast_to(-goal, u.shape)]
+        for weight, value in ((u, b), (u, -a), (v, c), (v, -a)):
+            terms.extend(_two_product(weight, value))
+        for weight in uv:
+            for value in (a, -b, -c, d):
+                terms.extend(_two_product(weight, value))
+        return _pull_expansion(terms)
+
+    return residual(maps[0], target[0]), residual(maps[1], target[1])
+
+
 def _verify_pull_zero_2d(
     maps: tuple[NDArray[np.float32], NDArray[np.float32]],
     left: NDArray[np.intp],
@@ -1078,7 +1106,7 @@ def _verify_pull_zero_2d(
     point: _Point2D,
     shift: _Point2D,
     target: _Point2D,
-) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], _Coordinate]:
     """Distinguish a root at this shift from a different root of the same folded cell."""
     height, width = maps[0].shape
     xs, closed_x = _pull_zero_axis(left, width, point[0], shift[0])
@@ -1097,21 +1125,7 @@ def _verify_pull_zero_2d(
     # query. Retain all products of a + u(b-a) + v(c-a) + uv(a-b-c+d).
     u = xs[[0, 1, 1, 0, 2, 3, 3, 2, 4]]
     v = ys[[0, 0, 1, 1, 2, 2, 3, 3, 4]]
-    uv = _two_product(u, v)
-
-    def residual(grid: NDArray[np.float32], goal: _Coordinate) -> list[_Coordinate]:
-        values = grid[rows, cols].astype(np.float64)
-        values[~np.isfinite(values)] = 0
-        a, b, c, d = values
-        terms = [np.broadcast_to(a, u.shape), np.broadcast_to(-goal, u.shape)]
-        for weight, value in ((u, b), (u, -a), (v, c), (v, -a)):
-            terms.extend(_two_product(weight, value))
-        for weight in uv:
-            for value in (a, -b, -c, d):
-                terms.extend(_two_product(weight, value))
-        return _pull_expansion(terms)
-
-    x, y = residual(maps[0], target[0]), residual(maps[1], target[1])
+    x, y = _pull_residual_expansion_2d(maps, rows, cols, u, v, target)
     error = np.hypot(np.sum(x, axis=0)[8], np.sum(y, axis=0)[8])
     accepted = error == 0
     other = np.zeros_like(accepted)
@@ -1131,7 +1145,7 @@ def _verify_pull_zero_2d(
             [part[:4, retry] for part in y],
             np.stack((left[retry] != width - 2, top[retry] != height - 2)),
         )
-    return accepted, other
+    return accepted, other, error
 
 
 def _pull_zero_attainable_2d(
@@ -1250,7 +1264,7 @@ def _pull_cell_contains_target_2d(
     other = np.zeros_like(accepted)
     verify = ~convex & exact
     if verify.any():
-        accepted[verify], other[verify] = _verify_pull_zero_2d(
+        accepted[verify], other[verify], _ = _verify_pull_zero_2d(
             (map_x, map_y),
             left[verify],
             top[verify],
@@ -1278,7 +1292,67 @@ def _pull_cell_contains_target_2d(
             right_edge[local],
             bottom_edge[local],
         )
-    return accepted, other
+    # A floor-selected cell may miss a solution off the shared edge of its
+    # neighbor. A finite query can still request a regular joint trial there.
+    seam = ((x == np.floor(x)) & (x > 0) & (x < width - 1)) | ((y == np.floor(y)) & (y > 0) & (y < height - 1))
+    return accepted, other | (~accepted & exact & seam)
+
+
+def _pull_convergence_2d(
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    point: _Point2D,
+    shift: _Point2D,
+    target: _Point2D,
+    inside: NDArray[np.bool_],
+    error: _Coordinate,
+    scale: _Coordinate,
+    trial_cells: NDArray[np.intp] | None,
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Check the residual and membership before freezing any ordinary iterate."""
+    height, width = maps[0].shape
+    x, y = point
+    limit = np.float32(1e-3)
+    done = inside & (error <= limit)
+    exact = error == 0
+    other = np.zeros_like(done)
+    # Three lerps with fractions in [-0.5, 1.5] can lose a component or
+    # introduce a spurious residual. The bound selects rows for recomputation
+    # on either side of the limit. It never relaxes the convergence test.
+    bound = 64 * np.finfo(np.float64).eps * (scale + np.abs(target[0]) + np.abs(target[1]))
+    uncertain = inside & np.isfinite(error) & (np.abs(error - limit) <= bound)
+    if uncertain.any():
+        u, v = x[uncertain], y[uncertain]
+        i = np.clip(np.floor(u).astype(np.intp), 0, width - 2)
+        j = np.clip(np.floor(v).astype(np.intp), 0, height - 2)
+        ex, ey = _pull_residual_expansion_2d(
+            maps,
+            np.stack((j, j, j + 1, j + 1)),
+            np.stack((i, i + 1, i, i + 1)),
+            u - i,
+            v - j,
+            (target[0][uncertain], target[1][uncertain]),
+        )
+        actual = np.hypot(np.sum(ex, axis=0), np.sum(ey, axis=0))
+        other[uncertain] = done[uncertain] & (actual > limit)
+        done[uncertain] = actual <= limit
+        exact[uncertain] |= actual == 0
+
+    # An exact interior integer hit is the sample itself. An interpolated
+    # zero can hide an exit or a different branch of a folded cell.
+    check = done & (
+        ~exact | (x != np.floor(x)) | (y != np.floor(y)) | (x < 1) | (x >= width - 2) | (y < 1) | (y >= height - 2)
+    )
+    if check.any():
+        done[check], other[check] = _pull_cell_contains_target_2d(
+            *maps,
+            x[check],
+            y[check],
+            (target[0][check], target[1][check]),
+            exact[check],
+            None if trial_cells is None else trial_cells[:, check],
+            (shift[0][check], shift[1][check]),
+        )
+    return done, other
 
 
 _PullBounds = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
@@ -1516,8 +1590,8 @@ def _pull_cell_root_2d(
     low: _Coordinate,
     high: _Coordinate,
     signed_det: _HighLow,
-) -> tuple[_HighLow, NDArray[np.bool_]]:
-    """Solve first*(1-t)² + mixed*t*(1-t) + last*t² = 0, retaining the division correction."""
+) -> tuple[_Coordinate, NDArray[np.bool_]]:
+    """Solve first*(1-t)² + mixed*t*(1-t) + last*t² = 0 for t in the normalized cell."""
     first, mixed, last = coefficients
     # Solve for the ratio n/d = t/(1-t) using the larger of det ± mixed.
     # An exact side gives a zero weight even when the other coordinate is inexact.
@@ -1536,7 +1610,7 @@ def _pull_cell_root_2d(
     denominator = _subtract_parts(n, (-d[0], -d[1]))
     root = np.divide(numerator[0], denominator[0], out=np.full_like(low, np.nan), where=inside)
     error, _ = _subtract_parts(numerator, _multiply_parts((root, zero), denominator))
-    return _two_sum(root, error / denominator[0]), inside
+    return root + error / denominator[0], inside
 
 
 def _pull_cell_trial_2d(
@@ -1547,7 +1621,7 @@ def _pull_cell_trial_2d(
     target: _Point2D,
     origin: _Point2D,
     rejected: _Point2D | None = None,
-) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
+) -> tuple[_Coordinate, _Coordinate, NDArray[np.int8]]:
     """Choose a representable shift from the two paired roots of a complete cell."""
     height, width = map_x.shape
     x0, x1 = -0.5 * (left == 0), 1 + 0.5 * (left == width - 2)
@@ -1567,63 +1641,44 @@ def _pull_cell_trial_2d(
     remainder, _ = _subtract_parts(discriminant, _multiply_parts(approximate, approximate))
     correction = remainder / (2 * det)
 
-    def trial(signed_det: _HighLow) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_], _Point2D]:
+    def trial(signed_det: _HighLow) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
         u, inside_x = _pull_cell_root_2d(horizontal, x0, x1, signed_det)
         v, inside_y = _pull_cell_root_2d(vertical, y0, y1, signed_det)
         # A valid ratio can round onto an open edge during division or when adding the origin.
-        dx = (left - origin[0]) + u[0]
-        dy = (top - origin[1]) + v[0]
+        dx = (left - origin[0]) + u
+        dy = (top - origin[1]) + v
         keep = stable & inside_x & inside_y & _inside_pull_map_2d(origin, (dx, dy), map_x.shape)
         if rejected is not None:
             # A mathematically distinct root can round back to the very point
             # whose precise residual failed. Exclude it before ranking either pair.
             keep &= (origin[0] + dx != rejected[0]) | (origin[1] + dy != rejected[1])
-        # Keep the low parts lost in division, shifting and adding the start.
-        du = (u[0] - ((origin[0] + dx) - left)) + u[1]
-        dv = (v[0] - ((origin[1] + dy) - top)) + v[1]
-        return dx, dy, keep, (du, dv)
+        return dx, dy, keep
 
-    dx, dy, keep, loss = trial((det, correction))
-    other_x, other_y, other, other_loss = trial((-det, -correction))
-    use = other & ~keep
-    both = keep & other
-    if both.any():
-        # A folded cell can have two roots but only one provable neighborhood after
-        # rounding. Rank them before spending the last evaluation. An exact hit can
-        # still settle on a seam without this proof, so ties keep the original order.
-        cells = np.stack((left[both], top[both]))
-        goal = target[0][both], target[1][both]
-        exact = np.zeros_like(goal[0], dtype=bool)
-        starts = origin[0][both], origin[1][both]
-
-        def rank(sx: _Coordinate, sy: _Coordinate, lost: _Point2D) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
-            x, y = starts[0] + sx[both], starts[1] + sy[both]
-            proven, _ = _pull_cell_contains_target_2d(map_x, map_y, x, y, goal, exact, cells, (sx[both], sy[both]))
-            # Compare the effect of root rounding even on the first lookup at
-            # evaluation 11. The constant cancels in the bilinear difference.
-            du, dv = lost[0][both], lost[1][both]
-            duv = (x - cells[0]) * dv + (y - cells[1]) * du + du * dv
-
-            def change(grid: NDArray[np.float32]) -> _Coordinate:
-                col, row = cells
-                a = grid[row, col].astype(np.float64)
-                b = grid[row, col + 1].astype(np.float64)
-                c = grid[row + 1, col].astype(np.float64)
-                d = grid[row + 1, col + 1].astype(np.float64)
-                return (b - a) * du + (c - a) * dv + ((d - c) - (b - a)) * duv
-
-            proven &= np.hypot(change(map_x), change(map_y)) <= np.float32(1e-3)
-            # Prefer an equally proven shift that still lies inside after field storage.
-            # Only the next ordinary float64 evaluation decides acceptance.
-            stored = sx[both].astype(np.float32), sy[both].astype(np.float32)
-            return proven, _inside_pull_map_2d(starts, stored, map_x.shape)
-
-        proven, stored = rank(dx, dy, loss)
-        other_proven, other_stored = rank(other_x, other_y, other_loss)
-        use[both] = other_proven & (~proven | (~stored & other_stored))
-
+    dx, dy, keep = trial((det, correction))
+    other_x, other_y, other = trial((-det, -correction))
+    # A target can have two roots in a cell and more in adjacent cells.
+    # Compare their represented shifts before spending the next evaluation.
+    pairs, indices = np.nonzero(np.stack((keep, other)))
+    scores = np.zeros((2, keep.size), dtype=np.int8)
+    if indices.size:
+        sx = np.stack((dx, other_x))[pairs, indices]
+        sy = np.stack((dy, other_y))[pairs, indices]
+        starts = origin[0][indices], origin[1][indices]
+        proven, _, error = _verify_pull_zero_2d(
+            (map_x, map_y),
+            left[indices],
+            top[indices],
+            (starts[0] + sx, starts[1] + sy),
+            (sx, sy),
+            (target[0][indices], target[1][indices]),
+        )
+        stored = _inside_pull_map_2d(starts, (sx.astype(np.float32), sy.astype(np.float32)), map_x.shape)
+        # A provisional trial can still pass the ordinary evaluation. Prefer
+        # a proven location, then storage inside the domain and an exact hit.
+        scores[pairs, indices] = 1 + proven + (proven & stored) + ((error == 0) & stored)
+    use = scores[1] > scores[0]
     dx[use], dy[use] = other_x[use], other_y[use]
-    return dx, dy, keep | other
+    return dx, dy, np.maximum(scores[0], scores[1])
 
 
 def _select_pull_trial_2d(
@@ -1643,17 +1698,21 @@ def _select_pull_trial_2d(
         levels.extend(_pull_tile_bounds_2d(*maps))
     subset = target[0][indices], target[1][indices]
     selected = np.zeros_like(indices, dtype=bool)
+    best = np.zeros_like(indices, dtype=np.int8)
     cells = np.full((2, search.size), -1, dtype=np.intp)
     for rows, top, left in _pull_cell_candidates_2d(levels, subset, maps[0].shape, selected):
         points = indices[rows]
         starts = origin[0][points], origin[1][points]
         skip = None if rejected is None else (rejected[0][points], rejected[1][points])
-        dx, dy, keep = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]), starts, skip)
+        dx, dy, score = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]), starts, skip)
+        # The same point can occur more than once in one tile batch.
+        np.maximum.at(best, rows, score)
+        keep = (score > 0) & (score == best[rows])
         chosen = points[keep]
         trial[0][chosen], trial[1][chosen] = dx[keep], dy[keep]
         cells[0, chosen], cells[1, chosen] = left[keep], top[keep]
-        selected[rows[keep]] = True
-    return indices[selected], cells if selected.any() else None
+        selected[rows[keep]] = score[keep] >= 3
+    return indices[best > 0], cells if best.any() else None
 
 
 def _project_pull_probe_2d(origin: _Point2D, shift: _Point2D, point: _Point2D, shape: tuple[int, int]) -> None:
@@ -1709,34 +1768,20 @@ def _newton_inverse_pull_map_2d(
                 dx, dy = dx[inside], dy[inside]
                 inside = inside[inside]
 
-        px, py, xx, xy, yx, yy = _evaluate_pull_cells_2d(map_x, map_y, x, y)
+        px, py, xx, xy, yx, yy, scale = _evaluate_pull_cells_2d(map_x, map_y, x, y)
         tx, ty = target[0][active], target[1][active]
         rx, ry = tx - px, ty - py
         error = np.hypot(rx, ry)
-        done = inside & (error <= np.float32(1e-3))
-        # At an interior integer center a zero is the sample itself. Interpolated
-        # values can round to the target even when there is no preimage.
-        check = done & (
-            (error != 0)
-            | (x != np.floor(x))
-            | (y != np.floor(y))
-            | (x < 1)
-            | (x >= width - 2)
-            | (y < 1)
-            | (y >= height - 2)
+        done, other = _pull_convergence_2d(
+            (map_x, map_y),
+            (x, y),
+            (dx, dy),
+            (tx, ty),
+            inside,
+            error,
+            scale,
+            trial_cells,
         )
-        other = np.zeros_like(done)
-        if check.any():
-            done[check], other[check] = _pull_cell_contains_target_2d(
-                map_x,
-                map_y,
-                x[check],
-                y[check],
-                (tx[check], ty[check]),
-                error[check] == 0,
-                None if trial_cells is None else trial_cells[:, check],
-                (dx[check], dy[check]),
-            )
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
         retry = ~inside & (error == 0) & (x < width - 0.5) & (y < height - 0.5)
@@ -1754,8 +1799,8 @@ def _newton_inverse_pull_map_2d(
         if allow_edge_probe and remaining:
             # A finite value can have an unavailable derivative at a seam. Search a separate
             # complete cell without using that derivative or retrying a missing map value.
-            # A rounded zero with a proven different inverse has no useful
-            # Newton direction. Verify a joint proposal on the next evaluation.
+            # After a failed location or precision check, avoid proposing
+            # the same point again. Confirm each proposal on the next evaluation.
             search = other | (step & (~moving | (remaining == 1)))
             rejected = (np.where(other, x, np.nan), np.where(other, y, np.nan)) if other.any() else None
             found, trial_cells = _select_pull_trial_2d(

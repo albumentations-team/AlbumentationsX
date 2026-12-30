@@ -1365,7 +1365,7 @@ def _large_residual_map(scale: float, delta: float, *, convex: bool, mixed: bool
 @pytest.mark.parametrize("convex", (False, True))
 @pytest.mark.parametrize("mixed", (False, True))
 @pytest.mark.parametrize("scale", (2.0**52, -(2.0**52)))
-@pytest.mark.parametrize("delta", (-(2**-8), 2**-10, 2**-8))
+@pytest.mark.parametrize("delta", (-(2**-8), -(2**-10), 2**-10, 2**-8))
 def test_subpixel_remap_inverse_cell_hidden_residual(
     scale: float,
     delta: float,
@@ -1381,7 +1381,7 @@ def test_subpixel_remap_inverse_cell_hidden_residual(
     got = _solve_xy(field, x, y, transpose=transpose)[5, 0]
     alternative = (0, -5) if convex else (1, -3.25)
     error = 0.75 * np.hypot(float(x[1, 0]) - 3.5, float(y[1, 0]))
-    if error <= 0.001:
+    if delta >= 0 and error <= 0.001:
         assert tuple(got) in ((-0.5, -3.5), alternative)
     else:
         np.testing.assert_array_equal(got, alternative)
@@ -1397,6 +1397,81 @@ def test_subpixel_remap_inverse_cell_hidden_residual_exact(scale: float, transpo
     field = np.full((*x.shape, 2), 0.5, dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[4, 0]
     np.testing.assert_array_equal(got, (0.5, -2.5))
+
+
+def _late_cancellation_map(scale: float, t: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[0, 0], [0.5, 0.5], [-0.5, -0.5], [0.5, 0.5], [1, 1], [0.5, 0.5], [1, 1]], np.float32)
+    y = np.array([[0, 3], [scale, t], [-scale, t], [-2 * scale, -2 * scale], [0, 1], [0, 1], [0, 1]], np.float32)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("orientation", (1, -1))
+@pytest.mark.parametrize("second", (False, True))
+@pytest.mark.parametrize("t", (2**-24, 2**-23))
+def test_subpixel_remap_inverse_cell_late_cancellation(
+    orientation: int, t: float, *, second: bool, transpose: bool
+) -> None:
+    # X=0 forces y=1.5 in the folded cell. The large terms cancel and
+    # Y=t*x there, so (0.5,1.5) reaches the target exactly on evaluation 12.
+    x, y = _late_cancellation_map(2.0**32, t)
+    if not second:
+        x[0] = 0.5
+    field = np.full((*x.shape, 2), (-1, orientation * t / 2), dtype=np.float32)
+    got = _solve_xy(field, x, orientation * y, transpose=transpose)[6, 0]
+    if second and got[1] == -6:
+        np.testing.assert_allclose(got[0], t / 6, atol=0, rtol=1e-6)
+    else:
+        np.testing.assert_array_equal(got, (0.5, -4.5))
+
+
+def _same_seam_map(t: float) -> tuple[np.ndarray, np.ndarray]:
+    x, y = _adjacent_seam_map(t)
+    x[2, :2], y[2, :2] = (0, 2), (-4, 2)
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("t", (-(2**-60), 0.0, 2**-60))
+@pytest.mark.parametrize("complete", (False, True))
+def test_subpixel_remap_inverse_cell_same_seam(t: float, *, complete: bool, transpose: bool) -> None:
+    # In the cell above row 3 the true y is 3-t/(8+t), which rounds to
+    # the same query as the initial estimate. Only that cell proves it for t>0.
+    x, y = _same_seam_map(t)
+    if complete:
+        x[4, :2], y[4, :2] = (0, 2), (4, 10)
+    field = np.full((*x.shape, 2), (1, 3), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[0, 0]
+    if t < 0 and not complete:
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, (0.5, 3))
+    if t > 0:
+        x[2, 1] = y[2, 1] = np.nan
+        assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[0, 0]).all()
+
+
+def _hidden_probe_map(scale: float, delta: float, *, overshoot: bool) -> tuple[np.ndarray, np.ndarray]:
+    x, y = _rejected_pair_map(scale, delta)
+    if overshoot:
+        x[4:] = (1, 2)
+        y[5, 1] = -3 * scale / 8
+    return x[:, ::-1].copy(), y[:, ::-1].copy()
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("overshoot", (False, True))
+@pytest.mark.parametrize("scale", (2.0**52, -(2.0**52)))
+@pytest.mark.parametrize("delta", (-(2**-8), -(2**-10), 2**-10, 2**-8))
+def test_subpixel_remap_inverse_cell_hidden_probe(
+    scale: float, delta: float, *, overshoot: bool, transpose: bool
+) -> None:
+    # Both starts probe (1.5,1.5), on the excluded edge with source
+    # error 3*abs(delta)/4. The regular root at (0,1.75) remains exact.
+    x, y = _hidden_probe_map(scale, delta, overshoot=overshoot)
+    field = np.full((*x.shape, 2), (-1, 3 * scale), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[5, 1]
+    np.testing.assert_array_equal(got, (-1, -3.25))
 
 
 def _two_root_map(*, late: bool = False) -> tuple[np.ndarray, np.ndarray]:
@@ -1716,8 +1791,20 @@ def test_subpixel_route_inverse_cell_shifted_seam(
 
 
 @pytest.mark.parametrize("tensor", (False, True))
-@pytest.mark.parametrize("dtype", (np.float16, np.float32))
-@pytest.mark.parametrize("case", ("late", "adjacent"))
+@pytest.mark.parametrize(
+    ("case", "dtype"),
+    (
+        ("late", np.float16),
+        ("late", np.float32),
+        ("adjacent", np.float16),
+        ("adjacent", np.float32),
+        ("same", np.float16),
+        ("same", np.float32),
+        ("cancel", np.float32),
+        ("closed", np.float32),
+        ("probe", np.float32),
+    ),
+)
 def test_subpixel_route_inverse_cell_shifted_pair(
     monkeypatch: pytest.MonkeyPatch,
     case: str,
@@ -1725,12 +1812,25 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     *,
     tensor: bool,
 ) -> None:
+    scale = 2.0**52
     if case == "late":
         x, y = _late_shift_bin_map(2**-60)
         row, col, offset, expected = 6, 1, (-1, 3), (-1, -4.25)
-    else:
+    elif case == "adjacent":
         x, y = _adjacent_seam_map(2**-60)
         row, col, offset, expected = 0, 0, (1, 3), (1, 2.5)
+    elif case == "same":
+        x, y = _same_seam_map(2**-60)
+        row, col, offset, expected = 0, 0, (1, 3), (0.5, 3)
+    elif case == "cancel":
+        x, y = _late_cancellation_map(2.0**32, 2**-24)
+        row, col, offset, expected = 6, 0, (-1, 2**-25), (0.5, -4.5)
+    elif case == "closed":
+        x, y = _large_residual_map(scale, -(2**-10), convex=True, mixed=False)
+        row, col, offset, expected = 5, 0, (-1, 3 * scale), (0, -5)
+    else:
+        x, y = _hidden_probe_map(scale, -(2**-8), overshoot=True)
+        row, col, offset, expected = 5, 1, (-1, 3 * scale), (-1, -3.25)
     compose = _fixed_piecewise(monkeypatch, x, y)
     image = np.arange(x.size, dtype=np.uint8).reshape((*x.shape, 1))
     field = np.full((*x.shape, 2), offset, dtype=dtype)

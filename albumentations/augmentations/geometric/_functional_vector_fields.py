@@ -1304,22 +1304,23 @@ def _pull_convergence_2d(
     shift: _Point2D,
     target: _Point2D,
     inside: NDArray[np.bool_],
-    error: _Coordinate,
+    residual: _Point2D,
     scale: _Coordinate,
     trial_cells: NDArray[np.intp] | None,
-) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
-    """Check the residual and membership before freezing any ordinary iterate."""
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_], _Coordinate]:
+    """Refine the residual in place for both membership and the next Newton step, including probes."""
     height, width = maps[0].shape
     x, y = point
     limit = np.float32(1e-3)
-    done = inside & (error <= limit)
-    exact = error == 0
-    other = np.zeros_like(done)
-    # Three lerps with fractions in [-0.5, 1.5] can lose a component or
-    # introduce a spurious residual. The bound selects rows for recomputation
-    # on either side of the limit. It never relaxes the convergence test.
+    rx, ry = residual
+    error = np.hypot(rx, ry)
+    rounded_zero = error == 0
+    # Zero and the convergence limit are separate decision boundaries. A
+    # cancelled component matters even well below the limit if it changes
+    # the membership proof or prevents a boundary probe from moving.
     bound = 64 * np.finfo(np.float64).eps * (scale + np.abs(target[0]) + np.abs(target[1]))
-    uncertain = inside & np.isfinite(error) & (np.abs(error - limit) <= bound)
+    uncertain = np.isfinite(error) & ((np.abs(error - limit) <= bound) | ((error <= bound) & (~rounded_zero | ~inside)))
+    suspect_hit = rounded_zero | (uncertain & (error <= limit))
     if uncertain.any():
         u, v = x[uncertain], y[uncertain]
         i = np.clip(np.floor(u).astype(np.intp), 0, width - 2)
@@ -1332,15 +1333,19 @@ def _pull_convergence_2d(
             v - j,
             (target[0][uncertain], target[1][uncertain]),
         )
-        actual = np.hypot(np.sum(ex, axis=0), np.sum(ey, axis=0))
-        other[uncertain] = done[uncertain] & (actual > limit)
-        done[uncertain] = actual <= limit
-        exact[uncertain] |= actual == 0
+        rx[uncertain] = -np.sum(ex, axis=0)
+        ry[uncertain] = -np.sum(ey, axis=0)
+        error[uncertain] = np.hypot(rx[uncertain], ry[uncertain])
 
+    done = inside & (error <= limit)
+    other = np.zeros_like(done)
+    # A rounded zero on a fold still needs its location proof even when
+    # the refined residual is small but nonzero.
+    check_zero = rounded_zero | (error == 0)
     # An exact interior integer hit is the sample itself. An interpolated
     # zero can hide an exit or a different branch of a folded cell.
     check = done & (
-        ~exact | (x != np.floor(x)) | (y != np.floor(y)) | (x < 1) | (x >= width - 2) | (y < 1) | (y >= height - 2)
+        ~check_zero | (x != np.floor(x)) | (y != np.floor(y)) | (x < 1) | (x >= width - 2) | (y < 1) | (y >= height - 2)
     )
     if check.any():
         done[check], other[check] = _pull_cell_contains_target_2d(
@@ -1348,11 +1353,14 @@ def _pull_convergence_2d(
             x[check],
             y[check],
             (target[0][check], target[1][check]),
-            exact[check],
+            check_zero[check],
             None if trial_cells is None else trial_cells[:, check],
             (shift[0][check], shift[1][check]),
         )
-    return done, other
+    # A rejected rounded hit has no reliable ordinary direction. An
+    # independently located trial can still be verified at the next step.
+    other |= ~done & suspect_hit & (inside | (error > 0))
+    return done, other, error
 
 
 _PullBounds = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
@@ -1648,10 +1656,6 @@ def _pull_cell_trial_2d(
         dx = (left - origin[0]) + u
         dy = (top - origin[1]) + v
         keep = stable & inside_x & inside_y & _inside_pull_map_2d(origin, (dx, dy), map_x.shape)
-        if rejected is not None:
-            # A mathematically distinct root can round back to the very point
-            # whose precise residual failed. Exclude it before ranking either pair.
-            keep &= (origin[0] + dx != rejected[0]) | (origin[1] + dy != rejected[1])
         return dx, dy, keep
 
     dx, dy, keep = trial((det, correction))
@@ -1675,7 +1679,13 @@ def _pull_cell_trial_2d(
         stored = _inside_pull_map_2d(starts, (sx.astype(np.float32), sy.astype(np.float32)), map_x.shape)
         # A provisional trial can still pass the ordinary evaluation. Prefer
         # a proven location, then storage inside the domain and an exact hit.
-        scores[pairs, indices] = 1 + proven + (proven & stored) + ((error == 0) & stored)
+        rank = 1 + proven + (proven & stored) + ((error == 0) & stored)
+        if rejected is not None:
+            # The same coordinates can have a valid proof in the complete
+            # cell next to a failed seam. Never repeat an unproven point.
+            repeated = (starts[0] + sx == rejected[0][indices]) & (starts[1] + sy == rejected[1][indices])
+            rank[repeated & ~proven] = 0
+        scores[pairs, indices] = rank
     use = scores[1] > scores[0]
     dx[use], dy[use] = other_x[use], other_y[use]
     return dx, dy, np.maximum(scores[0], scores[1])
@@ -1771,14 +1781,13 @@ def _newton_inverse_pull_map_2d(
         px, py, xx, xy, yx, yy, scale = _evaluate_pull_cells_2d(map_x, map_y, x, y)
         tx, ty = target[0][active], target[1][active]
         rx, ry = tx - px, ty - py
-        error = np.hypot(rx, ry)
-        done, other = _pull_convergence_2d(
+        done, other, error = _pull_convergence_2d(
             (map_x, map_y),
             (x, y),
             (dx, dy),
             (tx, ty),
             inside,
-            error,
+            (rx, ry),
             scale,
             trial_cells,
         )

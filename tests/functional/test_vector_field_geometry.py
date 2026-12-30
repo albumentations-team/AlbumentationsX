@@ -489,7 +489,10 @@ def test_subpixel_remap_last_center(transpose: bool, local_identity: bool) -> No
             assert np.isnan(result[2, 7]).all()
 
 
-def test_subpixel_remap_translation_requires_exact_map_and_support() -> None:
+def test_subpixel_remap_translation_requires_exact_map_and_support(mocker: MockerFixture) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    jacobian = mocker.spy(fields, "_pull_jacobian_2d")
     y, x = np.mgrid[:5, :8].astype(np.float32)
     x += 1
     y -= 1
@@ -502,11 +505,13 @@ def test_subpixel_remap_translation_requires_exact_map_and_support() -> None:
     expected[1:, :-1] = field[:-1, 1:]
     expected[2, 1] = expected[4, 3] = expected[3, 4] = np.nan
     np.testing.assert_array_equal(_solve_xy(field, x, y), expected)
+    jacobian.assert_not_called()
 
     # A change away from the first row and column changes the slope of the inverse segment.
     x[2, 2] += 0.125
     got = _solve_xy(field, x, y)
     np.testing.assert_allclose(got[2, 2], (0.25 / 0.875, 0), rtol=0, atol=1e-6)
+    jacobian.assert_called_once()
 
 
 @pytest.mark.parametrize("transpose", (False, True))
@@ -2297,6 +2302,27 @@ def _checked_displacement(result: np.ndarray | torch.Tensor, source: np.ndarray 
         assert result.device.type == "cpu"
         return np.moveaxis(result.numpy(), 0, -1)
     return result
+
+
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+def test_subpixel_route_translation_fractional(monkeypatch: pytest.MonkeyPatch, dtype: type[np.generic]) -> None:
+    y, x = np.mgrid[:5, :8].astype(np.float32)
+    compose = _fixed_piecewise(monkeypatch, x + 0.25, y + 0.25)
+    field = np.full((5, 16, 2), (0.5, -0.25), dtype=dtype)[:, ::2]
+    field[0, 0, 0] = -0.5
+    field[1:3, 2:4] = np.nan
+    field.flags.writeable = False
+    before = field.copy()
+
+    got = compose(image=np.zeros((5, 8, 1), np.uint8), displacement=field)["displacement"]
+
+    expected = np.full_like(field, (0.5, -0.25))
+    expected[0, 0, 0] = -0.0625  # The first sample has weight 9/16.
+    expected[1, 2] = np.nan  # All four source vectors are missing.
+    expected[:, -1] = np.nan  # The endpoint is on the excluded right edge.
+    np.testing.assert_array_equal(got, expected, strict=True)
+    np.testing.assert_array_equal(field, before)
+    assert not np.shares_memory(got, field)
 
 
 @pytest.mark.parametrize("tensor", (False, True))

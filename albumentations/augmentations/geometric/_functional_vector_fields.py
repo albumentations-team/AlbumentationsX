@@ -2393,11 +2393,7 @@ def _push_displacements_through_pull_map_2d(
         return sampled
 
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        xx, xy, yx, yy = _pull_jacobian_2d(map_x, map_y)
-        determinant = xx * yy - xy * yx
-        supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-
-        # On an exact translation P(o + d) - P(o) = d throughout every extended cell.
+        # An exact translation has unit determinant and P(o + d) - P(o) = d in every extended cell.
         # Keep the source support and both endpoint bounds. A model can still resolve real exits.
         height, width = map_x.shape
         x = np.arange(width, dtype=np.float64)[None, :]
@@ -2407,6 +2403,10 @@ def _push_displacements_through_pull_map_2d(
             supported &= _inside_pull_map_2d((x, y), displacement, map_x.shape)
             sampled[~supported] = np.nan
             return sampled
+
+        xx, xy, yx, yy = _pull_jacobian_2d(map_x, map_y)
+        determinant = xx * yy - xy * yx
+        supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
 
         # Bound the per-point arrays and share the lazily built tile bounds across blocks.
         row_indices, col_indices = np.nonzero(supported)

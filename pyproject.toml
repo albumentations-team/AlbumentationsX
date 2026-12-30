@@ -358,7 +358,6 @@ lint.per-file-ignores."tests/*" = [
   "D417",
   "E501",
   "ERA001",
-  "F811",
   "INP001",
   "N802",
   "N803",
@@ -466,8 +465,10 @@ formatter-cmds = [ "ruff check --exit-zero --fix $file", "ruff format $file" ]
 [tool.pytest.ini_options]
 minversion = "9.0"
 testpaths = ["tests"]
-# A hung test prints every thread stack instead of running silently into the CI job limit.
+# A hung test prints every thread stack and exits its process, so xdist fails the run with the test name
+# instead of running silently into the CI job limit.
 faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]

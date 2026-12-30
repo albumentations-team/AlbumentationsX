@@ -1007,48 +1007,63 @@ def _inside_pull_quad_2d(
 
 
 def _inside_local_pull_quad_2d(
-    corners: _Point2D,
-    original_sides: _Coordinate,
-    turns: _Coordinate,
-    position: _Point2D,
-    extent: _Point2D,
-    right_edge: NDArray[np.bool_],
-    bottom_edge: NDArray[np.bool_],
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    left: NDArray[np.intp],
+    top: NDArray[np.intp],
+    point: _Point2D,
+    target: _Point2D,
 ) -> NDArray[np.bool_]:
-    """Test the target against a regular subrectangle of a folded or pinched cell."""
-    width, height = extent
-    u, v = position[0] / width, position[1] / height
-    # On the unit square the determinant is affine. Each turn is its value at
-    # the end of that side, starting at the top right. Limit the change over
-    # the smaller rectangle to half the determinant magnitude at the query.
-    slope_u, slope_v = turns[0] - turns[3], turns[2] - turns[3]
-    determinant = turns[3] + u * slope_u + v * slope_v
-    stable = np.abs(determinant) > np.float32(1e-8) * width * height
-    radius = np.abs(determinant) / (2 * (np.abs(slope_u) + np.abs(slope_v)))
-    u0, u1 = np.maximum(0, u - radius), np.minimum(1, u + radius)
-    v0, v1 = np.maximum(0, v - radius), np.minimum(1, v + radius)
-    horizontal = np.stack((u0, u1, u1, u0))
-    vertical = np.stack((v0, v0, v1, v1))
+    """Prove membership on a regular subrectangle of a folded or pinched cell."""
+    rows = np.stack((top, top, top + 1, top + 1))
+    cols = np.stack((left, left + 1, left, left + 1))
+    u, v = point[0] - left, point[1] - top
 
-    def restrict(values: _Coordinate) -> _Coordinate:
-        tl, tr, br, bl = values
-        upper = _interpolate_coordinate(tl, tr, horizontal)
-        lower = _interpolate_coordinate(bl, br, horizontal)
-        return _interpolate_coordinate(upper, lower, vertical)
+    # For P = a + B*u + C*v + D*u*v the Jacobian determinant is
+    # cross(B,C) + u*cross(B,B+D) + v*cross(C+D,C). Form each
+    # chord from the original samples. Rounded turns can erase the
+    # entire determinant when the query lies very close to a fold.
+    def chords(grid: NDArray[np.float32]) -> tuple[_Point2D, _Point2D]:
+        a, b, c, d = grid[rows, cols].astype(np.float64)
+        return (np.stack((b, b, d)), np.stack((-a, -a, -b))), (np.stack((c, d, c)), np.stack((-a, -c, -a)))
 
-    zero = np.zeros_like(u)
-    convex, local_turns, sides = _pull_quad_geometry_2d((restrict(corners[0]), restrict(corners[1])), (zero, zero))
-    # Shortening an edge preserves its supporting line. Rebuilding that line from
-    # two rounded points can put an included boundary and a true exit on the same side.
-    inherited = np.stack((v0 == 0, u1 == 1, v1 == 1, u0 == 0))
-    np.copyto(sides, original_sides, where=inherited)
-    inside = _inside_pull_quad_2d(
-        local_turns,
-        sides,
-        right_edge & (u1 == 1),
-        bottom_edge & (v1 == 1),
+    xx, xy = chords(maps[0])
+    yx, yy = chords(maps[1])
+    coefficients = _pull_expansion([x * y for x in xx for y in yy] + [-x * y for x in xy for y in yx])
+    terms = []
+    for constant, horizontal, vertical in coefficients:
+        terms.append(constant)
+        terms.extend(_two_product(u, horizontal))
+        terms.extend(_two_product(v, vertical))
+    determinant, tail = _sum_pull_products_2d(terms)
+    magnitude = np.abs(determinant)
+    limit = np.float32(1e-8)
+    stable = (magnitude > limit) | ((magnitude == limit) & (np.sign(determinant) * tail > 0))
+    _, slope_u, slope_v = np.sum(coefficients, axis=0)
+
+    def interval(t: _Coordinate, slope: _Coordinate, index: NDArray[np.intp], size: int) -> _Point2D:
+        # Bound the determinant change on each axis independently. Even
+        # rounding a radius up to the next coordinate costs at most twice
+        # that radius. Both axes together leave at least half the magnitude.
+        radius = np.divide(magnitude, 8 * np.abs(slope), out=np.full_like(t, 2), where=slope != 0)
+        return np.maximum(-0.5 * (index == 0), t - radius), np.minimum(1 + 0.5 * (index == size - 2), t + radius)
+
+    height, width = maps[0].shape
+    lo_x, hi_x = interval(u, slope_u, left, width)
+    lo_y, hi_y = interval(v, slope_v, top, height)
+    # Evaluate each supporting line over the full unit segment along
+    # its direction. Its sign is unchanged, even if the local radius
+    # rounds to zero. Opposite tests then require equality on that line.
+    zero, one = np.zeros_like(u), np.ones_like(u)
+    rx, ry = _pull_residual_expansion_2d(
+        maps,
+        rows,
+        cols,
+        np.stack((zero, hi_x, one, lo_x, one, hi_x, zero, lo_x)),
+        np.stack((lo_y, zero, hi_y, one, lo_y, one, hi_y, zero)),
+        target,
     )
-    return stable & convex & inside
+    sides = _pull_crosses_2d(rx, ry, [0, 1, 2, 3], [4, 5, 6, 7])
+    return stable & _inside_pull_quad_2d(determinant[None], np.sum(sides, axis=0), hi_x == 1.5, hi_y == 1.5)
 
 
 def _pull_zero_axis(
@@ -1148,6 +1163,21 @@ def _verify_pull_zero_2d(
     return accepted, other, error
 
 
+def _pull_crosses_2d(
+    x: list[_Coordinate],
+    y: list[_Coordinate],
+    start: list[int],
+    end: list[int],
+) -> list[_Coordinate]:
+    """Cross pairs of residual vectors before rounding their components."""
+    products: list[_Coordinate] = []
+    for px in x:
+        for py in y:
+            products.extend(_two_product(px[start], py[end]))
+            products.extend(_two_product(-px[end], py[start]))
+    return _pull_expansion(products)
+
+
 def _pull_zero_attainable_2d(
     x: list[_Coordinate],
     y: list[_Coordinate],
@@ -1158,12 +1188,7 @@ def _pull_zero_attainable_2d(
     # opposite residuals. Compute both pairs of end coefficients and the two
     # diagonals together. Retain cancellation through the discriminant sign.
     start, end = [0, 1, 1, 2, 0, 1], [3, 2, 0, 3, 2, 3]
-    products: list[_Coordinate] = []
-    for px in x:
-        for py in y:
-            products.extend(_two_product(px[start], py[end]))
-            products.extend(_two_product(-px[end], py[start]))
-    crosses = _pull_expansion(products)
+    crosses = _pull_crosses_2d(x, y, start, end)
     mixed = _pull_expansion([np.stack((c[4], -c[4])) for c in crosses] + [np.stack((c[5], c[5])) for c in crosses])
     sides = np.sum(crosses, axis=0)
     first, last = sides[[0, 2]], sides[[1, 3]]
@@ -1274,23 +1299,12 @@ def _pull_cell_contains_target_2d(
         )
     local = ~convex & ~exact & np.isfinite(turns).all(axis=0)
     if local.any():
-        x0 = left[local] - 0.5 * (left[local] == 0)
-        y0 = top[local] - 0.5 * (top[local] == 0)
-        span_x = left[local] + 1 + 0.5 * right_edge[local] - x0
-        span_y = top[local] + 1 + 0.5 * bottom_edge[local] - y0
-        # Restrict the residual polynomial around zero. Rounding a large mapped
-        # corner before subtracting the target can move an exact hit outside.
-        goal = target[0][local], target[1][local]
-        rx, ry = _pull_cell_residuals_2d(map_x, map_y, left[local], top[local], goal)
-        original_sides = _pull_cell_sides_2d(map_x, map_y, left[local], top[local], goal)
         accepted[local] = _inside_local_pull_quad_2d(
-            (rx[0], ry[0]),
-            original_sides[0],
-            turns[:, local],
-            (x[local] - x0, y[local] - y0),
-            (span_x, span_y),
-            right_edge[local],
-            bottom_edge[local],
+            (map_x, map_y),
+            left[local],
+            top[local],
+            (x[local], y[local]),
+            (target[0][local], target[1][local]),
         )
     # A floor-selected cell may miss a solution off the shared edge of its
     # neighbor. A finite query can still request a regular joint trial there.
@@ -1374,17 +1388,28 @@ def _pull_tile_bounds_2d(map_x: NDArray[np.float32], map_y: NDArray[np.float32])
         return op.reduceat(rows, np.arange(0, values.shape[1], 2), axis=1)
 
     def bounds(grid: NDArray[np.float32]) -> _Point2D:
-        # Only the outermost vertices move. A bilinear component takes its extrema at corners.
-        edge = grid.astype(np.float64)
-        edge[:, [0, -1]] += (edge[:, [0, -1]] - edge[:, [1, -2]]) / 2
-        edge[[0, -1]] += (edge[[0, -1]] - edge[[1, -2]]) / 2
+        # A bilinear component takes its extrema at corners. Extend only
+        # the perimeter, rounding outwards at each operation. At a corner
+        # the second extension can cancel the first almost completely.
+        outer, inner = [0, -1], [1, -2]
+        # Both products of the original float32 samples are exact in float64.
+        side = 1.5 * grid[:, outer].astype(np.float64) - 0.5 * grid[:, inner].astype(np.float64)
 
-        def limit(op: np.ufunc) -> _Coordinate:
+        def limit(op: np.ufunc, direction: float) -> _Coordinate:
+            edge = grid.astype(np.float64)
+            with np.errstate(under="ignore"):
+                # The second row enters with a negative weight, so use
+                # the opposite horizontal bound for its two ends.
+                edge[:, outer] = np.nextafter(side, direction)
+                opposite = edge[inner]
+                opposite[:, outer] = np.nextafter(side[inner], -direction)
+                delta = np.nextafter(edge[outer] - opposite, direction)
+                edge[outer] = np.nextafter(edge[outer] + delta * 0.5, direction)
             rows = op(edge[:-1], edge[1:])
             return reduce_tiles(op(rows[:, :-1], rows[:, 1:]), op)
 
         # A missing vertex must not hide a neighboring complete cell.
-        return limit(np.fmin), limit(np.fmax)
+        return limit(np.fmin, -np.inf), limit(np.fmax, np.inf)
 
     level = (*bounds(map_x), *bounds(map_y))
     levels = [level]

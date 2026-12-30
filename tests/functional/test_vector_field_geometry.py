@@ -1425,6 +1425,58 @@ def test_subpixel_remap_inverse_cell_late_cancellation(
         np.testing.assert_array_equal(got, (0.5, -4.5))
 
 
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("early", (False, True))
+@pytest.mark.parametrize("second", (False, True))
+@pytest.mark.parametrize("orientation", (1, -1))
+def test_subpixel_remap_inverse_cell_fractional_cancellation(
+    orientation: int, *, second: bool, early: bool, transpose: bool
+) -> None:
+    # At y=1.5, Y=3a*x. Unlike the midpoint, the represented inverse
+    # has a genuinely nonzero residual even after exact cancellation.
+    a = 2**-26
+    x, y = _late_cancellation_map(2.0**32, 3 * a)
+    if not second:
+        x[0] = 0.5
+    if early:
+        x[4] = 0.5
+    field = np.full((*x.shape, 2), (-1, orientation * a), dtype=np.float32)
+    got = _solve_xy(field, x, orientation * y, transpose=transpose)[6, 0]
+    if second and got[1] == -6:
+        np.testing.assert_array_equal(got, (np.float32(a / 3), -6))
+    else:
+        np.testing.assert_array_equal(got, (np.float32(1 / 3), -4.5))
+
+
+def _tile_corner_map(scale: float) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[scale, 1, 1], [3 * scale, 0, 0], [3 * scale, 0, 0]] + [[0, 4, 8]] * 4, np.float32)
+    y = np.broadcast_to(np.array([1, 3, 3, 1, 1, 0.5, 1], np.float32)[:, None], x.shape).copy()
+    return x, y
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("early", (False, True))
+@pytest.mark.parametrize("reflect", (False, True))
+@pytest.mark.parametrize("orientation", (1, -1))
+@pytest.mark.parametrize("goal", (-0.8125, -0.75, -0.6875))
+def test_subpixel_remap_inverse_cell_tile_corner(
+    goal: float, orientation: int, *, reflect: bool, early: bool, transpose: bool
+) -> None:
+    # Only y=-0.5 reaches zero. On that side X=1.5*x because
+    # 1.5*S - 0.5*(3*S) vanishes, including in the outer half-pixel.
+    x, y = _tile_corner_map(2.0**60)
+    if early:
+        y[4] = 0.5
+    if reflect:
+        x = x[:, ::-1].copy()
+    field = np.full((*x.shape, 2), (orientation * goal, -1), dtype=np.float32)
+    got = _solve_xy(field, orientation * x, y, transpose=transpose)[6, 2 if reflect else 0]
+    if goal < -0.75 or (reflect and goal == -0.75):
+        assert np.isnan(got).all()
+    else:
+        np.testing.assert_array_equal(got, (np.float32((-goal if reflect else goal) / 1.5), -6.5))
+
+
 def _same_seam_map(t: float) -> tuple[np.ndarray, np.ndarray]:
     x, y = _adjacent_seam_map(t)
     x[2, :2], y[2, :2] = (0, 2), (-4, 2)
@@ -1801,6 +1853,9 @@ def test_subpixel_route_inverse_cell_shifted_seam(
         ("same", np.float16),
         ("same", np.float32),
         ("cancel", np.float32),
+        ("third", np.float32),
+        ("corner", np.float16),
+        ("corner", np.float32),
         ("closed", np.float32),
         ("probe", np.float32),
     ),
@@ -1825,6 +1880,13 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     elif case == "cancel":
         x, y = _late_cancellation_map(2.0**32, 2**-24)
         row, col, offset, expected = 6, 0, (-1, 2**-25), (0.5, -4.5)
+    elif case == "third":
+        x, y = _late_cancellation_map(2.0**32, 3 * 2**-26)
+        x[0] = 0.5
+        row, col, offset, expected = 6, 0, (-1, 2**-26), (np.float32(1 / 3), -4.5)
+    elif case == "corner":
+        x, y = _tile_corner_map(2.0**60)
+        row, col, offset, expected = 6, 0, (-0.75, -1), (-0.5, -6.5)
     elif case == "closed":
         x, y = _large_residual_map(scale, -(2**-10), convex=True, mixed=False)
         row, col, offset, expected = 5, 0, (-1, 3 * scale), (0, -5)
@@ -1837,7 +1899,8 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
     result = compose(image=image, displacement=source)
     np.testing.assert_array_equal(_checked_displacement(result["displacement"], source)[row, col], expected)
-    assert result["image"][row, col, 0] == image[0, int(x[row, col]), 0]
+    source_y, source_x = int(y[row, col]), int(x[row, col])
+    assert result["image"][row, col, 0] == image[source_y, source_x, 0]
     volume = np.stack((image, image))
     lifted = np.empty((2, *x.shape, 3), dtype=dtype)
     lifted[0], lifted[1] = (*offset, 1), (*offset, -2)
@@ -1845,7 +1908,7 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     result = compose(volume=volume, displacement3d=source)
     got = _checked_displacement(result["displacement3d"], source)[:, row, col]
     np.testing.assert_array_equal(got, [(*expected, 1), (*expected, -2)])
-    lifted[0, 0, int(x[row, col])] = np.nan
+    lifted[0, source_y, source_x] = np.nan
     masked = _checked_displacement(compose(volume=volume, displacement3d=source)["displacement3d"], source)
     assert np.isnan(masked[0, row, col]).all()
     np.testing.assert_array_equal(masked[1, row, col], (*expected, -2))

@@ -1,5 +1,7 @@
+import asyncio
 import copy
 import json
+from contextvars import Context
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -427,6 +429,49 @@ def test_trace_consumes_the_same_rng_stream_as_normal_execution() -> None:
 
     np.testing.assert_array_equal(actual_first.data["image"], expected_first["image"])
     np.testing.assert_array_equal(actual_second["image"], expected_second["image"])
+
+
+@pytest.mark.parametrize("inherit", [True, False], ids=["inherited", "empty"])
+def test_expired_invocation_call_soon(inherit: bool) -> None:
+    """A helper queued by a trace observer starts after the traced call has returned."""
+    image = np.arange(768, dtype=np.uint8).reshape(16, 16, 3)
+
+    def build() -> A.Compose:
+        return A.Compose([A.RandomBrightnessContrast(p=1) for _ in range(2)], seed=137)
+
+    async def check() -> None:
+        pipeline, peer = build(), build()
+        helper = A.Sequential([A.RandomBrightnessContrast(p=1)], p=1)
+        paths: list[tuple[int, ...]] = []
+        completed: list[dict[str, Any]] = []
+        errors: list[Exception] = []
+
+        def run_helper() -> None:
+            try:
+                completed.append(helper(image=image.copy()))
+            except Exception as error:
+                errors.append(error)
+
+        def observe(record: A.TraceRecord) -> None:
+            paths.append(record.node_path)
+            if len(paths) == 1:
+                asyncio.get_running_loop().call_soon(run_helper, context=None if inherit else Context())
+
+        result = pipeline.run_with_trace(image=image, options=A.TraceOptions(observer=observe))
+        assert paths == [(0,), (1,), ()]
+        np.testing.assert_array_equal(result.data["image"], peer(image=image)["image"])
+        records = copy.deepcopy(_trace_record_values(result.records))
+        assert not completed
+        await asyncio.sleep(0)
+        if errors:
+            raise errors[0]
+        assert len(completed) == 1
+        assert_contract_values_equal(_trace_record_values(result.records), records)
+        differences = np.count_nonzero(pipeline(image=image)["image"] != peer(image=image)["image"])
+        assert_contract_values_equal(_trace_record_values(result.records), records)
+        assert (paths[3:], differences) == ([], 0)
+
+    asyncio.run(check())
 
 
 def test_trace_snapshots_include_all_synchronized_public_targets() -> None:

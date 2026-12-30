@@ -1065,6 +1065,67 @@ def test_subpixel_remap_inverse_cell_overlapping_rows(transpose: bool) -> None:
     np.testing.assert_array_equal(got, (58.5, 0))
 
 
+def _two_root_map(*, late: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    x = np.array([[-7 / 8, -5 / 8], [1 / 8, 3 / 8], [1, 2], [1, 2], [1, 2]], dtype=np.float32)
+    y = np.array([[0, -0.5], [0, 0.5], [1, 1], [1, 1], [0, 0]], dtype=np.float32)
+    if late:
+        # Newton alternates between rows 2 and 4 until the penultimate evaluation.
+        x[2:] = (1, 1), (0.5, 0.5), (1, 1)
+        y[2:] = (0, 1)
+    return x, y
+
+
+def _two_root_shift(epsilon: float) -> tuple[float, float]:
+    # X = 0 fixes v = 7/8 - u/4. The smaller root of u*(1.5-u) = 4*epsilon
+    # stays away from the open right edge even for a subpixel perturbation.
+    u = 8 * epsilon / (1.5 + np.sqrt(2.25 - 16 * epsilon))
+    return u, 7 / 8 - u / 4 - 4
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+@pytest.mark.parametrize("late", (False, True))
+@pytest.mark.parametrize("epsilon", (0.0, -(2**-60), 2**-60, 2**-54, 1 / 8))
+def test_subpixel_remap_inverse_cell_two_roots(epsilon: float, late: bool, transpose: bool) -> None:
+    x, y = _two_root_map(late=late)
+    field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[4, 0]
+    if epsilon == 1 / 8:
+        # Both preimages are regular and verifiable.
+        assert tuple(got) in ((0.5, -3.25), (1.0, -3.375))
+    else:
+        np.testing.assert_array_equal(got, np.array(_two_root_shift(epsilon), dtype=np.float32))
+    u, v = got.astype(np.float64) + (0, 4)
+    assert np.hypot(u / 4 + v - 7 / 8, u * (v - 0.5) - epsilon) <= 0.001
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_two_roots_shifted(transpose: bool) -> None:
+    x, y = _two_root_map()
+    x, y = x[:, [0, 0, 1]].copy(), y[:, [0, 0, 1]].copy()
+    x[2:] = (0.5, 1, 1.5)
+    # The first root fits locally but adding the origin rounds it to the excluded x=2.5.
+    epsilon = 2**-54
+    field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
+    got = _solve_xy(field, x, y, transpose=transpose)[4, 1]
+    np.testing.assert_array_equal(got, np.array(_two_root_shift(epsilon), dtype=np.float32))
+
+
+@pytest.mark.parametrize("transpose", (False, True))
+def test_subpixel_remap_inverse_cell_two_roots_support(transpose: bool) -> None:
+    x, y = _two_root_map()
+    # Along X = 0, the maximum Y is 9/64. There is no other cell with a positive Y at X = 0.
+    field = np.full((*x.shape, 2), (-1, 0.25), dtype=np.float32)
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[4, 0]).all()
+    field[:] = (-1, 2**-60)
+    field[0] = np.nan
+    assert np.isnan(_solve_xy(field, x, y, transpose=transpose)[4, 0]).all()
+
+    # At (0, 1) these centered derivatives put the initial step exactly at the fold.
+    x[2, 0], y[2, 0] = 9 / 8, 1.5
+    field[:] = (-1 / 8, 9 / 64)
+    np.testing.assert_array_equal(_solve_xy(field, x, y, transpose=transpose)[1, 0], (0.75, -5 / 16))
+
+
 def _fixed_piecewise(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, y: np.ndarray) -> A.Compose:
     transform = A.PiecewiseAffine(p=1)
     monkeypatch.setattr(
@@ -1073,6 +1134,16 @@ def _fixed_piecewise(monkeypatch: pytest.MonkeyPatch, x: np.ndarray, y: np.ndarr
         lambda *_args, **_kwargs: SampledParams(params={"map_x": x, "map_y": y}),
     )
     return A.Compose([transform], seed=137)
+
+
+def _checked_displacement(result: np.ndarray | torch.Tensor, source: np.ndarray | torch.Tensor) -> np.ndarray:
+    assert type(result) is type(source)
+    assert result.shape == source.shape
+    assert result.dtype == source.dtype
+    if isinstance(result, torch.Tensor):
+        assert result.device.type == "cpu"
+        return np.moveaxis(result.numpy(), 0, -1)
+    return result
 
 
 _CANCELLATION_CORNERS = {
@@ -1084,7 +1155,7 @@ _CANCELLATION_CORNERS = {
 
 @pytest.mark.parametrize(
     "case",
-    ("derivative", "shared", "edge", "plateau", "corner", "narrow", *_CANCELLATION_CORNERS),
+    ("derivative", "shared", "edge", "plateau", "corner", "narrow", "two_roots", *_CANCELLATION_CORNERS),
 )
 @pytest.mark.parametrize("dtype", (np.float16, np.float32))
 @pytest.mark.parametrize("tensor", (False, True))
@@ -1100,6 +1171,16 @@ def test_subpixel_route_inverse_cell_recovery(
         dx, shift = (9 / 16, 17 / 12) if shared else (5 / 8, 1.5)
         origin, offset, expected = (2, 2), (dx, 0), (shift, 0)
         source_rows, pixel, ramp = slice(2, 3), origin, 4
+    elif case == "two_roots":
+        # Keep the perturbation in the float32 map even for float16 fields.
+        x, y = _two_root_map()
+        tiny = 2**-60
+        y[:2, 0], y[2:4], y[4] = tiny, 2, 1
+        # Along X = 0 solve u*(1.5 - 4*tiny - u) = -4*tiny for the small root.
+        slope = 1.5 - 4 * tiny
+        u = -8 * tiny / (slope + np.sqrt(slope**2 + 16 * tiny))
+        origin, offset, expected = (4, 0), (-1, -1), (u, 7 / 8 - u / 4 - 4)
+        source_rows, pixel, ramp = slice(1, 2), origin, 16
     elif case in _CANCELLATION_CORNERS:
         x, y = _pinched_corner_map(*_CANCELLATION_CORNERS[case])
         origin, offset, expected = (0, 3), (-4, 1), (-3.5, -0.5)
@@ -1129,24 +1210,36 @@ def test_subpixel_route_inverse_cell_recovery(
     source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
     result = compose(volume=volume, displacement3d=source)
     np.testing.assert_array_equal(result["volume"][:, pixel[0], pixel[1], 0], (ramp, ramp))
-    got = result["displacement3d"]
-    assert type(got) is type(source)
-    assert got.shape == source.shape
-    assert got.dtype == source.dtype
-    if tensor:
-        assert got.device.type == "cpu"
-        got = np.moveaxis(got.numpy(), 0, -1)
+    got = _checked_displacement(result["displacement3d"], source)
     np.testing.assert_array_equal(field, original)
     stored = np.array(((*expected, 1), (*expected, -2)), dtype=dtype)
     np.testing.assert_array_equal(got[:, origin[0], origin[1]], stored)
 
     # Remove the contributing samples on just one plane. Both containers share the field's storage.
     field[0, source_rows, 4 if case in _CANCELLATION_CORNERS else slice(None)] = np.nan
-    masked = compose(volume=volume, displacement3d=source)["displacement3d"]
-    if tensor:
-        masked = np.moveaxis(masked.numpy(), 0, -1)
+    masked = _checked_displacement(compose(volume=volume, displacement3d=source)["displacement3d"], source)
     assert np.isnan(masked[0, origin[0], origin[1]]).all()
     np.testing.assert_array_equal(masked[1, origin[0], origin[1]], stored[1])
+
+
+@pytest.mark.parametrize("epsilon", (2**-60, 2**-54))
+@pytest.mark.parametrize("late", (False, True))
+@pytest.mark.parametrize("tensor", (False, True))
+def test_subpixel_route_inverse_cell_recovery_two_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    epsilon: float,
+    late: bool,
+    tensor: bool,
+) -> None:
+    x, y = _two_root_map(late=late)
+    compose = _fixed_piecewise(monkeypatch, x, y)
+    image = np.broadcast_to(np.array([0, 16], dtype=np.uint8), x.shape).copy()
+    field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
+    source = torch.from_numpy(np.moveaxis(field, -1, 0)) if tensor else field
+    result = compose(image=image, displacement=source)
+    assert result["image"][4, 0] == 16
+    got = _checked_displacement(result["displacement"], source)
+    np.testing.assert_array_equal(got[4, 0], np.array(_two_root_shift(epsilon), dtype=np.float32))
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:

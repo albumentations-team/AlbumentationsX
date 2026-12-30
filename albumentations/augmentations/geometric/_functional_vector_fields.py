@@ -1298,8 +1298,9 @@ def _pull_cell_trial_2d(
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     target: _Point2D,
+    origin: _Point2D,
 ) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
-    """Solve the paired quadratics in ratios of distances to the actual cell sides."""
+    """Choose a representable shift from the two paired roots of a complete cell."""
     height, width = map_x.shape
     x0, x1 = -0.5 * (left == 0), 1 + 0.5 * (left == width - 2)
     y0, y1 = -0.5 * (top == 0), 1 + 0.5 * (top == height - 2)
@@ -1318,16 +1319,35 @@ def _pull_cell_trial_2d(
     remainder, _ = _subtract_parts(discriminant, _multiply_parts(approximate, approximate))
     correction = remainder / (2 * det)
 
-    u, inside_x = _pull_cell_root_2d(horizontal, x0, x1, (det, correction))
-    v, inside_y = _pull_cell_root_2d(vertical, y0, y1, (det, correction))
-    inside = inside_x & inside_y
-    if (stable & ~inside).any():
-        other_u, other_x = _pull_cell_root_2d(horizontal, x0, x1, (-det, -correction))
-        other_v, other_y = _pull_cell_root_2d(vertical, y0, y1, (-det, -correction))
-        use = ~inside & other_x & other_y
-        u[use], v[use] = other_u[use], other_v[use]
-        inside |= use
-    return u, v, stable & inside
+    def trial(signed_det: _HighLow) -> tuple[_Coordinate, _Coordinate, NDArray[np.bool_]]:
+        u, inside_x = _pull_cell_root_2d(horizontal, x0, x1, signed_det)
+        v, inside_y = _pull_cell_root_2d(vertical, y0, y1, signed_det)
+        # A valid ratio can round onto an open edge during division or when adding the origin.
+        dx = (left - origin[0]) + u
+        dy = (top - origin[1]) + v
+        keep = stable & inside_x & inside_y & _inside_pull_map_2d(origin, (dx, dy), map_x.shape)
+        return dx, dy, keep
+
+    dx, dy, keep = trial((det, correction))
+    other_x, other_y, other = trial((-det, -correction))
+    use = other & ~keep
+    both = keep & other
+    if both.any():
+        # A folded cell can have two roots but only one provable neighborhood after
+        # rounding. Rank them before spending the last evaluation. An exact hit can
+        # still settle on a seam without this proof, so ties keep the original order.
+        cells = np.stack((left[both], top[both]))
+        goal = target[0][both], target[1][both]
+        exact = np.zeros_like(goal[0], dtype=bool)
+
+        def proven(sx: _Coordinate, sy: _Coordinate) -> NDArray[np.bool_]:
+            x, y = origin[0][both] + sx[both], origin[1][both] + sy[both]
+            return _pull_cell_contains_target_2d(map_x, map_y, x, y, goal, exact, cells)
+
+        use[both] = ~proven(dx, dy) & proven(other_x, other_y)
+
+    dx[use], dy[use] = other_x[use], other_y[use]
+    return dx, dy, keep | other
 
 
 def _select_pull_trial_2d(
@@ -1348,10 +1368,11 @@ def _select_pull_trial_2d(
     selected = np.zeros_like(indices, dtype=bool)
     cells = np.full((2, search.size), -1, dtype=np.intp)
     for rows, top, left in _pull_cell_candidates_2d(levels, subset, maps[0].shape, selected):
-        u, v, keep = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]))
-        chosen = indices[rows[keep]]
-        trial[0][chosen] = (left[keep] - origin[0][chosen]) + u[keep]
-        trial[1][chosen] = (top[keep] - origin[1][chosen]) + v[keep]
+        points = indices[rows]
+        starts = origin[0][points], origin[1][points]
+        dx, dy, keep = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]), starts)
+        chosen = points[keep]
+        trial[0][chosen], trial[1][chosen] = dx[keep], dy[keep]
         cells[0, chosen], cells[1, chosen] = left[keep], top[keep]
         selected[rows[keep]] = True
     return indices[selected], cells if selected.any() else None

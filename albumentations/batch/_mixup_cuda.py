@@ -69,6 +69,27 @@ def _mixup_kernel(
     tl.store(output + row * sample_size + index, mixed.to(output.dtype.element_ty), valid)
 
 
+# Triton chooses the interpreter or JIT when decorating the kernel. Only the JIT needs the driver.
+_USES_JIT = isinstance(_mixup_kernel, getattr(triton.runtime, "JITFunction", ()))
+
+
+def _missing_driver_dependency(error: RuntimeError | AssertionError) -> bool:
+    """Identify Triton's own discovery errors, even when a custom build hook uses the same message."""
+    tb = error.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    origin = (tb.tb_frame.f_globals.get("__name__"), tb.tb_frame.f_code.co_qualname)
+    if type(error) is RuntimeError and origin == ("triton.runtime.build", "_find_compiler"):
+        return str(error).startswith("Failed to find C compiler.")
+    return (
+        type(error) is AssertionError
+        and origin == ("triton.backends.nvidia.driver", "libcuda_dirs")
+        and str(error).partition("\n")[0] == "libcuda.so cannot found!"
+    )
+
+
 def mixup(
     values: Tensor,
     donors: Tensor,
@@ -79,13 +100,22 @@ def mixup(
     """Write the blend of every dense sample with its donor straight into the result.
 
     A donor outside [-batch_size, batch_size) trips a device-side assertion after the launch, like an out-of-range
-    gather, without synchronizing the host. Returns None if a Triton cache hook cancels the launch.
+    gather, without synchronizing the host. Returns None if driver prerequisites are missing or a cache hook
+    cancels the launch.
     """
-    output = torch.empty_like(values)
-    donors_valid = torch.ones(1, dtype=torch.int32, device=values.device)
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
     with torch.cuda.device(values.device):
+        if _USES_JIT:
+            # Triton caches successful initialization. A later call can retry after the environment is repaired.
+            try:
+                _ = triton.runtime.driver.active
+            except (RuntimeError, AssertionError) as error:
+                if _missing_driver_dependency(error):
+                    return None
+                raise
+        output = torch.empty_like(values)
+        donors_valid = torch.ones(1, dtype=torch.int32, device=values.device)
         launched = _mixup_kernel[(triton.cdiv(sample_size, BLOCK_SIZE), batch_size)](
             values,
             donors,

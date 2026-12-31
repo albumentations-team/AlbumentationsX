@@ -365,6 +365,7 @@ def test_fully_eroded_crop_always_overlaps_the_box(box: tuple[float, ...]) -> No
         ),
         A.GridDistortion(
             distort_range=(0.4, 0.4),
+            normalized=False,
             border_mode=0,
             interpolation=cv2.INTER_NEAREST,
             fill=(101, 102),

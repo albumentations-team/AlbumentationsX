@@ -49,6 +49,25 @@ class ProcessedMosaicItem(TypedDict):
     keypoints: NotRequired[np.ndarray | None]
 
 
+def donors_fitting_channels(donors: list[Any], image_channels: set[int], transform_name: str) -> list[Any]:
+    """Drop donors whose image cannot be pasted onto every image target, with a warning for each."""
+    fitting = []
+    for donor in donors:
+        image = donor.get("image") if isinstance(donor, dict) else None
+        channels = None if image is None else 1 if image.ndim == 2 else image.shape[-1]
+        # A donor without an image is judged by the caller; a grayscale donor broadcasts over one channel count.
+        if channels is None or image_channels <= {channels} or (channels == 1 and len(image_channels) == 1):
+            fitting.append(donor)
+        else:
+            warn(
+                f"{transform_name} skipped a donor whose image has {channels} channels, "
+                f"image targets have {sorted(image_channels)}.",
+                UserWarning,
+                stacklevel=4,
+            )
+    return fitting
+
+
 def copy_and_paste_blend(
     base_image: np.ndarray,
     overlay_image: np.ndarray,
@@ -58,7 +77,7 @@ def copy_and_paste_blend(
     inplace: bool = False,
 ) -> np.ndarray:
     """Copy overlay pixels onto the base image where mask > 0, at the given (y, x) offset.
-    Same shape as base_image; overlay and mask must match.
+    Overlay and mask must have the same height and width; a grayscale overlay may omit the channel axis.
 
     This function copies pixels from the overlay image to the base image only where
     the mask has non-zero values. The overlay is placed at the specified offset
@@ -82,6 +101,8 @@ def copy_and_paste_blend(
     paste = overlay_mask > 0
     if paste.ndim == 3 and paste.shape[-1] == 1:
         paste = paste[..., 0]
+    if overlay_image.ndim < base_image.ndim:  # a grayscale overlay may be (H, W)
+        overlay_image = overlay_image[..., np.newaxis]
     height, width = paste.shape[:2]
     region = blended_image[y_offset : y_offset + height, x_offset : x_offset + width]
 
@@ -800,7 +821,12 @@ def _preprocess_item_annotations(
         if field in item:
             temp_data[field] = item[field]
 
-    processor.preprocess(temp_data)
+    # With `frame_binding` the processor reads labels from the frames; a donor brings its own.
+    frame_labels, processor.label_data = processor.label_data, None
+    try:
+        processor.preprocess(temp_data)
+    finally:
+        processor.label_data = frame_labels
     return temp_data.get(data_key)
 
 
@@ -1167,7 +1193,8 @@ def assemble_mosaic_from_processed_cells(
     # Iterate and paste segments onto the pre-filled canvas
     for placement_coords, cell_data in processed_cells.items():
         if additional_image is not None:
-            segment = cell_data["additional_images"][additional_image]
+            # A donor has no frames of its own: its image goes into every frame.
+            segment = cell_data.get("additional_images", {}).get(additional_image, cell_data["image"])
         elif additional_mask is not None:
             segment = cell_data["additional_masks"][additional_mask]
         else:
@@ -1337,6 +1364,9 @@ def _remap_one_mosaic_cell_instance_ids(
         bbox_id_idx,
         kp_id_idx,
     )
+    # Without bbox IDs the mask rows are the instances, also those that have no keypoint.
+    if not need_bbox_remap and (masks := cell.get("masks")) is not None:
+        local_ids.update(range(len(masks)))
     local_to_global = {lid: global_next + idx for idx, lid in enumerate(sorted(local_ids))}
     next_global = global_next + len(local_to_global)
 

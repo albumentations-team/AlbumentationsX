@@ -2792,7 +2792,7 @@ class Compose(BaseCompose, HubMixin):
         state = FrameBinding(frames=[], sources=np.arange(len(data["images"])))
         for name, value in data.items():
             canonical = self._additional_targets.get(name, name)
-            if canonical == "masks":
+            if canonical == "masks" and value is not None:
                 state.rows[name] = RowIds(np.arange(len(value)))
             elif canonical == "images":
                 state.routes[name] = canonical
@@ -3753,14 +3753,18 @@ class Compose(BaseCompose, HubMixin):
         bbox_ids = data.pop(_BBOX_INSTANCE_ID, [])
 
         # When bboxes is bound, `bbox_ids` length is the surviving instance count (already rebased
-        # to range(N) by the resync hook). For masks-or-keypoints-only bindings (no bbox-driven
-        # filter exists), fall back to the unpack-time count.
+        # to range(N) by the resync hook). Without bboxes the mask stack holds one row per instance, pasted
+        # ones included; a packed `mask` keeps the unpack-time count.
         invocation_state = self._invocation_state()
-        n = (
-            len(bbox_ids)
-            if "bboxes" in binding
-            else (invocation_state.instance_count if instance_count is None else instance_count)
-        )
+        n: int | None
+        if "bboxes" in binding:
+            n = len(bbox_ids)
+        elif instance_count is not None:
+            n = instance_count
+        elif "masks" in binding:
+            n = len(data["masks"])
+        else:
+            n = invocation_state.instance_count
         if n is None:
             msg = "Instance binding must record its input count before repacking"
             raise RuntimeError(msg)

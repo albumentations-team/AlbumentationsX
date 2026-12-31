@@ -1320,6 +1320,8 @@ _HBB_ONE = 0x3F800000
 # still use exact bounds for the minimum decision.
 _HBB_FLOAT32_MARGIN = (2**-20, 2**-142)
 _HBB_FLOAT64_MARGIN = (2**-49, 2**-1071)
+_HBB_SIDE_FACTOR = 1 + 2**-49
+_HBB_AREA_FACTOR = 1 + 2**-48
 _HbbSpan = tuple[int, bool]  # supremum and whether it belongs to the cell
 _HbbLimits = tuple[_HbbSpan, _HbbSpan, _HbbSpan]
 _HbbRange = tuple[int, int]  # inclusive
@@ -2092,6 +2094,31 @@ def _hbb_limits(limits: tuple[float, float, float], native: bool) -> _HbbLimits:
     return horizontal, vertical, _hbb_limit(area, shift * 2) if area else (0, False)
 
 
+def _hbb_cached_coco_pass(
+    x: _HbbAxis,
+    top: float,
+    bottom: float,
+    height: int,
+    limits: _HbbLimits,
+    required: tuple[bool, bool, bool],
+) -> bool:
+    """Try a feasible COCO height before maximizing a second axis for a repeated clipped width."""
+    span = x.bounds.get("C")
+    if span is None or (required[0] and span < limits[0]):
+        return False
+    if not (0 < top < bottom < 1 and isinstance(height, int) and 0 < height <= 1 << 24 and height & (height - 1) == 0):
+        return False
+    # FastTwoSum: bottom dominates top, so the reverse subtraction
+    # checks the exact residual. A difference on the 2**-24 grid below
+    # one fits float32. Power-of-two scaling preserves both the anchor
+    # and the size, and their sum reproduces the stored bottom exactly.
+    dy = bottom - top
+    if bottom - dy != top or not (dy * 2**24).is_integer():
+        return False
+    attained = int(dy * height * 2.0**151)
+    return (not required[1] or attained >= limits[1][0]) and (span[0] * attained, span[1]) >= limits[2]
+
+
 def _hbb_uncertain_row(
     coords: tuple[float, float, float, float],
     shape: tuple[int, int],
@@ -2109,6 +2136,8 @@ def _hbb_uncertain_row(
     x = axes.get(key)
     if x is None:
         x = axes[key] = _HbbAxis(key[0], key[1], key[2], clip, native)
+    elif required[2] and x.touches and _hbb_cached_coco_pass(x, coords[1], coords[3], shape[0], limits, required):
+        return True
     y = x
     if required[2] or (required[0] and required[1]):
         key_y = coords[1], coords[3], shape[0]
@@ -2150,6 +2179,8 @@ def _hbb_scalar_limits(limits: tuple[float, float, float]) -> tuple[float, float
     # NumPy 2 can round a Python operand to the scalar's precision,
     # erasing the screening margin. Keep integer thresholds exact.
     min_width, min_height, min_area = limits
+    if type(min_width) is type(min_height) is type(min_area) is float:
+        return limits
     return (
         min_width.item() if isinstance(min_width, np.generic) else min_width,
         min_height.item() if isinstance(min_height, np.generic) else min_height,
@@ -2184,7 +2215,8 @@ def _hbb_small_mask(
             return None
         want_x = width_px * (1 - 2**-50) < min_width
         want_y = height_px * (1 - 2**-50) < min_height
-        want_area = width_px * height_px * (1 - 2**-49) < min_area
+        area_px = width_px * height_px
+        want_area = area_px * (1 - 2**-49) < min_area
         # A float32 edge times a dimension of at most 29 bits is exact
         # in binary64. Test the exact sum if subtraction alone ties.
         # An unresolved area already needs both axes in the exact solver.
@@ -2193,7 +2225,20 @@ def _hbb_small_mask(
                 want_x = math.fsum((x1 * width, -x0 * width, -min_width)) < 0
             if want_y and height_px == min_height and height < 1 << 29:
                 want_y = math.fsum((y1 * height, -y0 * height, -min_height)) < 0
-        if not (want_x or want_y or want_area):
+        # As in the batch check, an interior high edge has room to
+        # absorb binary64 roundoff on the same normalized path.
+        if not (want_x or want_y or want_area) or (
+            want_area
+            and clip
+            and not native
+            and x1 < 1
+            and y1 < 1
+            and width <= 1 << 24
+            and height <= 1 << 24
+            and area_px >= min_area
+            and width_px >= min_width
+            and height_px >= min_height
+        ):
             keep[index] = True
             continue
         max_width = width_px + ((abs(x0) + abs(x1)) * factor + tiny) * width
@@ -2220,6 +2265,32 @@ def _hbb_axis_error(rows: np.ndarray, axis: int, size: int, clip: bool) -> float
     return (magnitude * factor + tiny) * size
 
 
+def _hbb_normalized_pending(
+    rows: np.ndarray, pending: np.ndarray, shape: tuple[int, int], limits: tuple[float, float, float]
+) -> np.ndarray:
+    """Remove strict passes on the normalized path from a clipped float32 batch."""
+    height, width = shape
+    min_width, min_height, min_area = limits
+    corners = rows[pending, :4]
+    # Both nextafter and the padding of subnormal scalar limits can
+    # underflow. Keep the screening arithmetic local to this context.
+    with np.errstate(under="ignore"):
+        # Move outward, leaving the clamped endpoints 0 and 1 fixed.
+        # Adjacent float32 values sum exactly in binary64.
+        neighbor = np.nextafter(corners, (0, 0, 1, 1), dtype=np.float32)
+        twice = np.add(corners, neighbor, dtype=float)
+        widths = (twice[:, 2] - twice[:, 0]) * (width * 0.5)
+        heights = (twice[:, 3] - twice[:, 1]) * (height * 0.5)
+        # A strict pass with room for arithmetic error works even with
+        # open midpoints. The exact solver handles ties and other paths.
+        proven = widths * heights > min_area * _HBB_AREA_FACTOR
+        if min_width:
+            proven &= widths > min_width * _HBB_SIDE_FACTOR
+        if min_height:
+            proven &= heights > min_height * _HBB_SIDE_FACTOR
+    return pending[~proven]
+
+
 def _hbb_minimum_mask(
     rows: np.ndarray,
     shape: tuple[int, int],
@@ -2228,6 +2299,7 @@ def _hbb_minimum_mask(
     keep: np.ndarray,
     *,
     check_floor: bool = False,
+    interior_highs: bool = False,
 ) -> bool:
     """Refine the guard mask for finite ordered HBBs, including apparent passes."""
     limits = _hbb_scalar_limits(limits)
@@ -2241,14 +2313,27 @@ def _hbb_minimum_mask(
         widths *= width
         heights *= height
         area = widths * heights
-        if check_floor and not ((widths > 0) & (area > 1.01e-7)).all():
-            return False
-        # The stored centers are feasible. Account for subtraction,
-        # dimension conversion, multiplication and, for area, the product.
+        # A positive float32 high edge below 1 can grow by at least
+        # 2**-26 of itself strictly inside its normalized cell. This
+        # covers binary64 roundoff on both sides and their product.
+        # Elsewhere allow for subtraction, scaling and the product.
+        side_factor = 1 if interior_highs else _HBB_SIDE_FACTOR
+        area_factor = 1 if interior_highs else _HBB_AREA_FACTOR
+        if check_floor:
+            least_width = widths.min()
+            least_area = area.min()
+            if not (least_width > 0 and least_area > 1.01e-7):
+                return False
+            if (
+                least_area >= min_area * area_factor
+                and least_width >= min_width * side_factor
+                and (not min_height or heights.min() >= min_height * side_factor)
+            ):
+                return True
         off = np.zeros(len(rows), dtype=bool)
-        check_width = widths < min_width * (1 + 2**-49) if min_width else off
-        check_height = heights < min_height * (1 + 2**-49) if min_height else off
-        check_area = area < min_area * (1 + 2**-48) if min_area else off
+        check_width = widths < min_width * side_factor if min_width else off
+        check_height = heights < min_height * side_factor if min_height else off
+        check_area = area < min_area * area_factor if min_area else off
         if min_width or min_area:
             widths += _hbb_axis_error(rows, 0, width, clip)
         if min_height or min_area:
@@ -2260,15 +2345,34 @@ def _hbb_minimum_mask(
         if min_area:
             keep &= widths * heights >= min_area
     pending = np.flatnonzero(keep & (check_width | check_height | check_area))
+    if pending.size:
+        _hbb_resolve_pending(rows, shape, limits, clip, keep, pending, (check_width, check_height, check_area))
+    return True
+
+
+def _hbb_resolve_pending(
+    rows: np.ndarray,
+    shape: tuple[int, int],
+    limits: tuple[float, float, float],
+    clip: bool,
+    keep: np.ndarray,
+    pending: np.ndarray,
+    checks: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    """Resolve only surviving rows whose stored coordinates did not prove all active minima."""
+    height, width = shape
+    check_width, check_height, check_area = checks
+    # Amortize the temporary arrays only across enough unresolved rows.
+    if pending.size >= 12 and clip and rows.dtype.itemsize == 4 and 0 < width <= 1 << 24 and 0 < height <= 1 << 24:
+        pending = _hbb_normalized_pending(rows, pending, shape, limits)
     if not pending.size:
-        return True
+        return
     native = rows.dtype.itemsize == 8
     exact = _hbb_limits(limits, native)
     axes: dict[tuple[float, float, int], _HbbAxis] = {}
     for i in pending.tolist():
-        checks = check_width[i], check_height[i], check_area[i]
-        keep[i] = _hbb_uncertain_row(rows[i, :4].tolist(), shape, exact, clip, native, checks, axes)
-    return True
+        required = check_width[i], check_height[i], check_area[i]
+        keep[i] = _hbb_uncertain_row(rows[i, :4].tolist(), shape, exact, clip, native, required, axes)
 
 
 def _hbb_supported(rows: np.ndarray) -> bool:
@@ -2335,14 +2439,16 @@ def _filter_hbb_with_mask(
         and max(shape) < 1 << 60
         and bboxes[:, 0].min() >= 0
         and bboxes[:, 1].min() >= 0
-        and bboxes[:, 2].max() <= 1
-        and bboxes[:, 3].max() <= 1
+        and (right_max := bboxes[:, 2].max()) <= 1
+        and (bottom_max := bboxes[:, 3].max()) <= 1
     ):
         # With positive ordered sides the four reductions prove all corners
         # are in the frame. The original area cannot overflow, so zero
         # visibility adds no constraint. Gather once, after all decisions.
-        keep_mask = np.ones(len(bboxes), dtype=bool)
-        if _hbb_minimum_mask(bboxes, shape, limits, True, keep_mask, check_floor=True):
+        keep_mask = np.empty(len(bboxes), dtype=bool)
+        keep_mask.fill(True)
+        interior_highs = bboxes.dtype.itemsize == 4 and right_max < 1 and bottom_max < 1 and max(shape) <= 1 << 24
+        if _hbb_minimum_mask(bboxes, shape, limits, True, keep_mask, check_floor=True, interior_highs=interior_highs):
             return _hbb_gather(bboxes, keep_mask)
     if clip_after_transform:
         clipped_bboxes = bboxes.copy()

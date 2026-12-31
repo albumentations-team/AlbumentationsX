@@ -6,7 +6,7 @@ from typing import Annotated, Any, ClassVar, Literal, cast
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric._border_copies import (
-    BorderCopyInstances,
+    BasePaddingBorderCopies,
     bbox_copy_id_stride,
     keypoint_copy_id_stride,
     translation,
@@ -236,7 +236,7 @@ class BaseCrop(DualTransform):
         return x_min, y_min, x_max, y_max
 
 
-class BaseCropAndPad(BorderCopyInstances, BaseCrop):
+class BaseCropAndPad(BasePaddingBorderCopies, BaseCrop):
     """Abstract base for crop+pad transforms (e.g. fixed size). Adds pad_if_needed,
     border_mode, fill, pad_position to BaseCrop. Subclasses define crop and pad logic.
 
@@ -557,11 +557,6 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
         if pad_params is not None:
             mask3d = cast("VolumeType", self._pad_batched_targets(mask3d, pad_params, self.fill_mask))
         return BaseCrop.apply_to_images(self, mask3d, crop_coords, **params)
-
-    def add_targets(self, additional_targets: dict[str, str]) -> None:
-        """Register additional targets and keep padding keypoint aliases independent of bound points."""
-        super().add_targets(additional_targets)
-        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
 
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         pad_params = params["pad_params"]

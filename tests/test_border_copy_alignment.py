@@ -1026,6 +1026,52 @@ def test_reflect101_padding_unchanged_extent(
     np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(("right", "expected"), [(4194304, [0]), (4194305, [0, 8388610, 8388610])])
+def test_reflect101_padding_large_window(transpose: bool, right: int, expected: list[int]) -> None:
+    # Both reflections land at 8388610. The smaller frame ends at 8388609.5, between adjacent float32 values.
+    image = np.zeros((2, 4194306), np.uint8)
+    padding = (0, 0, 0, right) if transpose else (0, 0, right, 0)
+    pipeline = A.Compose(
+        [A.Pad(padding=padding, border_mode=_REFLECT, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False),
+    )
+    result = pipeline(image=image.T if transpose else image, keypoints=np.zeros((1, 2), np.float32))
+    points = result["keypoints"]
+    assert points.dtype == np.float32
+    np.testing.assert_array_equal(points, [[0, x] if transpose else [x, 0] for x in expected])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_reflect101_padding_large_subwindow(dtype: type[np.floating]) -> None:
+    # The copies of tag 22 at 8388608 and 8388612 lie just beyond opposite sides of the crop.
+    rows = np.array([[0, 0, 0, 0, 1, 11], [2, 0, 0, 0, 1, 22]], dtype)
+    result = fgeometric.pad_keypoints(
+        rows, 0, 0, 0, 4194306, _REFLECT, (2, 4194306), visible_window=(8388609, 0, 8388612, 2)
+    )
+    assert result.dtype == dtype
+    np.testing.assert_array_equal(result[:, [0, 5]], [[0, 11], [2, 22], [8388610, 11], [8388610, 11]])
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("dtype", [np.float16, np.float32])
+def test_reflect101_padding_source_precision(transpose: bool, dtype: type[np.floating]) -> None:
+    # The source ends at 1025.5. Tag 11 may keep its original but cannot contribute to the new outer tile.
+    rows = np.array([[0, 1026, 0, 0, 1, 11], [0, 1025, 0, 0, 1, 22]], dtype)
+    if transpose:
+        rows[:, :2] = rows[:, 1::-1]
+    top, left, shape = (0, 1025, (2, 1026)) if transpose else (1025, 0, (1026, 2))
+    result = fgeometric.pad_keypoints(rows, top, 0, left, 0, _REFLECT, shape)
+    assert result.dtype == np.float32
+    np.testing.assert_array_equal(result[:, [0 if transpose else 1, 5]], [[0, 22], [0, 22], [2051, 11], [2050, 22]])
+
+
+def test_reflect101_padding_orthogonal_source_precision() -> None:
+    rows = np.array([[1026, 7, 0, 0, 1, 137]], np.float16)
+    result = fgeometric.pad_keypoints(rows, 7, 0, 0, 1, _REFLECT, (8, 1026))
+    np.testing.assert_array_equal(result[:, :2], [[1026, 0], [1024, 0], [1026, 14], [1024, 14]])
+
+
 def test_reflect101_padding_corner_angles() -> None:
     def apply(*transforms: A.DualTransform) -> np.ndarray:
         pipeline = A.Compose(list(transforms), keypoint_params=A.KeypointParams("xya"))
@@ -1366,6 +1412,34 @@ def test_reflect101_padding_registered_aliases(delegating: bool) -> None:
     _assert_points(result["another"], [[5, -0.1], [5, 0.1], [5, 13.9]])
 
 
+@pytest.mark.parametrize("route", [*_DIRECT_PADS, "before_crop"])
+@pytest.mark.parametrize("masks", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_reflect101_padding_canonical_registration(route: str, masks: bool, split: bool) -> None:
+    leaf = _edge_pad(route)
+    canonical = leaf._key2func["keypoints"]
+    if split:
+        leaf.add_targets({"spare": "keypoints"})
+        leaf.add_targets({"keypoints": "spare"})
+    else:
+        leaf.add_targets({"spare": "keypoints", "keypoints": "spare"})
+
+    def bound_call(pipeline: A.Compose) -> dict[str, Any]:
+        return pipeline(**_bound_data(route, masks=masks, spare=None))
+
+    reference = bound_call(_bound_pipeline(_edge_pad(route), masks=masks, aliases=False))
+    pipeline = _bound_pipeline(leaf, masks=masks, aliases=False)
+    _assert_instances(bound_call(pipeline), reference)
+    assert leaf._key2func["keypoints"] is canonical
+    leaf.add_targets({"keypoints": "spare"})
+    pipeline.add_targets({"spare": "keypoints"})
+    restored = pickle.loads(pickle.dumps(pipeline))  # noqa: S301 - locally constructed pipeline
+    result = restored(**_bound_data(route, masks=masks, spare=0 if route == "before_crop" else 7))
+    _assert_instances(result, reference)
+    ys = [-1, 13, 13] if route == "before_crop" else [0, 0, 14]
+    np.testing.assert_array_equal(result["spare"], [[4, y] for y in ys])
+
+
 @pytest.mark.parametrize(("mode", "ys"), [(cv2.BORDER_REFLECT, [-1, 14]), (cv2.BORDER_WRAP, [6, 14])])
 def test_reflect101_padding_mixed_other_modes(mode: int, ys: list[int]) -> None:
     strides = []
@@ -1402,8 +1476,15 @@ def test_reflect101_padding_nested_alias_restores_stride(fail: bool) -> None:
                     raise RuntimeError("alias sentinel")
                 return super().apply_to_keypoints(keypoints.copy(), **params)
             boxes = np.array([[0.1, 0.1, 0.4, 0.4, 0], [0.5, 0.5, 0.9, 0.9, 1]], np.float32)
-            with contextlib.suppress(RuntimeError):
-                NestedPad(2, border_mode=_REFLECT, p=1)(image=_ramp()[..., None], bboxes=boxes)
+            nested = NestedPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1)
+            if fail:
+                with pytest.raises(RuntimeError, match="inner"):
+                    nested(image=_ramp()[..., None], bboxes=boxes)
+            else:
+                bound = np.array([[4, 7, 0, 0, 1, 1]], np.float32)
+                inner = nested(image=_ramp()[..., None], bboxes=boxes, keypoints=bound)
+                # Two inner boxes give a different stride from both the outer instance and its free alias.
+                np.testing.assert_array_equal(inner["keypoints"][:, [1, 5]], [[0, -6], [14, 1]])
             assert keypoint_copy_id_stride() == stride
             if keypoints[0, 0] == 4:
                 tagged = keypoints.copy()
@@ -1428,12 +1509,83 @@ def test_reflect101_padding_nested_alias_restores_stride(fail: bool) -> None:
     np.testing.assert_array_equal(result["spare"], [[5, 0], [5, 0], [5, 14]])
 
 
+@pytest.mark.parametrize("empty_boxes", [False, True])
+@pytest.mark.parametrize(
+    ("route", "source", "ys"),
+    [*((name, 7, [0, 0, 14]) for name in (*_DIRECT_PADS, "replay")), ("exclude", 8, [16]), ("before_crop", 7, [-1])],
+)
+def test_reflect101_padding_nested_free_points(route: str, source: int, ys: list[int], empty_boxes: bool) -> None:
+    if route == "replay":
+        recorder = A.ReplayCompose([_edge_pad("pad")], seed=137, bbox_params=A.BboxParams("pascal_voc"))
+        recorded = recorder(image=_ramp(), bboxes=np.empty((0, 4), np.float32))
+        # Re-enter the recorded leaf directly. A public ReplayCompose call would start a new root invocation.
+        inner = A.ReplayCompose._restore_for_replay(recorded["replay"]["transforms"][0])
+    elif route == "before_crop":
+        # The crop discards the mirror at y=7. Keep the original even though it lands one row above the output.
+        inner = A.Crop(
+            x_min=0, y_min=8, x_max=8, y_max=15, pad_if_needed=True, pad_position="top_left", border_mode=_REFLECT, p=1
+        )
+    else:
+        inner = _edge_pad(route)
+    inner.add_targets({"spare": "keypoints"})
+    row = np.array([[4, source, 0, 0, 1, 137]], np.float32)
+    data = {"image": _ramp(9 if route == "exclude" else 8)[..., None], "keypoints": row, "spare": row.copy()}
+    if empty_boxes:
+        data["bboxes"] = np.empty((0, 5), np.float32)
+    standalone = inner(**deepcopy(data))
+    for name in ("keypoints", "spare"):
+        np.testing.assert_array_equal(standalone[name][:, [1, 5]], [[y, 137] for y in ys])
+
+    class OuterPad(A.Pad):
+        def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+            assert keypoint_copy_id_stride() == 1
+            actual = inner(**deepcopy(data))
+            assert keypoint_copy_id_stride() == 1
+            for name in ("keypoints", "spare"):
+                np.testing.assert_array_equal(actual[name], standalone[name])
+            return super().apply_to_keypoints(keypoints, **params)
+
+    leaf = OuterPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1)
+    pipeline = _bound_pipeline(leaf, masks=True, aliases=False)
+    peer = _bound_pipeline(_edge_pad("pad"), masks=True, aliases=False)
+    for label in (11, 33):
+        outer = _bound_data(masks=True, label=label, spare=None)
+        _assert_instances(pipeline(**deepcopy(outer)), peer(**outer))
+
+
+def test_reflect101_padding_nested_failure_restores_binding() -> None:
+    class RaisingPad(A.Pad):
+        def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+            assert keypoint_copy_id_stride() == 0
+            raise RuntimeError("inner free point")
+
+    class OuterPad(A.Pad):
+        def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+            inner = RaisingPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1)
+            with pytest.raises(RuntimeError, match="inner free point"):
+                inner(image=_ramp()[..., None], keypoints=keypoints.copy())
+            assert keypoint_copy_id_stride() == 1
+            return super().apply_to_keypoints(keypoints, **params)
+
+    pipeline = _bound_pipeline(OuterPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1), aliases=False)
+    peer = _bound_pipeline(_edge_pad("pad"), aliases=False)
+    _assert_instances(pipeline(**_bound_data(spare=None)), peer(**_bound_data(spare=None)))
+
+
 def test_reflect101_padding_threaded_alias() -> None:
     barrier = Barrier(2, timeout=5)
+    inner = _edge_pad("pad")
+    inner.add_targets({"spare": "keypoints"})
 
     class ConcurrentPad(A.Pad):
         def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
             barrier.wait()
+            stride = keypoint_copy_id_stride()
+            row = np.array([[4, 7, 0, 0, 1, 137]], np.float32)
+            nested = inner(image=_ramp()[..., None], keypoints=row, spare=row.copy())
+            for name in ("keypoints", "spare"):
+                np.testing.assert_array_equal(nested[name][:, [1, 5]], [[0, 137], [0, 137], [14, 137]])
+            assert keypoint_copy_id_stride() == stride
             return super().apply_to_keypoints(keypoints, **params)
 
     pipeline = _bound_pipeline(ConcurrentPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1))

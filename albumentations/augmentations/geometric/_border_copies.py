@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from abc import ABC
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from typing import Any, cast
 
 import cv2
 import numpy as np
 
-from albumentations.core.invocation import get_current_invocation
+from albumentations.core.invocation import InvocationContext, TransformInvocationState, get_current_invocation
+from albumentations.core.transforms_interface import DualTransform
 from albumentations.core.type_definitions import TILED_BORDER_MODES, StackedMasks4D
 
 from ._functional_shared import border_tile_offsets
@@ -26,6 +29,17 @@ def keypoint_copy_id_stride() -> int:
     """Return the stride of `bbox_copy_id_stride` when keypoints are bound too, otherwise 0."""
     invocation = get_current_invocation()
     return 0 if invocation is None else invocation.copy_id_strides[1]
+
+
+@contextmanager
+def _free_padding_keypoints(invocation: InvocationContext) -> Generator[None]:
+    """Keep box IDs active and restore the enclosing binding even when a handler raises."""
+    saved = invocation.copy_id_strides
+    invocation.copy_id_strides = saved[0], 0
+    try:
+        yield
+    finally:
+        invocation.copy_id_strides = saved
 
 
 class _PaddingKeypointAlias:
@@ -50,14 +64,8 @@ class _PaddingKeypointAlias:
         if self._owner.border_mode != cv2.BORDER_REFLECT_101 or invocation is None or not invocation.copy_id_strides[1]:
             return self._handler(*args, **kwargs)
 
-        # Binding applies to the canonical keypoints only. Preserve the enclosing box stride
-        # and restore this invocation even if the registered handler re-enters a transform.
-        saved = invocation.copy_id_strides
-        invocation.copy_id_strides = saved[0], 0
-        try:
+        with _free_padding_keypoints(invocation):
             return self._handler(*args, **kwargs)
-        finally:
-            invocation.copy_id_strides = saved
 
 
 class BorderCopyInstances:
@@ -76,8 +84,13 @@ class BorderCopyInstances:
     ) -> None:
         """Adapt resolved padding aliases once, including chains and remapped target names."""
         handler = handlers.get("keypoints")
-        if handler is None or isinstance(handler, _PaddingKeypointAlias):
+        if handler is None:
             return
+        # A later registration can resolve "keypoints" through an already adapted alias.
+        # Only independent destinations should suppress the instance stride.
+        if isinstance(handler, _PaddingKeypointAlias):
+            handler = handler.__wrapped__
+            handlers["keypoints"] = handler
         for name in additional_targets:
             if name != "keypoints" and handlers.get(name) is handler:
                 handlers[name] = _PaddingKeypointAlias(self, handler)
@@ -181,6 +194,43 @@ class BorderCopyInstances:
             return pixel // size
         # REFLECT_101 does not repeat edge pixels, so the period is size - 1 and tile 0 keeps both of its edges.
         return np.where(pixel < 0, pixel // (size - 1), np.maximum((pixel - 1) // (size - 1), 0))
+
+
+class BasePaddingBorderCopies(BorderCopyInstances, DualTransform, ABC):
+    """Let a nested padding call establish its own binding, including when there are no boxes.
+
+    The dual dispatcher sets a stride only for nonempty bound boxes. Start a nested call with
+    free points so an enclosing handler's stride cannot turn a payload column into instance IDs.
+    """
+
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Keep padding keypoint aliases independent of the canonical bound points."""
+        super().add_targets(additional_targets)
+        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
+
+    def _apply_sampled(
+        self,
+        state: TransformInvocationState | None,
+        collect_applied: bool,
+        invocation: InvocationContext | None,
+        **kwargs: Any,
+    ) -> Any:
+        if invocation is not None and invocation.copy_id_strides[1] and self.border_mode == cv2.BORDER_REFLECT_101:
+            with _free_padding_keypoints(invocation):
+                return super()._apply_sampled(state, collect_applied, invocation, **kwargs)
+        return super()._apply_sampled(state, collect_applied, invocation, **kwargs)
+
+    def _apply_replay(
+        self,
+        state: TransformInvocationState | None,
+        *,
+        invocation: InvocationContext | None,
+        **kwargs: Any,
+    ) -> Any:
+        if invocation is not None and invocation.copy_id_strides[1] and self.border_mode == cv2.BORDER_REFLECT_101:
+            with _free_padding_keypoints(invocation):
+                return super()._apply_replay(state, invocation=invocation, **kwargs)
+        return super()._apply_replay(state, invocation=invocation, **kwargs)
 
 
 def translation(dx: float, dy: float) -> np.ndarray:

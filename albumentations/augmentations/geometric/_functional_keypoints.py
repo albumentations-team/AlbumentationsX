@@ -1029,10 +1029,15 @@ def _pad_reflect101_free(
         coords = offsets[:, None] + np.where(odd[:, None], -1.0, 1.0) * values
         return coords.astype(dtype, copy=False), odd, origin
 
+    def in_window(values: np.ndarray, lower: int, upper: int) -> np.ndarray:
+        # NumPy can round a Python float bound to the array dtype. Keep the half pixels exact
+        # when comparing both the stored projections and the original (possibly float16) rows.
+        return (values >= np.float64(lower - 0.5)) & (values <= np.float64(upper - 0.5))
+
     x, horizontal, col = project(keypoints[:, 0], width, left, right)
     y, vertical, row = project(keypoints[:, 1], height, top, bottom)
-    visible_x = (x >= xmin - 0.5) & (x <= xmax - 0.5)
-    visible_y = (y >= ymin - 0.5) & (y <= ymax - 0.5)
+    visible_x = in_window(x, xmin, xmax)
+    visible_y = in_window(y, ymin, ymax)
 
     # Only newly reachable tiles need the source-frame check. Preserve the existing paths for
     # off-frame inputs when the processor keeps invisible points.
@@ -1041,7 +1046,7 @@ def _pad_reflect101_free(
         old_row, old_col = grid["original_position"]
         start_y, start_x = row - old_row, col - old_col
         sx, sy = keypoints[:, 0], keypoints[:, 1]
-        inside = (sx >= -0.5) & (sx <= width - 0.5) & (sy >= -0.5) & (sy <= height - 0.5)
+        inside = in_window(sx, 0, width) & in_window(sy, 0, height)
         visible_y[:start_y] &= inside
         visible_y[start_y + rows :] &= inside
         visible_x[:start_x] &= inside

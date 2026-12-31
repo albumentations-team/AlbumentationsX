@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal, Self, cast
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric._border_copies import (
-    BorderCopyInstances,
+    BasePaddingBorderCopies,
     bbox_copy_id_stride,
     keypoint_copy_id_stride,
     translation,
@@ -27,7 +27,6 @@ from ._transforms_shared import (
     PAIR,
     BaseTransformInitSchema,
     BorderModeType,
-    DualTransform,
     Field,
     FullInterpolationType,
     PercentChoiceType,
@@ -613,7 +612,7 @@ class Crop(BaseCropAndPad):
         )
 
 
-class CropAndPad(BorderCopyInstances, DualTransform):
+class CropAndPad(BasePaddingBorderCopies):
     """Crop or pad each side by pixels (px) or fractions (percent). Positive pad, negative crop.
     Per-side control via tuples. Good for letterboxing or trimming.
 
@@ -977,11 +976,6 @@ class CropAndPad(BorderCopyInstances, DualTransform):
         if crop_params is None:
             return super()._border_source_shape(params)
         return crop_params[3] - crop_params[1], crop_params[2] - crop_params[0]
-
-    def add_targets(self, additional_targets: dict[str, str]) -> None:
-        """Register additional targets and keep padding keypoint aliases independent of bound points."""
-        super().add_targets(additional_targets)
-        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
 
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         """Map the cropped image to the output, so border tiles follow the image that is padded."""

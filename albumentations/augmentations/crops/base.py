@@ -558,6 +558,11 @@ class BaseCropAndPad(BorderCopyInstances, BaseCrop):
             mask3d = cast("VolumeType", self._pad_batched_targets(mask3d, pad_params, self.fill_mask))
         return BaseCrop.apply_to_images(self, mask3d, crop_coords, **params)
 
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Register additional targets and keep padding keypoint aliases independent of bound points."""
+        super().add_targets(additional_targets)
+        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
+
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         pad_params = params["pad_params"]
         x_min, y_min = params["crop_coords"][:2]

@@ -28,6 +28,38 @@ def keypoint_copy_id_stride() -> int:
     return 0 if invocation is None else invocation.copy_id_strides[1]
 
 
+class _PaddingKeypointAlias:
+    """Call the registered padding handler with a free keypoint stride, even beside bound boxes."""
+
+    def __init__(self, owner: BorderCopyInstances, handler: Callable[..., Any]) -> None:
+        self._owner = owner
+        self._handler = handler
+
+    @property
+    def __wrapped__(self) -> Callable[..., Any]:
+        """Keep the bound signature for sampled parameter validation, including replay."""
+        return self._handler
+
+    @property
+    def __func__(self) -> Callable[..., Any]:
+        """Let the Tensor capability cache inspect the implementation without retaining the leaf."""
+        return getattr(self._handler, "__func__", self._handler)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        invocation = get_current_invocation()
+        if self._owner.border_mode != cv2.BORDER_REFLECT_101 or invocation is None or not invocation.copy_id_strides[1]:
+            return self._handler(*args, **kwargs)
+
+        # Binding applies to the canonical keypoints only. Preserve the enclosing box stride
+        # and restore this invocation even if the registered handler re-enters a transform.
+        saved = invocation.copy_id_strides
+        invocation.copy_id_strides = saved[0], 0
+        try:
+            return self._handler(*args, **kwargs)
+        finally:
+            invocation.copy_id_strides = saved
+
+
 class BorderCopyInstances:
     """Make every box copied by a reflect or wrap border a separate bound instance with its own mask and keypoints.
 
@@ -36,6 +68,19 @@ class BorderCopyInstances:
     """
 
     border_mode: int
+
+    def _register_padding_keypoint_aliases(
+        self,
+        handlers: dict[str, Callable[..., Any]],
+        additional_targets: Mapping[str, str],
+    ) -> None:
+        """Adapt resolved padding aliases once, including chains and remapped target names."""
+        handler = handlers.get("keypoints")
+        if handler is None or isinstance(handler, _PaddingKeypointAlias):
+            return
+        for name in additional_targets:
+            if name != "keypoints" and handlers.get(name) is handler:
+                handlers[name] = _PaddingKeypointAlias(self, handler)
 
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         raise NotImplementedError

@@ -261,6 +261,11 @@ class Pad(BorderCopyInstances, DualTransform):
             value=self.fill_mask,
         )
 
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Register additional targets and keep padding keypoint aliases independent of bound points."""
+        super().add_targets(additional_targets)
+        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
+
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         return translation(params["pad_left"], params["pad_top"])
 

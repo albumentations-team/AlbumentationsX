@@ -994,6 +994,75 @@ def distort_image_keypoints(
     return distorted_keypoints
 
 
+def _reflect101_pad_extent(pad: int, length: int) -> int:
+    """Include the last tile whose closed half-pixel interval can touch this padded side."""
+    if pad == 0 or length == 1:
+        return pad
+    # Adjacent mirrors share their last center. The two closed half-pixel ends add one more pixel.
+    return 1 + (pad + 1) // (length - 1)
+
+
+def _pad_reflect101_free(
+    keypoints: np.ndarray,
+    image_shape: tuple[int, int],
+    pads: tuple[int, int, int, int],
+    grid: dict[str, tuple[int, int]],
+    window: tuple[int, int, int, int],
+    copied: np.ndarray | None,
+) -> np.ndarray:
+    """Select free keypoints in signed tile order without building rejected copies of their payload."""
+    height, width = image_shape
+    top, bottom, left, right = pads
+    xmin, ymin, xmax, ymax = window
+    dtype = np.result_type(keypoints, np.float32)
+
+    def project(values: np.ndarray, length: int, before: int, after: int) -> tuple[np.ndarray, np.ndarray, int]:
+        if not (before or after):
+            return values[None, :].astype(dtype, copy=False), np.zeros(1, dtype=bool), 0
+
+        origin = _reflect101_pad_extent(before, length)
+        tiles = np.arange(-origin, _reflect101_pad_extent(after, length) + 1)
+        odd = (tiles & 1).astype(bool)
+        # Combine integer translations first. Recentering a grid can round an excluded neighbor
+        # onto a closed edge. Test exactly the coordinates that we will return.
+        offsets = before + tiles * max(length - 1, 1) + odd * (length - 1)
+        coords = offsets[:, None] + np.where(odd[:, None], -1.0, 1.0) * values
+        return coords.astype(dtype, copy=False), odd, origin
+
+    x, horizontal, col = project(keypoints[:, 0], width, left, right)
+    y, vertical, row = project(keypoints[:, 1], height, top, bottom)
+    visible_x = (x >= xmin - 0.5) & (x <= xmax - 0.5)
+    visible_y = (y >= ymin - 0.5) & (y <= ymax - 0.5)
+
+    # Only newly reachable tiles need the source-frame check. Preserve the existing paths for
+    # off-frame inputs when the processor keeps invisible points.
+    rows, cols = grid["grid_shape"]
+    if (len(y), len(x)) != (rows, cols):
+        old_row, old_col = grid["original_position"]
+        start_y, start_x = row - old_row, col - old_col
+        sx, sy = keypoints[:, 0], keypoints[:, 1]
+        inside = (sx >= -0.5) & (sx <= width - 0.5) & (sy >= -0.5) & (sy <= height - 0.5)
+        visible_y[:start_y] &= inside
+        visible_y[start_y + rows :] &= inside
+        visible_x[:start_x] &= inside
+        visible_x[start_x + cols :] &= inside
+
+    keep = visible_y[:, None, :] & visible_x[None, :, :]
+    if copied is not None:
+        keep &= copied
+    keep[row, col] = True  # The processor alone decides which originals to remove.
+    iy, ix, point = np.nonzero(keep)
+    result = np.take(keypoints, point, axis=0).astype(dtype, copy=False)
+    angles = result[:, 3]
+    if left or right:
+        result[:, 0] = x[ix, point]
+        np.subtract(np.pi, angles, out=angles, where=horizontal[ix])
+    if top or bottom:
+        result[:, 1] = y[iy, point]
+        np.negative(angles, out=angles, where=vertical[iy])
+    return result
+
+
 @handle_empty_array("keypoints")
 def pad_keypoints(
     keypoints: np.ndarray,
@@ -1044,6 +1113,15 @@ def pad_keypoints(
         pad_right,
         period,
     )
+
+    # Bound copies must follow the raster grid so their IDs still match the corresponding boxes.
+    if border_mode == cv2.BORDER_REFLECT_101 and not copy_id_stride:
+        pads = (pad_top, pad_bottom, pad_left, pad_right)
+        if not any(pads):
+            return keypoints.copy()
+        height, width = image_shape[:2]
+        free_window = visible_window or (0, 0, pad_left + width + pad_right, pad_top + height + pad_bottom)
+        return _pad_reflect101_free(keypoints, (height, width), pads, grid_dimensions, free_window, copied)
 
     keypoints = generate_reflected_keypoints(
         keypoints,

@@ -978,6 +978,11 @@ class CropAndPad(BorderCopyInstances, DualTransform):
             return super()._border_source_shape(params)
         return crop_params[3] - crop_params[1], crop_params[2] - crop_params[0]
 
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Register additional targets and keep padding keypoint aliases independent of bound points."""
+        super().add_targets(additional_targets)
+        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
+
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         """Map the cropped image to the output, so border tiles follow the image that is padded."""
         pad_params = params["pad_params"]

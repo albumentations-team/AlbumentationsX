@@ -1998,12 +1998,14 @@ def _hbb_meets_minima(
         check_area = check_area and (left[0] * right[0], left[1] and right[1]) < area
         if not (check_x or check_y or check_area):
             return True
-        # At an open tie the upper bound for a representable size can
-        # exclude every remaining path, without searching any anchors.
+        # A size field is bounded by the complete pixel cells. Above
+        # 2**24 the frame can truncate a cell even at an interior edge,
+        # so an open pixel tie cannot rule out a larger center-size box.
         if (
             path == "P"
             and x is y
             and x.interior
+            and (not x.clip or x.size <= 1 << 24)
             and (
                 (check_x and left[0] == width[0])
                 or (check_y and left[0] == height[0])
@@ -2075,6 +2077,18 @@ def _hbb_uncertain_row(
     )
 
 
+def _hbb_scalar_limits(limits: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Unbox only for exact HBB screening. Legacy comparisons rely on NumPy scalar promotion."""
+    # NumPy 2 can round a Python operand to the scalar's precision,
+    # erasing the screening margin. Keep integer thresholds exact.
+    min_width, min_height, min_area = limits
+    return (
+        min_width.item() if isinstance(min_width, np.generic) else min_width,
+        min_height.item() if isinstance(min_height, np.generic) else min_height,
+        min_area.item() if isinstance(min_area, np.generic) else min_area,
+    )
+
+
 def _hbb_small_mask(
     rows: np.ndarray,
     shape: tuple[int, int],
@@ -2084,6 +2098,7 @@ def _hbb_small_mask(
 ) -> np.ndarray | None:
     """Avoid building vectors for small, ordered inputs that need no coordinate repair."""
     height, width = shape
+    limits = _hbb_scalar_limits(limits)
     min_width, min_height, min_area = limits
     native = rows.dtype.itemsize == 8
     factor, tiny = (2**-20, 2**-142) if not native else (2**-49, 2**-1071)
@@ -2146,6 +2161,7 @@ def _hbb_minimum_mask(
     check_floor: bool = False,
 ) -> bool:
     """Refine the guard mask for finite ordered HBBs, including apparent passes."""
+    limits = _hbb_scalar_limits(limits)
     min_width, min_height, min_area = limits
     height, width = shape
     # Tiny auxiliary terms may round to zero. The outward padding
@@ -2235,14 +2251,7 @@ def _filter_hbb_with_mask(
     """
     epsilon = 1e-7
     height, width = shape
-    # NumPy 2 can round a Python operand to the scalar's precision in
-    # comparisons and products, erasing the screening margin. Unbox once
-    # without rounding integer thresholds or widening coordinate storage.
-    limits = (
-        min_width.item() if isinstance(min_width, np.generic) else min_width,
-        min_height.item() if isinstance(min_height, np.generic) else min_height,
-        min_area.item() if isinstance(min_area, np.generic) else min_area,
-    )
+    limits = min_width, min_height, min_area
     simple = (
         not min_visibility and max_accept_ratio is None and _hbb_supported(bboxes) and all(map(math.isfinite, limits))
     )
@@ -2275,19 +2284,14 @@ def _filter_hbb_with_mask(
     original_widths = (bboxes[:, 2] - bboxes[:, 0]) * width
     original_heights = (bboxes[:, 3] - bboxes[:, 1]) * height
     original_areas = original_widths * original_heights
-    # Zero visibility still rejects nonfinite denominators. When no ratio
-    # is requested, use the widened sides for both the floor and the limits.
-    if simple and clip_after_transform:
-        keep_mask = np.isfinite(original_areas)
-        if _hbb_minimum_mask(clipped_bboxes, shape, limits, True, keep_mask, check_floor=True):
-            return _hbb_select(clipped_bboxes, keep_mask, clip_after_transform)
     if clip_after_transform:
         clipped_widths = (clipped_bboxes[:, 2] - clipped_bboxes[:, 0]) * width
         clipped_heights = (clipped_bboxes[:, 3] - clipped_bboxes[:, 1]) * height
         clipped_areas = clipped_widths * clipped_heights
     else:
         clipped_widths, clipped_heights, clipped_areas = original_widths, original_heights, original_areas
-    # Clipping never grows a side or flips its sign, so a positive clipped area implies a positive original area.
+    # Evaluate visibility even at zero. An overflowing original area
+    # must still honor the caller's invalid-operation policy for 0 * inf.
     keep_mask = (clipped_areas >= epsilon) & (clipped_areas >= min_visibility * original_areas)
     _hbb_filter_mask(
         clipped_bboxes, shape, limits, clip_after_transform, clipped_widths, clipped_heights, clipped_areas, keep_mask

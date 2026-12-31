@@ -3629,6 +3629,34 @@ def test_hbb_minimum_pixel_frame_intersection(count: int, transpose: bool, dimen
             _assert_minimum_mask(rows, ids, limits, shape, clip=False)
 
 
+@pytest.mark.parametrize("mode", ["width", "height", "area", "joint"])
+@pytest.mark.parametrize("count", [1, 8, 9])
+def test_hbb_minimum_clipped_center(count: int, mode: str) -> None:
+    # True edges [base + 3.5, dimension] span 23.5 pixels. The rounded
+    # pixel corners alone give an open bound at 23 after clipping.
+    base = 2**26
+    dimension = base + 27
+    center = base + 15.25
+    wide_x, wide_y = mode != "height", mode != "width"
+    shape = (dimension if wide_y else 1, dimension if wide_x else 1)
+    box = [center if wide_x else 0.5, center if wide_y else 0.5, 23.5 if wide_x else 1, 23.5 if wide_y else 1]
+    rows = convert_bboxes_to_albumentations(np.tile(box, (count, 1)), "cxcywh", shape, "hbb")
+    low, high = 1 - 5 * 2**-24, 1 - 2**-24
+    expected = [low if wide_x else 0, low if wide_y else 0, high if wide_x else 1, high if wide_y else 1]
+    np.testing.assert_array_equal(rows, np.tile(expected, (count, 1)))
+
+    for limit in (22.5, 23, 23.5, 24):
+        limits = _minima(mode, limit, limit, limit**2)
+        keep = limit <= 23.5
+        ids = list(range(1, count + 1)) if keep else []
+        _assert_minimum_mask(rows, ids, limits, shape)
+        # A center-format hint can change the search order, never the decision.
+        processor = BboxProcessor(BboxParams("cxcywh", **limits))
+        result, mask = processor.filter_with_keep_mask(rows, shape)
+        np.testing.assert_array_equal(mask, np.full(count, keep))
+        np.testing.assert_array_equal(result, rows if keep else rows[:0])
+
+
 @pytest.mark.parametrize("count", [1, 9])
 @pytest.mark.parametrize("mode", ["width", "area", "joint"])
 def test_hbb_minimum_byte_order(count: int, mode: str) -> None:
@@ -3668,6 +3696,30 @@ def test_hbb_minimum_scalar_precision(count: int, mode: str) -> None:
         )
 
 
+@pytest.mark.parametrize("count", [1, 8, 9])
+@pytest.mark.parametrize("order", ["=", "S"])
+@pytest.mark.parametrize("mode", ["width", "height", "area"])
+def test_hbb_minimum_float16_storage(count: int, order: str, mode: str) -> None:
+    # The legacy float16 comparison promotes the array for NumPy scalar
+    # thresholds. Converting them to Python floats would round the limit to 1.
+    rows = np.tile([0, 0, 1, 1, 7], (count, 1)).astype(np.dtype(np.float16).newbyteorder(order))
+    saved = rows.copy()
+    rows.flags.writeable = False
+    above = 1 + 2**-14
+    cases = ((np.float64(1), True), (above, True), (np.float64(above), False), (np.float32(above), False))
+    for clip in (True, False):
+        for limit, keep in cases:
+            limits = _minima(mode, limit, limit, limit)
+            result, mask = filter_bboxes_with_mask(rows, (1, 1), "hbb", clip_after_transform=clip, **limits)
+            direct = filter_bboxes(rows, (1, 1), "hbb", clip_after_transform=clip, **limits)
+            np.testing.assert_array_equal(mask, np.full(count, keep))
+            for output in (result, direct):
+                np.testing.assert_array_equal(output, saved if keep else saved[:0])
+                assert output.dtype == (saved.dtype if keep else np.float32)
+                assert not np.shares_memory(output, rows)
+    np.testing.assert_array_equal(rows, saved)
+
+
 @pytest.mark.parametrize("mode", ["width", "height", "area"])
 @pytest.mark.parametrize("count", [2, 9])
 def test_hbb_minimum_strict_underflow(count: int, mode: str) -> None:
@@ -3683,6 +3735,30 @@ def test_hbb_minimum_strict_underflow(count: int, mode: str) -> None:
             rows[0, 2:] = (17 / 16) * 2.0**-1022, 2.0**1018
             _assert_minimum_mask(rows, [1, *ids], _minima(mode, area=1 / 16), (1, 1), clip=False)
         assert np.geterr()["under"] == "raise"
+
+
+@pytest.mark.parametrize("count", [2, 9])
+@pytest.mark.parametrize("order", ["=", "S"])
+@pytest.mark.parametrize("mode", ["width", "height", "area"])
+def test_hbb_minimum_visibility_invalid(count: int, order: str, mode: str) -> None:
+    # The original area overflows, although both clipped sides are one.
+    # Even a zero visibility threshold must still evaluate 0 * inf.
+    rows = np.tile([0, 0, 1, 1], (count, 1)).astype(np.dtype(np.float32).newbyteorder(order))
+    rows[0, 2:] = float(2**64)
+    saved = rows.copy()
+    rows.flags.writeable = False
+    limits = _minima(mode, 1, 1, 1)
+    settings = np.geterr()
+    with np.errstate(over="ignore", invalid="raise"):
+        for thresholds in (_minima("default"), limits):
+            with pytest.raises(FloatingPointError, match="invalid value encountered in multiply"):
+                filter_bboxes_with_mask(rows, (1, 1), "hbb", **thresholds)
+        assert np.geterr()["invalid"] == "raise"
+        _assert_minimum_mask(rows[1:], list(range(1, count)), limits, (1, 1))
+    with np.errstate(over="ignore", invalid="ignore"):
+        _assert_minimum_mask(rows, list(range(2, count + 1)), limits, (1, 1))
+    assert np.geterr() == settings
+    np.testing.assert_array_equal(rows, saved)
 
 
 @pytest.mark.parametrize("count", [2, 8, 9])

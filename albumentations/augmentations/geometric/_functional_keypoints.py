@@ -996,7 +996,8 @@ def distort_image_keypoints(
 
 def _reflect101_pad_extent(pad: int, length: int) -> int:
     """Include the last tile whose closed half-pixel interval can touch this padded side."""
-    if pad == 0 or length == 1:
+    # The raster grid uses period one on both empty and singleton axes.
+    if pad == 0 or length <= 1:
         return pad
     # Adjacent mirrors share their last center. The two closed half-pixel ends add one more pixel.
     return 1 + (pad + 1) // (length - 1)

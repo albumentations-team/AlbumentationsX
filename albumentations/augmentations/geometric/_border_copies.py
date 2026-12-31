@@ -208,6 +208,21 @@ class BasePaddingBorderCopies(BorderCopyInstances, DualTransform, ABC):
         super().add_targets(additional_targets)
         self._register_padding_keypoint_aliases(self._key2func, additional_targets)
 
+    def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Keep free points independent when a nested call dispatches parameters directly."""
+        # Uniform dispatch skips sampling, replay and the usual box binding setup.
+        invocation = get_current_invocation()
+        boxes = kwargs.get("bboxes")
+        if (
+            invocation is not None
+            and invocation.copy_id_strides[1]
+            and self.border_mode == cv2.BORDER_REFLECT_101
+            and (boxes is None or not len(boxes))
+        ):
+            with _free_padding_keypoints(invocation):
+                return super().apply_with_uniform_params(params, *args, **kwargs)
+        return super().apply_with_uniform_params(params, *args, **kwargs)
+
     def _apply_sampled(
         self,
         state: TransformInvocationState | None,

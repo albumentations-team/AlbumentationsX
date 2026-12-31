@@ -309,11 +309,16 @@ def _restore_source_order(rows: np.ndarray) -> np.ndarray:
     return ordered
 
 
-def _inside_image(keypoints: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
+def _inside_image(keypoints: np.ndarray, image_shape: tuple[int, int], border_mode: int) -> np.ndarray:
     """Return which keypoints lie in the closed pixel-center range of an image of this shape."""
     rows, cols = image_shape[:2]
     x, y = keypoints[:, 0], keypoints[:, 1]
-    return np.asarray((x >= -0.5) & (x <= cols - 0.5) & (y >= -0.5) & (y <= rows - 0.5))
+    # Match the REFLECT_101 selector. A Python float can round to the first removed pixel
+    # when NumPy compares it with a float16 or float32 array.
+    exact = border_mode == cv2.BORDER_REFLECT_101
+    xmax = np.float64(cols - 0.5) if exact else cols - 0.5
+    ymax = np.float64(rows - 0.5) if exact else rows - 0.5
+    return np.asarray((x >= -0.5) & (x <= xmax) & (y >= -0.5) & (y <= ymax))
 
 
 def crop_and_pad_bboxes(
@@ -431,7 +436,7 @@ def crop_and_pad_keypoints(
     if pad_params is not None:
         # An unbound keypoint that the crop removed has no pixels to copy; a bound one follows its box's copies.
         copied = (
-            _inside_image(transformed_keypoints, cropped_shape)
+            _inside_image(transformed_keypoints, cropped_shape, border_mode)
             if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride
             else None
         )

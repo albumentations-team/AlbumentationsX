@@ -114,7 +114,7 @@ def crop_bboxes_by_coords(
     # For larger batches, contiguous column copies speed up the arithmetic.
     x_cols, y_cols = (
         (slice(0, 4, 2), slice(1, 4, 2))
-        if len(result) <= 8 and result.ndim == 2 and result.shape[1] >= 4
+        if result.ndim == 2 and result.shape[1] >= 4 and len(result) <= 8
         else ([0, 2], [1, 3])
     )
     result[:, x_cols] = (result[:, x_cols] * image_shape[1] - crop_x_min) / crop_width

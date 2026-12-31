@@ -409,9 +409,11 @@ BboxParams(coord_format="pascal_voc", clip_after_transform=False)
 
 ## Filtering Parameters
 
-By default the processor filters after each transform. With
-`check_each_transform=False` it filters at the end. The width and height
-minima for horizontal boxes are inclusive and measured in output pixels.
+By default the processor filters after operations that can affect the boxes.
+Final processing applies any outstanding filter. With
+`check_each_transform=False` the processor filters only at the end.
+The width and height minima for horizontal boxes are inclusive and measured
+in output pixels.
 The processor compares the edges after any requested clipping. If clipping
 is disabled, a box can extend beyond the frame.
 

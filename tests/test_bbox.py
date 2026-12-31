@@ -3512,7 +3512,8 @@ def _assert_minimum_compose(
     assert list(output["ids"]) == ids
     kept = np.asarray(ids, dtype=int) - 1
     restored = output["bboxes"]
-    assert restored.dtype == original.dtype
+    # Compose restores coordinate precision in native byte order.
+    assert restored.dtype == original.dtype.newbyteorder("=")
     assert restored.shape == (len(ids), 4)
     target = original if expected is None else expected
     np.testing.assert_allclose(restored, target[kept], rtol=0, atol=atol)
@@ -3602,6 +3603,123 @@ def test_hbb_minimum_mask(mode: str, clip: bool) -> None:
             _assert_minimum_compose(witness, ids, _minima(setting), clip=clip, atol=2**-14)
         asymmetric[0, 2] = np.nextafter(predecessor, np.float32(0))
         _assert_minimum_mask(asymmetric, [], limits, clip=clip)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("count", [1, 9])
+@pytest.mark.parametrize("dimension, high", [(2**26 + 3, 1 - 2**-24), (2**26 + 5, 1.0)])
+def test_hbb_minimum_pixel_frame_intersection(count: int, transpose: bool, dimension: int, high: float) -> None:
+    # The first pixel rounds down and normalizes to the predecessor of 1.
+    # Its rounding cell reaches D + 1, but only D is visible after clipping.
+    # The second dimension rounds up and normalizes to exactly 1.
+    shape = (dimension, 1) if transpose else (1, dimension)
+    for origin in (0, 1):
+        pixels = np.tile([origin, 0, dimension, 1], (count, 1)).astype(float)
+        if transpose:
+            pixels = pixels[:, [1, 0, 3, 2]]
+        rows = convert_bboxes_to_albumentations(pixels, "pascal_voc", shape, "hbb")
+        assert rows[0, 3 if transpose else 2] == high
+        ids = list(range(1, count + 1))
+        for mode in ("height" if transpose else "width", "area"):
+            span = dimension - origin
+            _assert_minimum_mask(rows, ids, _minima(mode, span, span, span), shape)
+            limit = span + 0.5
+            limits = _minima(mode, limit, limit, limit)
+            _assert_minimum_mask(rows, [], limits, shape)
+            _assert_minimum_mask(rows, ids, limits, shape, clip=False)
+
+
+@pytest.mark.parametrize("count", [1, 9])
+@pytest.mark.parametrize("mode", ["width", "area", "joint"])
+def test_hbb_minimum_byte_order(count: int, mode: str) -> None:
+    limits = _minima(mode)
+    for dtype, size, corners, keep in (
+        (np.float32, 640, [0.6, 0.6, 0.7, 0.7], True),
+        (np.float64, 64, [2**-42, 0, 1, 1], False),
+    ):
+        ids = list(range(1, count + 1)) if keep else []
+        shape = (size, size)
+        for order in ("=", "S"):
+            rows = np.tile(corners, (count, 1)).astype(np.dtype(dtype).newbyteorder(order))
+            _assert_minimum_mask(rows, ids, limits, shape)
+            _assert_minimum_compose(rows, ids, limits, fmt="albumentations", shape=shape)
+            if keep:
+                _assert_minimum_mask(rows, ids, limits, shape, clip=False)
+
+
+@pytest.mark.parametrize("mode", _MINIMUM_CASES[1:])
+@pytest.mark.parametrize("count", [1, 8, 9])
+def test_hbb_minimum_scalar_precision(count: int, mode: str) -> None:
+    # A positive low edge cannot span the clipped frame, even if subtraction
+    # rounds to one in float32 or in float64. The full frame must still pass.
+    for dtype, low in ((np.float32, 2**-26), (np.float64, 2**-60)):
+        rows = np.tile([0, 0, 1, 1], (count, 1)).astype(dtype)
+        rows[0, int(mode == "height")] = low
+        ids = list(range(2, count + 1))
+        for scalar in (float, np.float16, np.float32, np.float64, np.int64):
+            limits = {name: scalar(value) for name, value in _minima(mode).items()}
+            _assert_minimum_mask(rows, ids, limits, (64, 64))
+        _assert_minimum_compose(
+            rows,
+            ids,
+            _minima(mode, np.float32(64), np.float32(64), np.float32(4096)),
+            fmt="albumentations",
+            shape=(64, 64),
+        )
+
+
+@pytest.mark.parametrize("mode", ["width", "height", "area"])
+@pytest.mark.parametrize("count", [2, 9])
+def test_hbb_minimum_strict_underflow(count: int, mode: str) -> None:
+    rows = np.tile([0, 0, 1, 1], (count, 1)).astype(float)
+    rows[0, 3 if mode == "height" else 2] = 2.0**-1022 + 2.0**-1074
+    ids = list(range(2, count + 1))
+    limits = _minima(mode, 1, 1, 1)
+    with np.errstate(under="raise"):
+        for clip in (True, False):
+            _assert_minimum_mask(rows, ids, limits, (64, 64), clip=clip)
+        if mode == "area":
+            # The exact area is 17/256. A surviving row can also have a tiny side.
+            rows[0, 2:] = (17 / 16) * 2.0**-1022, 2.0**1018
+            _assert_minimum_mask(rows, [1, *ids], _minima(mode, area=1 / 16), (1, 1), clip=False)
+        assert np.geterr()["under"] == "raise"
+
+
+@pytest.mark.parametrize("count", [2, 8, 9])
+def test_hbb_malformed_fast_path_shapes(count: int) -> None:
+    # Unsupported ranks must follow the existing NumPy fallback, including
+    # its error for too few columns and broadcasting on a trailing axis.
+    rows = np.tile([0, 0, 1, 1], (count, 1)).astype(np.float32)
+    with pytest.raises(IndexError):
+        filter_bboxes_with_mask(rows[:, :3], (64, 64), "hbb", min_width=1)
+    rows[:, :2] = 0.25
+    check_bboxes(np.repeat(rows[:, :, None], 2, axis=2), (64, 64))
+    cube = np.repeat(rows[:, :, None], 4, axis=2)
+    result = convert_bboxes_from_albumentations(cube, "coco", (64, 64), "hbb")
+    expected = np.broadcast_to(np.array([16, 16, 48, 48])[None, :, None], cube.shape)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize("shape", [(), (4,)])
+def test_crop_bboxes_by_coords_invalid_rank(shape: tuple[int, ...]) -> None:
+    with pytest.raises(IndexError):
+        crop_bboxes_by_coords(np.ones(shape), (0, 1, 64, 65), (128, 64))
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_hbb_minimum_center_tie(transpose: bool) -> None:
+    # YOLO with a non-dyadic pixel scale. Both half-step corner ties
+    # round inwards. The last admissible size has an even significand,
+    # so its upper midpoint is included, but the next float64 is not.
+    unit = 2**-27
+    stored = np.array([[0.625 + 32 * unit, 0, 0.875 + 32 * unit, 64]], dtype=np.float32) / 64
+    limit = (0.25 + 10 * unit) * 80 / 64
+    shape = (80, 1) if transpose else (1, 80)
+    if transpose:
+        stored = stored[:, [1, 0, 3, 2]]
+    for mode in ("height" if transpose else "width", "area"):
+        for threshold, ids in ((limit, [1]), (np.nextafter(limit, np.inf), [])):
+            _assert_minimum_mask(stored, ids, _minima(mode, threshold, threshold, threshold), shape)
 
 
 def test_hbb_minimum_subnormal_width() -> None:

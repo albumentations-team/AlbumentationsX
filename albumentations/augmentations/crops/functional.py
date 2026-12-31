@@ -110,11 +110,15 @@ def crop_bboxes_by_coords(
     # Shift coordinates for both HBB and OBB (just shift the bounding rectangle)
     result = bboxes.copy()
 
-    # Shift x coordinates: (x * img_width - crop_x_min) / crop_width
-    result[:, [0, 2]] = (result[:, [0, 2]] * image_shape[1] - crop_x_min) / crop_width
-
-    # Shift y coordinates: (y * img_height - crop_y_min) / crop_height
-    result[:, [1, 3]] = (result[:, [1, 3]] * image_shape[0] - crop_y_min) / crop_height
+    # Basic slices avoid gathering temporary columns on small batches.
+    # For larger batches, contiguous column copies speed up the arithmetic.
+    x_cols, y_cols = (
+        (slice(0, 4, 2), slice(1, 4, 2))
+        if len(result) <= 8 and result.ndim == 2 and result.shape[1] >= 4
+        else ([0, 2], [1, 3])
+    )
+    result[:, x_cols] = (result[:, x_cols] * image_shape[1] - crop_x_min) / crop_width
+    result[:, y_cols] = (result[:, y_cols] * image_shape[0] - crop_y_min) / crop_height
 
     # For OBB, angle (column 4) and any extra fields (5+) are preserved unchanged
 

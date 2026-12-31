@@ -221,6 +221,39 @@ class TestUnpackRepack:
         assert result["instances"][1]["keypoints"].shape == (1, 2)
 
 
+@pytest.mark.parametrize("check_each_transform", [True, False])
+def test_hbb_minimum_bound_survivors(check_each_transform: bool) -> None:
+    transform = A.Compose(
+        [A.NoOp(p=1)],
+        bbox_params=A.BboxParams(
+            coord_format="pascal_voc",
+            min_area=4096,
+            label_fields=["ids"],
+            check_each_transform=check_each_transform,
+        ),
+        keypoint_params=A.KeypointParams(coord_format="xy"),
+        instance_binding=["masks", "bboxes", "keypoints"],
+        telemetry=False,
+    )
+    instances = []
+    for label, (start, end) in enumerate(((0, 64), (384, 448), (384, 447), (384, 449)), 1):
+        mask = np.zeros((640, 640), dtype=np.uint8)
+        mask[start:end, start:end] = label
+        instances.append(
+            {
+                "bbox": np.array([start, start, end, end], dtype=np.float32),
+                "bbox_labels": {"ids": label},
+                "mask": mask,
+                "keypoints": np.array([[start + label, start + 1]], dtype=np.float32),
+            }
+        )
+    result = transform(image=np.zeros((640, 640, 3), dtype=np.uint8), instances=instances)
+    assert [item["bbox_labels"]["ids"] for item in result["instances"]] == [1, 2, 4]
+    for item, index in zip(result["instances"], (0, 1, 3), strict=True):
+        for field in ("bbox", "mask", "keypoints"):
+            np.testing.assert_array_equal(item[field], instances[index][field])
+
+
 class TestBboxFiltering:
     @pytest.mark.parametrize(
         ("mask_target", "transpose_mask"),

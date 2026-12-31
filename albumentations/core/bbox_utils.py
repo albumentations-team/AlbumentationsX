@@ -1353,7 +1353,10 @@ def _hbb_last_pixel(key: int, size: int) -> int:
     half_step = 1 << mag.bit_length()
     if midpoint * direction < 0 and mag & (mag - 1) == 0:
         half_step //= 2
-    limit = ((midpoint << 54) + direction * half_step) * size - int(not closed)
+    # Match the binary64 divisor used by normalize_bboxes. Keep this
+    # rounding local so clipping still uses the exact integer frame.
+    divisor = int(float(size))
+    limit = ((midpoint << 54) + direction * half_step) * divisor - int(not closed)
     return min(_HBB_LAST, _hbb_floor(limit >> 54))
 
 

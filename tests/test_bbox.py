@@ -3453,6 +3453,7 @@ def _assert_minimum_mask(
     shape: tuple[int, int] = (640, 640),
     *,
     clip: bool = True,
+    fmt: str = "albumentations",
 ) -> None:
     # Two payload columns on a read-only strided view expose writes and lost row alignment.
     data = np.empty((len(coords), 12), dtype=coords.dtype)[:, ::2]
@@ -3465,7 +3466,7 @@ def _assert_minimum_mask(
     expected = saved[expected_mask]
     if clip:
         expected[:, :4] = np.clip(expected[:, :4], 0, 1)
-    params = BboxParams("albumentations", clip_after_transform=clip, **limits)
+    params = BboxParams(fmt, clip_after_transform=clip, **limits)
     rows, mask = filter_bboxes_with_mask(data, shape, bbox_type="hbb", clip_after_transform=clip, **limits)
     processed, processor_mask = BboxProcessor(params).filter_with_keep_mask(data, shape)
     for result_mask in (mask, processor_mask):
@@ -3627,6 +3628,73 @@ def test_hbb_minimum_pixel_frame_intersection(count: int, transpose: bool, dimen
             limits = _minima(mode, limit, limit, limit)
             _assert_minimum_mask(rows, [], limits, shape)
             _assert_minimum_mask(rows, ids, limits, shape, clip=False)
+
+
+@pytest.mark.parametrize("count", [1, 8, 9])
+@pytest.mark.parametrize(
+    "mode,clip",
+    [("width", True), ("height", True), ("area", True), ("joint", True), ("width", False), ("height", False)],
+)
+def test_hbb_minimum_pixel_divisor_neighbour(count: int, mode: str, clip: bool) -> None:
+    # The two dimensions share a binary64 divisor. The pixel after the
+    # upper corner normalizes to 1, so it cannot enlarge the corner's cell.
+    pixel, step = 2**55, 2**29
+    divisor = pixel + 2 * step + 32
+    high = 1 - 2**-24
+    source = np.array([[pixel / 2 - 2 * step, 0, pixel - 4 * step, 1], [pixel / 2, 0, pixel, 1]], dtype=float)
+    expected = np.array([[high / 2, 0, high, 1], [0.5, 0, 1, 1]])
+    if not clip:
+        source[:, [0, 2]] = -source[:, [2, 0]]
+        expected[:, [0, 2]] = -expected[:, [2, 0]]
+    transpose = mode == "height"
+    if transpose:
+        source = source[:, [1, 0, 3, 2]]
+        expected = expected[:, [1, 0, 3, 2]]
+    for dimension in (divisor, divisor + 3):
+        shape = (dimension, 1) if transpose else (1, dimension)
+        corners = convert_bboxes_to_albumentations(source, "pascal_voc", shape, "hbb")
+        np.testing.assert_array_equal(corners, expected)
+        rows = np.repeat(corners[:1], count, axis=0)
+        for limit, ids in ((pixel / 2, list(range(1, count + 1))), (pixel / 2 + 4 * step, [])):
+            width, height = (1, limit) if transpose else (limit, 1)
+            limits = _minima(mode, width, height, limit)
+            _assert_minimum_mask(rows, ids, limits, shape, clip=clip, fmt="pascal_voc")
+
+
+@pytest.mark.parametrize("count", [1, 8, 9])
+@pytest.mark.parametrize("mode", ["width", "height", "area", "joint"])
+def test_hbb_minimum_pixel_divisor_equality(count: int, mode: str) -> None:
+    # The low edge rounds to the even pixel 2**28. Its forward image
+    # must retain that pixel even when the dimension rounds down by two.
+    divisor = 2**54 + 2**29 + 16
+    low = 2**28 - 8
+    span = divisor - low
+    transpose = mode == "height"
+    box = [0, low, 1, divisor] if transpose else [low, 0, divisor, 1]
+    expected = [0, 2**-26, 1, 1] if transpose else [2**-26, 0, 1, 1]
+    for dimension in (divisor, divisor + 2):
+        shape = (dimension, 1) if transpose else (1, dimension)
+        rows = convert_bboxes_to_albumentations(np.tile(box, (count, 1)).astype(float), "pascal_voc", shape, "hbb")
+        np.testing.assert_array_equal(rows, np.tile(expected, (count, 1)))
+        for limit in (span - 8, span, span + 4):
+            width, height = (1, limit) if transpose else (limit, 1)
+            ids = list(range(1, count + 1)) if limit <= span else []
+            _assert_minimum_mask(rows, ids, _minima(mode, width, height, limit), shape, fmt="pascal_voc")
+
+
+@pytest.mark.parametrize("count", [1, 8, 9])
+def test_hbb_minimum_pixel_divisor_rounds_up(count: int) -> None:
+    pixel, step = 2**55, 2**29
+    divisor = pixel + 6 * step + 288
+    shape = (1, divisor - 3)
+    # The high edge is the midpoint between pixel and its successor.
+    low, high = pixel / 2 - 2 * step, pixel + 4 * step
+    rows = convert_bboxes_to_albumentations(np.tile([low, 0, high, 1], (count, 1)), "pascal_voc", shape, "hbb")
+    np.testing.assert_array_equal(rows, np.tile([0.5 - 2**-24, 0, 1 - 2**-23, 1], (count, 1)))
+    _assert_minimum_mask(rows, list(range(1, count + 1)), _minima("width", high - low), shape, fmt="pascal_voc")
+    # The physical frame is still three pixels shorter than the divisor.
+    full = np.tile([0, 0, 1, 1], (count, 1)).astype(np.float32)
+    _assert_minimum_mask(full, [], _minima("width", divisor), shape, fmt="pascal_voc")
 
 
 @pytest.mark.parametrize("mode", ["width", "height", "area", "joint"])

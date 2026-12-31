@@ -4016,6 +4016,40 @@ def test_hbb_minimum_aligned_batch(count: int) -> None:
     _assert_minimum_mask((boxes / 512).astype(np.float32), ids, limits, shape)
 
 
+@pytest.mark.parametrize("size", [512, 640])
+def test_hbb_minimum_mixed_area_batch(size: int) -> None:
+    # Dyadic and rounded normalization. Only the middle square in
+    # each triple falls below the area limit, regardless of position.
+    origin = 320 + np.arange(128)
+    side = np.resize([8.0, 7.999, 8.001], len(origin))
+    boxes = np.column_stack((origin, origin[::-1], origin + side, origin[::-1] + side))
+    ids = [i + 1 for i in range(len(boxes)) if i % 3 != 1]
+    limits = _minima("area", area=64)
+    _assert_minimum_compose(boxes, ids, limits, shape=(size, size), atol=2**-14)
+    _assert_minimum_mask(boxes.astype(np.float32) / size, ids, limits, (size, size))
+
+
+@pytest.mark.parametrize("dtype", ["f4", "f8"])
+@pytest.mark.parametrize("order", ["=", "S"])
+@pytest.mark.parametrize("low", [True, False])
+def test_hbb_minimum_frame_extrema(dtype: str, order: str, low: bool) -> None:
+    # A payload outside the frame must survive. After clipping, the
+    # first row meets the area exactly and the second is too narrow.
+    rows = np.tile([0, 0, 0.5, 0.5, 137], (12, 1)).astype(np.dtype(dtype).newbyteorder(order))
+    rows[0, :4] = [-0.25, 0.5, 0.5, 1] if low else [0.5, 0.5, 1.25, 1]
+    rows[1, :4] = [-0.5, 0, 0.25, 0.5] if low else [0.75, 0, 1.5, 0.5]
+    rows.flags.writeable = False
+    saved = rows.copy()
+    out, mask = filter_bboxes_with_mask(rows, (16, 16), "hbb", **_minima("area", area=64))
+    expected = saved.copy()
+    expected[0, :4] = [0, 0.5, 0.5, 1] if low else [0.5, 0.5, 1, 1]
+    np.testing.assert_array_equal(mask, np.arange(len(rows)) != 1)
+    np.testing.assert_array_equal(out, expected[mask])
+    np.testing.assert_array_equal(rows, saved)
+    assert out.dtype == rows.dtype
+    assert not np.shares_memory(out, rows)
+
+
 @pytest.mark.parametrize("count", [11, 12, 13])
 def test_hbb_minimum_open_midpoint_batch(count: int) -> None:
     # The low edge has odd significand, so the 18-step width at the

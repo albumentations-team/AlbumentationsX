@@ -1799,7 +1799,7 @@ class _HbbAxis:
     def __init__(self, low: float, high: float, size: int, clip: bool, native: bool) -> None:
         self.low = low
         self.high = high
-        self.size = int(size) if isinstance(size, np.integer) else size
+        self.size = int(size) if type(size) is not int and isinstance(size, np.integer) else size
         self.clip = clip
         self.native = native
         if native:
@@ -1921,6 +1921,12 @@ class _HbbAxis:
             and abs(self.low) < 2.0**100
             and (not self.clip or (self.low > 0 and self.high < 1))
         ):
+            # A crop through the center leaves opposite signed corners.
+            # The anchor is fixed. Twice the high is an exact size and
+            # its successor moves the sum two high steps, outside the cell.
+            if self.low == -self.high:
+                upper_high = int(self.high * 2.0**151) + (1 << (self.right >> 23))
+                return 2 * upper_high * self.size, self.right & 1 == 0
             # When normalization is exact, the low pixel is fixed. Round
             # the upper endpoint of the remaining size interval down to a
             # float32 grid point and test the other end of that interval.
@@ -2343,8 +2349,11 @@ def _hbb_minimum_mask(
         if min_height:
             keep &= heights >= min_height
         if min_area:
-            keep &= widths * heights >= min_area
-    pending = np.flatnonzero(keep & (check_width | check_height | check_area))
+            widths *= heights
+            keep &= widths >= min_area
+    # With area alone neither side can contribute a pending row.
+    uncertain = check_width | check_height | check_area if min_width or min_height else check_area
+    pending = (keep & uncertain).nonzero()[0]
     if pending.size:
         _hbb_resolve_pending(rows, shape, limits, clip, keep, pending, (check_width, check_height, check_area))
     return True
@@ -2407,6 +2416,17 @@ def _hbb_filter_mask(
     keep |= legacy
 
 
+def _hbb_frame_extrema(rows: np.ndarray) -> tuple[float, float]:
+    """Scan just the four corners, ignoring any appended labels or payload."""
+    corners = rows[:, :4]
+    # OpenCV accepts row padding, but needs native byte order and
+    # a signed 32-bit index for the last of the four values per row.
+    if rows.flags.c_contiguous and rows.flags.aligned and rows.dtype.isnative and len(rows) < 1 << 29:
+        low, high, _, _ = cv2.minMaxLoc(corners)
+        return low, high
+    return corners.min(), corners.max()
+
+
 def _filter_hbb_with_mask(
     bboxes: np.ndarray,
     shape: tuple[int, int],
@@ -2426,7 +2446,12 @@ def _filter_hbb_with_mask(
     height, width = shape
     limits = min_width, min_height, min_area
     simple = (
-        not min_visibility and max_accept_ratio is None and _hbb_supported(bboxes) and all(map(math.isfinite, limits))
+        not min_visibility
+        and max_accept_ratio is None
+        and _hbb_supported(bboxes)
+        and math.isfinite(min_width)
+        and math.isfinite(min_height)
+        and math.isfinite(min_area)
     )
     if simple and len(bboxes) <= 8:
         small = _hbb_small_mask(bboxes, shape, limits, clip_after_transform, hint)
@@ -2437,17 +2462,14 @@ def _filter_hbb_with_mask(
         simple
         and clip_after_transform
         and max(shape) < 1 << 60
-        and bboxes[:, 0].min() >= 0
-        and bboxes[:, 1].min() >= 0
-        and (right_max := bboxes[:, 2].max()) <= 1
-        and (bottom_max := bboxes[:, 3].max()) <= 1
+        and (extrema := _hbb_frame_extrema(bboxes))[0] >= 0
+        and extrema[1] <= 1
     ):
-        # With positive ordered sides the four reductions prove all corners
-        # are in the frame. The original area cannot overflow, so zero
-        # visibility adds no constraint. Gather once, after all decisions.
+        # The floor check below also requires positive, ordered sides
+        # and rejects any NaN skipped by the extrema scan.
         keep_mask = np.empty(len(bboxes), dtype=bool)
         keep_mask.fill(True)
-        interior_highs = bboxes.dtype.itemsize == 4 and right_max < 1 and bottom_max < 1 and max(shape) <= 1 << 24
+        interior_highs = bboxes.dtype.itemsize == 4 and extrema[1] < 1 and max(shape) <= 1 << 24
         if _hbb_minimum_mask(bboxes, shape, limits, True, keep_mask, check_floor=True, interior_highs=interior_highs):
             return _hbb_gather(bboxes, keep_mask)
     if clip_after_transform:

@@ -1148,6 +1148,86 @@ def test_reflect101_padding_crop_precision_mixed() -> None:
     np.testing.assert_array_equal(result["spare"], [[16777220, 0]])
 
 
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_reflect101_padding_crop_precision_lower_edge(
+    dtype: type[np.floating], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Subtracting one in the input dtype rounds the predecessor onto the retained edge.
+    edge = dtype(0.5)
+    xs = [np.nextafter(edge, dtype(0)), edge, np.nextafter(edge, dtype(1))]
+    rows = np.array([[x, 7, 0, 0, 1, tag] for x, tag in zip(xs, (11, 22, 33), strict=True)], dtype)
+    rows.flags.writeable = False
+    masks = []
+    inside = fcrops._inside_image
+
+    def observe(*args: Any, **kwargs: Any) -> np.ndarray:
+        mask = inside(*args, **kwargs)
+        masks.append(mask)
+        return mask
+
+    monkeypatch.setattr(fcrops, "_inside_image", observe)
+    result = fcrops.crop_and_pad_keypoints(rows, (1, 0, 9, 8), (7, 0, 0, 0), (8, 9), (15, 8), border_mode=_REFLECT)
+    np.testing.assert_array_equal(masks, [[False, True, True]])
+    np.testing.assert_array_equal(result[:, 5], [22, 33, 22, 33, 11, 22, 33])
+    np.testing.assert_array_equal(result[:, 1], [0, 0, 0, 0, 14, 14, 14])
+    assert result.dtype == np.result_type(dtype, np.float32)
+    assert not np.shares_memory(result, rows)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    ("origin", "right", "expected", "ids"),
+    [
+        (1, 6, [[-0.5, 0], [-0.5, 1], [13.5, 1]], [11, 22, 22]),
+        (1, 7, [[-0.5, 0], [-0.5, 1], [14.5, 1], [13.5, 1]], [11, 22, 22, 22]),
+        # Both source columns are exact float32 centers. Their crop origin is not.
+        (16777217, 7, [[-1, 0], [7, 1], [7, 1]], [11, 22, 22]),
+    ],
+)
+def test_reflect101_padding_crop_precision_nonzero_origin(
+    transpose: bool, origin: int, right: int, expected: list[list[float]], ids: list[int]
+) -> None:
+    image = np.zeros((origin + 8, 2) if transpose else (2, origin + 8), np.uint8)
+    horizontal = image.T if transpose else image
+    horizontal[:, -9:] = np.arange(18, dtype=np.uint8).reshape(2, 9)
+    points = np.array([[origin - 1, 0], [origin + 7, 1]], np.float32)
+    if origin == 1:
+        points[:, 0] = [np.nextafter(np.float32(0.5), np.float32(0)), 0.5]
+    px = (-origin, 0, right, 0) if transpose else (0, right, 0, -origin)
+    pipeline = A.Compose(
+        [A.CropAndPad(px=px, keep_size=False, border_mode=_REFLECT, p=1)],
+        keypoint_params=A.KeypointParams("xy", remove_invisible=False, label_fields=["ids"]),
+    )
+    raster = np.pad(horizontal[:, -8:], ((0, 0), (0, right)), mode="reflect")
+    result = pipeline(image=image, keypoints=points[:, ::-1].copy() if transpose else points, ids=[11, 22])
+    np.testing.assert_array_equal(result["image"], raster.T if transpose else raster)
+    np.testing.assert_array_equal(result["ids"], ids)
+    np.testing.assert_array_equal(result["keypoints"], np.array(expected)[:, ::-1] if transpose else expected)
+
+
+@pytest.mark.parametrize(("dtype", "width"), [(np.float16, 2056), (np.float32, 16777220)])
+def test_reflect101_padding_crop_precision_last_center(dtype: type[np.floating], width: int) -> None:
+    # Cropping one column leaves a last center that cannot be stored in the input dtype.
+    # It shares a pixel with its right reflection and has two more copies at the top.
+    rows = np.array([[width, 7, 0, 0, 1, 137]], dtype)
+    result = fcrops.crop_and_pad_keypoints(
+        rows, (1, 0, width + 1, 8), (7, 0, 0, 1), (8, width + 1), (15, width + 1), border_mode=_REFLECT
+    )
+    expected = np.array([[width - 1, y, 137] for y in (0, 0, 0, 0, 14, 14)], np.float32)
+    np.testing.assert_array_equal(result[:, [0, 1, 5]], expected)
+
+
+def test_reflect101_padding_crop_precision_alias_replay() -> None:
+    leaf = A.CropAndPad(px=(7, 0, 0, -1), keep_size=False, border_mode=_REFLECT, p=1)
+    bound = _bound_pipeline(leaf, aliases=False)(**_bound_data(spare=None))
+    data = _bound_data()
+    data["spare"][0, 0] = np.nextafter(np.float32(0.5), np.float32(0))
+    first = _bound_pipeline(deepcopy(leaf), replay=True)(**deepcopy(data))
+    for result in (first, A.ReplayCompose.replay(_json_record(first), **deepcopy(data))):
+        _assert_instances(result, bound)
+        np.testing.assert_array_equal(result["spare"], [[-0.5, 14]])
+
+
 def test_reflect101_padding_corner_angles() -> None:
     def apply(*transforms: A.DualTransform) -> np.ndarray:
         pipeline = A.Compose(list(transforms), keypoint_params=A.KeypointParams("xya"))

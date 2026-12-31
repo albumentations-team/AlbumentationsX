@@ -1007,26 +1007,30 @@ def _pad_reflect101_free(
     keypoints: np.ndarray,
     image_shape: tuple[int, int],
     pads: tuple[int, int, int, int],
-    grid: dict[str, tuple[int, int]],
-    window: tuple[int, int, int, int],
+    grid: dict[str, tuple[int, int]] | None,
+    window: tuple[int, int, int, int] | None,
     copied: np.ndarray | None,
+    crop_origin: tuple[int, int] = (0, 0),
 ) -> np.ndarray:
     """Select free keypoints in signed tile order without building rejected copies of their payload."""
     height, width = image_shape
     top, bottom, left, right = pads
-    xmin, ymin, xmax, ymax = window
+    xmin, ymin, xmax, ymax = window or (0, 0, left + width + right, top + height + bottom)
+    crop_x, crop_y = crop_origin
     dtype = np.result_type(keypoints, np.float32)
 
-    def project(values: np.ndarray, length: int, before: int, after: int) -> tuple[np.ndarray, np.ndarray, int]:
-        if not (before or after):
+    def project(
+        values: np.ndarray, length: int, before: int, after: int, start: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        if not (before or after or start):
             return values[None, :].astype(dtype, copy=False), np.zeros(1, dtype=bool), 0
 
         origin = _reflect101_pad_extent(before, length)
         tiles = np.arange(-origin, _reflect101_pad_extent(after, length) + 1)
         odd = (tiles & 1).astype(bool)
-        # Combine integer translations first. Recentering a grid can round an excluded neighbor
-        # onto a closed edge. Test exactly the coordinates that we will return.
-        offsets = before + tiles * max(length - 1, 1) + odd * (length - 1)
+        # Reflect q - start on odd tiles. Fold the integer crop origin into the offset
+        # so that only the final coordinate rounds, even if the origin is inexact in the input dtype.
+        offsets = before - start + tiles * max(length - 1, 1) + odd * (length - 1 + 2 * start)
         coords = offsets[:, None] + np.where(odd[:, None], -1.0, 1.0) * values
         return coords.astype(dtype, copy=False), odd, origin
 
@@ -1035,15 +1039,15 @@ def _pad_reflect101_free(
         # when comparing both the stored projections and the original (possibly float16) rows.
         return (values >= np.float64(lower - 0.5)) & (values <= np.float64(upper - 0.5))
 
-    x, horizontal, col = project(keypoints[:, 0], width, left, right)
-    y, vertical, row = project(keypoints[:, 1], height, top, bottom)
+    x, horizontal, col = project(keypoints[:, 0], width, left, right, crop_x)
+    y, vertical, row = project(keypoints[:, 1], height, top, bottom, crop_y)
     visible_x = in_window(x, xmin, xmax)
     visible_y = in_window(y, ymin, ymax)
 
-    # Only newly reachable tiles need the source-frame check. Preserve the existing paths for
-    # off-frame inputs when the processor keeps invisible points.
-    rows, cols = grid["grid_shape"]
-    if (len(y), len(x)) != (rows, cols):
+    # A preceding crop supplies eligibility for every tile. In direct padding only the
+    # extra tiles require a source-frame check, preserving old off-frame behavior.
+    if grid is not None and (len(y), len(x)) != grid["grid_shape"]:
+        rows, cols = grid["grid_shape"]
         old_row, old_col = grid["original_position"]
         start_y, start_x = row - old_row, col - old_col
         sx, sy = keypoints[:, 0], keypoints[:, 1]
@@ -1060,11 +1064,13 @@ def _pad_reflect101_free(
     iy, ix, point = np.nonzero(keep)
     result = np.take(keypoints, point, axis=0).astype(dtype, copy=False)
     angles = result[:, 3]
-    if left or right:
+    if left or right or crop_x:
         result[:, 0] = x[ix, point]
+    if left or right:
         np.subtract(np.pi, angles, out=angles, where=horizontal[ix])
-    if top or bottom:
+    if top or bottom or crop_y:
         result[:, 1] = y[iy, point]
+    if top or bottom:
         np.negative(angles, out=angles, where=vertical[iy])
     return result
 
@@ -1126,8 +1132,7 @@ def pad_keypoints(
         if not any(pads):
             return keypoints.copy()
         height, width = image_shape[:2]
-        free_window = visible_window or (0, 0, pad_left + width + pad_right, pad_top + height + pad_bottom)
-        return _pad_reflect101_free(keypoints, (height, width), pads, grid_dimensions, free_window, copied)
+        return _pad_reflect101_free(keypoints, (height, width), pads, grid_dimensions, visible_window, copied)
 
     keypoints = generate_reflected_keypoints(
         keypoints,

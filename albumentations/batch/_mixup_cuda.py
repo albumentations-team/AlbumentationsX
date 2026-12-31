@@ -1,6 +1,8 @@
 """CUDA kernel that blends each sample with its donor in one pass."""
 
 from importlib import import_module
+from threading import RLock
+from time import monotonic
 from typing import Any
 
 import torch
@@ -71,6 +73,9 @@ def _mixup_kernel(
 
 # Triton chooses the interpreter or JIT when decorating the kernel. Only the JIT needs the driver.
 _USES_JIT = isinstance(_mixup_kernel, getattr(triton.runtime, "JITFunction", ()))
+_DRIVER_LOCK = RLock()
+_DRIVER_RETRY_AT: dict[torch.device, float] = {}
+_DRIVER_RETRY_SECONDS = 1.0
 
 
 def _missing_driver_dependency(error: RuntimeError | AssertionError) -> bool:
@@ -90,6 +95,25 @@ def _missing_driver_dependency(error: RuntimeError | AssertionError) -> bool:
     )
 
 
+def _driver_available(device: torch.device) -> bool:
+    """Share a one-second pause after failed discovery across images and targets on this device."""
+    # Triton initializes a process-wide driver. Only serialize the probe, never the kernel launch.
+    with _DRIVER_LOCK:
+        retry_at = _DRIVER_RETRY_AT.get(device)
+        if retry_at is not None and monotonic() < retry_at:
+            return False
+        try:
+            _ = triton.runtime.driver.active
+        except (RuntimeError, AssertionError) as error:
+            if not _missing_driver_dependency(error):
+                raise
+            _DRIVER_RETRY_AT[device] = monotonic() + _DRIVER_RETRY_SECONDS
+            return False
+        if retry_at is not None:
+            _DRIVER_RETRY_AT.pop(device, None)
+        return True
+
+
 def mixup(
     values: Tensor,
     donors: Tensor,
@@ -100,22 +124,17 @@ def mixup(
     """Write the blend of every dense sample with its donor straight into the result.
 
     A donor outside [-batch_size, batch_size) trips a device-side assertion after the launch, like an out-of-range
-    gather, without synchronizing the host. Returns None if driver prerequisites are missing or a cache hook
-    cancels the launch.
+    gather, without synchronizing the host. Returns None while driver prerequisites are unavailable, during
+    the retry pause or if a cache hook cancels the launch.
     """
     batch_size = values.size(0)
     sample_size = values.numel() // batch_size
-    with torch.cuda.device(values.device):
-        if _USES_JIT:
-            # Triton caches successful initialization. A later call can retry after the environment is repaired.
-            try:
-                _ = triton.runtime.driver.active
-            except (RuntimeError, AssertionError) as error:
-                if _missing_driver_dependency(error):
-                    return None
-                raise
+    device = values.device
+    with torch.cuda.device(device):
+        if _USES_JIT and not _driver_available(device):
+            return None
         output = torch.empty_like(values)
-        donors_valid = torch.ones(1, dtype=torch.int32, device=values.device)
+        donors_valid = torch.ones(1, dtype=torch.int32, device=device)
         launched = _mixup_kernel[(triton.cdiv(sample_size, BLOCK_SIZE), batch_size)](
             values,
             donors,

@@ -447,7 +447,9 @@ def test_cpu_batches_never_reach_the_cuda_kernel() -> None:
     module.assert_not_called()
 
 
-def _load_mixup_backend(*, interpret: bool = False) -> tuple[Callable[[], torch.Tensor | None], PropertyMock, Mock]:
+def _load_mixup_backend(
+    *, interpret: bool = False
+) -> tuple[Callable[[], torch.Tensor | None], PropertyMock, Mock, Mock]:
     """Exercise the backend on CPU without importing Triton or replacing the live CUDA module."""
     active_lookup = PropertyMock()
     launch = Mock(return_value=None)
@@ -470,14 +472,14 @@ def _load_mixup_backend(*, interpret: bool = False) -> tuple[Callable[[], torch.
         "triton.compiler.errors": SimpleNamespace(CompilationError=SyntaxError),
         "triton.runtime.errors": SimpleNamespace(),
     }
-    with patch.dict(sys.modules, modules):
+    with patch.dict(sys.modules, modules), patch("time.monotonic", return_value=137.0) as clock:
         mixup = runpy.run_path(str(Path(mixing.__file__).with_name("_mixup_cuda.py")))["mixup"]
 
     def call() -> torch.Tensor | None:
         with patch.object(torch.cuda, "device", return_value=nullcontext()):
             return mixup(torch.zeros(2, 1), torch.tensor([1, 0]), torch.full((2,), 0.5), flip_donor=False)
 
-    return call, active_lookup, launch
+    return call, active_lookup, launch, clock
 
 
 def _find_compiler() -> None:
@@ -496,16 +498,18 @@ def libcuda_dirs() -> None:
     ],
 )
 def test_mixup_driver_failure_and_retry(discover: Callable[[], None], module: str, error: type[Exception]) -> None:
-    call, active, launch = _load_mixup_backend()
+    call, active, launch, clock = _load_mixup_backend()
     # Give the same exception two origins, as when a custom build hook raises Triton's diagnostic.
     missing = FunctionType(discover.__code__, {"__name__": module})
     active.side_effect = missing
     with patch.object(torch, "empty_like", side_effect=AssertionError("unexpected output allocation")):
-        for _ in range(2):
+        for now, attempts in ((137.0, 1), (137.999, 1), (138.0, 2), (138.999, 2)):
+            clock.return_value = now
             assert call() is None
-    assert active.call_count == 2
+            assert active.call_count == attempts
     launch.assert_not_called()
 
+    clock.return_value = 139.0
     active.side_effect = discover
     with pytest.raises(error):
         call()
@@ -515,11 +519,31 @@ def test_mixup_driver_failure_and_retry(discover: Callable[[], None], module: st
     with pytest.raises(error):
         call()
     launch.assert_called_once()
+    # Neither a launch error nor a cancelled launch should start a new pause.
+    launch.side_effect = None
+    assert call() is None
+    assert call() is None
+    assert launch.call_count == 3
+
+
+def test_mixup_driver_pause_is_per_device() -> None:
+    call, active, launch, clock = _load_mixup_backend()
+    active.side_effect = FunctionType(_find_compiler.__code__, {"__name__": "triton.runtime.build"})
+    assert call() is None
+    active.side_effect = None
+    # The isolated backend uses CPU and meta tensors to represent two distinct devices.
+    with torch.device("meta"):
+        call()
+    assert call() is None
+    launch.assert_called_once()
+    clock.return_value = 138.0
+    call()
+    assert launch.call_count == 2
 
 
 @pytest.mark.parametrize("error", [RuntimeError, AssertionError, torch.cuda.OutOfMemoryError])
 def test_mixup_propagates_other_driver_errors(error: type[Exception]) -> None:
-    call, active, launch = _load_mixup_backend()
+    call, active, launch, _ = _load_mixup_backend()
     active.side_effect = error("driver failure")
     with pytest.raises(error, match="driver failure"):
         call()
@@ -527,7 +551,7 @@ def test_mixup_propagates_other_driver_errors(error: type[Exception]) -> None:
 
 
 def test_mixup_interpreter_skips_driver_setup() -> None:
-    call, active, launch = _load_mixup_backend(interpret=True)
+    call, active, launch, _ = _load_mixup_backend(interpret=True)
     active.side_effect = AssertionError("unexpected driver setup")
     call()
     active.assert_not_called()

@@ -1787,6 +1787,34 @@ class _HbbAxis:
         self.pixels: tuple[_HbbRange, _HbbRange] | None = None
         self.bounds: dict[str, _HbbSpan] = {}
 
+    def pixel_span(self) -> _HbbSpan:
+        """Invert both cells together when the corners share a float32 spacing."""
+        size = self.size
+        left, right = self.left, self.right
+        if right < 0:
+            left, right = -right, -left
+        exponent = left >> 23
+        # Stay inside normal spacings, away from a power-of-two low
+        # corner. Up to 2**24 the frame itself is an exact pixel.
+        if self.pixels is None and 0 < exponent == right >> 23 < 224 and left & 0x7FFFFF and size <= 1 << 24:
+            # As in _hbb_pixels, scale 25-bit midpoints exactly. Equal
+            # bit lengths give one pixel spacing for both ends. The lower
+            # product has an odd factor > 1, so it cannot land at a power
+            # of two where the first pixel would have a smaller left step.
+            step = 2 * size
+            lower = (0x800000 | (left & 0x7FFFFF)) * step - size
+            upper = lower + (right - left + 1) * step
+            if lower.bit_length() == upper.bit_length():
+                shift = lower.bit_length() - 24
+                # Round inward, excluding ties for odd normalized keys.
+                first = ((lower - 1 + (left & 1)) >> shift) + 1
+                last = (upper - (right & 1)) >> shift
+                # A pixel outside its other midpoint means a skipped cell.
+                if first << shift > lower + step - (left & 1) or last << shift < upper - step + (right & 1):
+                    return 0, False
+                return (last - first + 1) << (exponent + shift), (first | last) & 1 == 0
+        return _hbb_pixel_span(*self.pixel_ranges(), self.left, self.right, size, self.clip)
+
     def pixel_ranges(self) -> tuple[_HbbRange, _HbbRange]:
         if self.pixels is None:
             self.pixels = _hbb_pixels(self.left, self.size), _hbb_pixels(self.right, self.size)
@@ -1823,7 +1851,7 @@ class _HbbAxis:
                 units = _hbb_corner_span(self.left, self.right)
             return units * self.size, (self.left | self.right) & 1 == 0
         if path == "P":
-            return _hbb_pixel_span(*self.pixel_ranges(), self.left, self.right, self.size, self.clip)
+            return self.pixel_span()
         if path == "C" and self.size <= 1 << 24 and self.size & (self.size - 1) == 0:
             return self.dyadic_coco(prior_clip)
         # Require equal spacing on both sides of both corners, room for
@@ -1835,27 +1863,29 @@ class _HbbAxis:
 
     def dyadic_coco(self, prior_clip: bool) -> _HbbSpan:
         """Solve COCO fields directly where normalization only shifts the exponent."""
-        if self.left == 0 and 2**-100 <= self.high <= 0.5:
-            # A dyadic dimension shifts this normal high key exactly.
+        if self.left == 0 and 2.0**-100 <= self.high <= 0.5:
+            # Work in normalized units and scale once at the end.
             # Without clipping the near-zero anchor cannot affect a sum
             # this far above the subnormal grid. With clipping the most
             # negative anchor is one high step below zero. Only the
             # next larger size can improve on the unshifted high cell.
-            right = self.right + ((self.size.bit_length() - 1) << 23)
-            if not (prior_clip or self.clip):
-                return _hbb_midpoint(right, 1), right % 2 == 0
+            right = self.right
+            center = int(self.high * 2.0**151)
             half = 1 << (right >> 23)
+            if not (prior_clip or self.clip):
+                return (center + half) * self.size, right % 2 == 0
             # The largest permitted anchor is -half for even high keys
             # and its predecessor for odd ones. Its upper midpoint uses
             # the spacing toward zero in the former case. Either the
             # anchor or the new size is odd, excluding equality.
             offset = -(half >> 24) if right & 1 else half >> 25
-            return _hbb_midpoint(right + 1, 1) - half + offset, False
+            next_half = 1 << ((right + 1) >> 23)
+            return (center + half + next_half + offset) * self.size, False
         if (
             self.same_scale
             and not prior_clip
-            and abs(self.high) < 2**100
-            and abs(self.low) < 2**100
+            and abs(self.high) < 2.0**100
+            and abs(self.low) < 2.0**100
             and (not self.clip or (self.low > 0 and self.high < 1))
         ):
             # When normalization is exact, the low pixel is fixed. Round
@@ -1937,12 +1967,13 @@ class _HbbAxis:
 
 def _hbb_limit(value: float, shift: int) -> _HbbSpan:
     """Round a binary limit up to lattice units, preserving exact ties."""
-    if isinstance(value, int):
+    if isinstance(value, float):
+        if shift == 151 and 2.0**-98 <= value <= 2.0**127:
+            return int(value * 2.0**151), True
+        if shift == 302 and 2.0**-249 <= value <= 2.0**255:
+            return int(value * 2.0**302), True
+    elif isinstance(value, int):
         return value << shift, True
-    if shift == 151 and isinstance(value, float) and 2**-98 <= value <= 2**127:
-        return int(value * 2.0**151), True
-    if shift == 302 and isinstance(value, float) and 2**-249 <= value <= 2**255:
-        return int(value * 2.0**302), True
     num, den = value.as_integer_ratio()
     units, remainder = divmod(num << shift, den)
     return (units + 1, False) if remainder else (units, True)
@@ -2049,13 +2080,14 @@ def _hbb_uncertain_row(
     if required[2] or (required[0] and required[1]):
         key_y = coords[1], coords[3], shape[0]
         if key != key_y:
-            if key_y not in axes:
-                axes[key_y] = _HbbAxis(key_y[0], key_y[1], key_y[2], clip, native)
-            y = axes[key_y]
+            cached = axes.get(key_y)
+            if cached is None:
+                cached = axes[key_y] = _HbbAxis(key_y[0], key_y[1], key_y[2], clip, native)
+            y = cached
     width, height, area = limits
-    if x.touches or y.touches or (x is y and x.same_scale and x.low == 0):
-        # At a frame edge a single COCO interpretation often proves
-        # all three minima, including a shared axis at a dyadic scale.
+    if x.touches or y.touches or (x.same_scale and y.same_scale and not x.center_grid()):
+        # COCO can often prove all three limits directly at a frame edge
+        # or on dyadic scales. Leave uniform grids to the center shortcut.
         left = x.bound("C")
         right = left if x is y else y.bound("C")
         if (
@@ -2113,16 +2145,17 @@ def _hbb_small_mask(
         height_px = (y1 - y0) * height
         # Use the original guard arithmetic near its floor or possible
         # overflow, for malformed boxes, and for any actual clipping.
-        if not (0 < width_px < 1e18 and 0 < height_px < 1e18 and width_px * height_px > 1.01e-7):
+        if not (0.0 < width_px < 1e18 and 0.0 < height_px < 1e18 and width_px * height_px > 1.01e-7):
             return None
-        if clip and (x0 < 0 or y0 < 0 or x1 > 1 or y1 > 1):
+        if clip and (x0 < 0.0 or y0 < 0.0 or x1 > 1.0 or y1 > 1.0):
             return None
         want_x = width_px * (1 - 2**-50) < min_width
         want_y = height_px * (1 - 2**-50) < min_height
         want_area = width_px * height_px * (1 - 2**-49) < min_area
         # A float32 edge times a dimension of at most 29 bits is exact
         # in binary64. Test the exact sum if subtraction alone ties.
-        if not native:
+        # An unresolved area already needs both axes in the exact solver.
+        if not native and not want_area:
             if want_x and width_px == min_width and width < 1 << 29:
                 want_x = math.fsum((x1 * width, -x0 * width, -min_width)) < 0
             if want_y and height_px == min_height and height < 1 << 29:

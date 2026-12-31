@@ -3606,6 +3606,31 @@ def test_hbb_minimum_mask(mode: str, clip: bool) -> None:
         _assert_minimum_mask(asymmetric, [], limits, clip=clip)
 
 
+@pytest.mark.parametrize("count", [1, 8, 9])
+@pytest.mark.parametrize("reflect", [False, True])
+def test_hbb_minimum_shared_pixel_spacing(count: int, reflect: bool) -> None:
+    # Near 2.25 the pixel step is 4u. Dividing by three maps successive
+    # pixels to normalized offsets 0, 1, 3, 4, 5, 7, 8 in units of u.
+    unit = 2**-24
+    pixels = 2.25 + np.arange(7) * (4 * unit)
+    expected = 0.75 + np.array([0, 1, 3, 4, 5, 7, 8]) * unit
+    np.testing.assert_array_equal((pixels / 3).astype(np.float32), expected)
+    # The lower midpoint belongs to the even first pixel. The odd
+    # fourth pixel excludes its upper midpoint, so 16u is an open tie.
+    source = np.array([[2.25 - 2 * unit, 0, 2.25 + 13.75 * unit, 1]])
+    if reflect:
+        source[:, [0, 2]] = -source[:, [2, 0]]
+    rows = convert_bboxes_to_albumentations(source, "pascal_voc", (1, 3), "hbb")
+    edges = [-expected[3], -expected[0]] if reflect else [expected[0], expected[3]]
+    np.testing.assert_array_equal(rows[0, [0, 2]], edges)
+    rows = np.repeat(rows, count, axis=0)
+    for limit, ids in ((15.75 * unit, list(range(1, count + 1))), (16 * unit, [])):
+        _assert_minimum_mask(rows, ids, _minima("width", limit), (1, 3), clip=not reflect)
+    # Normalized offset six has no pixel preimage on either side of zero.
+    rows[:, 0 if reflect else 2] = (-1 if reflect else 1) * (0.75 + 6 * unit)
+    _assert_minimum_mask(rows, [], _minima("width", 21.5 * unit), (1, 3), clip=not reflect)
+
+
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize("count", [1, 9])
 @pytest.mark.parametrize("dimension, high", [(2**26 + 3, 1 - 2**-24), (2**26 + 5, 1.0)])

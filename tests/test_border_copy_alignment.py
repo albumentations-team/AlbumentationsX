@@ -1819,6 +1819,130 @@ def test_reflect101_padding_nested_failure_restores_binding(uniform: bool) -> No
     _assert_instances(pipeline(**_bound_data(spare=None)), peer(**_bound_data(spare=None)))
 
 
+@pytest.mark.parametrize(
+    ("bound", "box_ids", "points"),
+    [
+        (True, [-3, 0], [[0, -3], [14, 0]]),
+        (True, [-5, -6, 0, 1], [[0, -6], [14, 1]]),
+        (False, [-3, 0], [[0, 137], [0, 137], [14, 137]]),
+    ],
+    ids=["bound", "two-inner-boxes", "free"],
+)
+def test_reflect101_padding_nested_uniform_binding(bound: bool, box_ids: list[int], points: list[list[int]]) -> None:
+    count = len(box_ids) // 2
+    entries = []
+    outer = []
+
+    class InnerPad(A.Pad):
+        def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+            entries.append((bbox_copy_id_stride(), keypoint_copy_id_stride()))
+            if len(entries) == 1:
+                raise RuntimeError("inner canonical")
+            return super().apply_to_keypoints(keypoints, **params)
+
+    inner = InnerPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1)
+    inner.add_targets({"sibling": "keypoints"})
+
+    def dispatch() -> dict[str, Any]:
+        return inner.apply_with_uniform_params(
+            _uniform_padding_params("pad"),
+            image=_ramp()[..., None],
+            bboxes=np.array([[0.375, 0.625, 0.75, 1, i] for i in range(count)], np.float32),
+            keypoints=np.array([[4, 7, 0, 0, 1, count - 1 if bound else 137]], np.float32),
+            sibling=np.array([[6, 7, 0, 0, 1, 138]], np.float32),
+        )
+
+    class OuterPad(A.Pad):
+        def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+            saved = (bbox_copy_id_stride(), keypoint_copy_id_stride())
+            outer.append((keypoints[0, 0], saved))
+            entries.clear()
+            with pytest.raises(RuntimeError, match="inner canonical"):
+                dispatch()
+            assert (bbox_copy_id_stride(), keypoint_copy_id_stride()) == saved
+            result = dispatch()
+            assert (bbox_copy_id_stride(), keypoint_copy_id_stride()) == saved
+            np.testing.assert_array_equal(result["bboxes"][:, -1], box_ids)
+            np.testing.assert_array_equal(result["keypoints"][:, [1, 5]], points)
+            np.testing.assert_array_equal(result["sibling"][:, [1, 5]], [[0, 138], [0, 138], [14, 138]])
+            assert entries == [(count, count if bound else 0)] * 2 + [(count, 0)]
+            return super().apply_to_keypoints(keypoints, **params)
+
+    leaf = OuterPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1)
+    data = _bound_data(masks=True)
+    data["spare"][0, 0] = 5
+    if bound:
+        result = _bound_pipeline(leaf, masks=True)(**data)
+        peer = _bound_pipeline(_edge_pad("pad"), masks=True, aliases=False)
+        _assert_instances(result, peer(**_bound_data(masks=True, spare=None)))
+    else:
+        # The same (1, 0) strides can also mean that the root binds only boxes and masks.
+        instance = data["instances"][0]
+        data["keypoints"] = instance.pop("keypoints")
+        del instance["keypoint_labels"]
+        pipeline = A.Compose(
+            [leaf],
+            seed=137,
+            additional_targets={"spare": "keypoints"},
+            bbox_params=A.BboxParams("pascal_voc", label_fields=["label"]),
+            keypoint_params=A.KeypointParams("xy"),
+            instance_binding=["bboxes", "masks"],
+        )
+        result = pipeline(**data)
+        np.testing.assert_array_equal(result["keypoints"], [[4, 0], [4, 0], [4, 14]])
+    assert sorted(outer) == [(4, (1, int(bound))), (5, (1, 0))]
+    np.testing.assert_array_equal(result["spare"], [[5, 0], [5, 0], [5, 14]])
+
+
+@pytest.mark.parametrize(
+    ("inner", "y"),
+    [
+        (_edge_pad("needed"), 7),
+        (A.CropAndPad(px=(7, 0, 0, -1), keep_size=False, border_mode=_REFLECT, p=1), 7),
+        (_edge_pad("before_crop"), 0),
+        (_edge_pad("pad", cv2.BORDER_REFLECT), 0),
+        (_edge_pad("pad", cv2.BORDER_WRAP), 7),
+        (A.Affine(translate_px={"x": (0, 0), "y": (2, 2)}, border_mode=_REFLECT, p=1), 1),
+        (A.Rotate(angle_range=(30, 30), border_mode=_REFLECT, p=1), 7),
+        (A.SafeRotate(angle_range=(30, 30), border_mode=_REFLECT, p=1), 7),
+    ],
+    ids=["needed", "crop_first", "pad_first", "reflect", "wrap", "affine", "rotate", "safe_rotate"],
+)
+def test_reflect101_padding_nested_uniform_consumers(inner: A.DualTransform, y: int) -> None:
+    # Get the complete parameters from the real sampler, including the two different rotation matrices.
+    recorder = A.ReplayCompose([deepcopy(inner)], bbox_params=A.BboxParams("pascal_voc"), seed=137)
+    record = recorder(image=_ramp(), bboxes=np.empty((0, 4), np.float32))
+    uniform = record["replay"]["transforms"][0]["params"]["params"]
+    top = 5 if y == 7 else 0
+    data = {
+        "image": _ramp()[..., None],
+        "bboxes": np.array([[3 / 8, top / 8, 6 / 8, (top + 3) / 8, 0]], np.float32),
+        "keypoints": np.array([[4, y, 0, 0, 1, 0]], np.float32),
+    }
+    entries = []
+
+    class OuterPad(A.Pad):
+        def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
+            stride = keypoint_copy_id_stride()
+            entries.append((keypoints[0, 0], stride))
+            sampled = inner(**deepcopy(data))
+            assert keypoint_copy_id_stride() == stride
+            actual = inner.apply_with_uniform_params(uniform, **deepcopy(data))
+            assert keypoint_copy_id_stride() == stride
+            # Uniform dispatch keeps the raw tiles. Every surviving sampled box must own a point.
+            parents = set(sampled["bboxes"][:, -1])
+            assert min(parents) < 0
+            assert parents.issubset(actual["bboxes"][:, -1])
+            assert parents.issubset(actual["keypoints"][:, -1])
+            np.testing.assert_array_equal(actual["keypoints"], sampled["keypoints"])
+            return super().apply_to_keypoints(keypoints, **params)
+
+    outer = _bound_data()
+    outer["spare"][0, 0] = 5
+    _bound_pipeline(OuterPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1))(**outer)
+    assert entries == [(5, 0), (4, 1)]
+
+
 def test_reflect101_padding_threaded_alias() -> None:
     barrier = Barrier(2, timeout=5)
     inner = _edge_pad("pad")

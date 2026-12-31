@@ -902,11 +902,16 @@ def _inverse_elastic_pull_points_2d(
 
 _Coordinate = NDArray[np.float64]
 _Point2D = tuple[_Coordinate, _Coordinate]
+_PullMaps2D = tuple[NDArray[np.float32], NDArray[np.float32]]
 _HighLow = tuple[_Coordinate, _Coordinate]
 _PullJacobian2D = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
 _PullSlopes2D = tuple[_Coordinate, _Coordinate, _Coordinate]
 _PullStepData2D = tuple[_PullSlopes2D, _PullSlopes2D, _Coordinate, NDArray[np.bool_], NDArray[np.bool_]]
 _PullCells2D = tuple[NDArray[np.intp], NDArray[np.intp], _Coordinate, _Coordinate]
+
+
+def _select_xy(point: _Point2D, indices: NDArray[np.bool_] | NDArray[np.intp]) -> _Point2D:
+    return point[0][indices], point[1][indices]
 
 
 def _interpolate_coordinate(
@@ -1028,11 +1033,11 @@ def _inside_pull_map_2d(
 
 
 def _pull_step_terms_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     point: _Point2D,
     shift: _Point2D,
     target: _Point2D,
-    absorbed: _Point2D | None,
+    absorbed: _Point2D,
 ) -> list[_Coordinate]:
     """Form the Jacobian determinant and both Cramer numerators before rounding."""
     height, width = maps[0].shape
@@ -1051,13 +1056,12 @@ def _pull_step_terms_2d(
     # A large error in one component can mask cancellation in the other.
     # Keep target - P expanded through both products in each numerator.
     ex, ey = _pull_residual_expansion_2d(maps, rows, cols, u, v, target)
-    if absorbed is not None:
-        # When p + d rounded back to p, keep a component already matching
-        # the original shift while the orthogonal component needs a step.
-        for parts, lost in zip((ex, ey), absorbed, strict=True):
-            keep = (lost != 0) & (np.sum(parts, axis=0) == lost)
-            for part in parts:
-                part[keep] = 0
+    # When p + d rounded back to p, keep a component already matching
+    # the original shift while the orthogonal component needs a step.
+    for parts, lost in zip((ex, ey), absorbed, strict=True):
+        keep = (lost != 0) & (np.sum(parts, axis=0) == lost)
+        for part in parts:
+            part[keep] = 0
 
     def columns(grid: NDArray[np.float32], error: list[_Coordinate]) -> list[_Coordinate]:
         values = grid[rows, cols].astype(np.float64)
@@ -1151,14 +1155,14 @@ def _solve_pull_step_2d(
     jacobian: _PullJacobian2D,
     residual: _Point2D,
     *,
-    cell: tuple[tuple[NDArray[np.float32], NDArray[np.float32]], _Point2D, _Point2D, _Coordinate, _Point2D]
-    | None = None,
-    absorbed: _Point2D | None = None,
+    maps: _PullMaps2D,
+    point: _Point2D,
+    shift: _Point2D,
+    scale: _Coordinate,
+    target: _Point2D,
+    absorbed: _Point2D,
 ) -> tuple[_Point2D, NDArray[np.bool_]]:
-    """Return the initial shift or the complete next Newton proposal in displacement space."""
-    if cell is None:
-        return _pull_initial_shift_2d(jacobian, residual)
-
+    """Return the next Newton proposal in displacement space."""
     xx, xy, yx, yy = jacobian
     rx, ry = residual
     determinant = xx * yy - xy * yx
@@ -1167,7 +1171,6 @@ def _solve_pull_step_2d(
     stable = np.isfinite(determinant) & (np.abs(determinant) > limit)
     dx = np.divide(nx, determinant, out=np.zeros_like(rx), where=stable)
     dy = np.divide(ny, determinant, out=np.zeros_like(ry), where=stable)
-    maps, point, shift, scale, target = cell
     # Recompute when cancellation can cost half the binary64 bits,
     # before it affects a float32 shift. This selects arithmetic only.
     # A missing derivative and the separate start gate stay unchanged.
@@ -1195,13 +1198,9 @@ def _solve_pull_step_2d(
         | (np.abs(ny) <= small + bound * (np.abs(xx) + np.abs(yx)))
     )
     if refine.any():
-        previous = shift[0][refine], shift[1][refine]
+        previous = _select_xy(shift, refine)
         terms = _pull_step_terms_2d(
-            maps,
-            (point[0][refine], point[1][refine]),
-            previous,
-            (target[0][refine], target[1][refine]),
-            None if absorbed is None else (absorbed[0][refine], absorbed[1][refine]),
+            maps, _select_xy(point, refine), previous, _select_xy(target, refine), _select_xy(absorbed, refine)
         )
         (dx[refine], dy[refine]), stable[refine] = _pull_step_proposal_2d(terms, previous)
     return (dx, dy), stable & np.isfinite(dx) & np.isfinite(dy)
@@ -1226,21 +1225,22 @@ def _pull_quad_geometry_2d(
     return convex, turns, sides
 
 
-def _pull_cell_turns_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
-    left: NDArray[np.intp],
-    top: NDArray[np.intp],
-) -> _Coordinate:
-    """Take the signed area of each successive triangle before rounding the edges."""
-    height, width = maps[0].shape
+def _pull_cell_grid_2d(
+    left: NDArray[np.intp], top: NDArray[np.intp], shape: tuple[int, int]
+) -> tuple[NDArray[np.intp], NDArray[np.intp], _Coordinate, _Coordinate]:
+    """Index the four samples in row order and visit the extended corners in winding order."""
+    height, width = shape
     rows = np.stack((top, top, top + 1, top + 1))
     cols = np.stack((left, left + 1, left, left + 1))
     x0, x1 = -0.5 * (left == 0), 1 + 0.5 * (left == width - 2)
     y0, y1 = -0.5 * (top == 0), 1 + 0.5 * (top == height - 2)
-    zero = np.zeros_like(x0)
-    x, y = _pull_residual_expansion_2d(
-        maps, rows, cols, np.stack((x0, x1, x1, x0)), np.stack((y0, y0, y1, y1)), (zero, zero)
-    )
+    return rows, cols, np.stack((x0, x1, x1, x0)), np.stack((y0, y0, y1, y1))
+
+
+def _pull_cell_turns_2d(maps: _PullMaps2D, left: NDArray[np.intp], top: NDArray[np.intp]) -> _Coordinate:
+    """Take the signed area of each successive triangle before rounding the edges."""
+    zero = np.zeros_like(left, dtype=np.float64)
+    x, y = _pull_residual_expansion_2d(maps, *_pull_cell_grid_2d(left, top, maps[0].shape), (zero, zero))
     # cross(B-A, C-B) = cross(A,B) + cross(B,C) + cross(C,A).
     crosses = _pull_crosses_2d(x, y, [0, 1, 2, 3, 2, 3, 0, 1], [1, 2, 3, 0, 0, 1, 2, 3])
     return _sum_pull_products_2d([c[idx] for c in crosses for idx in ([0, 1, 2, 3], [1, 2, 3, 0], [4, 5, 6, 7])])[0]
@@ -1271,12 +1271,12 @@ def _pull_corner_indices_2d(
 
 
 def _inside_local_pull_quad_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     point: _Point2D,
-    target: _Point2D,
     shift: _Point2D,
+    target: _Point2D,
 ) -> NDArray[np.bool_]:
     """Test the smallest rectangle containing the query and a regular inverse."""
     height, width = maps[0].shape
@@ -1332,7 +1332,7 @@ def _pull_zero_axis(
 
 
 def _pull_residual_expansion_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     rows: NDArray[np.intp],
     cols: NDArray[np.intp],
     u: _Coordinate,
@@ -1358,7 +1358,7 @@ def _pull_residual_expansion_2d(
 
 
 def _verify_pull_zero_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     point: _Point2D,
@@ -1554,7 +1554,7 @@ def _pull_zero_attainable_2d(
 
 
 def _pull_incident_segments_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     point: _Point2D,
     shift: _Point2D,
     target: _Point2D,
@@ -1588,7 +1588,7 @@ def _pull_incident_segments_2d(
                 cols[:, supported],
                 u,
                 np.zeros_like(u),
-                (target[0][indices[supported]], target[1][indices[supported]]),
+                _select_xy(target, indices[supported]),
             )
             solved = _pull_zero_attainable_2d(
                 x,
@@ -1600,7 +1600,7 @@ def _pull_incident_segments_2d(
 
 
 def _pull_incident_roots_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     point: _Point2D,
@@ -1625,9 +1625,9 @@ def _pull_incident_roots_2d(
             maps,
             col,
             row,
-            (x[idx], y[idx]),
-            (shift[0][idx], shift[1][idx]),
-            (target[0][idx], target[1][idx]),
+            _select_xy(point, idx),
+            _select_xy(shift, idx),
+            _select_xy(target, idx),
             repeated_only=np.ones(idx.size, dtype=bool),
         )
         accepted[idx[solved]] = True
@@ -1679,7 +1679,7 @@ def _pull_checked_cells_2d(cells: _PullCells2D, check: NDArray[np.bool_]) -> _Pu
 
 
 def _pull_trial_cells_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     point: _Point2D,
     shift: _Point2D,
     trial_cells: tuple[NDArray[np.intp], NDArray[np.intp]],
@@ -1696,7 +1696,7 @@ def _pull_trial_cells_2d(
 
 
 def _pull_cell_contains_target_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     cells: _PullCells2D,
     point: _Point2D,
     target: _Point2D,
@@ -1731,44 +1731,26 @@ def _pull_cell_contains_target_2d(
     scale_y += np.abs(target[1])
     close = convex & (np.min(np.abs(sides), axis=0) <= eps * scale_x * scale_y)
     if close.any():
-        goal = target[0][close], target[1][close]
+        goal = _select_xy(target, close)
         sides[:, close] = _pull_cell_sides_2d(map_x, map_y, left[close], top[close], goal)[0]
     accepted = convex & _inside_pull_quad_2d(turns, sides, right_edge, bottom_edge)
+
+    def subset(mask: NDArray[np.bool_]) -> tuple[NDArray[np.intp], NDArray[np.intp], _Point2D, _Point2D, _Point2D]:
+        return left[mask], top[mask], _select_xy(point, mask), _select_xy(shift, mask), _select_xy(target, mask)
+
     # A non-dyadic inverse on a segment or a repeated root between
     # samples can round to either side of zero. Prove that the stored
     # shift represents that solution before requiring a regular rectangle.
     other = np.zeros_like(accepted)
     verify = ~convex
     if verify.any():
-        accepted[verify], other[verify], _ = _verify_pull_zero_2d(
-            maps,
-            left[verify],
-            top[verify],
-            (x[verify], y[verify]),
-            (shift[0][verify], shift[1][verify]),
-            (target[0][verify], target[1][verify]),
-            repeated_only=~exact[verify],
-        )
+        accepted[verify], other[verify], _ = _verify_pull_zero_2d(maps, *subset(verify), repeated_only=~exact[verify])
     local = complete & ~convex & ~exact & ~accepted
     if local.any():
-        accepted[local] = _inside_local_pull_quad_2d(
-            maps,
-            left[local],
-            top[local],
-            (x[local], y[local]),
-            (target[0][local], target[1][local]),
-            (shift[0][local], shift[1][local]),
-        )
+        accepted[local] = _inside_local_pull_quad_2d(maps, *subset(local))
     on_line = ~accepted & ((shift[0] == np.rint(shift[0])) | (shift[1] == np.rint(shift[1])))
     if on_line.any():
-        accepted[on_line] = _pull_incident_roots_2d(
-            maps,
-            left[on_line],
-            top[on_line],
-            (x[on_line], y[on_line]),
-            (shift[0][on_line], shift[1][on_line]),
-            (target[0][on_line], target[1][on_line]),
-        )
+        accepted[on_line] = _pull_incident_roots_2d(maps, *subset(on_line))
     # A floor-selected cell may miss a solution off the shared edge of its
     # neighbor. A finite query can still request a regular joint trial there.
     seam = ((x == np.floor(x)) & (x > 0) & (x < width - 1)) | ((y == np.floor(y)) & (y > 0) & (y < height - 1))
@@ -1776,7 +1758,7 @@ def _pull_cell_contains_target_2d(
 
 
 def _pull_convergence_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     point: _Point2D,
     shift: _Point2D,
     target: _Point2D,
@@ -1800,14 +1782,13 @@ def _pull_convergence_2d(
     uncertain = np.isfinite(error) & ((np.abs(error - limit) <= bound) | ((error <= bound) & (~rounded_zero | ~inside)))
     suspect_hit = rounded_zero | (uncertain & (error <= limit))
     if uncertain.any():
-        qx, qy = x[uncertain], y[uncertain]
-        dx, dy = shift[0][uncertain], shift[1][uncertain]
-        i = _pull_cell_index_2d(qx, dx, width)
-        j = _pull_cell_index_2d(qy, dy, height)
+        qx, qy = _select_xy(point, uncertain)
+        dx, dy = _select_xy(shift, uncertain)
+        i, j = cells[0][uncertain], cells[1][uncertain]
         u, flip_x = _pull_local_axis_2d(qx, dx, i)
         v, flip_y = _pull_local_axis_2d(qy, dy, j)
         rows, cols = _pull_corner_indices_2d(i, j, flip_x, flip_y)
-        ex, ey = _pull_residual_expansion_2d(maps, rows, cols, u, v, (target[0][uncertain], target[1][uncertain]))
+        ex, ey = _pull_residual_expansion_2d(maps, rows, cols, u, v, _select_xy(target, uncertain))
         rx[uncertain] = -np.sum(ex, axis=0)
         ry[uncertain] = -np.sum(ey, axis=0)
         error[uncertain] = np.hypot(rx[uncertain], ry[uncertain])
@@ -1829,8 +1810,8 @@ def _pull_convergence_2d(
         | (y >= height - 2)
     )
     if check.any():
-        checked_point = x[check], y[check]
-        checked_shift = shift[0][check], shift[1][check]
+        checked_point = _select_xy(point, check)
+        checked_shift = _select_xy(shift, check)
         if trial_cells is None:
             checked_cells = _pull_checked_cells_2d(cells, check)
         else:
@@ -1840,7 +1821,7 @@ def _pull_convergence_2d(
             maps,
             checked_cells,
             checked_point,
-            (target[0][check], target[1][check]),
+            _select_xy(target, check),
             check_zero[check],
             checked_shift,
         )
@@ -1916,7 +1897,7 @@ def _pull_tile_bounds_2d(
 def _pull_cell_candidates_2d(
     tree: _PullCellTree2D,
     target: _Point2D,
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     selected: NDArray[np.bool_],
 ) -> Iterator[tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]]:
     """Visit every overlapping tile until the target has a trial, in bounded batches."""
@@ -1939,7 +1920,7 @@ def _pull_cell_candidates_2d(
             yield rows, top, left
             continue
         x0, x1, y0, y1 = levels[depth - 1]
-        x, y = target[0][rows], target[1][rows]
+        x, y = _select_xy(target, rows)
         keep = np.flatnonzero((x0[top, left] <= x) & (x <= x1[top, left]) & (y0[top, left] <= y) & (y <= y1[top, left]))
         if not keep.size:
             continue
@@ -2065,29 +2046,24 @@ def _pull_cell_sides_2d(
 
 
 def _pull_cell_quadratics_2d(
-    map_x: NDArray[np.float32],
-    map_y: NDArray[np.float32],
+    maps: _PullMaps2D,
     left: NDArray[np.intp],
     top: NDArray[np.intp],
     target: _Point2D,
+    span: _Coordinate,
 ) -> tuple[list[_Coordinate], list[_Coordinate], _HighLow, NDArray[np.bool_]]:
     """Use the same full-cell polynomials for trial construction and verification."""
-    height, width = map_x.shape
-    rows = np.stack((top, top, top + 1, top + 1))
-    cols = np.stack((left, left + 1, left, left + 1))
-    x0, x1 = -0.5 * (left == 0), 1 + 0.5 * (left == width - 2)
-    y0, y1 = -0.5 * (top == 0), 1 + 0.5 * (top == height - 2)
-    x, y = _pull_residual_expansion_2d(
-        (map_x, map_y), rows, cols, np.stack((x0, x1, x1, x0)), np.stack((y0, y0, y1, y1)), target
-    )
+    rows, cols, u, v = _pull_cell_grid_2d(left, top, maps[0].shape)
+    x, y = _pull_residual_expansion_2d(maps, rows, cols, u, v, target)
+    del u, v
     crosses, mixed, squared = _pull_eliminations_2d(x, y)
     # Subtract the exact squared limit before reducing to two parts.
     # At area 9/4 the rounded limit alone can erase a strict inequality.
-    limit = np.float32(1e-8) * (x1 - x0) * (y1 - y0)
+    limit = np.float32(1e-8) * span[0] * span[1]
     margin, _ = _sum_pull_products_2d([*squared, *_two_product(-limit, limit)])
     # A supported edge may ignore a missing zero-weight corner during
     # verification. Only a complete cell can supply a new joint trial.
-    complete = (np.isfinite(map_x[rows, cols]) & np.isfinite(map_y[rows, cols])).all(axis=0)
+    complete = (np.isfinite(maps[0][rows, cols]) & np.isfinite(maps[1][rows, cols])).all(axis=0)
     return crosses, mixed, _sum_pull_products_2d(squared), complete & (margin > 0)
 
 
@@ -2164,7 +2140,7 @@ def _pull_cell_trial_2d(
     low = -0.5 * (indices == 0)
     high = 1 + 0.5 * (indices == np.array([[width - 2], [height - 2]]))
     span = high - low
-    crosses, mixed, discriminant, stable = _pull_cell_quadratics_2d(map_x, map_y, left, top, target)
+    crosses, mixed, discriminant, stable = _pull_cell_quadratics_2d((map_x, map_y), left, top, target, span)
     sides = np.sum(crosses, axis=0)
     first, last = sides[[0, 2]], sides[[1, 3]]
     middle = np.sum(mixed, axis=0)
@@ -2191,9 +2167,9 @@ def _pull_cell_trial_2d(
     if indices.size:
         sx = np.stack((dx, other_x))[pairs, indices]
         sy = np.stack((dy, other_y))[pairs, indices]
-        starts = origin[0][indices], origin[1][indices]
+        starts = _select_xy(origin, indices)
         x, y = starts[0] + sx, starts[1] + sy
-        tx, ty = target[0][indices], target[1][indices]
+        tx, ty = _select_xy(target, indices)
         col, row = left[indices], top[indices]
         proven, _, error = _verify_pull_zero_2d((map_x, map_y), col, row, (x, y), (sx, sy), (tx, ty))
         # An inverse in the stored shift interval can still straddle a
@@ -2243,7 +2219,7 @@ class _PullCellTree2D:
 
 
 def _select_pull_trial_2d(
-    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
+    maps: _PullMaps2D,
     target: _Point2D,
     origin: _Point2D,
     trial: _Point2D,
@@ -2258,16 +2234,16 @@ def _select_pull_trial_2d(
         return indices, None
     if not tree.levels:
         tree.build(*maps)
-    subset = target[0][indices], target[1][indices]
+    subset = _select_xy(target, indices)
     selected = np.zeros_like(indices, dtype=bool)
     best = np.zeros_like(indices, dtype=np.int8)
     cells = np.full((2, search.size), -1, dtype=np.intp)
     for rows, top, left in _pull_cell_candidates_2d(tree, subset, maps, selected):
         points = indices[rows]
-        starts = origin[0][points], origin[1][points]
-        skip = None if rejected is None else (rejected[0][points], rejected[1][points])
+        starts = _select_xy(origin, points)
+        skip = None if rejected is None else _select_xy(rejected, points)
         prior = None if previous is None else previous[:, points]
-        dx, dy, score = _pull_cell_trial_2d(*maps, left, top, (subset[0][rows], subset[1][rows]), starts, skip, prior)
+        dx, dy, score = _pull_cell_trial_2d(*maps, left, top, _select_xy(subset, rows), starts, skip, prior)
         # The same point can occur more than once in one tile batch.
         np.maximum.at(best, rows, score)
         keep = (score > 0) & (score == best[rows])
@@ -2307,7 +2283,7 @@ def _pull_evaluation_points_2d(
     allow_edge_probe: bool,
 ) -> tuple[NDArray[np.intp], _Point2D, _Point2D, NDArray[np.bool_]]:
     """Project outside probes for ordinary maps and leave model exits for the elastic inverse."""
-    dx, dy = shift[0][active], shift[1][active]
+    dx, dy = _select_xy(shift, active)
     inside = _inside_pull_map_2d(origin, (dx, dy), shape)
     x, y = origin[0] + dx, origin[1] + dy
     # Probe the physical edges, including the open high edge, only to propose a Newton step.
@@ -2325,39 +2301,30 @@ def _newton_inverse_pull_map_2d(
     origin: _Point2D,
     shift: _Point2D,
     valid: NDArray[np.bool_],
-    map_x: NDArray[np.float32],
-    map_y: NDArray[np.float32],
+    maps: _PullMaps2D,
     *,
     allow_edge_probe: bool,
     tree: _PullCellTree2D,
-    absorbed: _Point2D | None = None,
+    absorbed: _Point2D,
 ) -> tuple[_Point2D, NDArray[np.bool_], NDArray[np.bool_]]:
     """Keep map-search activity separate from eligibility for the elastic inverse."""
-    height, width = map_x.shape
+    height, width = maps[0].shape
     converged, active = np.zeros_like(valid), np.flatnonzero(valid)
     checked_extent = False
     trial_cells: NDArray[np.intp] | None = None
     for remaining in reversed(range(12)):
         if not active.size:
             break
-        ox, oy = origin[0][active], origin[1][active]
+        ox, oy = _select_xy(origin, active)
         active, (x, y), (dx, dy), inside = _pull_evaluation_points_2d(
-            (ox, oy), shift, active, map_x.shape, allow_edge_probe=allow_edge_probe
+            (ox, oy), shift, active, maps[0].shape, allow_edge_probe=allow_edge_probe
         )
-        (px, py), step_data, scale, cells = _evaluate_pull_cells_2d(map_x, map_y, x, y, (dx, dy))
-        tx, ty = target[0][active], target[1][active]
+        (px, py), step_data, scale, cells = _evaluate_pull_cells_2d(*maps, x, y, (dx, dy))
+        tx, ty = _select_xy(target, active)
         rx, ry = tx - px, ty - py
         del px, py
         done, other, error = _pull_convergence_2d(
-            (map_x, map_y),
-            (x, y),
-            (dx, dy),
-            (tx, ty),
-            inside,
-            (rx, ry),
-            scale,
-            cells,
-            trial_cells,
+            maps, (x, y), (dx, dy), (tx, ty), inside, (rx, ry), scale, cells, trial_cells
         )
         converged[active[done]] = True
         # Even an exact probe at the included low edge needs ordinary verification next time.
@@ -2370,14 +2337,19 @@ def _newton_inverse_pull_map_2d(
             break
         jacobian = _pull_step_jacobian_2d(step_data, step)
         del cells, step_data
+        step_indices = active[step]
         proposal, stable = _solve_pull_step_2d(
             jacobian,
             (rx[step], ry[step]),
-            cell=((map_x, map_y), (x[step], y[step]), (dx[step], dy[step]), scale[step], (tx[step], ty[step])),
-            absorbed=None if absorbed is None else (absorbed[0][active[step]], absorbed[1][active[step]]),
+            maps=maps,
+            point=(x[step], y[step]),
+            shift=(dx[step], dy[step]),
+            scale=scale[step],
+            target=(tx[step], ty[step]),
+            absorbed=_select_xy(absorbed, step_indices),
         )
-        del jacobian
-        valid[active[step]] = stable
+        valid[step_indices] = stable
+        del jacobian, step_indices
         # Two different shifts can round to the same absolute coordinate.
         # Compare proposals and projected probes in displacement space.
         failed = other if trial_cells is None else other | (trial_cells[0] >= 0)
@@ -2386,7 +2358,7 @@ def _newton_inverse_pull_map_2d(
         dx[step], dy[step] = proposal
         moving = step & valid[active]
         if probe is not None:
-            moving &= inside | ~_stalled_pull_probes_2d((ox, oy), probe, (dx, dy), map_x.shape)
+            moving &= inside | ~_stalled_pull_probes_2d((ox, oy), probe, (dx, dy), maps[0].shape)
         if allow_edge_probe and remaining:
             # A finite value can have an unavailable derivative at a seam. Search a separate
             # complete cell without using that derivative or retrying a missing map value.
@@ -2394,14 +2366,7 @@ def _newton_inverse_pull_map_2d(
             # the same point again. Confirm each proposal on the next evaluation.
             search = other | (step & (~moving | (remaining == 1)))
             found, trial_cells = _select_pull_trial_2d(
-                (map_x, map_y),
-                (tx, ty),
-                (ox, oy),
-                (dx, dy),
-                tree,
-                search,
-                rejected,
-                trial_cells,
+                maps, (tx, ty), (ox, oy), (dx, dy), tree, search, rejected, trial_cells
             )
             valid[active[found]] = True
             moving[found] = True
@@ -2528,7 +2493,7 @@ def _push_displacements_through_pull_map_2d(
                 initial.yx[rows, cols].astype(np.float64),
                 initial.yy[rows, cols].astype(np.float64),
             )
-            shift, valid = _solve_pull_step_2d(jacobian, (dx, dy))
+            shift, valid = _pull_initial_shift_2d(jacobian, (dx, dy))
             del jacobian
             valid &= np.isfinite(target[0]) & np.isfinite(target[1])
             shift, valid, converged = _newton_inverse_pull_map_2d(
@@ -2536,8 +2501,7 @@ def _push_displacements_through_pull_map_2d(
                 origin,
                 shift,
                 valid,
-                map_x,
-                map_y,
+                (map_x, map_y),
                 allow_edge_probe=inverse_model is None,
                 tree=initial.tree,
                 absorbed=(np.where(target[0] == px, dx, 0.0), np.where(target[1] == py, dy, 0.0)),

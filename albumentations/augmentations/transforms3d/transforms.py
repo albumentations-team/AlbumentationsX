@@ -25,6 +25,7 @@ from albumentations.augmentations.geometric._functional_vector_fields import (
     warp_vector_field_from_pull_grid_3d,
 )
 from albumentations.augmentations.transforms3d import functional as f3d
+from albumentations.augmentations.transforms3d.functional import _filter_keypoints_in_holes3d
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.keypoints_utils import KeypointsProcessor
 from albumentations.core.pydantic import check_range_bounds, nondecreasing
@@ -2015,6 +2016,19 @@ class RandomCrop3D(BaseCropAndPad3D):
         )
 
 
+def _materialize_dropout3d_params(
+    params: Mapping[str, Any],
+    targets: TargetSet,
+    transform: BasicTransform,
+    /,
+) -> Mapping[str, Any]:
+    """Supply the current volume bounds at dispatch, including when replaying a saved cut."""
+    if not targets.by_canonical_type("keypoints"):
+        return params
+    shape = targets.aligned_spatial_shape(NUM_DIMENSIONS)
+    return params if shape is None else {**params, "volume_shape": shape}
+
+
 class CoarseDropout3D(Transform3D):
     """Randomly drop cuboid regions from a 3D volume (and optionally mask) to simulate occlusion.
     Hole size/count configurable.
@@ -2045,6 +2059,10 @@ class CoarseDropout3D(Transform3D):
     Note:
         - The actual number and size of dropout regions are randomly chosen within the specified ranges.
         - All values in hole_depth_range, hole_height_range and hole_width_range must be between 0 and 1.
+        - With `remove_invisible=True`, a keypoint is removed when its voxel is erased.
+          On each axis, a point halfway between two centers belongs to the higher index.
+          The outer faces at -0.5 and size - 0.5 belong to the first and last voxels.
+          With `remove_invisible=False`, the cut leaves all keypoints in place.
         - If you want to apply dropout only in the XY plane while preserving the full depth dimension,
           consider using CoarseDropout instead. CoarseDropout will apply the same rectangular dropout
           to each slice independently, effectively creating cylindrical dropout regions that extend
@@ -2069,6 +2087,7 @@ class CoarseDropout3D(Transform3D):
     """
 
     _targets = VOLUME_GEOMETRIC_TARGETS
+    _runtime_param_materializer = staticmethod(_materialize_dropout3d_params)
 
     class InitSchema(BaseTransformInitSchema):
         num_holes_range: Annotated[
@@ -2257,7 +2276,7 @@ class CoarseDropout3D(Transform3D):
 
         if processor is None or not processor.params.remove_invisible:
             return keypoints
-        return f3d.filter_keypoints_in_holes3d(keypoints, holes)
+        return _filter_keypoints_in_holes3d(keypoints, holes, **params)
 
 
 class Flip3D(Transform3D):

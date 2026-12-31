@@ -969,7 +969,7 @@ _PARAMETER_MODE_SPECS: list[tuple[str, type[A.BasicTransform], dict[str, Any]]] 
     (
         "cubic-linear-mask",
         A.GridElasticDeform,
-        {"interpolation": cv2.INTER_CUBIC, "mask_interpolation": cv2.INTER_LINEAR},
+        {"num_grid_xy": (3, 2), "interpolation": cv2.INTER_CUBIC, "mask_interpolation": cv2.INTER_LINEAR},
     ),
     ("rotated-fixed-fill", A.GridMask, {"rotation_range": (10, 20), "fill": 7, "fill_mask": 3}),
     ("asymmetric-grid", A.GridShuffle3D, {"grid_zyx": (1, 2, 2)}),

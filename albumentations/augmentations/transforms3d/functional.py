@@ -32,6 +32,10 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
+from albumentations.augmentations.geometric._functional_keypoints import (
+    _keypoint_tile_bounds,
+    _translate_tile_keypoints,
+)
 from albumentations.augmentations.utils import cycle_to_channels, fit_fill, handle_empty_array, round_fill
 from albumentations.core.memory_layout import c_order_copy
 from albumentations.core.type_definitions import NUM_VOLUME_DIMENSIONS, VolumeType
@@ -972,54 +976,72 @@ def transform_cube(cube: np.ndarray, index: int) -> np.ndarray:
     return _CUBE_TRANSFORMATIONS[index](cube.copy())
 
 
-@handle_empty_array("keypoints")
 def filter_keypoints_in_holes3d(keypoints: np.ndarray, holes: np.ndarray) -> np.ndarray:
-    """Filter keypoints inside any 3D hole. keypoints (N,3+); holes (K,6). Returns keypoints not in holes.
-    For CoarseDropout3D.
+    """Remove XYZ keypoints whose voxel lies in any of the given cuboids.
+
+    A voxel with index i owns coordinates from i - 0.5 inclusive to i + 0.5 exclusive.
+    Bounds are literal voxel indices. Without a volume shape, every upper face is exclusive.
 
     Args:
-        keypoints (np.ndarray): Array of keypoints with shape (num_keypoints, 3+).
-                               The first three columns are x, y, z coordinates.
-        holes (np.ndarray): Array of holes with shape (num_holes, 6).
-                           Each hole is represented as [z1, y1, x1, z2, y2, x2].
+        keypoints (np.ndarray): Rows with x, y, z in the first three columns.
+        holes (np.ndarray): Cuboids with columns [z1, y1, x1, z2, y2, x2] and exclusive stops.
 
     Returns:
-        np.ndarray: Array of keypoints that are not inside any hole.
+        np.ndarray: Visible rows in input order, including any extra columns.
 
     """
-    if holes.size == 0:
+    return _filter_keypoints_in_holes3d(keypoints, holes)
+
+
+def _voxel_edges(holes: np.ndarray, dtype: np.dtype, volume_shape: tuple[int, int, int] | None) -> np.ndarray:
+    """Convert ZYX slice bounds to half-open intervals in the keypoint coordinate system."""
+    limits = None
+    if volume_shape is not None:
+        # Match cutout3d's NumPy slices, including replay on a smaller volume.
+        limits = np.asarray(volume_shape * 2)
+        holes = np.minimum(holes, limits)
+        if holes.min() < 0:
+            np.add(holes, limits, where=holes < 0, out=holes)
+            np.maximum(holes, 0, out=holes)
+
+    # Shift the six bounds per hole. Adding 0.5 to a point can round the predecessor of a tie up.
+    edges = np.subtract(holes, 0.5, dtype=np.result_type(dtype, holes.dtype, np.float64))
+    if limits is not None:
+        # Close only the outer face. Move both ends so an empty slice stays empty.
+        np.nextafter(edges, np.inf, out=edges, where=holes == limits)
+    return edges
+
+
+def _filter_keypoints_in_holes3d(
+    keypoints: np.ndarray,
+    holes: np.ndarray,
+    *,
+    volume_shape: tuple[int, int, int] | None = None,
+    **_params: object,
+) -> np.ndarray:
+    if len(keypoints) == 0 or holes.size == 0:
         return keypoints
 
-    # Broadcast keypoints and holes for vectorized comparison
-    # Convert keypoints from XYZ to ZYX for comparison with holes
-    kp_z = keypoints[:, 2][:, np.newaxis]  # Shape: (num_keypoints, 1)
-    kp_y = keypoints[:, 1][:, np.newaxis]  # Shape: (num_keypoints, 1)
-    kp_x = keypoints[:, 0][:, np.newaxis]  # Shape: (num_keypoints, 1)
+    edges = _voxel_edges(holes, keypoints.dtype, volume_shape)
+    if len(keypoints) == 1 and keypoints.shape[1] >= 3 and edges.shape[1] == 6:
+        # Compare one ZYX view with all starts and stops in two operations.
+        point = keypoints[0, 2::-1]
+        inside = (edges[:, :3] <= point) & (point < edges[:, 3:])
+        return keypoints[:0].copy() if inside.all(axis=1).any() else keypoints.copy()
 
-    # Extract hole coordinates (in ZYX order)
-    hole_z1 = holes[:, 0]  # Shape: (num_holes,)
-    hole_y1 = holes[:, 1]
-    hole_x1 = holes[:, 2]
-    hole_z2 = holes[:, 3]
-    hole_y2 = holes[:, 4]
-    hole_x2 = holes[:, 5]
-
-    inside_hole = (
-        (kp_z >= hole_z1)
-        & (kp_z < hole_z2)
-        & (kp_y >= hole_y1)
-        & (kp_y < hole_y2)
-        & (kp_x >= hole_x1)
-        & (kp_x < hole_x2)
+    x, y, z = keypoints[:, 0], keypoints[:, 1], keypoints[:, 2]
+    edges = edges[:, :, None]
+    # Keep the point dimension contiguous in the comparison results, then reduce across holes.
+    inside = (
+        (z >= edges[:, 0])
+        & (z < edges[:, 3])
+        & (y >= edges[:, 1])
+        & (y < edges[:, 4])
+        & (x >= edges[:, 2])
+        & (x < edges[:, 5])
     )
-
-    # A keypoint is valid if it's not inside any hole
-    valid_keypoints = ~np.any(inside_hole, axis=1)
-
-    result = keypoints[valid_keypoints]
-    if len(result) == 0:
-        return np.array([], dtype=keypoints.dtype).reshape(0, keypoints.shape[1])
-    return result
+    covered = inside[0] if len(holes) == 1 else inside.any(axis=0)
+    return keypoints[~covered]
 
 
 def keypoints_rot90(
@@ -1545,76 +1567,36 @@ def swap_tiles_on_keypoints_3d(
     tiles: np.ndarray,
     mapping: list[int],
 ) -> np.ndarray:
-    """Swap 3D keypoint positions by tile mapping. keypoints (N,3+); tiles (M,6); mapping (M,). Each
-    keypoint moves with its tile. For CubicSymmetry.
+    """Move keypoints with the voxels shuffled by GridShuffle3D.
+
+    Each cell owns voxel centers from half a voxel before its start to half a voxel before
+    its stop. A shared face belongs to the cell starting there. The outer faces are included.
 
     Args:
-        keypoints (np.ndarray): A 2D numpy array of shape (N, 3+) where N is the number of keypoints.
-                                Each row represents a keypoint's (x, y, z) coordinates plus other data.
-        tiles (np.ndarray): A 2D numpy array of shape (M, 6) where M is the number of tiles.
-                            Each row represents a tile's (z_start, y_start, x_start, z_end, y_end, x_end).
-        mapping (list[int]): A list where each element i contains the index of the tile that tile i should be swapped
-            with.
+        keypoints (np.ndarray): Rows beginning with (x, y, z). Extra columns are preserved.
+        tiles (np.ndarray): Volume partition with rows (z_start, y_start, x_start, z_end, y_end, x_end).
+        mapping (list[int]): Source tile index for each destination tile.
 
     Returns:
-        np.ndarray: A 2D numpy array of the same shape as the input keypoints, containing the new positions
-                    of the keypoints after the tile swap.
+        np.ndarray: Translated rows in their original order, shape and dtype.
+
+    Warns:
+        RuntimeWarning: Points outside the partition keep their original coordinates.
 
     """
     if not keypoints.size:
         return keypoints
 
-    # Initialize tile indices for each keypoint (-1 means not in any tile)
+    # Scan one cell at a time to avoid allocating a points-by-tiles matrix for volumes.
     tile_indices = np.full(len(keypoints), -1, dtype=np.int32)
+    bounds = _keypoint_tile_bounds(tiles, keypoints.dtype)
+    x, y, z = keypoints[:, :3].T
+    for index, (z_start, y_start, x_start, z_end, y_end, x_end) in enumerate(bounds):
+        mask = (z >= z_start) & (z < z_end) & (y >= y_start) & (y < y_end) & (x >= x_start) & (x < x_end)
+        tile_indices[mask] = index
 
-    # Sequential tile processing - O(k) per tile instead of O(k*t) matrix
-    # This avoids memory explosion with large numbers of keypoints and tiles
-    for i, (z_start, y_start, x_start, z_end, y_end, x_end) in enumerate(tiles):
-        mask = (
-            (keypoints[:, 2] >= z_start)
-            & (keypoints[:, 2] < z_end)
-            & (keypoints[:, 1] >= y_start)
-            & (keypoints[:, 1] < y_end)
-            & (keypoints[:, 0] >= x_start)
-            & (keypoints[:, 0] < x_end)
-        )
-        tile_indices[mask] = i
-
-    not_in_any_tile = tile_indices < 0
-    if np.any(not_in_any_tile):
-        from warnings import warn
-
-        warn(
-            "Some keypoints are not in any tile. They will be returned unchanged. This is unexpected and should be "
-            "investigated.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
-    # Vectorized coordinate transformation
-    new_keypoints = keypoints.copy()
-    valid_mask = tile_indices >= 0
-
-    if np.any(valid_mask):
-        # Create inverse mapping: inverse[j] = i means tile j's content goes to position i
-        inverse_mapping = np.zeros(len(mapping), dtype=np.int32)
-        for dest_idx, src_idx in enumerate(mapping):
-            inverse_mapping[src_idx] = dest_idx
-
-        valid_tile_indices = tile_indices[valid_mask]
-        # For each keypoint in tile i, it moves to wherever tile i's content goes
-        new_tile_indices = inverse_mapping[valid_tile_indices]
-
-        # Calculate the offsets (tiles are in z,y,x order)
-        old_starts_z = tiles[valid_tile_indices, 0]
-        old_starts_y = tiles[valid_tile_indices, 1]
-        old_starts_x = tiles[valid_tile_indices, 2]
-        new_starts_z = tiles[new_tile_indices, 0]
-        new_starts_y = tiles[new_tile_indices, 1]
-        new_starts_x = tiles[new_tile_indices, 2]
-
-        new_keypoints[valid_mask, 0] += new_starts_x - old_starts_x
-        new_keypoints[valid_mask, 1] += new_starts_y - old_starts_y
-        new_keypoints[valid_mask, 2] += new_starts_z - old_starts_z
-
-    return new_keypoints
+    # The volume handler reads a source for each destination. Points need the inverse.
+    destinations = np.empty(len(mapping), dtype=np.intp)
+    for destination, source in enumerate(mapping):
+        destinations[source] = destination
+    return _translate_tile_keypoints(keypoints, tiles, destinations, tile_indices, tile_indices < 0)

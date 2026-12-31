@@ -43,8 +43,8 @@ _OBB_EDGE_TOLERANCE = 1e-6
 
 
 class BboxParams(Params):
-    """Params for bbox handling in Compose: coord_format, bbox_type, label_fields, min_area,
-    min_visibility. coord_format: coco, pascal_voc, yolo, cxcywh.
+    """Configure how Compose reads, clips and filters bounding boxes to keep object labels aligned
+    with the boxes that survive augmentation.
 
     Args:
         coord_format (Literal['coco', 'pascal_voc', 'albumentations', 'yolo', 'cxcywh']):
@@ -65,8 +65,7 @@ class BboxParams(Params):
             one value per box and per keypoint, and returns the labels of the boxes. An array field whose dtype cannot
             hold a label that a donor or `label_mapping` adds returns as a float or object array.
 
-        min_area (float): Minimum area of a bounding box. All bounding boxes whose visible area in pixels is less than
-            this value will be removed. Default: 0.0.
+        min_area (float): Minimum box area in square pixels after any requested clipping. Default: 0.0.
 
         min_visibility (float): Minimum fraction of area for a bounding box to remain this box in the result.
             Should be in [0.0, 1.0] range. Default: 0.0. The fraction is the clipped area divided by the area of the box
@@ -80,13 +79,12 @@ class BboxParams(Params):
             only for horizontal boxes: a clipped oriented box is measured by its axis-aligned wrapper, so its ratio can
             differ from the visible share of the polygon and even exceed 1.
 
-        min_width (float): Minimum width of a bounding box in pixels or normalized units. Bounding boxes with width
-            less than this value will be removed. Default: 0.0.
+        min_width (float): Minimum box width in output pixels, even for normalized input. Default: 0.0.
 
-        min_height (float): Minimum height of a bounding box in pixels or normalized units. Bounding boxes with height
-            less than this value will be removed. Default: 0.0.
+        min_height (float): Minimum box height in output pixels, even for normalized input. Default: 0.0.
 
-        check_each_transform (bool): If True, performs checks for each dual transform. Default: True.
+        check_each_transform (bool): Filter after operations that can affect boxes. If False, filter only
+            at the end of the pipeline. Default: True.
 
         clip_bboxes_on_input (bool): If True, clips bounding boxes to image boundaries once at pipeline start
             (during preprocessing). Use this to fix invalid input data (e.g., YOLO coordinates like -1e-6).
@@ -102,37 +100,37 @@ class BboxParams(Params):
             will be filtered out. For example, if max_accept_ratio=3.0, boxes with width:height or height:width ratios
             greater than 3:1 will be removed. Set to None to disable aspect ratio filtering. Default: None.
 
-        clip_after_transform (bool): If True, clip bounding boxes to image bounds AFTER EACH TRANSFORM in the
-            augmentation pipeline. If False, boxes may temporarily go outside [0, 1] bounds. This is different
-            from `clip_bboxes_on_input` which only runs once before the pipeline. When True: for HBB, clips
-            (x_min, y_min, x_max, y_max) to [0, 1]; for OBB, clips all 4 rotated corners to [0, 1] and returns
-            a wrapping axis-aligned bounding box (angle set to 0). Default: True.
+        clip_after_transform (bool): Clip boxes to the current image at each filtering step. For horizontal
+            boxes, clip coordinates to [0, 1]. For oriented boxes that cross the frame, clip the rotated
+            corners and return their axis-aligned wrapper with angle 0. If False, measure boxes with any
+            part outside the image included. Default: True.
 
     Note:
-        The processing order for bounding boxes is:
-        1. Convert to albumentations format (normalized pascal_voc)
-        2. Clip boxes to image boundaries (if clip_bboxes_on_input=True) - PRE-PIPELINE, fixes invalid input
-        3. Filter invalid boxes (if filter_invalid_bboxes=True)
-        4. Apply transformations
-        5. After each transform: clip (if clip_after_transform=True) and filter boxes based on
-           min_area, min_visibility, min_width, min_height
-        6. Convert back to the original format
-
-        Returned boxes are float64 for float64 input and float32 for every other input dtype. Calculations may use
-        float32, so a float64 result does not carry float64 precision.
-
-        **clip_bboxes_on_input vs clip_after_transform:**
-        - `clip_bboxes_on_input=True`: Happens ONCE before pipeline (fixes YOLO coords like -1e-6)
-        - `clip_after_transform`: Happens AFTER EACH transform (handles augmentation-induced excursions)
+        - Compose converts boxes to normalized corners before input clipping and invalid-box removal.
+          It applies any outstanding filter before converting the surviving boxes back to the input format.
+        - Horizontal boxes must meet every enabled minimum after any requested clipping. Equality counts.
+          Near a limit, the filter checks whether the stored edges can represent a qualifying side or area
+          after rounding. It leaves the coordinates unchanged by this comparison.
+        - Float64 inputs return float64 boxes. Other inputs return float32 boxes. Normalized float64 corners
+          retain their precision for the comparison. Pascal VOC corners can round to float32 both in pixels
+          and during normalization, even for float64 input.
 
     Examples:
-        >>> # Create BboxParams for COCO format with class labels
+        >>> import albumentations as A
+        >>> import numpy as np
+        >>> from albumentations import BboxParams
+        >>> # A 32 by 32 box meets the area minimum exactly.
         >>> bbox_params = BboxParams(
         ...     coord_format='coco',
         ...     label_fields=['class_labels'],
         ...     min_area=1024,
         ...     min_visibility=0.1
         ... )
+        >>> augment = A.Compose([A.NoOp(p=1)], bbox_params=bbox_params)
+        >>> boxes = np.array([[16, 16, 32, 32], [0, 0, 31, 32]], dtype=np.float32)
+        >>> result = augment(image=np.zeros((64, 64, 3), dtype=np.uint8), bboxes=boxes, class_labels=["cat", "dog"])
+        >>> result["class_labels"]
+        ['cat']
 
         >>> # Create BboxParams that clips and filters invalid boxes
         >>> bbox_params = BboxParams(
@@ -1224,16 +1222,37 @@ def filter_bboxes_with_mask(
     max_accept_ratio: float | None = None,
     clip_after_transform: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Filter bboxes and also return the boolean keep mask so callers can mirror the same
-    survival decision onto parallel arrays (masks by position, keypoint id sets).
+    """Filter normalized bounding boxes and return a boolean mask to select the corresponding
+    labels, instance masks or keypoint groups in input order.
 
-    The keep mask is the same survival decision applied to bboxes; callers can mirror it onto
-    masks (positional alignment) or keypoint id sets without recomputing the criteria.
+    Args:
+        bboxes (np.ndarray): Normalized corners with an optional angle and extra fields per row.
+        shape (tuple[int, int]): Image height and width in pixels.
+        bbox_type (Literal["hbb", "obb"]): Horizontal or oriented boxes.
+        min_area (float): Minimum area in square pixels. Default: 0.0.
+        min_visibility (float): Minimum fraction of the pre-clip area to retain. Default: 0.0.
+        min_width (float): Minimum width in pixels. Default: 1.0.
+        min_height (float): Minimum height in pixels. Default: 1.0.
+        max_accept_ratio (float | None): Maximum ratio of the longer side to the shorter side. Default: None.
+        clip_after_transform (bool): Clip to the image before checking the minima. Default: True.
 
     Returns:
         tuple[np.ndarray, np.ndarray]: `(filtered_bboxes, keep_mask)`. `keep_mask` has shape
             `(len(bboxes),)` with `True` for surviving rows. For empty input `keep_mask`
             is empty.
+
+    Note:
+        For horizontal boxes, size and area minima are inclusive after any requested clipping.
+        The rounding rules for float32 and float64 corners are the same as in `filter_bboxes`.
+        Set both side minima to zero to match the defaults of `BboxParams`.
+
+    Examples:
+        >>> import numpy as np
+        >>> from albumentations.core.bbox_utils import filter_bboxes_with_mask
+        >>> boxes = np.array([[0, 0, 0.5, 0.5], [0, 0, 0.25, 0.5]], dtype=np.float32)
+        >>> kept, mask = filter_bboxes_with_mask(boxes, (64, 64), "hbb", min_area=1024)
+        >>> np.array([10, 20])[mask].tolist()
+        [10]
 
     """
     epsilon = 1e-7
@@ -1297,6 +1316,10 @@ def filter_bboxes_with_mask(
 _HBB_UNIT = 1 << 151
 _HBB_LAST = 0x7F7FFFFF
 _HBB_ONE = 0x3F800000
+# Relative and absolute screening margins. Rows inside the margin
+# still use exact bounds for the minimum decision.
+_HBB_FLOAT32_MARGIN = (2**-20, 2**-142)
+_HBB_FLOAT64_MARGIN = (2**-49, 2**-1071)
 _HbbSpan = tuple[int, bool]  # supremum and whether it belongs to the cell
 _HbbLimits = tuple[_HbbSpan, _HbbSpan, _HbbSpan]
 _HbbRange = tuple[int, int]  # inclusive
@@ -1415,9 +1438,17 @@ def _hbb_pixel_span(
             last_pixel = _hbb_floor(int(np.float32(size)) * _HBB_UNIT)
             right = min(right, last_pixel)
             last = min(last, last_pixel)
-    if left > last or first > right:
+    if left > last:
         return 0, False
-    if not clip or (size <= 1 << 24 and low != 0 and high != _HBB_ONE):
+    if clip and high == _HBB_ONE:
+        # An overhanging pixel can clip to one even when no in-frame
+        # pixel normalizes to one. The frame is closed, but the low
+        # pixel must still exist and its lower midpoint may be open.
+        start = 0 if low == 0 else _hbb_midpoint(left, -1)
+        return size * _HBB_UNIT - start, left % 2 == 0
+    if first > right:
+        return 0, False
+    if not clip or (size <= 1 << 24 and low != 0):
         return _hbb_corner_span(left, right), (left | right) & 1 == 0
     start, end = _hbb_midpoint(left, -1), _hbb_midpoint(right, 1)
     left_closed, right_closed = left % 2 == 0, right % 2 == 0
@@ -1540,10 +1571,10 @@ def _hbb_matching_span(
     if anchors[0] > anchors[1]:
         return 0, False
     if anchors[0] == anchors[1]:
-        a = _hbb_value(anchors[0])
-        lo, hi = high[0] - a, high[1] - a
+        anchor = _hbb_value(anchors[0])
+        lo, hi = high[0] - anchor, high[1] - anchor
         if centered:
-            lo, hi = 2 * max(lo, a - low[1]), 2 * min(hi, a - low[0])
+            lo, hi = 2 * max(lo, anchor - low[1]), 2 * min(hi, anchor - low[0])
         if lo > hi:
             return 0, False
         if hi >= 1 << 26:
@@ -1699,15 +1730,15 @@ def _hbb_size_span(
     if not centered:
         # The first COCO field is already a pixel key. At the largest
         # possible size find all matching anchors with one subtraction.
-        h0, h1 = _hbb_corner_cells(hi)
-        last = min(_HBB_LAST, _hbb_floor(h1 - _hbb_value(lo[0])))
+        high_min, high_max = _hbb_corner_cells(hi)
+        last = min(_HBB_LAST, _hbb_floor(high_max - _hbb_value(lo[0])))
         if last <= 0:
             return 0, False
         width = _hbb_value(last)
-        top = min(lo[1], _hbb_floor(h1 - width))
-        if top >= lo[0] and _hbb_value(top) >= h0 - width:
+        top = min(lo[1], _hbb_floor(high_max - width))
+        if top >= lo[0] and _hbb_value(top) >= high_min - width:
             # Without a right cap the largest feasible anchor dominates.
-            start = max(lo[0], -_hbb_floor(width - h0)) if clamp[1] else top
+            start = max(lo[0], -_hbb_floor(width - high_min)) if clamp[1] else top
             best = _hbb_visible_span((start, top), last, False, size * _HBB_UNIT, clamp)
             if not (clamp[0] or clamp[1]) or best[0] > _hbb_midpoint(last - 1, 1):
                 return best
@@ -2021,15 +2052,15 @@ def _hbb_meets_minima(
     for path in paths:
         if path == "P" and x.same_scale and y.same_scale:
             continue
-        left = x.bound(path) if check_x or check_area or x is y else (0, False)
+        width_span = x.bound(path) if check_x or check_area or x is y else (0, False)
         # A missing horizontal preimage rules out a positive product.
         # Height can still qualify independently on this path.
-        if not left[0] and not check_y:
+        if not width_span[0] and not check_y:
             continue
-        right = left if x is y else y.bound(path) if check_y or check_area else (0, False)
-        check_x = check_x and left < width
-        check_y = check_y and right < height
-        check_area = check_area and (left[0] * right[0], left[1] and right[1]) < area
+        height_span = width_span if x is y else y.bound(path) if check_y or check_area else (0, False)
+        check_x = check_x and width_span < width
+        check_y = check_y and height_span < height
+        check_area = check_area and (width_span[0] * height_span[0], width_span[1] and height_span[1]) < area
         if not (check_x or check_y or check_area):
             return True
         # A size field is bounded by the complete pixel cells. Above
@@ -2041,9 +2072,9 @@ def _hbb_meets_minima(
             and x.interior
             and (not x.clip or x.size <= 1 << 24)
             and (
-                (check_x and left[0] == width[0])
-                or (check_y and left[0] == height[0])
-                or (check_area and left[0] ** 2 == area[0])
+                (check_x and width_span[0] == width[0])
+                or (check_y and width_span[0] == height[0])
+                or (check_area and width_span[0] ** 2 == area[0])
             )
         ):
             upper = x.field_ceiling()
@@ -2072,6 +2103,8 @@ def _hbb_uncertain_row(
     hint: str = "",
 ) -> bool:
     """Resolve only undecided predicates, sharing all work on identical axes."""
+    # For height alone both references point to the vertical axis.
+    # The unused width limit is zero, so no second axis is needed.
     key = (coords[0], coords[2], shape[1]) if required[0] or required[2] else (coords[1], coords[3], shape[0])
     x = axes.get(key)
     if x is None:
@@ -2088,12 +2121,12 @@ def _hbb_uncertain_row(
     if x.touches or y.touches or (x.same_scale and y.same_scale and not x.center_grid()):
         # COCO can often prove all three limits directly at a frame edge
         # or on dyadic scales. Leave uniform grids to the center shortcut.
-        left = x.bound("C")
-        right = left if x is y else y.bound("C")
+        width_span = x.bound("C")
+        height_span = width_span if x is y else y.bound("C")
         if (
-            (not required[0] or left >= width)
-            and (not required[1] or right >= height)
-            and (not required[2] or (left[0] * right[0], left[1] and right[1]) >= area)
+            (not required[0] or width_span >= width)
+            and (not required[1] or height_span >= height)
+            and (not required[2] or (width_span[0] * height_span[0], width_span[1] and height_span[1]) >= area)
         ):
             return True
     if x is y and required[0] and required[1]:
@@ -2136,7 +2169,7 @@ def _hbb_small_mask(
     limits = _hbb_scalar_limits(limits)
     min_width, min_height, min_area = limits
     native = rows.dtype.itemsize == 8
-    factor, tiny = (2**-20, 2**-142) if not native else (2**-49, 2**-1071)
+    factor, tiny = _HBB_FLOAT64_MARGIN if native else _HBB_FLOAT32_MARGIN
     axes: dict[tuple[float, float, int], _HbbAxis] = {}
     exact = None
     keep = np.empty(len(rows), dtype=bool)
@@ -2180,7 +2213,7 @@ def _hbb_axis_error(rows: np.ndarray, axis: int, size: int, clip: bool) -> float
     """Enclose rounding across the candidate conversion paths."""
     # Cover sixteen half-steps of the endpoint magnitude. At a clipped
     # edge eight suffice per endpoint, including the one-step overhang.
-    factor, tiny = (2**-20, 2**-142) if rows.dtype.itemsize == 4 else (2**-49, 2**-1071)
+    factor, tiny = _HBB_FLOAT32_MARGIN if rows.dtype.itemsize == 4 else _HBB_FLOAT64_MARGIN
     if clip:
         return size * factor
     magnitude = np.abs(rows[:, axis], dtype=float) + np.abs(rows[:, axis + 2], dtype=float)
@@ -2379,22 +2412,18 @@ def filter_bboxes(
     max_accept_ratio: float | None = None,
     clip_after_transform: bool = True,
 ) -> np.ndarray:
-    """Remove bboxes that fail min_area, min_visibility, min_width, min_height, or
-    max_accept_ratio. Optional clip to image. shape (H, W); bbox_type hbb/obb.
-
-    Thin wrapper over `filter_bboxes_with_mask` that discards the keep mask. Use the
-    `_with_mask` variant when callers need to mirror the survival decision onto masks
-    or keypoints.
+    """Filter normalized bounding boxes by size, visibility and aspect ratio to remove objects
+    that are too small or mostly outside the image.
 
     Args:
-        bboxes (np.ndarray): A numpy array of bounding boxes with shape (num_bboxes, 4+).
+        bboxes (np.ndarray): Normalized corners with an optional angle and extra fields per row.
         shape (tuple[int, int]): The shape of the image (height, width).
         bbox_type (Literal['hbb', 'obb']): Type of bounding boxes. Used for geometry-aware clipping.
             Required parameter, no default.
-        min_area (float): Minimum area of a bounding box in pixels. Default: 0.0.
-        min_visibility (float): Minimum fraction of area for a bounding box to remain. Default: 0.0.
-        min_width (float): Minimum width of a bounding box in pixels. Default: 0.0.
-        min_height (float): Minimum height of a bounding box in pixels. Default: 0.0.
+        min_area (float): Minimum area in square pixels. Default: 0.0.
+        min_visibility (float): Minimum fraction of the pre-clip area to retain. Default: 0.0.
+        min_width (float): Minimum width in pixels. Default: 1.0.
+        min_height (float): Minimum height in pixels. Default: 1.0.
         max_accept_ratio (float | None): Maximum allowed aspect ratio, calculated as max(width/height, height/width).
             Boxes with higher ratios will be filtered out. Default: None.
         clip_after_transform (bool): If True, clip bounding boxes to image bounds (HBB: coords, OBB: corners).
@@ -2402,6 +2431,20 @@ def filter_bboxes(
 
     Returns:
         np.ndarray: Filtered bounding boxes.
+
+    Note:
+        - Horizontal boxes must meet all inclusive size and area minima after any requested clipping.
+          For float32 and float64 corners, a limit counts as met if the stored precision can represent
+          a qualifying span after rounding. Both sides of an area must come from the same conversion.
+          The comparison preserves float64 corner precision and leaves the returned coordinates unchanged.
+        - `filter_bboxes_with_mask` also returns the input rows to keep as a boolean mask.
+
+    Examples:
+        >>> import numpy as np
+        >>> from albumentations.core.bbox_utils import filter_bboxes
+        >>> boxes = np.array([[0, 0, 0.5, 1], [0, 0, 0.25, 1]], dtype=np.float32)
+        >>> filter_bboxes(boxes, (64, 64), "hbb", min_width=32).tolist()
+        [[0.0, 0.0, 0.5, 1.0]]
 
     """
     return filter_bboxes_with_mask(

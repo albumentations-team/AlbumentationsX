@@ -1853,38 +1853,53 @@ def _pull_convergence_2d(
 _PullBounds = tuple[_Coordinate, _Coordinate, _Coordinate, _Coordinate]
 
 
-def _pull_tile_bounds_2d(map_x: NDArray[np.float32], map_y: NDArray[np.float32]) -> list[_PullBounds]:
-    """Bound the mapped XY extent of 2x2 cell tiles, then group four neighboring tiles at a time."""
+def _pull_tile_bounds_2d(
+    map_x: NDArray[np.float32], map_y: NDArray[np.float32], *, diagonal: bool = False
+) -> list[_PullBounds]:
+    """Bound 2x2 cell tiles along X and Y or X+Y and X-Y, then group neighboring tiles."""
 
     def reduce_tiles(values: _Coordinate, op: np.ufunc) -> _Coordinate:
         rows = op.reduceat(values, np.arange(0, values.shape[0], 2), axis=0)
         return op.reduceat(rows, np.arange(0, values.shape[1], 2), axis=1)
 
-    def bounds(grid: NDArray[np.float32]) -> _Point2D:
+    def extend(grid: NDArray[np.float32], direction: float) -> _Coordinate:
         # A bilinear component takes its extrema at corners. Extend only
         # the perimeter, rounding outwards at each operation. At a corner
         # the second extension can cancel the first almost completely.
         outer, inner = [0, -1], [1, -2]
         # Both products of the original float32 samples are exact in float64.
         side = 1.5 * grid[:, outer].astype(np.float64) - 0.5 * grid[:, inner].astype(np.float64)
+        edge = grid.astype(np.float64)
+        with np.errstate(under="ignore"):
+            # The second row enters with a negative weight, so use
+            # the opposite horizontal bound for its two ends.
+            edge[:, outer] = np.nextafter(side, direction)
+            opposite = edge[inner]
+            opposite[:, outer] = np.nextafter(side[inner], -direction)
+            delta = np.nextafter(edge[outer] - opposite, direction)
+            edge[outer] = np.nextafter(edge[outer] + delta * 0.5, direction)
+        return edge
 
-        def limit(op: np.ufunc, direction: float) -> _Coordinate:
-            edge = grid.astype(np.float64)
-            with np.errstate(under="ignore"):
-                # The second row enters with a negative weight, so use
-                # the opposite horizontal bound for its two ends.
-                edge[:, outer] = np.nextafter(side, direction)
-                opposite = edge[inner]
-                opposite[:, outer] = np.nextafter(side[inner], -direction)
-                delta = np.nextafter(edge[outer] - opposite, direction)
-                edge[outer] = np.nextafter(edge[outer] + delta * 0.5, direction)
-            rows = op(edge[:-1], edge[1:])
-            return reduce_tiles(op(rows[:, :-1], rows[:, 1:]), op)
+    def reduce_cells(edge: _Coordinate, op: np.ufunc) -> _Coordinate:
+        rows = op(edge[:-1], edge[1:])
+        return reduce_tiles(op(rows[:, :-1], rows[:, 1:]), op)
 
-        # A missing vertex must not hide a neighboring complete cell.
-        return limit(np.fmin, -np.inf), limit(np.fmax, np.inf)
+    def bounds(op: np.ufunc, direction: float) -> _Point2D:
+        if diagonal:
+            # Both projections are bilinear too. Extend before combining so
+            # cancellation at a corner cannot shrink either interval. For
+            # X-Y the bound on Y must point in the opposite direction.
+            x = extend(map_x, direction)
+            return (
+                reduce_cells(x + extend(map_y, direction), op),
+                reduce_cells(x - extend(map_y, -direction), op),
+            )
+        return reduce_cells(extend(map_x, direction), op), reduce_cells(extend(map_y, direction), op)
 
-    level = (*bounds(map_x), *bounds(map_y))
+    # A missing vertex must not hide a neighboring complete cell.
+    x0, y0 = bounds(np.fmin, -np.inf)
+    x1, y1 = bounds(np.fmax, np.inf)
+    level = x0, x1, y0, y1
     levels = [level]
     while max(level[0].shape) > 2:
         x0, x1, y0, y1 = level
@@ -1899,12 +1914,14 @@ def _pull_tile_bounds_2d(map_x: NDArray[np.float32], map_y: NDArray[np.float32])
 
 
 def _pull_cell_candidates_2d(
-    levels: list[_PullBounds],
+    tree: _PullCellTree2D,
     target: _Point2D,
-    shape: tuple[int, int],
+    maps: tuple[NDArray[np.float32], NDArray[np.float32]],
     selected: NDArray[np.bool_],
 ) -> Iterator[tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]]:
     """Visit every overlapping tile until the target has a trial, in bounded batches."""
+    levels = tree.levels
+    shape = maps[0].shape
     rows = np.arange(target[0].size)
     pending = [(len(levels), rows, np.zeros_like(rows), np.zeros_like(rows))]
     while pending:
@@ -1924,8 +1941,23 @@ def _pull_cell_candidates_2d(
         x0, x1, y0, y1 = levels[depth - 1]
         x, y = target[0][rows], target[1][rows]
         keep = np.flatnonzero((x0[top, left] <= x) & (x <= x1[top, left]) & (y0[top, left] <= y) & (y <= y1[top, left]))
-        # Keep all matches. Even a unique inverse can have many overlapping bounds
-        # when neighboring rows have very different slopes.
+        if not keep.size:
+            continue
+        # A target at a tile corner can touch four neighbors. Above that
+        # average, cache tighter bounds. Rows stay grouped by target.
+        if not tree.diagonals and keep.size > 4:
+            targets = 1 + np.count_nonzero(np.diff(rows[keep]))
+            if keep.size > 4 * targets:
+                tree.diagonals = _pull_tile_bounds_2d(*maps, diagonal=True)
+        if tree.diagonals:
+            lo_sum, hi_sum, lo_diff, hi_diff = tree.diagonals[depth - 1]
+            tile = top[keep], left[keep]
+            total = x[keep] + y[keep]
+            diff = x[keep] - y[keep]
+            keep = keep[
+                (lo_sum[tile] <= total) & (total <= hi_sum[tile]) & (lo_diff[tile] <= diff) & (diff <= hi_diff[tile])
+            ]
+        # Never truncate the search. Many bounds can overlap even for a unique inverse.
         for start in range(0, keep.size, 4096):
             idx = keep[start : start + 4096]
             pending.append((depth - 1, rows[idx], top[idx], left[idx]))
@@ -2198,6 +2230,7 @@ class _PullCellTree2D:
     """Share the lazy trial index and its conservative extent across blocks using the same map."""
 
     levels: list[_PullBounds] = field(default_factory=list)
+    diagonals: list[_PullBounds] = field(default_factory=list)
     extent: tuple[float, float, float, float] | None = None
 
     def build(self, map_x: NDArray[np.float32], map_y: NDArray[np.float32]) -> None:
@@ -2229,7 +2262,7 @@ def _select_pull_trial_2d(
     selected = np.zeros_like(indices, dtype=bool)
     best = np.zeros_like(indices, dtype=np.int8)
     cells = np.full((2, search.size), -1, dtype=np.intp)
-    for rows, top, left in _pull_cell_candidates_2d(tree.levels, subset, maps[0].shape, selected):
+    for rows, top, left in _pull_cell_candidates_2d(tree, subset, maps, selected):
         points = indices[rows]
         starts = origin[0][points], origin[1][points]
         skip = None if rejected is None else (rejected[0][points], rejected[1][points])

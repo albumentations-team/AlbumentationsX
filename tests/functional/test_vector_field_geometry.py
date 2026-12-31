@@ -3212,6 +3212,55 @@ def test_subpixel_estimate_tile_limit(mocker: MockerFixture, *, missing: bool, r
     assert np.isnan(got[4, 6]).all()
 
 
+@pytest.mark.parametrize(("size", "reflect"), ((16, False), (32, False), (16, True)))
+def test_subpixel_estimate_overlapping_tiles(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, size: int, *, reflect: bool
+) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    row, col = np.mgrid[:size, :size]
+    wave = np.array([0, 1, 2, 1], dtype=np.float32)
+    x = wave[col % 4]
+    y = x + 0.1 * wave[row % 4]
+    if reflect:
+        y = 3 - y
+    source = np.full((*x.shape, 2), (0, -0.5 if reflect else 0.5), dtype=np.float32)
+    tree = mocker.spy(fields, "_pull_tile_bounds_2d")
+    trials = mocker.spy(fields, "_pull_cell_trial_2d")
+    compose = _fixed_piecewise(monkeypatch, x, y)
+    result = compose(image=np.zeros(x.shape, dtype=np.uint8), displacement=source)["displacement"]
+    # Even with half-pixel extrapolation, Y-X (or 3-Y-X) cannot reach 0.5.
+    assert np.isnan(result).all()
+    assert tree.called
+    # Count pairs, not batches. Neither doubling the axes nor reflecting the
+    # strip should require trying every cell for every target.
+    assert sum(call.args[2].size for call in trials.call_args_list) <= x.size
+
+
+@pytest.mark.parametrize("slope", (1.0, 0.5))
+def test_subpixel_estimate_overlapping_tiles_late_inverse(mocker: MockerFixture, slope: float) -> None:
+    from albumentations.augmentations.geometric import _functional_vector_fields as fields
+
+    row, col = np.mgrid[:32, :32]
+    wave = np.array([0, 1, 2, 1], dtype=np.float32)
+    x = wave[col % 4]
+    y = 1 + slope * (x - 1) + 0.125 * wave[row % 4]
+    # Only the top right cell reaches (1, 1.625), at (31, -0.5).
+    # At slope 0.5 even the diagonal bounds leave hundreds of candidates.
+    y[0, -1], y[1, -1] = 1.5, 1.25
+    source = np.full((*x.shape, 2), (0, 0.5), dtype=np.float32)
+    trials = mocker.spy(fields, "_pull_cell_trial_2d")
+    result = _solve_xy(source, x, y)
+    edge = (x == 1) & (y == 1.125)
+    np.testing.assert_array_equal(result[edge], np.stack((31 - col[edge], -row[edge] - 0.5), axis=-1))
+    seam = (row == 0) & (x == 1) & (y == 1)
+    np.testing.assert_array_equal(result[seam], np.stack((31 - col[seam], -row[seam]), axis=-1))
+    assert np.isnan(result[(x != 1) | (y > 1.125)]).all()
+    assert trials.called
+    if slope == 1:
+        assert sum(call.args[2].size for call in trials.call_args_list) <= 4 * x.size
+
+
 @pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize("dx", (1.8828125, 1.953125, 2.12890625))
 def test_subpixel_estimate_exit(dx: float, transpose: bool) -> None:

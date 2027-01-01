@@ -12,7 +12,7 @@ import torch
 from pytest_mock import MockerFixture
 
 import albumentations as A
-from albumentations.augmentations.geometric import _functional_vector_fields as vector_fields
+from albumentations.augmentations.geometric import _inverse_map
 from albumentations.augmentations.geometric._functional_vector_fields import (
     pull_map_from_matrix_2d,
     pull_map_from_matrix_3d,
@@ -504,7 +504,7 @@ def test_subpixel_remap_last_center(dx: np.float32, transpose: bool, local_ident
 
 
 def test_subpixel_remap_translation_requires_exact_map_and_support(mocker: MockerFixture) -> None:
-    jacobian = mocker.spy(vector_fields, "_pull_jacobian_2d")
+    jacobian = mocker.spy(_inverse_map, "pull_jacobian")
     y, x = np.mgrid[:5, :8].astype(np.float32)
     x += 1
     y -= 1
@@ -3019,8 +3019,8 @@ def test_subpixel_route_shared_pull_geometry(
     source.flags.writeable = False
     before = source.copy()
     expected = np.stack([warp_vector_field_from_pull_map_2d(p, x, y, semantics="displacement3d") for p in source])
-    jacobian = mocker.spy(vector_fields, "_pull_jacobian_2d")
-    tree = mocker.spy(vector_fields, "_pull_tile_bounds_2d")
+    jacobian = mocker.spy(_inverse_map, "pull_jacobian")
+    tree = mocker.spy(_inverse_map, "_tile_bounds")
     compose = _fixed_remap(monkeypatch, x, y)
     result = compose(volume=volume, displacement3d=source)["displacement3d"]
     np.testing.assert_array_equal(result, expected, strict=True)
@@ -3040,8 +3040,8 @@ def test_subpixel_route_shared_pull_geometry(
 def test_subpixel_remap_slice_geometry_lifetime(mocker: MockerFixture) -> None:
     y, x = np.mgrid[:5, :7].astype(np.float32)
     source = np.full((2, 5, 7, 3), np.nan, dtype=np.float32)
-    translation = mocker.spy(vector_fields, "_is_pull_translation_axis_2d")
-    jacobian = mocker.spy(vector_fields, "_pull_jacobian_2d")
+    translation = mocker.spy(_inverse_map, "_translated")
+    jacobian = mocker.spy(_inverse_map, "pull_jacobian")
     assert np.isnan(warp_vector_field_from_pull_map_2d(source, x, y, semantics="displacement3d")).all()
     translation.assert_not_called()
     source[0] = (0.25, 0, 1)
@@ -3067,8 +3067,8 @@ def test_subpixel_remap_slice_model_exits(mocker: MockerFixture) -> None:
     field[2, 2, 2] = (-20, 0, -2)
     expected = field.copy()
     expected[1, 2, 2] = np.nan
-    jacobian = mocker.spy(vector_fields, "_pull_jacobian_2d")
-    tree = mocker.spy(vector_fields, "_pull_tile_bounds_2d")
+    jacobian = mocker.spy(_inverse_map, "pull_jacobian")
+    tree = mocker.spy(_inverse_map, "_tile_bounds")
     got = warp_vector_field_from_pull_map_2d(field, x, y, semantics="displacement3d", inverse_model=model)
     np.testing.assert_array_equal(got, expected)
     jacobian.assert_called_once()
@@ -3078,7 +3078,7 @@ def test_subpixel_remap_slice_model_exits(mocker: MockerFixture) -> None:
 @pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize(("dx", "count"), ((1.8828125, 53), (1.953125, 51)))
 def test_subpixel_estimate_tile_exits(mocker: MockerFixture, dx: float, count: int, *, transpose: bool) -> None:
-    evaluations = mocker.spy(vector_fields, "_evaluate_pull_cells_2d")
+    evaluations = mocker.spy(_inverse_map, "_evaluate")
     x, y = _coupled_pull_map()
     field = np.full((7, 16, 2), (dx, 1.25), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)
@@ -3098,7 +3098,7 @@ def test_subpixel_estimate_tile_exits(mocker: MockerFixture, dx: float, count: i
 @pytest.mark.parametrize("reflect", (False, True))
 @pytest.mark.parametrize("missing", (False, True))
 def test_subpixel_estimate_tile_limit(mocker: MockerFixture, *, missing: bool, reflect: bool, transpose: bool) -> None:
-    bounds = mocker.spy(vector_fields, "_pull_tile_bounds_2d")
+    bounds = mocker.spy(_inverse_map, "_tile_bounds")
     y, x = np.mgrid[:5, :7].astype(np.float32)
     field = np.full((*x.shape, 2), np.nan, dtype=np.float32)
     # A separate stalled probe requests the tree while the first point still needs verification.
@@ -3135,8 +3135,8 @@ def test_subpixel_estimate_overlapping_tiles(
     if reflect:
         y = 3 - y
     source = np.full((*x.shape, 2), (0, -0.5 if reflect else 0.5), dtype=np.float32)
-    tree = mocker.spy(vector_fields, "_pull_tile_bounds_2d")
-    trials = mocker.spy(vector_fields, "_pull_cell_trial_2d")
+    tree = mocker.spy(_inverse_map, "_tile_bounds")
+    trials = mocker.spy(_inverse_map, "_trial")
     compose = _fixed_remap(monkeypatch, x, y)
     result = compose(image=np.zeros(x.shape, dtype=np.uint8), displacement=source)["displacement"]
     # Even with half-pixel extrapolation, Y-X (or 3-Y-X) cannot reach 0.5.
@@ -3157,7 +3157,7 @@ def test_subpixel_estimate_overlapping_tiles_late_inverse(mocker: MockerFixture,
     # At slope 0.5 even the diagonal bounds leave hundreds of candidates.
     y[0, -1], y[1, -1] = 1.5, 1.25
     source = np.full((*x.shape, 2), (0, 0.5), dtype=np.float32)
-    trials = mocker.spy(vector_fields, "_pull_cell_trial_2d")
+    trials = mocker.spy(_inverse_map, "_trial")
     result = _solve_xy(source, x, y)
     edge = (x == 1) & (y == 1.125)
     np.testing.assert_array_equal(result[edge], np.stack((31 - col[edge], -row[edge] - 0.5), axis=-1))

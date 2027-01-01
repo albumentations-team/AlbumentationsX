@@ -792,6 +792,38 @@ def _ramp(shape: tuple[int, int], step: int = 16) -> np.ndarray:
     return np.broadcast_to(step * np.arange(shape[1], dtype=np.uint8), shape)[..., None]
 
 
+@pytest.mark.parametrize(("a", "b", "valid"), ((0, 10, False), (11, 12, False), (11, 14, True), (14, 11, True)))
+def test_zero_displacement_near_singular_start(monkeypatch: pytest.MonkeyPatch, a: int, b: int, valid: bool) -> None:
+    # At the origin det = (b² - a²) / 2³². The first pair rounds to zero in float32.
+    # The second clears 1e-8 only in float32. The last two clear it in both precisions.
+    u, v = a / 65536, b / 65536
+    x = np.array([[0, 1 + u], [1 + v, 2]], dtype=np.float32)
+    y = np.array([[0, 1 - v], [1 - u, 2]], dtype=np.float32)
+    field = np.full((2, 2, 2), np.nan, dtype=np.float32)
+    field[0, 0] = 0
+    got = _fixed_remap(monkeypatch, x, y)(image=_ramp((2, 2)), displacement=field)["displacement"][0, 0]
+    np.testing.assert_array_equal(got, (0, 0) if valid else (np.nan, np.nan))
+    if valid:
+        assert (np.signbit(got) == (a > b)).all()
+
+
+@pytest.mark.parametrize("dtype", (np.float16, np.float32))
+@pytest.mark.parametrize("tensor", (False, True))
+def test_zero_displacement_slices(monkeypatch: pytest.MonkeyPatch, dtype: type[np.generic], tensor: bool) -> None:
+    x, y = np.meshgrid(np.array([0, 2, 4, 4, 4, 5, 7], np.float32), np.arange(3, dtype=np.float32))
+    field = np.zeros((2, 3, 7, 3), dtype=dtype)
+    field[0, ..., 2], field[1, ..., 2] = 1, -2
+    field[1, 1, 2, 0] = 2**-13
+    field[1, 2, 5, 2] = np.nan
+    expected = field.copy()
+    expected[:, :, [3, 6]] = np.nan  # Singular plateau and an unsupported source point.
+    expected[1, 1, 1, 0], expected[1, 1, 2, 0] = 2**-14, 0
+    expected[1, 2, 5] = np.nan
+    source = _field_input(field, tensor=tensor)
+    result = _fixed_remap(monkeypatch, x, y)(volume=np.stack([_ramp(x.shape)] * 2), displacement3d=source)
+    np.testing.assert_array_equal(_checked_displacement(result["displacement3d"], source), expected)
+
+
 @pytest.mark.parametrize("plateau", (False, True))
 @pytest.mark.parametrize("dtype", (np.float16, np.float32))
 @pytest.mark.parametrize("tensor", (False, True))

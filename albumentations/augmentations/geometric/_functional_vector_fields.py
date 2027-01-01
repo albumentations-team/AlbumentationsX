@@ -2483,16 +2483,23 @@ def _push_displacements_through_pull_map_2d(
         for start in range(0, row_indices.size, block_size):
             rows = row_indices[start : start + block_size]
             cols = col_indices[start : start + block_size]
-            origin = (cols.astype(np.float64), rows.astype(np.float64))
             dx, dy = sampled[rows, cols, 0].astype(np.float64), sampled[rows, cols, 1].astype(np.float64)
-            px, py = map_x[rows, cols], map_y[rows, cols]
-            target = (px + dx, py + dy)
             jacobian = (
                 initial.xx[rows, cols].astype(np.float64),
                 initial.xy[rows, cols].astype(np.float64),
                 initial.yx[rows, cols].astype(np.float64),
                 initial.yy[rows, cols].astype(np.float64),
             )
+            # A stationary sample maps exactly to its own center. The bit check selects only +0.
+            # Positive diagonals and a positive, stable float64 determinant keep both results +0.
+            if not (dx.view(np.uint64).any() or dy.view(np.uint64).any()):
+                xx, xy, yx, yy = jacobian
+                if (xx > 0).all() and (yy > 0).all() and (xx * yy - xy * yx > np.float32(1e-8)).all():
+                    continue
+
+            origin = (cols.astype(np.float64), rows.astype(np.float64))
+            px, py = map_x[rows, cols], map_y[rows, cols]
+            target = (px + dx, py + dy)
             shift, valid = _pull_initial_shift_2d(jacobian, (dx, dy))
             del jacobian
             valid &= np.isfinite(target[0]) & np.isfinite(target[1])

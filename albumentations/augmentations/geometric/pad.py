@@ -30,14 +30,11 @@ from albumentations.core.bbox_utils import (
 )
 from albumentations.core.invocation import SamplingContext
 from albumentations.core.transform_params import SampledParams, TargetSet
-from albumentations.core.transforms_interface import (
-    BaseTransformInitSchema,
-    DualTransform,
-)
+from albumentations.core.transforms_interface import BaseTransformInitSchema
 from albumentations.core.type_definitions import ALL_GEOMETRIC_TARGETS, CV2_BORDER_CONSTANT, BorderModeType
 
 from . import functional as fgeometric
-from ._border_copies import BorderCopyInstances, bbox_copy_id_stride, keypoint_copy_id_stride, translation
+from ._border_copies import BasePaddingBorderCopies, bbox_copy_id_stride, keypoint_copy_id_stride, translation
 from ._functional_vector_fields import translate_vector_field
 
 __all__ = [
@@ -56,7 +53,7 @@ class _PadInitSchema(BaseTransformInitSchema):
     border_mode: BorderModeType
 
 
-class Pad(BorderCopyInstances, DualTransform):
+class Pad(BasePaddingBorderCopies):
     """Pad image sides by a number of pixels (all sides, x/y, or per-side). Params: padding, fill,
     fill_mask, border_mode. Supports image, mask, bboxes, keypoints.
 

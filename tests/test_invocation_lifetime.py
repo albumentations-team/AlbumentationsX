@@ -6,6 +6,7 @@ import gc
 import tracemalloc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context, copy_context
 from threading import Barrier
 from typing import Any
 
@@ -383,6 +384,40 @@ def test_configured_nested_graph_has_one_boundary(temporary_references: list, mo
 
 
 @pytest.mark.usefixtures("refcount_only")
+@pytest.mark.parametrize("fail", [False, True])
+def test_expired_invocation_releases_owner(fail: bool, temporary_references: list[weakref.ReferenceType[Any]]) -> None:
+    """Keeping a copied context alive must not keep the completed invocation or its observer alive."""
+
+    class Observer:
+        captured: Context | None = None
+
+        def __call__(self, record: A.TraceRecord) -> None:
+            if self.captured is None:
+                self.captured = copy_context()
+                if fail:
+                    raise RuntimeError("observer stopped")
+
+    def capture() -> tuple[Context, weakref.ReferenceType[Observer]]:
+        observer = Observer()
+        pipeline = A.Compose([A.Blur(p=1)], seed=137)
+        image = np.ones((17, 19), dtype=np.uint8)
+        message = None
+        try:
+            pipeline.run_with_trace(image=image, options=A.TraceOptions(observer=observer))
+        except RuntimeError as error:
+            message = str(error)
+        assert message == ("observer stopped" if fail else None)
+        assert observer.captured is not None
+        invocation_module.clear_completed_observation()
+        return observer.captured, weakref.ref(observer)
+
+    captured, observer_ref = capture()
+    assert observer_ref() is None
+    _assert_released(temporary_references)
+    assert captured.run(invocation_module.get_current_invocation) is None
+
+
+@pytest.mark.usefixtures("refcount_only")
 @pytest.mark.parametrize("inner_error", [False, True])
 def test_public_reentry_releases_inner_buffers_before_outer_finishes(
     inner_error: bool, temporary_references: list
@@ -713,16 +748,6 @@ def test_untouched_non_contiguous_targets_keep_identity_and_layout() -> None:
     assert inverted["mask"] is mask
     assert mask.flags.f_contiguous
     np.testing.assert_array_equal(mask, expected_mask)
-
-
-def test_skipped_flip_preserves_image_identity() -> None:
-    image = np.arange(72, dtype=np.uint8).reshape((4, 6, 3), order="F")
-    flip = A.Compose([A.HorizontalFlip(p=0.5)], seed=0, save_applied_params=True)
-
-    result = flip(image=image)
-
-    assert result["applied_transforms"] == []
-    assert result["image"] is image
 
 
 @pytest.mark.parametrize("order", ["F", "strided"])

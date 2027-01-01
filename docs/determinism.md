@@ -42,6 +42,10 @@ Nested `Compose`, `ReplayCompose`, `OneOf`, `SomeOf`, `RandomOrder`, `OneOrOther
 independent stream while that child runs inside a configured parent. A separate public `Compose(...)` call made by
 custom code opens a separate root invocation.
 
+Work scheduled during a call can inherit a copy of its Python context. If that work starts after the call returns
+or raises, an augmentation validates its own inputs and uses its own random sources and observers. It cannot resume
+the completed call through the copied context. Calling the same configured pipeline again still advances its stream.
+
 ## Repeat a sample independently of call order
 
 `pipeline(..., invocation_seed=137)` creates isolated sources for that call. Reusing that seed with the same graph

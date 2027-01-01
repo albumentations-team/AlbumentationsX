@@ -1297,7 +1297,8 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         invocation = get_current_invocation()
         binding = None if invocation is None else invocation.frame_state
         functions = self._key2func if binding is None else binding.functions(self.invocation_key, self._key2func)
-        if not self._runtime_binding_params:
+        mask_binding = invocation if invocation is not None and invocation.keypoints_bound_to_masks else None
+        if not self._runtime_binding_params and mask_binding is None:
             return {
                 key: functions[key](arg, **sampled_params.params_for(key))
                 if key in functions and not self._passes_through(key, arg)
@@ -1312,9 +1313,14 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
                 result[key] = arg
                 continue
             params = sampled_params.params_for(key)
-            metadata = self._runtime_binding_params if binding is None else binding.parameters(key)
-            params = {**params, **metadata}
-            value = handler(arg, **params)
+            if self._runtime_binding_params:
+                metadata = self._runtime_binding_params if binding is None else binding.parameters(key)
+                params = {**params, **metadata}
+            value = (
+                handler(arg, **params)
+                if mask_binding is None or (key != "keypoints" and not mask_binding.handling_mask_keypoints)
+                else mask_binding.apply_mask_bound_target(key, handler, arg, params)
+            )
             if isinstance(value, TargetResult):
                 result[key] = value.values
                 ownership[key] = value
@@ -1964,7 +1970,9 @@ class DualTransform(BasicTransform):
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         return cast("NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]", self.apply(mask, *args, **params))
 
-    def apply_to_masks(self, masks: StackedMasks4D, *args: Any, **params: Any) -> StackedMasks4D:
+    def apply_to_masks(
+        self, masks: StackedMasks4D, *args: Any, **params: Any
+    ) -> StackedMasks4D | TargetResult[StackedMasks4D]:
         """Apply the per-row mask transform to a `StackedMasks4D` `(N, H, W, C)` and return a
         stack that upholds the row-alignment contract with bboxes and keypoints.
 

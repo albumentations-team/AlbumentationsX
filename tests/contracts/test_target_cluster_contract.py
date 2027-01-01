@@ -43,25 +43,18 @@ def test_core_target_cluster_contract(pair: TargetContractPair) -> None:
 
 @pytest.mark.parametrize("pair", _VECTOR_FIELD_CONTRACT_PAIRS, ids=lambda pair: pair.pair_id)
 @pytest.mark.parametrize(
-    ("field_dtype", "sparse_nan"),
-    (
-        (np.dtype(np.float16), False),
-        (np.dtype(np.float32), True),
-        (np.dtype(np.float16), True),
-    ),
-    ids=("float16", "sparse-nan-float32", "sparse-nan-float16"),
+    "field_dtype",
+    (np.dtype(np.float32), np.dtype(np.float16)),
+    ids=("float32", "float16"),
 )
-def test_vector_field_dtype_and_nan_parity(
-    pair: TargetContractPair,
-    field_dtype: np.dtype,
-    sparse_nan: bool,
-) -> None:
+def test_vector_field_dtype_and_nan_parity(pair: TargetContractPair, field_dtype: np.dtype) -> None:
+    """Sparse NaNs leave most values finite, so one case per dtype covers both NaN and dtype parity."""
     run_tensor_target_cluster_contract(
         pair.case,
         pair.profile,
         seed=137,
         vector_field_dtype=field_dtype,
-        sparse_vector_field_nan=sparse_nan,
+        sparse_vector_field_nan=True,
     )
 
 

@@ -6,7 +6,7 @@ from typing import Annotated, Any, ClassVar, Literal, cast
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric._border_copies import (
-    BorderCopyInstances,
+    BasePaddingBorderCopies,
     bbox_copy_id_stride,
     keypoint_copy_id_stride,
     translation,
@@ -236,7 +236,7 @@ class BaseCrop(DualTransform):
         return x_min, y_min, x_max, y_max
 
 
-class BaseCropAndPad(BorderCopyInstances, BaseCrop):
+class BaseCropAndPad(BasePaddingBorderCopies, BaseCrop):
     """Abstract base for crop+pad transforms (e.g. fixed size). Adds pad_if_needed,
     border_mode, fill, pad_position to BaseCrop. Subclasses define crop and pad logic.
 

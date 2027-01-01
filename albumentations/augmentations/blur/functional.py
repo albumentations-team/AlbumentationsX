@@ -8,7 +8,7 @@ These functions form the foundation for the corresponding transform classes.
 import random
 from collections.abc import Sequence
 from functools import lru_cache
-from math import ceil, cos, radians, sin
+from math import cos, radians, sin
 from typing import Literal, cast
 from warnings import warn
 
@@ -19,7 +19,7 @@ from albucore import clip, convert_dtype, reduce_sum
 from numpy.typing import NDArray
 from pydantic import ValidationInfo
 
-from albumentations.augmentations.geometric.functional import scale
+from albumentations.augmentations.geometric.functional import resize
 from albumentations.augmentations.pixel.functional import apply_cv2_filter, convolve
 from albumentations.core.type_definitions import EIGHT, ImageFloat32, ImageUInt8
 from albumentations.core.utils import call_with_channel_axis
@@ -155,29 +155,32 @@ def defocus(
     return convolve(img, kernel=create_defocus_kernel(radius, alias_blur))
 
 
+def _centred_crop_size(size: int, zoom_factor: float) -> int:
+    """Return the crop length nearest to size / zoom_factor that leaves equal margins on both sides."""
+    return max(size - 2 * round(size * (1 - 1 / zoom_factor) / 2), 2 - size % 2)
+
+
 def central_zoom(
-    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], zoom_factor: int
+    img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], zoom_factor: float
 ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
-    """Zoom from center by integer factor: crop center, upsample, trim to original size.
-    Used in zoom-blur pipeline; zoom_factor must be positive.
+    """Zoom about the image center: crop the center and upsample it to the original size.
+    Used in zoom-blur pipeline; zoom_factor must be at least 1.
 
     This function zooms an image.
 
     Args:
         img (NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]): Input image.
-        zoom_factor (int): Zoom factor.
+        zoom_factor (float): Zoom factor. The crop is rounded so that it stays centered on every axis.
 
     Returns:
         NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]: Zoomed image.
 
     """
     height, width = img.shape[:2]
-    h_ch, w_ch = ceil(height / zoom_factor), ceil(width / zoom_factor)
+    h_ch, w_ch = _centred_crop_size(height, zoom_factor), _centred_crop_size(width, zoom_factor)
     h_top, w_top = (height - h_ch) // 2, (width - w_ch) // 2
 
-    img = scale(img[h_top : h_top + h_ch, w_top : w_top + w_ch], zoom_factor, cv2.INTER_LINEAR)
-    h_trim_top, w_trim_top = (img.shape[0] - height) // 2, (img.shape[1] - width) // 2
-    return img[h_trim_top : h_trim_top + height, w_trim_top : w_trim_top + width]
+    return resize(img[h_top : h_top + h_ch, w_top : w_top + w_ch], (height, width), cv2.INTER_LINEAR)
 
 
 def zoom_blur(
@@ -327,9 +330,9 @@ def create_motion_kernel(
         y += shift_y
 
     # Round coordinates and clip to kernel bounds
-    x = np.round(x).clip(0, kernel_size - 1).astype(int)
-    y = np.round(y).clip(0, kernel_size - 1).astype(int)
-    kernel[y, x] = 1
+    columns = np.round(x).clip(0, kernel_size - 1).astype(int)
+    rows = np.round(y).clip(0, kernel_size - 1).astype(int)
+    kernel[rows, columns] = 1
 
     return kernel
 

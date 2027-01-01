@@ -36,6 +36,8 @@ from ._functional_shared import (
 )
 
 CV2_DISTANCE_MAP_MAX_KEYPOINTS = 32
+# Reserve one bit of headroom for adding signed border offsets to integer pixel positions.
+_KEYPOINT_INT64_LIMIT = 2**62
 
 
 @handle_empty_array("keypoints")
@@ -215,19 +217,238 @@ def keypoints_affine(
     if is_identity_matrix(matrix):
         return keypoints
 
-    grid_dimensions = None
+    grid = None
     if border_mode in TILED_BORDER_MODES:
-        pad_left, pad_right, pad_top, pad_bottom = calculate_affine_transform_padding(
+        left, right, top, bottom = calculate_affine_transform_padding(matrix, image_shape)
+        grid = get_pad_grid_dimensions(top, bottom, left, right, border_tile_period(image_shape, border_mode))
+    return _apply_keypoint_affine(
+        keypoints, matrix, image_shape, scale, border_mode, copy_id_stride, visible_window, grid
+    )
+
+
+def _safe_rotate_keypoint_grid(
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    border_mode: int,
+    *,
+    bound: bool,
+) -> dict[str, tuple[int, int]]:
+    """Cover every tile that can contribute a visible point or a surviving bound box."""
+    height, width = image_shape[:2]
+    period_y, period_x = border_tile_period(image_shape, border_mode)
+    # Both SafeRotate matrices fix their frame center and share the same linear part.
+    linear = matrix[:2, :2]
+    half_size = np.array([width / 2, height / 2])
+    if bound:
+        # Box padding covers both the output and the transformed input. Compose keeps only surviving tile IDs.
+        window = np.maximum(half_size, np.abs(linear) @ half_size)
+    else:
+        # Search one float32 step farther for copies that round onto the closed pixel boundary.
+        window = np.nextafter(half_size.astype(np.float32), np.float32(np.inf))
+    radius_x, radius_y = np.abs(np.linalg.inv(linear)) @ window
+    # The pixel window is closed. A tile touches it when its center is at most one more half-frame away.
+    # Count in keypoint precision so rounding an exact multiple down cannot discard the last tile.
+    cols = int(np.float32((radius_x + width / 2) / period_x))
+    rows = int(np.float32((radius_y + height / 2) / period_y))
+    return {"grid_shape": (2 * rows + 1, 2 * cols + 1), "original_position": (rows, cols)}
+
+
+def recover_safe_rotate_input(data: np.ndarray, spatial_columns: int) -> np.ndarray | None:
+    """Retry only spatial narrowing, before the processor has packed unlabelled keypoints."""
+    with np.errstate(over="ignore"):
+        coordinates = data[:, :spatial_columns].astype(np.float32)
+    finite = np.isfinite(coordinates).all(axis=1)
+    if finite.all():
+        return None
+    warn("SafeRotate dropped keypoints with non-finite coordinates.", UserWarning, stacklevel=3)
+    return data[finite]
+
+
+@handle_empty_array("keypoints")
+@angle_2pi_range
+def keypoints_safe_rotate(
+    keypoints: np.ndarray,
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    scale: dict[str, float],
+    border_mode: int,
+    copy_id_stride: int,
+    visible_window: tuple[int, int, int, int],
+    *,
+    keep_originals: bool = False,
+) -> np.ndarray:
+    """Select SafeRotate border copies, then transform their coordinates at pixel centers."""
+    source = keypoints
+    if keypoints.dtype == np.float32:
+        keypoints = keypoints.astype(np.float32, order="C")
+    else:
+        with np.errstate(over="ignore", invalid="ignore"):
+            keypoints = keypoints.astype(np.float32, order="C")
+    if not copy_id_stride and not keep_originals:
+        # An earlier transform or float32 narrowing may already have overflowed.
+        # Drop non-finite rows before the identity fast path so 0-degree calls recover too.
+        keypoints = _finite_safe_rotate_keypoints(keypoints)
+        if not len(keypoints):
+            return keypoints
+    if is_identity_matrix(matrix):
+        if not copy_id_stride or matrix[0, 1] == 0:
+            return keypoints
+        # Near zero the box translation can exceed the identity tolerance while the pixel translation does not.
+        # Use the half-pixel shift only for this tolerance check, never to round the padding to whole tiles.
+        edges = matrix.copy()
+        edges[:2, 2] -= (matrix[:2, :2].sum(axis=1) - 1) * 0.5
+        if is_identity_matrix(edges):
+            return keypoints
+    if border_mode not in TILED_BORDER_MODES:
+        return _apply_keypoint_affine(keypoints, matrix, image_shape, scale, border_mode, 0, None, None, source)
+    grid = _safe_rotate_keypoint_grid(matrix, image_shape, border_mode, bound=bool(copy_id_stride))
+    if not copy_id_stride:
+        return _safe_rotate_free_keypoints(
+            keypoints,
             matrix,
             image_shape,
+            scale,
+            border_mode,
+            visible_window,
+            grid["original_position"],
+            keep_originals,
         )
-        grid_dimensions = get_pad_grid_dimensions(
-            pad_top,
-            pad_bottom,
-            pad_left,
-            pad_right,
-            border_tile_period(image_shape, border_mode),
-        )
+    return _apply_keypoint_affine(
+        keypoints, matrix, image_shape, scale, border_mode, copy_id_stride, visible_window, grid
+    )
+
+
+def _safe_rotate_axis(
+    values: np.ndarray, size: int, period: int, radius: int, *, reflect: bool
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Return source positions, signed tile indices and whether the indices were recentered."""
+    # One extra tile covers a point just outside a previous crop, in natural tile order.
+    low, high = values.min(), values.max()
+    excess = max(-0.5 - low, high - (size - 0.5))
+    if excess > 0:
+        radius += 1
+    offsets = np.arange(-radius, radius + 1)[:, None]
+    if excess <= period:
+        local = np.where(offsets % 2 != 0, size - 1 - values, values) if reflect else values
+        positions = local + offsets * period
+        # The same column of tile indices applies to every point until we recenter.
+        return positions, offsets, False
+
+    # Write a distant input as q * period + a position in [-0.5, period - 0.5].
+    # The original radius now suffices, regardless of the distance from the frame.
+    whole = np.floor(values + 0.5)
+    if low <= -_KEYPOINT_INT64_LIMIT or high >= _KEYPOINT_INT64_LIMIT:
+        # A finite position can require a tile index larger than int64.
+        quotient, remainder = np.array([divmod(int(value), period) for value in whole], dtype=object).T
+    else:
+        quotient, remainder = np.divmod(whole.astype(np.int64), period)
+    local = remainder.astype(np.float64) + (values - whole)
+    indices = offsets - quotient
+    if reflect:
+        # An ordinary tile shifts by -q, a mirror by +q. Both have the same parity.
+        mirrored = indices % 2 != 0
+        indices = np.where(mirrored, offsets + quotient, indices)
+        local = np.where(mirrored, size - 1 - local, local)
+    positions = local + offsets * period
+    # When the grid no longer contains tile zero, use the spare outer slot for the original.
+    missing = np.abs(quotient) > radius
+    positions[-1, missing] = values[missing]
+    indices[-1, missing] = 0
+    return positions, indices, True
+
+
+def _finite_safe_rotate_keypoints(keypoints: np.ndarray) -> np.ndarray:
+    """Exclude unrepresentable originals without losing visible copies or unrelated points."""
+    finite = np.isfinite(keypoints[:, :3])
+    if finite.all():
+        return keypoints
+    warn("SafeRotate dropped keypoints with non-finite coordinates.", UserWarning, stacklevel=3)
+    return keypoints[finite.all(axis=1)]
+
+
+def _restore_bound_originals(
+    result: np.ndarray, source: np.ndarray, point_index: np.ndarray | None = None
+) -> np.ndarray:
+    """Keep a mask's original rows and labels even when their new positions do not fit float32."""
+    finite = np.isfinite(result[:, :3])
+    if not finite.all():
+        invalid = ~finite.all(axis=1)
+        warn("SafeRotate kept the original positions of unrepresentable bound keypoints.", UserWarning, stacklevel=3)
+        result[invalid] = source[invalid if point_index is None else point_index[invalid]]
+    return result
+
+
+def _safe_rotate_free_keypoints(
+    keypoints: np.ndarray,
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    scale: dict[str, float],
+    border_mode: int,
+    visible_window: tuple[int, int, int, int],
+    radius: tuple[int, int],
+    keep_originals: bool,
+) -> np.ndarray:
+    """Project free copies in tile order, keeping the original rows even when they land outside the frame."""
+    height, width = image_shape[:2]
+    period_y, period_x = border_tile_period(image_shape, border_mode)
+    reflect = border_mode != cv2.BORDER_WRAP
+    # Keep the reflection, tile offset and matrix product in float64 until the final pixel coordinates.
+    x, y = keypoints[:, :2].astype(np.float64).T
+    invalid = None
+    if keep_originals and not (finite := np.isfinite(keypoints[:, :3])).all():
+        # Invalid intermediates cannot be recentered. Reserve their original rows but never tile them.
+        invalid = ~finite.all(axis=1)
+        x[invalid] = y[invalid] = 0
+    xs, cols, shifted_x = _safe_rotate_axis(x, width, period_x, radius[1], reflect=reflect)
+    ys, rows, shifted_y = _safe_rotate_axis(y, height, period_y, radius[0], reflect=reflect)
+    # Anisotropic scaling can overflow a distant original even when the input and its copies are finite.
+    with np.errstate(over="ignore", invalid="ignore"):
+        u = (matrix[0, 0] * xs + matrix[0, 1] * ys[:, None] + matrix[0, 2]).astype(np.float32)
+        v = (matrix[1, 0] * xs + matrix[1, 1] * ys[:, None] + matrix[1, 2]).astype(np.float32)
+    left, top, right, bottom = visible_window
+    keep = (u >= left - 0.5) & (u <= right - 0.5) & (v >= top - 0.5) & (v <= bottom - 0.5)
+    if invalid is not None:
+        keep[:, :, invalid] = False
+        u[:, :, invalid] = keypoints[invalid, 0]
+        v[:, :, invalid] = keypoints[invalid, 1]
+    if shifted_x or shifted_y:
+        keep |= (rows[:, None] == 0) & (cols == 0)
+    else:
+        keep[len(ys) // 2, len(xs) // 2] = True
+    row_slot, col_slot, point_index = np.nonzero(keep)
+    result = keypoints[point_index]
+    result[:, 0] = u[row_slot, col_slot, point_index]
+    result[:, 1] = v[row_slot, col_slot, point_index]
+    tile_row = rows[row_slot, point_index if shifted_y else 0]
+    tile_col = cols[col_slot, point_index if shifted_x else 0]
+    if reflect:
+        horizontal = tile_col % 2 != 0
+        vertical = tile_row % 2 != 0
+        result[horizontal, 3] = np.pi - result[horizontal, 3]
+        result[vertical, 3] *= -1
+
+    result[:, 3] = result[:, 3] + rotation2d_matrix_to_euler_angles(matrix[:2, :2], y_up=False)
+    result[:, 4] *= max(scale["x"], scale["y"])
+    if keep_originals:
+        _restore_bound_originals(result, keypoints, point_index)
+    if shifted_x or shifted_y:
+        ordered = result[np.lexsort((point_index, tile_col, tile_row))]
+        return ordered if keep_originals else _finite_safe_rotate_keypoints(ordered)
+    return result
+
+
+def _apply_keypoint_affine(
+    keypoints: np.ndarray,
+    matrix: np.ndarray,
+    image_shape: tuple[int, int],
+    scale: dict[str, float],
+    border_mode: int,
+    copy_id_stride: int,
+    visible_window: tuple[int, int, int, int] | None,
+    grid_dimensions: dict[str, tuple[int, int]] | None,
+    bound_source: np.ndarray | None = None,
+) -> np.ndarray:
+    if grid_dimensions is not None:
         keypoints = generate_reflected_keypoints(
             keypoints,
             grid_dimensions,
@@ -253,6 +474,11 @@ def keypoints_affine(
     keypoints[:, 4] *= max_scale
 
     # Update x, y coordinates and preserve z
+    if bound_source is not None:
+        # Recover only the projection cast. Angle and scale still follow the caller's NumPy policy.
+        with np.errstate(over="ignore"):
+            keypoints[:, :2] = xy_transformed
+        return _restore_bound_originals(keypoints, bound_source)
     keypoints[:, :2] = xy_transformed
 
     if grid_dimensions is not None and not copy_id_stride:
@@ -516,6 +742,61 @@ def keypoints_transpose(keypoints: np.ndarray) -> np.ndarray:
     return transposed_keypoints
 
 
+def _refine_remapped_keypoints(
+    estimates: np.ndarray,
+    sources: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    iterations: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solve map(p) = source by Newton steps on the bilinearly interpolated maps, starting at the estimates.
+
+    A point keeps the position with the smallest residual, so a fold or a source that no output pixel
+    samples never ends up further from its source than the estimate. Also returns that residual per point.
+    """
+    height, width = map_x.shape[:2]
+    if height < 2 or width < 2:
+        return estimates, np.zeros(len(estimates))
+    maps = (map_x.ravel(), map_y.ravel())
+    corners = np.array((0, 1, width, width + 1))[:, None]
+    # Keypoints are valid up to half a pixel outside the pixel centers; edge cells extrapolate there.
+    limit = np.array((width - 0.5, height - 0.5), dtype=np.float64)
+    points = np.minimum(np.maximum(estimates, -0.5), limit)
+    best = estimates.copy()
+    best_error = np.full(len(points), np.inf)
+    targets = (sources[:, 0].astype(np.float64), sources[:, 1].astype(np.float64))
+    active = np.arange(len(points))
+
+    for step in range(iterations + 1):
+        current = points[active]
+        cell = np.minimum(current.astype(np.intp), (width - 2, height - 2))
+        fx, fy = (current - cell).T
+        index = cell[:, 1] * width + cell[:, 0] + corners
+        residual, gradient = [], []
+        for coordinate_map, target in zip(maps, targets, strict=True):
+            top_left, top_right, bottom_left, bottom_right = coordinate_map.take(index)
+            dx_top, dy_left = top_right - top_left, bottom_left - top_left
+            twist = bottom_right - bottom_left - dx_top
+            residual.append(top_left + fx * dx_top + fy * dy_left + fx * fy * twist - target[active])
+            gradient.append((dx_top + fy * twist, dy_left + fx * twist))
+
+        error = np.maximum(np.abs(residual[0]), np.abs(residual[1]))
+        better = error < best_error[active]
+        best[active[better]], best_error[active[better]] = current[better], error[better]
+        unsolved = error >= 1e-3
+        if step == iterations or not unsolved.any():
+            break
+
+        (a, b), (c, d) = gradient
+        determinant = a * d - b * c
+        inverse = np.divide(1.0, determinant, out=np.zeros_like(determinant), where=np.abs(determinant) > 1e-6)
+        delta = np.array((d * residual[0] - b * residual[1], a * residual[1] - c * residual[0])) * inverse
+        active = active[unsolved]
+        points[active] = np.minimum(np.maximum(current[unsolved] - delta.T[unsolved], -0.5), limit)
+
+    return best, best_error
+
+
 @handle_empty_array("keypoints")
 def remap_keypoints_via_mask(
     keypoints: np.ndarray,
@@ -561,6 +842,7 @@ def remap_keypoints_via_mask(
         new_keypoints[:, axis] = (
             target_sum[labels] / target_count[labels] + visible[:, axis] - source_sum[labels] / source_count[labels]
         )
+    new_keypoints[:, :2], _ = _refine_remapped_keypoints(new_keypoints[:, :2], visible[:, :2], map_x, map_y)
     return new_keypoints
 
 
@@ -606,22 +888,54 @@ def remap_keypoints(
     """
     height, width = image_shape[:2]
 
-    x, y = keypoints[:, 0], keypoints[:, 1]
-
-    # Clip coordinates to image boundaries
-    x = np.clip(x, 0, width - 1)
-    y = np.clip(y, 0, height - 1)
-
-    x_idx, y_idx = x.astype(int), y.astype(int)
+    sources = keypoints[:, :2]
+    x_idx = np.clip(np.rint(sources[:, 0]), 0, width - 1).astype(np.intp)
+    y_idx = np.clip(np.rint(sources[:, 1]), 0, height - 1).astype(np.intp)
     inv_map_x, inv_map_y = generate_inverse_distortion_map(map_x, map_y, image_shape[:2])
-    new_x = inv_map_x[y_idx, x_idx]
-    new_y = inv_map_y[y_idx, x_idx]
+    nearest = np.column_stack([inv_map_x[y_idx, x_idx], inv_map_y[y_idx, x_idx]])
+    points, error = _refine_remapped_keypoints(nearest, sources, map_x, map_y)
+    points = np.clip(points, 0, (width - 1, height - 1))
 
-    # Clip the new coordinates to ensure they're within the image bounds
-    new_x = np.clip(new_x, 0, width - 1)
-    new_y = np.clip(new_y, 0, height - 1)
+    # A source beyond what a border pixel samples has left the image: continue outward so that it is filtered.
+    on_border = ((nearest == 0) | (nearest == (width - 1, height - 1))).any(axis=1)
+    candidates = np.flatnonzero(on_border & (error > 1e-3))
+    outside = _extrapolate_beyond_border(nearest[candidates], sources[candidates], map_x, map_y)
+    # A step shorter than a pixel is jitter of the sampling, not a departure.
+    left = (np.abs(outside - nearest[candidates]).max(axis=1) >= 1 - 1e-3) & (
+        (outside < -0.5) | (outside > (width - 0.5, height - 0.5))
+    ).any(axis=1)
+    points[candidates[left]] = outside[left]
 
-    return np.column_stack([new_x, new_y, keypoints[:, 2:]])
+    return np.column_stack([points, keypoints[:, 2:]])
+
+
+def _extrapolate_beyond_border(
+    border_points: np.ndarray,
+    sources: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+    span: int = 8,
+) -> np.ndarray:
+    """Solve map(p) = source by one linear step from border points, without limiting p to the image.
+
+    The slope is taken over `span` pixels inward, so it follows flips and scaling but not per-pixel jitter.
+    Points where the maps are flat stay on the border.
+    """
+    height, width = map_x.shape[:2]
+    col, row = border_points.astype(np.intp).T
+    step_x = np.where(col < width / 2, 1, -1) * min(span, width - 1)
+    step_y = np.where(row < height / 2, 1, -1) * min(span, height - 1)
+    value = np.array((map_x[row, col], map_y[row, col]), dtype=np.float64)
+    a, c = (np.array((map_x[row, col + step_x], map_y[row, col + step_x])) - value) / np.maximum(np.abs(step_x), 1)
+    b, d = (np.array((map_x[row + step_y, col], map_y[row + step_y, col])) - value) / np.maximum(np.abs(step_y), 1)
+    a, c = a * np.sign(step_x), c * np.sign(step_x)
+    b, d = b * np.sign(step_y), d * np.sign(step_y)
+
+    residual_x, residual_y = sources.T - value
+    determinant = a * d - b * c
+    inverse = np.divide(1.0, determinant, out=np.zeros_like(determinant), where=np.abs(determinant) > 1e-6)
+    delta = np.column_stack([d * residual_x - b * residual_y, a * residual_y - c * residual_x])
+    return border_points + delta * inverse[:, None]
 
 
 @handle_empty_array("keypoints")
@@ -630,7 +944,7 @@ def distort_image_keypoints(
     generated_mesh: np.ndarray | GridElasticGeometry,
     image_shape: tuple[int, int],
 ) -> np.ndarray:
-    """Map keypoints through the perspective transform of their source cell.
+    """Map keypoints through the transform of their source cell or of its triangle.
 
     Source rectangles are half-open on the right and bottom. Output coordinates
     are clipped to the image. Angle and extra columns are preserved.
@@ -648,9 +962,9 @@ def distort_image_keypoints(
     distorted_keypoints = keypoints.copy()
     height, width = image_shape[:2]
 
-    for rectangle, matrix in zip(geometry.source_rectangles, geometry.matrices, strict=True):
-        x1, y1, x2, y2 = rectangle
-        mask = (keypoints[:, 0] >= x1) & (keypoints[:, 0] < x2) & (keypoints[:, 1] >= y1) & (keypoints[:, 1] < y2)
+    x, y = keypoints[:, 0], keypoints[:, 1]
+    for (x1, y1, x2, y2), (a, b, c), matrix in geometry.keypoint_pieces:
+        mask = (x >= x1) & (x < x2) & (y >= y1) & (y < y2) & (a * x + b * y > c)
         cell_keypoints = keypoints[mask]
 
         if len(cell_keypoints) > 0:
@@ -678,6 +992,87 @@ def distort_image_keypoints(
     )
 
     return distorted_keypoints
+
+
+def _reflect101_pad_extent(pad: int, length: int) -> int:
+    """Include the last tile whose closed half-pixel interval can touch this padded side."""
+    # The raster grid uses period one on both empty and singleton axes.
+    if pad == 0 or length <= 1:
+        return pad
+    # Adjacent mirrors share their last center. The two closed half-pixel ends add one more pixel.
+    return 1 + (pad + 1) // (length - 1)
+
+
+def _pad_reflect101_free(
+    keypoints: np.ndarray,
+    image_shape: tuple[int, int],
+    pads: tuple[int, int, int, int],
+    grid: dict[str, tuple[int, int]] | None,
+    window: tuple[int, int, int, int] | None,
+    copied: np.ndarray | None,
+    crop_origin: tuple[int, int] = (0, 0),
+) -> np.ndarray:
+    """Select free keypoints in signed tile order without building rejected copies of their payload."""
+    height, width = image_shape
+    top, bottom, left, right = pads
+    xmin, ymin, xmax, ymax = window or (0, 0, left + width + right, top + height + bottom)
+    crop_x, crop_y = crop_origin
+    dtype = np.result_type(keypoints, np.float32)
+
+    def project(
+        values: np.ndarray, length: int, before: int, after: int, start: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        if not (before or after or start):
+            return values[None, :].astype(dtype, copy=False), np.zeros(1, dtype=bool), 0
+
+        origin = _reflect101_pad_extent(before, length)
+        tiles = np.arange(-origin, _reflect101_pad_extent(after, length) + 1)
+        odd = (tiles & 1).astype(bool)
+        # Reflect q - start on odd tiles. Fold the integer crop origin into the offset
+        # so that only the final coordinate rounds, even if the origin is inexact in the input dtype.
+        offsets = before - start + tiles * max(length - 1, 1) + odd * (length - 1 + 2 * start)
+        coords = offsets[:, None] + np.where(odd[:, None], -1.0, 1.0) * values
+        return coords.astype(dtype, copy=False), odd, origin
+
+    def in_window(values: np.ndarray, lower: int, upper: int) -> np.ndarray:
+        # NumPy can round a Python float bound to the array dtype. Keep the half pixels exact
+        # when comparing both the stored projections and the original (possibly float16) rows.
+        return (values >= np.float64(lower - 0.5)) & (values <= np.float64(upper - 0.5))
+
+    x, horizontal, col = project(keypoints[:, 0], width, left, right, crop_x)
+    y, vertical, row = project(keypoints[:, 1], height, top, bottom, crop_y)
+    visible_x = in_window(x, xmin, xmax)
+    visible_y = in_window(y, ymin, ymax)
+
+    # A preceding crop supplies eligibility for every tile. In direct padding only the
+    # extra tiles require a source-frame check, preserving old off-frame behavior.
+    if grid is not None and (len(y), len(x)) != grid["grid_shape"]:
+        rows, cols = grid["grid_shape"]
+        old_row, old_col = grid["original_position"]
+        start_y, start_x = row - old_row, col - old_col
+        sx, sy = keypoints[:, 0], keypoints[:, 1]
+        inside = in_window(sx, 0, width) & in_window(sy, 0, height)
+        visible_y[:start_y] &= inside
+        visible_y[start_y + rows :] &= inside
+        visible_x[:start_x] &= inside
+        visible_x[start_x + cols :] &= inside
+
+    keep = visible_y[:, None, :] & visible_x[None, :, :]
+    if copied is not None:
+        keep &= copied
+    keep[row, col] = True  # The processor alone decides which originals to remove.
+    iy, ix, point = np.nonzero(keep)
+    result = np.take(keypoints, point, axis=0).astype(dtype, copy=False)
+    angles = result[:, 3]
+    if left or right or crop_x:
+        result[:, 0] = x[ix, point]
+    if left or right:
+        np.subtract(np.pi, angles, out=angles, where=horizontal[ix])
+    if top or bottom or crop_y:
+        result[:, 1] = y[iy, point]
+    if top or bottom:
+        np.negative(angles, out=angles, where=vertical[iy])
+    return result
 
 
 @handle_empty_array("keypoints")
@@ -730,6 +1125,14 @@ def pad_keypoints(
         pad_right,
         period,
     )
+
+    # Bound copies must follow the raster grid so their IDs still match the corresponding boxes.
+    if border_mode == cv2.BORDER_REFLECT_101 and not copy_id_stride:
+        pads = (pad_top, pad_bottom, pad_left, pad_right)
+        if not any(pads):
+            return keypoints.copy()
+        height, width = image_shape[:2]
+        return _pad_reflect101_free(keypoints, (height, width), pads, grid_dimensions, visible_window, copied)
 
     keypoints = generate_reflected_keypoints(
         keypoints,
@@ -968,75 +1371,92 @@ def flip_keypoints(
     return flipped_keypoints
 
 
+def _keypoint_tile_bounds(tiles: np.ndarray, point_dtype: np.dtype) -> np.ndarray:
+    """Convert raster slices to half-open intervals in pixel-center coordinates."""
+    if not tiles.size or point_dtype.kind in "iu":
+        return tiles
+
+    # Shift the cuts, not the points. Adding 0.5 can round a seam's predecessor onto the seam.
+    bounds = np.subtract(tiles, 0.5, order="C", dtype=np.result_type(tiles.dtype, point_dtype, np.float32))
+    axes = tiles.shape[1] // 2
+    limits = tiles[:, axes:].max(axis=0)
+    # Close only the last face on each axis. Move starts there too, so empty slices stay empty.
+    edges = bounds.reshape(-1, axes)
+    np.nextafter(edges, np.inf, out=edges, where=tiles.reshape(-1, axes) == limits)
+    return bounds
+
+
+def _translate_tile_keypoints(
+    keypoints: np.ndarray,
+    tiles: np.ndarray,
+    destinations: list[int] | np.ndarray,
+    tile_indices: np.ndarray,
+    missing: np.ndarray,
+) -> np.ndarray:
+    """Apply each source tile's signed displacement, preserving the other columns and unmatched rows."""
+    result = keypoints.copy()
+    rows: slice | np.ndarray = slice(None)
+    if missing.any():
+        warn(
+            "Some keypoints are not in any tile. They will be returned unchanged. This is unexpected and should be "
+            "investigated.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        if missing.all():
+            return result
+        rows = ~missing
+        tile_indices = tile_indices[rows]
+
+    axes = tiles.shape[1] // 2
+    # Use float64 for fractional shifts, including float16 ties. Keep integer centers in their own dtype.
+    dtype = np.float64 if keypoints.dtype.kind == "f" else keypoints.dtype
+    origins = tiles[:, axes - 1 :: -1].astype(dtype, copy=False)
+    offsets = origins[destinations] - origins
+    # Gather one column at a time to avoid two dense N-by-axes arrays.
+    for axis, displacement in enumerate(offsets.T):
+        result[rows, axis] = keypoints[rows, axis] + displacement[tile_indices]
+    return result
+
+
 def swap_tiles_on_keypoints(
     keypoints: np.ndarray,
     tiles: np.ndarray,
     mapping: list[int],
 ) -> np.ndarray:
-    """Reposition keypoints by tile swap mapping. tiles (M, 4), mapping (M,).
-    Keypoints in tile i move to tile mapping[i]. For GridShuffle.
+    """Move keypoints with the pixels shuffled by RandomGridShuffle.
 
-    This function takes a set of keypoints and repositions them according to a mapping of tile swaps.
-    Keypoints are moved from their original tiles to new positions in the swapped tiles.
+    A slice [a, b) owns centers from a - 0.5 up to but excluding b - 0.5. The last nonempty
+    slice also owns the outer face. For example, moving columns [4, 8) four pixels left
+    takes x = 3.75 to -0.25.
 
     Args:
-        keypoints (np.ndarray): A 2D numpy array of shape (N, 2) where N is the number of keypoints.
-                                Each row represents a keypoint's (x, y) coordinates.
-        tiles (np.ndarray): A 2D numpy array of shape (M, 4) where M is the number of tiles.
-                            Each row represents a tile's (start_y, start_x, end_y, end_x) coordinates.
-        mapping (list[int]): A list where each element i contains the index of the tile that tile i should be swapped
-            with.
+        keypoints (np.ndarray): Rows beginning with (x, y). Extra columns are preserved.
+        tiles (np.ndarray): Image partition with rows (start_y, start_x, end_y, end_x).
+        mapping (list[int]): Destination tile index for each source tile.
 
     Returns:
-        np.ndarray: A 2D numpy array of the same shape as the input keypoints, containing the new positions
-                    of the keypoints after the tile swap.
+        np.ndarray: Translated rows in their original order, shape and dtype.
 
-    Raises:
-        RuntimeWarning: If any keypoint is not found within any tile.
-
-    Notes:
-        - Keypoints that do not fall within any tile will remain unchanged.
-        - The function assumes that the tiles do not overlap and cover the entire image space.
+    Warns:
+        RuntimeWarning: Points outside the partition keep their original coordinates.
 
     """
     if not keypoints.size:
         return keypoints
+    if not tiles.size:
+        tile_indices = np.full(len(keypoints), -1, dtype=np.intp)
+        return _translate_tile_keypoints(keypoints, tiles, mapping, tile_indices, tile_indices < 0)
 
-    # Broadcast keypoints and tiles for vectorized comparison
-    kp_x = keypoints[:, 0][:, np.newaxis]  # Shape: (num_keypoints, 1)
-    kp_y = keypoints[:, 1][:, np.newaxis]  # Shape: (num_keypoints, 1)
-
-    start_y, start_x, end_y, end_x = tiles.T  # Each shape: (num_tiles,)
-
+    kp_x = keypoints[:, 0, None]
+    kp_y = keypoints[:, 1, None]
+    bounds = _keypoint_tile_bounds(tiles, keypoints.dtype)
+    start_y, start_x, end_y, end_x = np.ascontiguousarray(bounds.T)
     in_tile = (kp_y >= start_y) & (kp_y < end_y) & (kp_x >= start_x) & (kp_x < end_x)
-
-    # Find which tile each keypoint belongs to
-    tile_indices = np.argmax(in_tile, axis=1)
-
-    not_in_any_tile = ~np.any(in_tile, axis=1)
-    if np.any(not_in_any_tile):
-        warn(
-            "Some keypoints are not in any tile. They will be returned unchanged. This is unexpected and should be "
-            "investigated.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
-    new_tile_indices = np.array(mapping)[tile_indices]
-
-    old_start_x = tiles[tile_indices, 1]
-    old_start_y = tiles[tile_indices, 0]
-    new_start_x = tiles[new_tile_indices, 1]
-    new_start_y = tiles[new_tile_indices, 0]
-
-    new_keypoints = keypoints.copy()
-    new_keypoints[:, 0] = (keypoints[:, 0] - old_start_x) + new_start_x
-    new_keypoints[:, 1] = (keypoints[:, 1] - old_start_y) + new_start_y
-
-    # Keep original coordinates for keypoints not in any tile
-    new_keypoints[not_in_any_tile] = keypoints[not_in_any_tile]
-
-    return new_keypoints
+    tile_indices = in_tile.argmax(axis=1)
+    # An all-false row and a match in the first tile both yield zero. Inspect just that column.
+    missing = (tile_indices == 0) & ~in_tile[:, 0]
+    return _translate_tile_keypoints(keypoints, tiles, mapping, tile_indices, missing)
 
 
 __all__ = [

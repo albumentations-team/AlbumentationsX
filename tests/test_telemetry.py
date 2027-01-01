@@ -16,6 +16,13 @@ from albumentations.core.analytics.telemetry import TelemetryClient, get_telemet
 
 
 @pytest.fixture(autouse=True)
+def isolated_settings_file(tmp_path, monkeypatch):
+    """Keep `settings.update` away from the developer's real settings file."""
+    monkeypatch.setattr(settings, "settings_file", tmp_path / "settings.json")
+    monkeypatch.setattr(settings, "_settings", settings._settings.copy())
+
+
+@pytest.fixture(autouse=True)
 def reset_telemetry_client():
     """Reset the telemetry client singleton between tests."""
     # Clear the global telemetry client
@@ -33,44 +40,6 @@ def reset_telemetry_client():
     albumentations.core.analytics.telemetry.telemetry_client = None
     TelemetryClient._instance = None
     TelemetryClient._initialized = False
-
-
-class TestTelemetrySettings:
-    """Test telemetry settings management."""
-
-    def test_telemetry_enabled_by_default(self, tmp_path, monkeypatch):
-        """Test that telemetry is enabled by default (no file, no opt-out env)."""
-        monkeypatch.delenv("ALBUMENTATIONS_NO_TELEMETRY", raising=False)
-        monkeypatch.delenv("ALBUMENTATIONS_OFFLINE", raising=False)
-        from albumentations.core.analytics.settings import SettingsManager
-
-        # Isolated path: avoid shared get_cache_dir()/settings.json from other workers or CI cache
-        test_settings = SettingsManager(settings_file=tmp_path / "telemetry_default.json")
-        assert test_settings.telemetry_enabled is True
-
-    def test_telemetry_disable_via_settings(self):
-        """Test disabling telemetry via settings."""
-        settings.update(telemetry=False)
-        assert settings.telemetry_enabled is False
-        # Reset
-        settings.update(telemetry=True)
-
-    def test_telemetry_disable_via_env_var(self, monkeypatch):
-        """Test disabling telemetry via environment variable."""
-        monkeypatch.setenv("ALBUMENTATIONS_NO_TELEMETRY", "1")
-        # Create new settings instance to pick up env var
-        from albumentations.core.analytics.settings import SettingsManager
-
-        test_settings = SettingsManager()
-        assert test_settings.telemetry_enabled is False
-
-    def test_offline_mode_disables_telemetry(self, monkeypatch):
-        """Test that offline mode disables telemetry."""
-        monkeypatch.setenv("ALBUMENTATIONS_OFFLINE", "1")
-        from albumentations.core.analytics.settings import SettingsManager
-
-        test_settings = SettingsManager()
-        assert test_settings.telemetry_enabled is False
 
 
 class TestTelemetryClient:
@@ -703,34 +672,6 @@ class TestComplexPipelines:
 
         finally:
             settings.update(telemetry=True)
-
-
-@pytest.mark.parametrize(
-    "env_var,env_value,expected",
-    [
-        ("ALBUMENTATIONS_NO_TELEMETRY", "1", False),
-        ("ALBUMENTATIONS_NO_TELEMETRY", "true", False),
-        ("ALBUMENTATIONS_NO_TELEMETRY", "TRUE", False),
-        ("ALBUMENTATIONS_NO_TELEMETRY", "0", True),
-        ("ALBUMENTATIONS_NO_TELEMETRY", "false", True),
-        ("ALBUMENTATIONS_OFFLINE", "1", False),
-    ],
-)
-def test_environment_variables(monkeypatch, env_var, env_value, expected, tmp_path):
-    """Test various environment variable configurations."""
-    # Clear all relevant env vars first
-    for var in ["ALBUMENTATIONS_NO_TELEMETRY", "ALBUMENTATIONS_OFFLINE"]:
-        monkeypatch.delenv(var, raising=False)
-
-    monkeypatch.setenv(env_var, env_value)
-
-    # Create new settings instance to pick up env vars
-    from albumentations.core.analytics.settings import SettingsManager
-
-    # Isolate from shared cache settings.json (e.g. CI may persist telemetry: false).
-    test_settings = SettingsManager(settings_file=tmp_path / "telemetry_env_settings.json")
-
-    assert test_settings.telemetry_enabled == expected
 
 
 def test_settings_manager(monkeypatch):

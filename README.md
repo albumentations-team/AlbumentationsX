@@ -35,8 +35,8 @@ Your citation makes the project's research impact visible to funders and helps s
 ## Licensing
 
 A commercial license lets your company use, modify, and ship AlbumentationsX in proprietary software without AGPL
-source-sharing requirements for the use covered by your agreement. One agreement covers your team, products, and
-deployments, and nobody on your team has to work through the AGPL.
+source-sharing requirements for the use covered by your agreement. One agreement covers your team, products,
+and deployments.
 [Request a quote](https://albumentations.ai/pricing?utm_source=github&utm_medium=referral&utm_campaign=readme)
 or email [vladimir@albumentations.ai](mailto:vladimir@albumentations.ai).
 
@@ -296,11 +296,11 @@ See [data collection and opt-out](https://github.com/albumentations-team/Albumen
 | [BBoxSubsetSafeRandomCrop](https://albumentations.ai/explore/transform/BBoxSubsetSafeRandomCrop/) | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [CenterCrop](https://albumentations.ai/explore/transform/CenterCrop/)                             | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [CoarseDropout](https://albumentations.ai/explore/transform/CoarseDropout/)                       | ✓     | ✓      | ✓    | ✓     | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
-| [ConstrainedCoarseDropout](https://albumentations.ai/explore/transform/ConstrainedCoarseDropout/) | ✓     |        | ✓    |       | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
-| [CopyAndPaste](https://albumentations.ai/explore/transform/CopyAndPaste/)                         | ✓     |        | ✓    | ✓     | ✓            |              | ✓         |        |         |        |         |
+| [ConstrainedCoarseDropout](https://albumentations.ai/explore/transform/ConstrainedCoarseDropout/) | ✓     | ✓      | ✓    | ✓     | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
+| [CopyAndPaste](https://albumentations.ai/explore/transform/CopyAndPaste/)                         | ✓     | ✓      | ✓    | ✓     | ✓            |              | ✓         |        |         |        |         |
 | [Crop](https://albumentations.ai/explore/transform/Crop/)                                         | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [CropAndPad](https://albumentations.ai/explore/transform/CropAndPad/)                             | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
-| [CropNonEmptyMaskIfExists](https://albumentations.ai/explore/transform/CropNonEmptyMaskIfExists/) | ✓     |        | ✓    |       | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
+| [CropNonEmptyMaskIfExists](https://albumentations.ai/explore/transform/CropNonEmptyMaskIfExists/) | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [D4](https://albumentations.ai/explore/transform/D4/)                                             | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [ElasticTransform](https://albumentations.ai/explore/transform/ElasticTransform/)                 | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [Erasing](https://albumentations.ai/explore/transform/Erasing/)                                   | ✓     | ✓      | ✓    | ✓     | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
@@ -314,12 +314,12 @@ See [data collection and opt-out](https://github.com/albumentations-team/Albumen
 | [Lambda](https://albumentations.ai/explore/transform/Lambda/)                                     | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [LetterBox](https://albumentations.ai/explore/transform/LetterBox/)                               | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [LongestMaxSize](https://albumentations.ai/explore/transform/LongestMaxSize/)                     | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
-| [MaskDropout](https://albumentations.ai/explore/transform/MaskDropout/)                           | ✓     |        | ✓    |       | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
+| [MaskDropout](https://albumentations.ai/explore/transform/MaskDropout/)                           | ✓     | ✓      | ✓    | ✓     | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [Morphological](https://albumentations.ai/explore/transform/Morphological/)                       | ✓     | ✓      | ✓    | ✓     | ✓            |              | ✓         | ✓      | ✓       | ✓      | ✓       |
-| [Mosaic](https://albumentations.ai/explore/transform/Mosaic/)                                     | ✓     |        | ✓    | ✓     | ✓            | ✓            | ✓         |        |         |        |         |
+| [Mosaic](https://albumentations.ai/explore/transform/Mosaic/)                                     | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         |        |         |        |         |
 | [NoOp](https://albumentations.ai/explore/transform/NoOp/)                                         | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [OpticalDistortion](https://albumentations.ai/explore/transform/OpticalDistortion/)               | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
-| [OverlayElements](https://albumentations.ai/explore/transform/OverlayElements/)                   | ✓     |        | ✓    |       |              |              |           |        |         |        |         |
+| [OverlayElements](https://albumentations.ai/explore/transform/OverlayElements/)                   | ✓     | ✓      | ✓    | ✓     |              |              |           |        |         |        |         |
 | [Pad](https://albumentations.ai/explore/transform/Pad/)                                           | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [PadIfNeeded](https://albumentations.ai/explore/transform/PadIfNeeded/)                           | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |
 | [Perspective](https://albumentations.ai/explore/transform/Perspective/)                           | ✓     | ✓      | ✓    | ✓     | ✓            | ✓            | ✓         | ✓      | ✓       | ✓      | ✓       |

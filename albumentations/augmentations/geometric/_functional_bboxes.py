@@ -486,7 +486,8 @@ def bboxes_affine(
         np.ndarray: Transformed and normalized bounding boxes
 
     """
-    if is_identity_matrix(matrix):
+    # Normalized boxes stay valid only on a canvas of the same size.
+    if output_shape[:2] == image_shape[:2] and is_identity_matrix(matrix):
         return bboxes
 
     bboxes = denormalize_bboxes(bboxes, image_shape)
@@ -700,8 +701,10 @@ def _fit_remapped_boxes(
 
     else:
         num_coords = 4
-        limits = (width - 1, height - 1, width - 1, height - 1)
-        rects = np.clip(np.rint(bboxes[:, :4]), 0, limits).astype(int).tolist()
+        # Clip half-open edges before converting to inclusive inRange indices. Empty intervals stay empty.
+        corners = np.clip(np.rint(bboxes[:, :4]), 0, (width, height, width, height)).astype(int)
+        corners[:, 2:] -= 1
+        rects = corners.tolist()
 
         def warp_box(index: int, region: np.ndarray) -> np.ndarray:
             # The box mask is its rectangle, so a pixel is set when its source lies inside.
@@ -732,7 +735,8 @@ def _fit_support(
         return None
     if bbox_type == "hbb":
         left, top = offset
-        return [left + x, top + y, left + x + box_width - 1, top + y + box_height - 1]
+        # boundingRect counts occupied pixels, so adding the full extent restores the exclusive edge.
+        return [left + x, top + y, left + x + box_width, top + y + box_height]
     points = (cv2.findNonZero(support).reshape(-1, 2) + np.array(offset, dtype=np.int32)).astype(np.float32)
     # boxPoints + polygons_to_obb keeps the angle convention independent of the OpenCV version.
     corners = cv2.boxPoints(cv2.minAreaRect(points)).astype(np.float64)
@@ -1027,6 +1031,10 @@ def _bounds_of_transformed_boxes(
     return result
 
 
+# Below this count a mask warp per box costs less than one warp of the two coordinate planes.
+_MAX_BOXES_WARPED_ALONE = 3
+
+
 @handle_empty_array("bboxes")
 def bbox_distort_image(
     bboxes: np.ndarray,
@@ -1035,23 +1043,49 @@ def bbox_distort_image(
 ) -> np.ndarray:
     """Fit horizontal boxes around their binary masks warped through an elastic grid.
 
+    Up to three boxes warp their own masks. More boxes share one warp of the pixel coordinates, and each selects
+    the output pixels sampled from inside it, so the cost of the cells does not grow with the number of boxes.
+
     Args:
         bboxes (np.ndarray): The bounding boxes to distort.
         generated_mesh (np.ndarray | GridElasticGeometry): The sampled mesh or its prepared geometry.
         image_shape (tuple[int, int]): The shape of the image as (height, width).
 
     Returns:
-        np.ndarray: The distorted bounding boxes.
+        np.ndarray: The distorted bounding boxes, -1 in all four coordinates when nothing is left.
 
     """
     geometry = prepare_grid_elastic_geometry(generated_mesh)
     height, width = image_shape[:2]
-    return _bounds_of_transformed_boxes(
-        bboxes,
-        image_shape,
-        (width, height),
-        lambda mask: distort_image(mask, geometry, cv2.INTER_NEAREST),
-    )
+    if len(bboxes) <= _MAX_BOXES_WARPED_ALONE:
+        return _bounds_of_transformed_boxes(
+            bboxes,
+            image_shape,
+            (width, height),
+            lambda mask: distort_image(mask, geometry, cv2.INTER_NEAREST),
+        )
+
+    # One-based pixel coordinates: 0 stays for output pixels that no cell covers.
+    coordinates = np.empty((height, width, 2), dtype=np.float32)
+    coordinates[..., 0] = np.arange(1, width + 1, dtype=np.float32)
+    coordinates[..., 1] = np.arange(1, height + 1, dtype=np.float32)[:, None]
+    sources = distort_image(coordinates, geometry, cv2.INTER_NEAREST)
+    # No output pixel farther than this from a box samples it.
+    offsets = cv2.absdiff(sources, coordinates)
+    offsets[sources == 0] = 0
+    reach_x, reach_y = (int(cv2.minMaxLoc(offsets[..., axis])[1]) for axis in (0, 1))
+
+    result = bboxes.copy()
+    rects = np.clip(bboxes[:, :4].astype(int), 0, (width, height, width, height)).tolist()
+    for index, (x_min, y_min, x_max, y_max) in enumerate(rects):
+        x = y = box_width = box_height = 0
+        if x_min < x_max and y_min < y_max:
+            left, top = max(x_min - reach_x, 0), max(y_min - reach_y, 0)
+            region = sources[top : y_max + reach_y, left : x_max + reach_x]
+            x, y, box_width, box_height = cv2.boundingRect(cv2.inRange(region, (x_min + 1, y_min + 1), (x_max, y_max)))
+            x, y = x + left, y + top
+        result[index, :4] = (x, y, x + box_width, y + box_height) if box_width else -1
+    return result
 
 
 def is_valid_component(

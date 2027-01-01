@@ -1137,3 +1137,285 @@ def test_cutout_inpainting_leaves_the_input_untouched_and_returns_new_storage(dt
     for x_min, y_min, x_max, y_max in holes:
         outside[y_min:y_max, x_min:x_max] = False
     np.testing.assert_array_equal(result[outside], image[outside], strict=True)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_mask_cells(dtype: type[np.floating], transpose: bool) -> None:
+    half = dtype(0.5)
+    xs = [
+        np.nextafter(-half, dtype(-1)),
+        -0.5,
+        -0.25,
+        np.nextafter(half, dtype(0)),
+        half,
+        np.nextafter(half, dtype(1)),
+        3.49,
+        3.5,
+        3.51,
+        4.49,
+        4.5,
+        4.51,
+        5.5,
+        np.nextafter(dtype(5.5), dtype(6)),
+        1e30,
+        np.nan,
+        np.inf,
+        -np.inf,
+    ]
+    # The singleton axis is centered at zero. The other axis has six pixels.
+    mask = np.array([[0, 1, 0, 0, 1, 0]], dtype=np.uint8)
+    points = np.zeros((len(xs), 8), dtype=dtype)[:, ::2]
+    points[:, 0] = xs
+    points[:, 2] = np.arange(len(xs))
+    points[:, 3] = 137
+    if transpose:
+        mask = mask.T
+        points[:, :2] = points[:, 1::-1]
+    original = points.copy()
+    points.flags.writeable = mask.flags.writeable = False
+
+    result = fdropout.mask_dropout_keypoints(points, mask)
+
+    np.testing.assert_array_equal(result, original[[1, 2, 3, 6, 10, 11, 12]])
+    assert result.dtype == dtype
+    assert not np.shares_memory(result, points)
+    np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(points, np.zeros_like(mask)), original[1:13])
+    assert fdropout.mask_dropout_keypoints(points, np.ones_like(mask)).shape == (0, 4)
+    assert fdropout.mask_dropout_keypoints(points, mask[:0]).shape == (0, 4)
+    assert fdropout.mask_dropout_keypoints(points, mask[:, :0]).shape == (0, 4)
+    empty = points[:0]
+    assert fdropout.mask_dropout_keypoints(empty, mask) is empty
+    np.testing.assert_array_equal(points, original)
+
+    # Exercise the all-in-frame lookup with both contiguous and strided boolean masks.
+    inside = np.tile(points[1:13], (4, 1))
+    expected = np.tile(original[[1, 2, 3, 6, 10, 11, 12]], (4, 1))
+    binary = mask.astype(bool)
+    for support in (binary, np.stack((binary, ~binary), axis=-1)[..., 0]):
+        support.flags.writeable = inside.flags.writeable = False
+        np.testing.assert_array_equal(fdropout.mask_dropout_keypoints(inside, support), expected, strict=True)
+
+
+@pytest.mark.parametrize("width", [1025, 1026])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_mask_cells_preserve_last_integer_center(width: int, transpose: bool) -> None:
+    # In float16, 1024.5 rounds to 1024. An extra column prevents clamping from hiding a step to 1025.
+    mask = np.zeros((2, width), dtype=bool)
+    mask[0, 1024] = True
+    points = np.array([[1023, 0], [1023.5, 0], [1024, 0], [1024, 0.5], [1024, 1.5]], dtype=np.float16)
+    if transpose:
+        mask = mask.T
+        points = points[:, ::-1]
+
+    sparse = fdropout.mask_dropout_keypoints(points, mask)
+    np.testing.assert_array_equal(sparse, points[[0, 3, 4]], strict=True)
+
+    # Repeat enough rows to exercise the vectorized lookup.
+    dense = fdropout.mask_dropout_keypoints(np.tile(points, (8, 1)), mask)
+    np.testing.assert_array_equal(dense, np.tile(sparse, (8, 1)), strict=True)
+
+
+@pytest.mark.parametrize("num_holes", [1, 12])
+@pytest.mark.parametrize("num_points", [1, 11, 12])
+def test_dropout_visibility_fractional_holes(num_holes: int, num_points: int) -> None:
+    # Pixel centers 0, 1 and 2 are inside the first hole. The second covers only y = -2.
+    holes = np.tile([[0, 0, 2.5, 1]], (num_holes, 1))
+    points = np.resize([[2.2, 0, 0], [2.5, 0, 1], [0, -2.2, 2], [0, -1, 3]], (num_points, 3))
+    holes.flags.writeable = points.flags.writeable = False
+
+    outside = fdropout.filter_keypoints_in_holes(points, holes)
+    np.testing.assert_array_equal(outside, points[points[:, 2] != 0], strict=True)
+    negative = np.tile([[0, -2.5, 1, -1.5]], (num_holes, 1))
+    outside = fdropout.filter_keypoints_in_holes(points, negative)
+    np.testing.assert_array_equal(outside, points[points[:, 2] != 2], strict=True)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    ("edge", "hole_dtype", "point_dtype"),
+    [
+        (2052, np.float16, np.float32),
+        (4096, np.float16, np.float32),
+        (2**24 + 4, np.float32, np.float64),
+        (2052, np.float32, np.float32),
+        (2052, np.float64, np.float32),
+        (2052, np.int32, np.float32),
+    ],
+)
+@pytest.mark.parametrize("num_holes", [1, 11, 12])
+@pytest.mark.parametrize("start", [False, True])
+def test_dropout_visibility_mixed_precision_holes(
+    edge: int,
+    hole_dtype: type[np.number],
+    point_dtype: type[np.floating],
+    transpose: bool,
+    num_holes: int,
+    start: bool,
+) -> None:
+    # The center just before the edge can round up to the edge in the rectangle dtype.
+    points = np.zeros((12, 6), dtype=point_dtype)[:, ::2]
+    points[:, 0] = np.tile([edge - 1, edge - 0.5, edge - 2, edge], 3)
+    points[:, 2] = np.arange(137, 149)
+    if transpose:
+        points[:, :2] = points[:, 1::-1]
+    original = points.copy()
+    points.flags.writeable = False
+
+    # The two intervals meet at edge. The tie at edge - 0.5 belongs to the right interval.
+    box = [edge, 0, edge + 4, 1] if start else [0.25, 0, edge, 1]
+    keep = [0, 2] if start else [1, 3]
+    holes = np.tile(np.array(box, dtype=hole_dtype), (num_holes, 1))
+    if transpose:
+        holes = holes[:, [1, 0, 3, 2]]
+    holes.flags.writeable = False
+    for count in (1, 2, 12):
+        result = fdropout.filter_keypoints_in_holes(points[:count], holes)
+        expected = original[:count][np.isin(np.arange(count) % 4, keep)]
+        np.testing.assert_array_equal(result, expected, strict=True)
+        assert not np.shares_memory(result, points)
+    np.testing.assert_array_equal(points, original, strict=True)
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize(
+    "rectangles",
+    [
+        [(4, 1, 5, 2)],
+        [(1, 0, 5, 2), (4, 1, 6, 3)],
+        [(0, 1, 4, 2), (4, 1, 5, 2)],
+        [(4, 1, 4, 2)],
+        [],
+        [(0, 0, 6, 3)],
+        [(0, 0, 7, 3)],
+    ],
+)
+def test_dropout_visibility_rectangles(rectangles: list[tuple[int, int, int, int]], transpose: bool) -> None:
+    holes = np.array(rectangles, dtype=np.int32).reshape(-1, 4)
+    xs = [-0.5, 0, np.nextafter(0.5, 0), 0.5, 3.49, 3.5, 3.75, 4, 4.49, 4.5, 4.75, 5, 5.5]
+    pixels = np.array([0, 0, 0, 1, 3, 4, 4, 4, 4, 5, 5, 5, 6])
+    points = np.ones((len(xs), 8), dtype=np.float64)[:, ::2]
+    points[:, 0] = xs
+    points[:, 2] = np.arange(len(xs))
+    erased = np.zeros((3, 7), dtype=bool)
+    if transpose:
+        points[:, :2] = points[:, 1::-1]
+        holes = holes[:, [1, 0, 3, 2]]
+        erased = erased.T
+    for x1, y1, x2, y2 in holes:
+        erased[y1:y2, x1:x2] = True
+    keep = ~erased[pixels, 1] if transpose else ~erased[1, pixels]
+    original = points.copy()
+    points.flags.writeable = holes.flags.writeable = False
+
+    result = fdropout.filter_keypoints_in_holes(points, holes)
+
+    np.testing.assert_array_equal(result, original[keep])
+    assert result.dtype == points.dtype
+    assert not np.shares_memory(points, result)
+    np.testing.assert_array_equal(points, original)
+    empty = points[:0]
+    assert fdropout.filter_keypoints_in_holes(keypoints=empty, holes=holes) is empty
+
+
+@pytest.mark.parametrize("count", [4, 8, 9, 16])
+def test_dropout_visibility_slice_union(count: int) -> None:
+    holes = np.array([[-3, -3, -1, 6], [5, 1, 9, 3], [-9, 0, 1, 1], [-1, 0, 2, 2]], dtype=np.int32)
+    holes = np.resize(holes, (count, 4))
+    erased = np.zeros((4, 7), dtype=bool)
+    for x1, y1, x2, y2 in holes:
+        erased[y1:y2, x1:x2] = True
+    y, x = np.indices(erased.shape)
+    points = np.column_stack((x.ravel(), y.ravel(), np.arange(erased.size))).astype(np.float32)
+    outside = np.array([[-1, 0, 28], [7, 1, 29], [5, 4, 30]], dtype=np.float32)
+    expected = np.vstack((points[~erased.ravel()], outside))
+    points = np.vstack((points, outside))
+    points.flags.writeable = holes.flags.writeable = False
+
+    result = fdropout._filter_keypoints_in_holes(points, holes, shape=(4, 7, 3))
+
+    np.testing.assert_array_equal(result, expected)
+    # Without a frame the same negative bounds remain literal coordinates.
+    np.testing.assert_array_equal(fdropout.filter_keypoints_in_holes(outside, holes), outside[2:])
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_dropout_visibility_scalar_and_vector(dtype: type[np.floating], transpose: bool) -> None:
+    # Check each point alone as well as in a group, with one slice and with overlapping slices.
+    before = np.nextafter(dtype(0.5), dtype(0))
+    after = np.nextafter(dtype(2.5), dtype(3))
+    xs = [-0.5, before, 0.5, 1.25, 2.5, after, -1, 10000, np.nan, np.inf, -np.inf]
+    points = np.zeros((4 * len(xs), 6), dtype=dtype)[:, ::2]
+    points[:, 0] = np.tile(xs, 4)
+    points[:, 2] = np.tile(np.arange(len(xs)), 4)
+    mask = np.array([[0, 1, 1]], dtype=np.uint8)
+    holes = np.array([[-2, 0, 4, 1], [2, 0, 3, 1]], dtype=np.int32)
+    literal = np.array([[1, 0, 3, 1]], dtype=np.int32)
+    if transpose:
+        points[:, :2] = points[:, 1::-1]
+        mask = mask.T
+        holes = holes[:, [1, 0, 3, 2]]
+        literal = literal[:, [1, 0, 3, 2]]
+    points.flags.writeable = mask.flags.writeable = holes.flags.writeable = False
+
+    # Cross the direct-loop limit independently for points and rectangles.
+    tiled = np.tile(holes, (6, 1))
+    # A positive stop of 3 reaches the shorter side only. The point at 2.5 belongs to the last pixel.
+    positive = np.tile(literal, (12, 1))
+    frame = (3, 5) if transpose else (5, 3)
+    for rows in (points, points[:12], points[:11], points[:2], *(points[i : i + 1] for i in range(len(xs)))):
+        visible = fdropout.mask_dropout_keypoints(rows, mask)
+        np.testing.assert_array_equal(visible, rows[rows[:, 2] < 2], strict=True)
+        assert not np.shares_memory(rows, visible)
+        assert fdropout.mask_dropout_keypoints(rows, mask[:0]).shape == (0, 3)
+        direct = fdropout.filter_keypoints_in_holes(rows, literal)
+        np.testing.assert_array_equal(direct, rows[~np.isin(rows[:, 2], [2, 3])], strict=True)
+        interior = fdropout._filter_keypoints_in_holes(rows, positive, shape=(5, 5))
+        np.testing.assert_array_equal(interior, direct, strict=True)
+        at_edge = fdropout._filter_keypoints_in_holes(rows, positive, shape=frame)
+        np.testing.assert_array_equal(at_edge, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)
+        for rectangles in (holes[:1], holes, tiled[:11], tiled):
+            outside = fdropout._filter_keypoints_in_holes(rows, rectangles, shape=mask.shape)
+            np.testing.assert_array_equal(outside, rows[~np.isin(rows[:, 2], [2, 3, 4])], strict=True)
+            assert not np.shares_memory(rows, outside)
+
+
+@pytest.mark.parametrize(
+    ("width", "stop", "survivors"),
+    [
+        (2**23, 2**23, [2, 3]),
+        (2**23 + 1, 2**23, [1, 2, 3]),
+        (2**23 + 1, 2**23 + 1, [0, 3]),
+        (2**23 + 2, 2**23 + 1, [0, 3]),
+    ],
+)
+def test_dropout_visibility_float32_edges(width: int, stop: int, survivors: list[int]) -> None:
+    # At the next pixel after 2**23, the upper half-pixel edge no longer fits in float32.
+    limit = 2**23
+    points = np.zeros((2048, 3), dtype=np.float32)
+    points[:, 0] = np.tile([limit - 1, limit - 0.5, limit, limit + 1], 512)
+    points[:, 2] = np.tile(np.arange(4), 512)
+    holes = np.array([[stop - 1, 0, stop, 1], [width, 0, width, 1]], dtype=np.int32)
+    expected = points[np.isin(points[:, 2], survivors)]
+    for rectangles in (holes[:1], holes, np.tile(holes, (5, 1))):
+        result = fdropout._filter_keypoints_in_holes(points, rectangles, shape=(1, width))
+        np.testing.assert_array_equal(result, expected, strict=True)
+
+
+@pytest.mark.parametrize(("num_holes", "num_points"), [(256, 1024), (257, 1024), (1024, 257), (513, 1024)])
+def test_dropout_visibility_slice_union_removes_first_and_last_hits(num_holes: int, num_points: int) -> None:
+    # Cross the two-axis comparison limit, reverse the broadcast, then put the last hit in a second block.
+    holes = np.tile(np.array([[0, 0, 1, 1]], dtype=np.int32), (num_holes, 1))
+    holes[-1] = [1, 1, 2, 2]
+    labels = np.arange(num_points)
+    points = np.column_stack((labels % 2, labels // 2, labels)).astype(np.float32, order="F")
+    points.flags.writeable = holes.flags.writeable = False
+    # (1, 0) and (0, 1) must survive even though each coordinate matches a different hole.
+    expected = np.delete(points, [0, 3], axis=0)
+    for result in (
+        fdropout.filter_keypoints_in_holes(points, holes),
+        fdropout._filter_keypoints_in_holes(points, holes, shape=((num_points + 1) // 2, 2)),
+    ):
+        np.testing.assert_array_equal(result, expected, strict=True)
+        assert not np.shares_memory(result, points)

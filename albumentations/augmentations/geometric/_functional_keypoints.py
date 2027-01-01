@@ -994,6 +994,87 @@ def distort_image_keypoints(
     return distorted_keypoints
 
 
+def _reflect101_pad_extent(pad: int, length: int) -> int:
+    """Include the last tile whose closed half-pixel interval can touch this padded side."""
+    # The raster grid uses period one on both empty and singleton axes.
+    if pad == 0 or length <= 1:
+        return pad
+    # Adjacent mirrors share their last center. The two closed half-pixel ends add one more pixel.
+    return 1 + (pad + 1) // (length - 1)
+
+
+def _pad_reflect101_free(
+    keypoints: np.ndarray,
+    image_shape: tuple[int, int],
+    pads: tuple[int, int, int, int],
+    grid: dict[str, tuple[int, int]] | None,
+    window: tuple[int, int, int, int] | None,
+    copied: np.ndarray | None,
+    crop_origin: tuple[int, int] = (0, 0),
+) -> np.ndarray:
+    """Select free keypoints in signed tile order without building rejected copies of their payload."""
+    height, width = image_shape
+    top, bottom, left, right = pads
+    xmin, ymin, xmax, ymax = window or (0, 0, left + width + right, top + height + bottom)
+    crop_x, crop_y = crop_origin
+    dtype = np.result_type(keypoints, np.float32)
+
+    def project(
+        values: np.ndarray, length: int, before: int, after: int, start: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        if not (before or after or start):
+            return values[None, :].astype(dtype, copy=False), np.zeros(1, dtype=bool), 0
+
+        origin = _reflect101_pad_extent(before, length)
+        tiles = np.arange(-origin, _reflect101_pad_extent(after, length) + 1)
+        odd = (tiles & 1).astype(bool)
+        # Reflect q - start on odd tiles. Fold the integer crop origin into the offset
+        # so that only the final coordinate rounds, even if the origin is inexact in the input dtype.
+        offsets = before - start + tiles * max(length - 1, 1) + odd * (length - 1 + 2 * start)
+        coords = offsets[:, None] + np.where(odd[:, None], -1.0, 1.0) * values
+        return coords.astype(dtype, copy=False), odd, origin
+
+    def in_window(values: np.ndarray, lower: int, upper: int) -> np.ndarray:
+        # NumPy can round a Python float bound to the array dtype. Keep the half pixels exact
+        # when comparing both the stored projections and the original (possibly float16) rows.
+        return (values >= np.float64(lower - 0.5)) & (values <= np.float64(upper - 0.5))
+
+    x, horizontal, col = project(keypoints[:, 0], width, left, right, crop_x)
+    y, vertical, row = project(keypoints[:, 1], height, top, bottom, crop_y)
+    visible_x = in_window(x, xmin, xmax)
+    visible_y = in_window(y, ymin, ymax)
+
+    # A preceding crop supplies eligibility for every tile. In direct padding only the
+    # extra tiles require a source-frame check, preserving old off-frame behavior.
+    if grid is not None and (len(y), len(x)) != grid["grid_shape"]:
+        rows, cols = grid["grid_shape"]
+        old_row, old_col = grid["original_position"]
+        start_y, start_x = row - old_row, col - old_col
+        sx, sy = keypoints[:, 0], keypoints[:, 1]
+        inside = in_window(sx, 0, width) & in_window(sy, 0, height)
+        visible_y[:start_y] &= inside
+        visible_y[start_y + rows :] &= inside
+        visible_x[:start_x] &= inside
+        visible_x[start_x + cols :] &= inside
+
+    keep = visible_y[:, None, :] & visible_x[None, :, :]
+    if copied is not None:
+        keep &= copied
+    keep[row, col] = True  # The processor alone decides which originals to remove.
+    iy, ix, point = np.nonzero(keep)
+    result = np.take(keypoints, point, axis=0).astype(dtype, copy=False)
+    angles = result[:, 3]
+    if left or right or crop_x:
+        result[:, 0] = x[ix, point]
+    if left or right:
+        np.subtract(np.pi, angles, out=angles, where=horizontal[ix])
+    if top or bottom or crop_y:
+        result[:, 1] = y[iy, point]
+    if top or bottom:
+        np.negative(angles, out=angles, where=vertical[iy])
+    return result
+
+
 @handle_empty_array("keypoints")
 def pad_keypoints(
     keypoints: np.ndarray,
@@ -1044,6 +1125,14 @@ def pad_keypoints(
         pad_right,
         period,
     )
+
+    # Bound copies must follow the raster grid so their IDs still match the corresponding boxes.
+    if border_mode == cv2.BORDER_REFLECT_101 and not copy_id_stride:
+        pads = (pad_top, pad_bottom, pad_left, pad_right)
+        if not any(pads):
+            return keypoints.copy()
+        height, width = image_shape[:2]
+        return _pad_reflect101_free(keypoints, (height, width), pads, grid_dimensions, visible_window, copied)
 
     keypoints = generate_reflected_keypoints(
         keypoints,

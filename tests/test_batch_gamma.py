@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from albumentations.augmentations.pixel.functional import gamma_transform
-from albumentations.batch import GammaPlan, apply_gamma, gamma, sample_gamma
+from albumentations.batch import GammaPlan, _sampling, apply_gamma, gamma, sample_gamma
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
@@ -2428,7 +2428,7 @@ def test_gamma_cuda_draws_hold_the_sample_lock(probability: float, monkeypatch: 
     steps: list[tuple[str, bool]] = []
 
     def record(step: str) -> None:
-        steps.append((step, gamma._CUDA_SAMPLE_LOCK.locked()))
+        steps.append((step, _sampling._CUDA_SAMPLE_LOCK.locked()))
 
     generator = SimpleNamespace(clone_state=lambda: record("clone"), graphsafe_set_state=lambda _state: record("set"))
     exponents = SimpleNamespace(

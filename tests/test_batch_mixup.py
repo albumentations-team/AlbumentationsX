@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import math
+import runpy
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING
-from unittest.mock import patch
+from contextlib import nullcontext
+from pathlib import Path
+from types import FunctionType, SimpleNamespace
+from typing import TYPE_CHECKING, NamedTuple
+from unittest.mock import Mock, PropertyMock, patch
 
 import pytest
 import torch
@@ -19,7 +23,7 @@ from albumentations.batch import InputNormalizer, MixUpPlan, apply_mixup, sample
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
     from typing import Literal
 
 
@@ -441,6 +445,129 @@ def test_cpu_batches_never_reach_the_cuda_kernel() -> None:
     with patch.object(mixing, "_cuda_mixup_module") as module:
         apply_mixup(values, plan)
     module.assert_not_called()
+
+
+class _MixupBackend(NamedTuple):
+    call: Callable[[], torch.Tensor | None]
+    driver_available: Callable[[torch.device], bool]
+    active: PropertyMock
+    launch: Mock
+    clock: Mock
+
+
+def _load_mixup_backend(*, interpret: bool = False) -> _MixupBackend:
+    """Exercise the backend on CPU without importing Triton or replacing the live CUDA module."""
+    active_lookup = PropertyMock()
+    launch = Mock(return_value=None)
+
+    class Driver:
+        active = active_lookup
+
+    class JITFunction(dict[tuple[int, int], Mock]):
+        pass
+
+    kernel = {(1, 2): launch}
+    runtime = SimpleNamespace(driver=Driver(), JITFunction=JITFunction)
+    triton = SimpleNamespace(
+        runtime=runtime, jit=lambda _: kernel if interpret else JITFunction(kernel), cdiv=lambda *_: 1
+    )
+    modules = {
+        "triton": triton,
+        "triton.language": SimpleNamespace(tensor=object, constexpr=object),
+        "triton.language.extra.libdevice": SimpleNamespace(),
+        "triton.compiler.errors": SimpleNamespace(CompilationError=SyntaxError),
+        "triton.runtime.errors": SimpleNamespace(),
+    }
+    with patch.dict(sys.modules, modules), patch("time.monotonic", return_value=137.0) as clock:
+        backend = runpy.run_path(str(Path(mixing.__file__).with_name("_mixup_cuda.py")))
+
+    def call() -> torch.Tensor | None:
+        with patch.object(torch.cuda, "device", return_value=nullcontext()):
+            return backend["mixup"](torch.zeros(2, 1), torch.tensor([1, 0]), torch.full((2,), 0.5), flip_donor=False)
+
+    return _MixupBackend(call, backend["_driver_available"], active_lookup, launch, clock)
+
+
+def _find_compiler() -> None:
+    raise RuntimeError("Failed to find C compiler. Please specify via CC environment variable.")
+
+
+def libcuda_dirs() -> None:
+    raise AssertionError("libcuda.so cannot found!\nPlease refresh the linker cache.")
+
+
+@pytest.mark.parametrize(
+    ("discover", "module", "error"),
+    [
+        (_find_compiler, "triton.runtime.build", RuntimeError),
+        (libcuda_dirs, "triton.backends.nvidia.driver", AssertionError),
+    ],
+)
+def test_mixup_driver_failure_and_retry(discover: Callable[[], None], module: str, error: type[Exception]) -> None:
+    backend = _load_mixup_backend()
+    # Give the same exception two origins, as when a custom build hook raises Triton's diagnostic.
+    missing = FunctionType(discover.__code__, {"__name__": module})
+    backend.active.side_effect = missing
+    with (
+        patch.object(torch, "empty_like", side_effect=AssertionError("unexpected output allocation")),
+        patch.object(torch, "ones", side_effect=AssertionError("unexpected donor flag allocation")),
+    ):
+        for now, attempts in ((137.0, 1), (137.999, 1), (138.0, 2), (138.999, 2)):
+            backend.clock.return_value = now
+            assert backend.call() is None
+            assert backend.active.call_count == attempts
+    backend.launch.assert_not_called()
+
+    backend.clock.return_value = 139.0
+    backend.active.side_effect = discover
+    with pytest.raises(error):
+        backend.call()
+    backend.launch.assert_not_called()
+    backend.active.side_effect = None
+    backend.launch.side_effect = lambda *args, **kwargs: missing()
+    with pytest.raises(error):
+        backend.call()
+    backend.launch.assert_called_once()
+    # Neither a launch error nor a cancelled launch should start a new pause.
+    backend.launch.side_effect = None
+    assert backend.call() is None
+    assert backend.call() is None
+    assert backend.launch.call_count == 3
+
+
+def test_mixup_driver_pause_is_per_device() -> None:
+    backend = _load_mixup_backend()
+    first, second = torch.device("cuda:0"), torch.device("cuda:1")
+    backend.active.side_effect = FunctionType(_find_compiler.__code__, {"__name__": "triton.runtime.build"})
+    assert not backend.driver_available(first)
+    backend.active.assert_called_once()
+
+    backend.active.side_effect = None
+    assert backend.driver_available(second)
+    assert backend.active.call_count == 2
+    backend.clock.return_value = 137.999
+    assert not backend.driver_available(first)
+    assert backend.active.call_count == 2
+    backend.clock.return_value = 138.0
+    assert backend.driver_available(first)
+    assert backend.active.call_count == 3
+
+
+@pytest.mark.parametrize("error", [RuntimeError, AssertionError, torch.cuda.OutOfMemoryError])
+def test_mixup_propagates_other_driver_errors(error: type[Exception]) -> None:
+    backend = _load_mixup_backend()
+    backend.active.side_effect = error("driver failure")
+    with pytest.raises(error, match="driver failure"):
+        backend.call()
+    backend.launch.assert_not_called()
+
+
+def test_mixup_interpreter_skips_driver_setup() -> None:
+    backend = _load_mixup_backend(interpret=True)
+    backend.active.side_effect = AssertionError("unexpected driver setup")
+    backend.call()
+    backend.active.assert_not_called()
+    backend.launch.assert_called_once()
 
 
 @pytest.mark.usefixtures("triton_cuda")

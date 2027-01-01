@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 from . import _brightness_contrast_indices as indices
+from .brightness_contrast import _warn_volume_fallback
 
 triton: Any = import_module("triton")
 tl: Any = import_module("triton.language")
@@ -273,6 +274,7 @@ def _prepare_volume(values: Tensor) -> tuple[_Launch, _Launch, _Launch] | None:
             return None
         return _volume_kernels(values.device, values.shape)
     _reset_tool_lookups()
+    _warn_volume_fallback("kernel preparation")
     return None
 
 

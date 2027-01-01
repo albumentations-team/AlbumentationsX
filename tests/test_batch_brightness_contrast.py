@@ -5,11 +5,13 @@ from __future__ import annotations
 import gc
 import json
 import sys
+import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import fields
 from functools import lru_cache
+from itertools import count
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -937,7 +939,22 @@ def cuda_volume(triton_cuda: None) -> tuple[Any, torch.Tensor, BrightnessContras
     return cuda, values, _volume_plan(values.device, [0.75, 1.5], [1.25, 0.5])
 
 
-def test_volume_cuda_dispatch_and_grid(cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan]) -> None:
+@pytest.fixture
+def volume_warnings(monkeypatch: pytest.MonkeyPatch, recwarn: pytest.WarningsRecorder) -> pytest.WarningsRecorder:
+    monkeypatch.setattr(brightness_contrast, "_VOLUME_SETUP_FAILURES", count())
+    warnings.simplefilter("always", RuntimeWarning)
+    return recwarn
+
+
+def _assert_volume_warning(record: pytest.WarningsRecorder, stage: str) -> None:
+    assert len(record) == 1
+    message = str(record.pop(RuntimeWarning).message)
+    assert f"Triton {stage}" in message and "PyTorch" in message
+
+
+def test_volume_cuda_dispatch_and_grid(
+    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan], volume_warnings: pytest.WarningsRecorder
+) -> None:
     cuda, values, plan = cuda_volume
     expected = _compose_reference(values, plan)
     limit = 2**31 - 1
@@ -962,6 +979,7 @@ def test_volume_cuda_dispatch_and_grid(cuda_volume: tuple[Any, torch.Tensor, Bri
             actual = apply_brightness_contrast(values, plan)
             torch.testing.assert_close(actual, expected, atol=2**-10, rtol=0)
         prepare_kernels.assert_not_called()
+    assert not volume_warnings
 
 
 @pytest.mark.parametrize("stage", [0, 1, 2])
@@ -970,6 +988,7 @@ def test_volume_cuda_setup_failures(
     cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
     stage: int,
     error: str,
+    volume_warnings: pytest.WarningsRecorder,
 ) -> None:
     cuda, values, plan = cuda_volume
     cuda._volume_kernels.cache_clear()
@@ -990,8 +1009,10 @@ def test_volume_cuda_setup_failures(
             if error == "interrupt":
                 with pytest.raises(type(problem)):
                     cuda.apply_volume(values, plan.brightness, plan.contrast)
+                assert not volume_warnings
             else:
                 assert cuda.apply_volume(values, plan.brightness, plan.contrast) is None
+                _assert_volume_warning(volume_warnings, "kernel preparation")
         assert prepare.call_count == stage + 1
     assert cuda._volume_kernels.cache_info().currsize == 0
     with patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError):
@@ -1328,7 +1349,9 @@ def test_volume_cuda_channel_order_precision(channels: int, dark: float, gain: f
 @pytest.mark.parametrize(
     "failure", [ImportError, AttributeError, RuntimeError, LookupError, OSError, KeyboardInterrupt]
 )
-def test_volume_cold_import_and_retry(monkeypatch: pytest.MonkeyPatch, failure: type[BaseException]) -> None:
+def test_volume_cold_import_and_retry(
+    monkeypatch: pytest.MonkeyPatch, failure: type[BaseException], volume_warnings: pytest.WarningsRecorder
+) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(torch.version, "cuda", "13.2")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (8, 9))
@@ -1346,6 +1369,10 @@ def test_volume_cold_import_and_retry(monkeypatch: pytest.MonkeyPatch, failure: 
             assert brightness_contrast._volume_cuda_module(device) is module
             assert brightness_contrast._volume_cuda_module(device) is module
             assert attempt.call_count == 2
+        if failure is KeyboardInterrupt:
+            assert not volume_warnings
+        else:
+            _assert_volume_warning(volume_warnings, "import")
     finally:
         load.cache_clear()
 
@@ -1382,7 +1409,9 @@ def _backend_registry(package: Path, damage: str) -> None:
         "plugin",
     ],
 )
-def test_volume_import_missing_extension(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+def test_volume_import_missing_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str, volume_warnings: pytest.WarningsRecorder
+) -> None:
     package = tmp_path / "triton"
     extension = package / "_C"
     extension.mkdir(parents=True)
@@ -1422,6 +1451,7 @@ def test_volume_import_missing_extension(tmp_path: Path, monkeypatch: pytest.Mon
             device = torch.device("cuda:0")
             assert brightness_contrast._volume_cuda_module(device) is None
             assert load.cache_info().currsize == 0
+            _assert_volume_warning(volume_warnings, "import")
     finally:
         load.cache_clear()
 
@@ -1432,6 +1462,7 @@ def test_volume_configured_tool_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tool: str,
+    volume_warnings: pytest.WarningsRecorder,
 ) -> None:
     cuda, values, plan = cuda_volume
     compiler = tmp_path / "gcc-13"
@@ -1464,6 +1495,9 @@ def test_volume_configured_tool_fallback(
         for result in (first, second):
             torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
         assert warm.call_count == portable.call_count == 2
+        with patch.object(brightness_contrast, "_load_volume_cuda", side_effect=ImportError):
+            assert brightness_contrast._volume_cuda_module(values.device) is None
+        _assert_volume_warning(volume_warnings, "kernel preparation")
         replacement = str(tmp_path / "replacement-cc")
         monkeypatch.setenv("CC", replacement)
         assert build._find_compiler("c") == replacement
@@ -1478,6 +1512,7 @@ def test_volume_assembler_version_retry(
     cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    volume_warnings: pytest.WarningsRecorder,
 ) -> None:
     cuda, values, _ = cuda_volume
     knobs = pytest.importorskip("triton.knobs")
@@ -1490,6 +1525,7 @@ def test_volume_assembler_version_retry(
     monkeypatch.setattr(knobs.NvidiaTool, "from_path", staticmethod(lookup))
     with patch.object(cuda, "_volume_kernels", side_effect=lambda *_: selector.get()):
         assert cuda._prepare_volume(values) is None
+        _assert_volume_warning(volume_warnings, "kernel preparation")
     tool.write_text("#!/bin/sh\necho 'release 13.2'\n")
     tool.chmod(0o700)
     assert selector.get().version == "13.2"
@@ -1498,7 +1534,10 @@ def test_volume_assembler_version_retry(
 @pytest.mark.parametrize("stage", [0, 1, 2])
 @pytest.mark.parametrize("explicit", [True, False])
 def test_volume_wrapped_compiler_failure(
-    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan], stage: int, explicit: bool
+    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
+    stage: int,
+    explicit: bool,
+    volume_warnings: pytest.WarningsRecorder,
 ) -> None:
     cuda, values, plan = cuda_volume
     kernels = (cuda._partial_sums_kernel, cuda._slice_offsets_kernel, cuda._volume_blend_kernel)
@@ -1515,6 +1554,7 @@ def test_volume_wrapped_compiler_failure(
         result = apply_brightness_contrast(values, plan)
         torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
         warm.assert_called_once()
+        _assert_volume_warning(volume_warnings, "kernel preparation")
     assert cuda._volume_kernels.cache_info().currsize == 0
     with patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError):
         torch.testing.assert_close(apply_brightness_contrast(values, plan), expected, rtol=0, atol=2**-10)

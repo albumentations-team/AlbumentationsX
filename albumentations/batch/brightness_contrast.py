@@ -7,9 +7,10 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
-from itertools import product
+from itertools import count, product
 from numbers import Real
 from typing import TYPE_CHECKING
+from warnings import warn
 
 import torch
 from torch import _foreach_add_, _foreach_mul
@@ -38,6 +39,7 @@ _RGB_CHANNELS = 3
 _GRAY_WEIGHTS = (0.299, 0.587, 0.114)
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
 _FLOAT32_MAX = torch.finfo(torch.float32).max
+_VOLUME_SETUP_FAILURES = count()
 
 
 @dataclass(frozen=True)
@@ -209,6 +211,8 @@ def apply_brightness_contrast(values: torch.Tensor, plan: BrightnessContrastPlan
 
     Volume calculations use float32 and round once to the output dtype. For the default adjustment ranges, compare
     with the CPU float32 transform using absolute tolerance 1e-5 for float32 or 2**-10 after rounding to float16.
+    If Triton setup fails for a CUDA volume, PyTorch handles the operation. The first failure emits a RuntimeWarning.
+    Later calls can retry Triton.
 
     Args:
         values (torch.Tensor): uint8, float16 or float32 tensor shaped [B, C, H, W] or [B, H, W], or a strided float16
@@ -321,10 +325,22 @@ def _load_volume_cuda(device: torch.device) -> ModuleType | None:
     return import_module("._brightness_contrast_cuda", __package__)
 
 
+def _warn_volume_fallback(stage: str) -> None:
+    # Share one warning across import and compilation failures without caching a failed attempt.
+    if next(_VOLUME_SETUP_FAILURES) == 0:
+        warn(
+            f"Triton {stage} failed for apply_brightness_contrast on CUDA volumes. "
+            "Falling back to PyTorch, which may be slower.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
 def _volume_cuda_module(device: torch.device) -> ModuleType | None:
     # The optional backend can fail anywhere during import. Cache successful imports only.
     with suppress(Exception):
         return _load_volume_cuda(device)
+    _warn_volume_fallback("import")
     return None
 
 

@@ -3907,6 +3907,24 @@ def test_hbb_minimum_strict_underflow(count: int, mode: str) -> None:
         assert np.geterr()["under"] == "raise"
 
 
+@pytest.mark.parametrize("count", [1, 9])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("width", [1, 2], ids=["subtract", "scale"])
+@pytest.mark.parametrize("min_area", [4, 5])
+def test_hbb_minimum_overflowing_side(count: int, transpose: bool, width: int, min_area: int) -> None:
+    # The first side reaches 2**1024 during subtraction or scaling, but the area is exactly 4.
+    rows = np.tile([0.0, 0.0, 3.0, 2.0], (count, 1))
+    rows[0] = [-(2.0**1023) if width == 1 else 0, 0, 2.0**1023, 2.0**-1022]
+    shape = (1, width)
+    if transpose:
+        rows = rows[:, [1, 0, 3, 2]]
+        shape = (width, 1)
+    limits = dict(_minima("area", area=min_area), min_visibility=0.5)
+    ids = list(range(1 if min_area == 4 else 2, count + 1))
+    with np.errstate(over="ignore", invalid="raise"):
+        _assert_minimum_mask(rows, ids, limits, shape, clip=False)
+
+
 def test_hbb_minimum_batch_strict_underflow() -> None:
     # Width needs refinement on every row. Both the outward step of
     # the top edge and padding the unrelated area limit can underflow.

@@ -2349,13 +2349,16 @@ def _hbb_minimum_mask(
         if min_height:
             keep &= heights >= min_height
         if min_area:
+            # An unclipped float64 side can overflow before multiplication
+            # by a tiny second side. The exact area may still be below the limit.
+            if not clip and rows.dtype.itemsize == 8:
+                check_area |= area == np.inf
             widths *= heights
             keep &= widths >= min_area
     # With area alone neither side can contribute a pending row.
     uncertain = check_width | check_height | check_area if min_width or min_height else check_area
     pending = (keep & uncertain).nonzero()[0]
-    if pending.size:
-        _hbb_resolve_pending(rows, shape, limits, clip, keep, pending, (check_width, check_height, check_area))
+    _hbb_resolve_pending(rows, shape, limits, clip, keep, pending, (check_width, check_height, check_area))
     return True
 
 

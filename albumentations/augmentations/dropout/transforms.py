@@ -15,10 +15,10 @@ from pydantic import Field
 from albumentations.augmentations.dropout import functional as fdropout
 from albumentations.augmentations.dropout.functional import (
     FillValueLiteral,
+    _filter_keypoints_in_holes,
     cutout,
     cutout_on_volume,
     filter_bboxes_by_holes,
-    filter_keypoints_in_holes,
 )
 from albumentations.augmentations.pixel import functional as fpixel
 from albumentations.core.bbox_utils import BboxProcessor, denormalize_bboxes, normalize_bboxes
@@ -270,7 +270,7 @@ class BaseDropout(DualTransform):
         if processor is None or not processor.params.remove_invisible:
             return keypoints
 
-        return filter_keypoints_in_holes(keypoints, holes)
+        return _filter_keypoints_in_holes(keypoints, holes, **params)
 
     def sample_parameters(
         self,

@@ -6,6 +6,7 @@ segmentation and object detection tasks, as it simulates occlusions or missing o
 semantically meaningful way, rather than dropping out random pixels or regions.
 """
 
+import warnings
 from typing import Annotated, Any, Literal, cast
 
 import cv2
@@ -51,8 +52,8 @@ class MaskDropout(DualTransform):
         p (float): Probability of applying the transform. Default: 0.5.
 
     Targets:
-        image, mask, bboxes, keypoints, volume, volumes, mask3d, masks3d, gradient, gradient3d, displacement,
-        displacement3d, vector_field, vector_field3d, normal, normal3d
+        image, images, mask, masks, bboxes, keypoints, volume, volumes, mask3d, masks3d, gradient, gradient3d,
+        displacement, displacement3d, vector_field, vector_field3d, normal, normal3d
 
     Image types:
         uint8, float16, float32
@@ -123,7 +124,9 @@ class MaskDropout(DualTransform):
 
     _targets = (
         Targets.IMAGE,
+        Targets.IMAGES,
         Targets.MASK,
+        Targets.MASKS,
         Targets.BBOXES,
         Targets.KEYPOINTS,
         Targets.VOLUME,
@@ -161,6 +164,12 @@ class MaskDropout(DualTransform):
         targets: TargetSet,
         sampling: SamplingContext,
     ) -> SampledParams:
+        if "mask" not in data:
+            # Objects are read from `mask`. A `masks` stack alone says nothing about which to drop.
+            warnings.warn("MaskDropout: without a `mask` there are no objects to drop.", UserWarning, stacklevel=2)
+            sampling.applied_overrides["max_objects_range"] = 0
+            return SampledParams(params={"dropout_mask": None})
+
         mask = data["mask"]
         # A zero-channel mask has no objects.
         mask = np.squeeze(mask, axis=-1) if mask.shape[-1] else np.zeros(mask.shape[:2], dtype=mask.dtype)

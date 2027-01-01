@@ -6,6 +6,8 @@ import copy
 import random
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
+from contextvars import Context, ContextVar, copy_context
 from threading import Event, Lock
 from typing import Any, TypeVar
 
@@ -22,6 +24,7 @@ from albumentations.core.transforms_interface import ImageOnlyTransform
 from tests.helpers.contract_assertions import assert_contract_values_equal
 
 T = TypeVar("T")
+_caller_marker: ContextVar[int] = ContextVar("caller_marker")
 
 
 class _BlockingNumpyOnlyProbe(ImageOnlyTransform):
@@ -350,6 +353,221 @@ def test_rejected_trace_preserves_active_outer_invocation() -> None:
     assert_contract_values_equal(result.data, reference.data)
     assert_contract_values_equal(result_params, reference_leaf.get_applied_params())
     assert_contract_values_equal(result_config, reference_leaf.get_applied_config())
+
+
+def _copy_active_context() -> Context:
+    assert invocation_module.get_current_invocation() is not None
+    token = _caller_marker.set(137)
+    try:
+        return copy_context()
+    finally:
+        _caller_marker.reset(token)
+
+
+def _streams(owner: A.BasicTransform | A.BaseCompose) -> tuple[object, dict[str, Any]]:
+    return owner.py_random.getstate(), copy.deepcopy(owner.random_generator.bit_generator.state)
+
+
+def _random_pair(strict: bool = False) -> A.Compose:
+    return A.Compose([A.RandomBrightnessContrast(p=1) for _ in range(2)], seed=137, strict=strict)
+
+
+def _random_flip() -> A.OneOf:
+    return A.OneOf([A.HorizontalFlip(p=1), A.VerticalFlip(p=1)], p=1)
+
+
+def _deferred_helper(helper_type: str) -> A.BasicTransform | A.BaseCompose:
+    helper: A.BasicTransform | A.BaseCompose
+    if helper_type == "one_of":
+        helper = _random_flip()
+    else:
+        leaf = A.RandomBrightnessContrast(p=1)
+        helper = leaf if helper_type == "leaf" else A.Sequential([leaf], p=1)
+    helper.set_random_seed(271)
+    return helper
+
+
+@pytest.mark.parametrize("helper_type", ["leaf", "sequential", "one_of"])
+@pytest.mark.parametrize("stop", ["success", "first", "second", "root"])
+def test_expired_invocation_streams(helper_type: str, stop: str) -> None:
+    _check_deferred_streams(helper_type, stop, invocation_seed=None)
+
+
+def test_expired_invocation_streams_explicit_seed() -> None:
+    _check_deferred_streams("one_of", "success", invocation_seed=137)
+
+
+def _check_deferred_streams(helper_type: str, stop: str, invocation_seed: int | None) -> None:
+    image = np.arange(768, dtype=np.uint8).reshape(16, 16, 3)
+    pipeline, peer = _random_pair(), _random_pair()
+    copies: list[Context] = []
+    paths: list[tuple[int, ...]] = []
+    expected_paths = [(0,), (1,), ()]
+    stop_at = {"first": 1, "second": 2, "root": 3, "success": None}[stop]
+    oracle = random.Random(137)
+    for _ in range(2 if stop == "first" else 4):
+        oracle.random()
+
+    def run_prefix(parent: A.Compose, events: list[tuple[int, ...]]) -> None:
+        def observe(record: A.TraceRecord) -> None:
+            events.append(record.node_path)
+            if parent is pipeline and len(events) == 1:
+                copies.append(_copy_active_context())
+            if invocation_seed is not None and not record.node_path:
+                active = invocation_module.get_current_invocation()
+                assert active is not None
+                assert active.py_random.getstate() == oracle.getstate()
+            if len(events) == stop_at:
+                raise RuntimeError("prefix stopped")
+
+        with pytest.raises(RuntimeError, match=r"^prefix stopped$") if stop_at else nullcontext():
+            parent.run_with_trace(
+                image=image, invocation_seed=invocation_seed, options=A.TraceOptions(observer=observe)
+            )
+        assert events == expected_paths[:stop_at]
+        for leaf in parent.transforms:
+            assert isinstance(leaf, A.RandomBrightnessContrast)
+            assert bool(leaf.get_applied_params()) == (stop_at is None)
+            assert bool(leaf.get_applied_config()) == (stop_at is None)
+
+    run_prefix(pipeline, paths)
+    run_prefix(peer, [])
+    configured = random.Random(137) if invocation_seed is not None else oracle
+    expected = configured.getstate(), np.random.default_rng(137).bit_generator.state
+    assert _streams(pipeline) == _streams(peer) == expected
+
+    helper, twin = _deferred_helper(helper_type), _deferred_helper(helper_type)
+    (captured,) = copies
+    clean = Context()
+    for _ in range(2):
+        previous_python, previous_numpy = _streams(helper)
+        actual = captured.run(helper, image=image.copy())
+        assert_contract_values_equal(actual, clean.run(twin, image=image.copy()))
+        python_state, numpy_state = _streams(helper)
+        assert (python_state, numpy_state) == _streams(twin)
+        if helper_type == "one_of":
+            assert numpy_state != previous_numpy
+        else:
+            assert python_state != previous_python
+        assert paths == expected_paths[:stop_at]
+        assert _streams(pipeline) == expected
+        assert captured[_caller_marker] == 137
+    assert_contract_values_equal(pipeline(image=image), peer(image=image))
+    assert _streams(pipeline) == _streams(peer)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("traced", [False, True], ids=["plain", "traced"])
+def test_expired_invocation_validation(strict: bool, fail: bool, traced: bool) -> None:
+    image = np.arange(768, dtype=np.uint8).reshape(16, 16, 3)
+    copies: list[Context] = []
+
+    def capture(value: Any, **kwargs: Any) -> Any:
+        if not copies:
+            copies.append(_copy_active_context())
+            if fail:
+                raise RuntimeError("capture stopped")
+        return value
+
+    with pytest.raises(RuntimeError, match=r"^capture stopped$") if fail else nullcontext():
+        if traced:
+            _random_pair(strict).run_with_trace(image=image, options=A.TraceOptions(observer=capture))
+        else:
+            pipeline = A.Compose(
+                [A.Lambda(image=capture, name="capture", p=1)], strict=strict, save_applied_params=False
+            )
+            pipeline(image=image[..., 0].copy())
+    (captured,) = copies
+    assert captured[_caller_marker] == 137
+    gradient = np.zeros((16, 16, 2), dtype=np.uint8)
+
+    def reject_and_retry(context: Context, selector: A.BaseCompose) -> dict[str, Any]:
+        selector.set_random_seed(271)
+        before = _streams(selector)
+        with pytest.raises(TypeError, match=r"^gradient must have dtype float16 or float32, got uint8$"):
+            context.run(selector, image=image, gradient=gradient)
+        assert _streams(selector) == before
+        field = gradient.astype(np.float32)
+        result = context.run(selector, image=image, gradient=field)
+        if isinstance(selector, A.Sequential):
+            assert result["image"] is image
+            assert result["gradient"] is field
+        return result
+
+    original = {"image": image.copy(), "gradient": gradient.astype(np.float32)}
+    expected = reject_and_retry(Context(), A.Sequential([A.NoOp(p=1)], p=1))
+    assert_contract_values_equal(expected, original)
+    assert_contract_values_equal(reject_and_retry(captured, A.Sequential([A.NoOp(p=1)], p=1)), expected)
+    assert_contract_values_equal(expected, original)
+    selector, twin = _random_flip(), _random_flip()
+    twin.set_random_seed(271)
+    retried = reject_and_retry(captured, selector)
+    assert_contract_values_equal(retried, Context().run(twin, image=image, gradient=gradient.astype(np.float32)))
+    assert _streams(selector) == _streams(twin)
+    if not traced:
+
+        def call_direct() -> tuple[dict[str, Any], dict[str, Any]]:
+            leaf = A.RandomBrightnessContrast(p=1)
+            leaf.set_random_seed(271)
+            leaf(image=image)
+            return leaf.get_applied_params(), leaf.get_applied_config()
+
+        params, config = captured.run(call_direct)
+        assert params and config
+        assert_contract_values_equal((params, config), Context().run(call_direct))
+
+
+@pytest.mark.parametrize("inner_error", [False, True])
+def test_expired_invocation_nested_root(inner_error: bool) -> None:
+    image = np.arange(9, dtype=np.uint8).reshape(1, 3, 3)
+    graph = A.Compose([A.NoOp(p=1), A.HorizontalFlip(p=0.5)])
+    inner = A.Compose([A.NoOp(p=1)])
+    helper = A.HorizontalFlip(p=0.5)
+    oracle = random.Random(137)
+    helper_expected = image[:, ::-1] if oracle.random() < 0.5 else image
+    after_helper = oracle.getstate()
+    graph_expected = image[:, ::-1] if oracle.random() < 0.5 else image
+    outer_copies: list[Context] = []
+    inner_copies: list[Context] = []
+    observed: list[tuple[int, ...]] = []
+
+    def observe(record: A.TraceRecord) -> None:
+        observed.append(record.node_path)
+        outer = invocation_module.get_current_invocation()
+        assert outer is not None
+        if record.node_kind == "composition" and not record.node_path:
+            assert outer.py_random.getstate() == oracle.getstate()
+        if record.node_path != (0,) or outer_copies:
+            return
+        outer_copies.append(_copy_active_context())
+
+        def capture_inner(event: A.TraceRecord) -> None:
+            if event.node_kind == "leaf":
+                assert invocation_module.get_current_invocation() is not outer
+                inner_copies.append(_copy_active_context())
+                if inner_error:
+                    raise RuntimeError("inner stopped")
+
+        with pytest.raises(RuntimeError, match=r"^inner stopped$") if inner_error else nullcontext():
+            inner.run_with_trace(image=image, options=A.TraceOptions(observer=capture_inner))
+        assert invocation_module.get_current_invocation() is outer
+        assert outer_copies[0].run(invocation_module.get_current_invocation) is outer
+        assert inner_copies[0].run(invocation_module.get_current_invocation) is None
+        assert_contract_values_equal(helper(image=image)["image"], helper_expected)
+        assert outer.py_random.getstate() == after_helper
+
+    result = graph.run_with_trace(image=image, invocation_seed=137, options=A.TraceOptions(observer=observe))
+    assert_contract_values_equal(result.data["image"], graph_expected)
+    for context in [*outer_copies, *inner_copies]:
+        assert context.run(invocation_module.get_current_invocation) is None
+        assert context[_caller_marker] == 137
+    prior = observed.copy()
+    own: list[A.TraceRecord] = []
+    inner_copies[0].run(inner.run_with_trace, image=image, options=A.TraceOptions(observer=own.append))
+    assert [event.node_path for event in own] == [(0,), ()]
+    assert observed == prior and len(inner_copies) == 1
+    assert inner_copies[0].run(invocation_module.get_current_invocation) is None
 
 
 def test_all_skipped_compose_discards_child_observations_without_a_context() -> None:

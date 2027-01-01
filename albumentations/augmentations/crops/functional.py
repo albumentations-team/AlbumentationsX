@@ -13,6 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric import functional as fgeometric
+from albumentations.augmentations.geometric._functional_keypoints import _pad_reflect101_free
 from albumentations.augmentations.utils import handle_empty_array
 from albumentations.core.bbox_utils import (
     denormalize_bboxes,
@@ -313,10 +314,22 @@ def _restore_source_order(rows: np.ndarray) -> np.ndarray:
     return ordered
 
 
-def _inside_image(keypoints: np.ndarray, image_shape: tuple[int, int]) -> np.ndarray:
-    """Return which keypoints lie in the closed pixel-center range of an image of this shape."""
+def _inside_image(
+    keypoints: np.ndarray, image_shape: tuple[int, int], border_mode: int, origin: tuple[int, int] = (0, 0)
+) -> np.ndarray:
+    """Return which keypoints lie in the closed pixel-center range of the retained image."""
     rows, cols = image_shape[:2]
     x, y = keypoints[:, 0], keypoints[:, 1]
+    if border_mode == cv2.BORDER_REFLECT_101:
+        # Compare in the original frame. Shifting either the points or the half-pixel
+        # limits in a narrow dtype can move a removed point onto a closed edge.
+        left, top = origin
+        return np.asarray(
+            (x >= np.float64(left - 0.5))
+            & (x <= np.float64(left + cols - 0.5))
+            & (y >= np.float64(top - 0.5))
+            & (y <= np.float64(top + rows - 0.5))
+        )
     return np.asarray((x >= -0.5) & (x <= cols - 0.5) & (y >= -0.5) & (y <= rows - 0.5))
 
 
@@ -423,30 +436,49 @@ def crop_and_pad_keypoints(
         np.ndarray: Array of transformed keypoints; border copies add rows.
 
     """
-    transformed_keypoints = keypoints.copy()
-
     cropped_shape = image_shape
+    origin = (0, 0)
     if crop_params is not None:
         crop_x1, crop_y1, crop_x2, crop_y2 = crop_params
-        transformed_keypoints[:, 0] -= crop_x1
-        transformed_keypoints[:, 1] -= crop_y1
+        origin = (crop_x1, crop_y1)
         cropped_shape = (crop_y2 - crop_y1, crop_x2 - crop_x1)
 
-    if pad_params is not None:
-        # An unbound keypoint that the crop removed has no pixels to copy; a bound one follows its box's copies.
-        copied = (
-            _inside_image(transformed_keypoints, cropped_shape)
-            if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride
-            else None
+    if (
+        origin != (0, 0)
+        and pad_params is not None
+        and any(pad_params)
+        and border_mode == cv2.BORDER_REFLECT_101
+        and not copy_id_stride
+    ):
+        transformed_keypoints = _pad_reflect101_free(
+            keypoints,
+            cropped_shape,
+            pad_params,
+            grid=None,
+            window=None,
+            copied=_inside_image(keypoints, cropped_shape, border_mode, origin),
+            crop_origin=origin,
         )
-        transformed_keypoints = fgeometric.pad_keypoints(
-            transformed_keypoints,
-            *pad_params,
-            border_mode,
-            image_shape=cropped_shape,
-            copy_id_stride=copy_id_stride,
-            copied=copied,
-        )
+    else:
+        transformed_keypoints = keypoints.copy()
+        if crop_params is not None:
+            transformed_keypoints[:, 0] -= origin[0]
+            transformed_keypoints[:, 1] -= origin[1]
+        if pad_params is not None:
+            # Bound points follow their box's copies, even when the point itself was cropped out.
+            copied = (
+                _inside_image(transformed_keypoints, cropped_shape, border_mode)
+                if crop_params is not None and border_mode in TILED_BORDER_MODES and not copy_id_stride
+                else None
+            )
+            transformed_keypoints = fgeometric.pad_keypoints(
+                transformed_keypoints,
+                *pad_params,
+                border_mode,
+                image_shape=cropped_shape,
+                copy_id_stride=copy_id_stride,
+                copied=copied,
+            )
 
     rows, cols = image_shape[:2]
     result_rows, result_cols = result_shape[:2]

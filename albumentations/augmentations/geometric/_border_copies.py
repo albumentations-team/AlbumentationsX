@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from abc import ABC
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from typing import Any, cast
 
 import cv2
 import numpy as np
 
-from albumentations.core.invocation import get_current_invocation
+from albumentations.core.invocation import InvocationContext, TransformInvocationState, get_current_invocation
+from albumentations.core.transforms_interface import DualTransform
 from albumentations.core.type_definitions import TILED_BORDER_MODES, StackedMasks4D
 
 from ._functional_shared import border_tile_offsets
@@ -28,6 +31,43 @@ def keypoint_copy_id_stride() -> int:
     return 0 if invocation is None else invocation.copy_id_strides[1]
 
 
+@contextmanager
+def _copy_id_scope(invocation: InvocationContext, strides: tuple[int, int]) -> Generator[None]:
+    """Restore the enclosing handler's exact binding, including on failure."""
+    saved = invocation.copy_id_strides
+    invocation.copy_id_strides = strides
+    try:
+        yield
+    finally:
+        invocation.copy_id_strides = saved
+
+
+class _PaddingKeypointAlias:
+    """Call the registered padding handler with a free keypoint stride, even beside bound boxes."""
+
+    def __init__(self, owner: BorderCopyInstances, handler: Callable[..., Any]) -> None:
+        self._owner = owner
+        self._handler = handler
+
+    @property
+    def __wrapped__(self) -> Callable[..., Any]:
+        """Keep the bound signature for sampled parameter validation, including replay."""
+        return self._handler
+
+    @property
+    def __func__(self) -> Callable[..., Any]:
+        """Let the Tensor capability cache inspect the implementation without retaining the leaf."""
+        return getattr(self._handler, "__func__", self._handler)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        invocation = get_current_invocation()
+        if self._owner.border_mode != cv2.BORDER_REFLECT_101 or invocation is None or not invocation.copy_id_strides[1]:
+            return self._handler(*args, **kwargs)
+
+        with _copy_id_scope(invocation, (invocation.copy_id_strides[0], 0)):
+            return self._handler(*args, **kwargs)
+
+
 class BorderCopyInstances:
     """Make every box copied by a reflect or wrap border a separate bound instance with its own mask and keypoints.
 
@@ -37,12 +77,64 @@ class BorderCopyInstances:
 
     border_mode: int
 
+    def _register_padding_keypoint_aliases(
+        self,
+        handlers: dict[str, Callable[..., Any]],
+        additional_targets: Mapping[str, str],
+    ) -> None:
+        """Adapt resolved padding aliases once, including chains and remapped target names."""
+        handler = handlers.get("keypoints")
+        if handler is None:
+            return
+        # A later registration can resolve "keypoints" through an already adapted alias.
+        # Only independent destinations should suppress the instance stride.
+        if isinstance(handler, _PaddingKeypointAlias):
+            handler = handler.__wrapped__
+            handlers["keypoints"] = handler
+        for name in additional_targets:
+            if name != "keypoints" and handlers.get(name) is handler:
+                handlers[name] = _PaddingKeypointAlias(self, handler)
+
     def _source_to_output(self, params: Mapping[str, Any]) -> np.ndarray:
         raise NotImplementedError
 
     def _border_source_shape(self, params: Mapping[str, Any]) -> tuple[int, int]:
         """Return the (height, width) of the image whose border the mode copies; a crop before padding overrides it."""
         return cast("tuple[int, int]", tuple(params["shape"][:2]))
+
+    def apply_with_uniform_params(self, params: Mapping[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Give a nested uniform call its own bound IDs, even inside a free padding alias."""
+        dispatch = cast("DualTransform", super()).apply_with_uniform_params
+        invocation = get_current_invocation()
+        if invocation is None or self.border_mode not in TILED_BORDER_MODES:
+            return dispatch(params, *args, **kwargs)
+        boxes = kwargs.get("bboxes")
+        if isinstance(self, BasePaddingBorderCopies) and self.border_mode == cv2.BORDER_REFLECT_101:
+            # Binding can be active before any outer copies exist. Share the sampled call's
+            # setup and mask split, but dispatch the supplied parameters exactly once.
+            if (split := self._start_border_copies(boxes)) is not None:
+                result = None
+                try:
+                    result = dispatch(params, *args, **kwargs)
+                    return result
+                finally:
+                    split(result, params)
+            strides = invocation.copy_id_strides[0], 0
+        else:
+            strides = self._uniform_copy_strides(invocation, boxes)
+        if strides == invocation.copy_id_strides:
+            return dispatch(params, *args, **kwargs)
+        with _copy_id_scope(invocation, strides):
+            return dispatch(params, *args, **kwargs)
+
+    def _uniform_copy_strides(self, invocation: InvocationContext, boxes: Any) -> tuple[int, int]:
+        # Other tiled consumers keep their box IDs. Only undo temporary alias suppression.
+        box_stride, point_stride = invocation.copy_id_strides
+        if not box_stride or point_stride or boxes is None or not len(boxes):
+            return invocation.copy_id_strides
+        policy = invocation.annotation_policy
+        binding = None if policy is None else policy._instance_binding  # noqa: SLF001 - root binding policy
+        return box_stride, box_stride if binding and "keypoints" in binding else 0
 
     def _start_border_copies(self, bboxes: Any) -> Callable[[dict[str, Any] | None, Mapping[str, Any]], None] | None:
         if bboxes is None or self.border_mode not in TILED_BORDER_MODES:
@@ -136,6 +228,43 @@ class BorderCopyInstances:
             return pixel // size
         # REFLECT_101 does not repeat edge pixels, so the period is size - 1 and tile 0 keeps both of its edges.
         return np.where(pixel < 0, pixel // (size - 1), np.maximum((pixel - 1) // (size - 1), 0))
+
+
+class BasePaddingBorderCopies(BorderCopyInstances, DualTransform, ABC):
+    """Let a nested padding call establish its own binding, including when there are no boxes.
+
+    The dual dispatcher sets a stride only for nonempty bound boxes. Start a nested call with
+    free points so an enclosing handler's stride cannot turn a payload column into instance IDs.
+    """
+
+    def add_targets(self, additional_targets: dict[str, str]) -> None:
+        """Keep padding keypoint aliases independent of the canonical bound points."""
+        super().add_targets(additional_targets)
+        self._register_padding_keypoint_aliases(self._key2func, additional_targets)
+
+    def _apply_sampled(
+        self,
+        state: TransformInvocationState | None,
+        collect_applied: bool,
+        invocation: InvocationContext | None,
+        **kwargs: Any,
+    ) -> Any:
+        if invocation is not None and invocation.copy_id_strides[1] and self.border_mode == cv2.BORDER_REFLECT_101:
+            with _copy_id_scope(invocation, (invocation.copy_id_strides[0], 0)):
+                return super()._apply_sampled(state, collect_applied, invocation, **kwargs)
+        return super()._apply_sampled(state, collect_applied, invocation, **kwargs)
+
+    def _apply_replay(
+        self,
+        state: TransformInvocationState | None,
+        *,
+        invocation: InvocationContext | None,
+        **kwargs: Any,
+    ) -> Any:
+        if invocation is not None and invocation.copy_id_strides[1] and self.border_mode == cv2.BORDER_REFLECT_101:
+            with _copy_id_scope(invocation, (invocation.copy_id_strides[0], 0)):
+                return super()._apply_replay(state, invocation=invocation, **kwargs)
+        return super()._apply_replay(state, invocation=invocation, **kwargs)
 
 
 def translation(dx: float, dy: float) -> np.ndarray:

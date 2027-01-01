@@ -540,6 +540,13 @@ class InvocationObservation:
         return None if self.transforms is None else self.transforms.get(transform.invocation_key)
 
 
+@dataclass(slots=True, eq=False)
+class _InvocationBinding:
+    """Context copies share this binding, so exiting the call releases its invocation in every copy."""
+
+    invocation: InvocationContext | None
+
+
 @dataclass(slots=True)
 class InvocationContext:
     """Owns mutable state for one augmentation call, including streams, parameters, target sessions, and normalization
@@ -579,7 +586,7 @@ class InvocationContext:
     trace_session: Any | None = None
     replay_params: dict[object, dict[str, Any]] | None = None
     replay_plans: dict[object, dict[str, Any]] | None = None
-    _activation_token: Token[InvocationContext | None] | None = None
+    _activation_token: Token[_InvocationBinding | None] | None = None
 
     def apply_mask_bound_target(
         self, key: str, handler: Callable[..., Any], value: Any, params: Mapping[str, Any]
@@ -845,7 +852,7 @@ class InvocationContext:
         """Publishes this call-local context for dynamic transform access and saves its reset token, keeping configured
         graph nodes free of active execution data.
         """
-        self._activation_token = _CURRENT_INVOCATION.set(self)
+        self._activation_token = _CURRENT_INVOCATION.set(_InvocationBinding(self))
 
     def __exit__(
         self,
@@ -866,8 +873,11 @@ class InvocationContext:
             if token is None:
                 msg = "invocation context manager exited before entering"
                 raise RuntimeError(msg)
+            binding = _CURRENT_INVOCATION.get()
             _CURRENT_INVOCATION.reset(token)
             self._activation_token = None
+            if binding is not None and binding.invocation is self:
+                binding.invocation = None
 
 
 @dataclass(slots=True)
@@ -911,7 +921,7 @@ class SamplingContext:
         return self._random_state.py_random
 
 
-_CURRENT_INVOCATION: ContextVar[InvocationContext | None] = ContextVar("albumentations_invocation", default=None)
+_CURRENT_INVOCATION: ContextVar[_InvocationBinding | None] = ContextVar("albumentations_invocation", default=None)
 _LAST_COMPLETED_OBSERVATION: ContextVar[InvocationObservation | None] = ContextVar(
     "albumentations_completed_observation",
     default=None,
@@ -922,7 +932,8 @@ def get_current_invocation() -> InvocationContext | None:
     """Returns the invocation active in this thread or task, letting transform RNG and state access resolve call-local
     values without configured-object mutation.
     """
-    return _CURRENT_INVOCATION.get()
+    binding = _CURRENT_INVOCATION.get()
+    return None if binding is None else binding.invocation
 
 
 def get_completed_transform_state(transform: InvocationOwner) -> TransformInvocationState | None:

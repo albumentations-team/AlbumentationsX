@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal, Self, cast
 from numpy.typing import NDArray
 
 from albumentations.augmentations.geometric._border_copies import (
-    BorderCopyInstances,
+    BasePaddingBorderCopies,
     bbox_copy_id_stride,
     keypoint_copy_id_stride,
     translation,
@@ -27,7 +27,6 @@ from ._transforms_shared import (
     PAIR,
     BaseTransformInitSchema,
     BorderModeType,
-    DualTransform,
     Field,
     FullInterpolationType,
     PercentChoiceType,
@@ -613,7 +612,7 @@ class Crop(BaseCropAndPad):
         )
 
 
-class CropAndPad(BorderCopyInstances, DualTransform):
+class CropAndPad(BasePaddingBorderCopies):
     """Crop or pad each side by pixels (px) or fractions (percent). Positive pad, negative crop.
     Per-side control via tuples. Good for letterboxing or trimming.
 

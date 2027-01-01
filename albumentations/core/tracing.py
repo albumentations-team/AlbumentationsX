@@ -78,6 +78,7 @@ class _TraceContext:
 
     def __init__(self, options: TraceOptions):
         self.options = options
+        self.observer = options.observer
         self.records: list[TraceRecord] = []
         self._event_index = 0
         self._occurrences: dict[tuple[int, ...], int] = {}
@@ -127,8 +128,8 @@ class _TraceContext:
         self._event_index += 1
         if self.options.collect_records:
             self.records.append(record)
-        if self.options.observer is not None:
-            self.options.observer(record)
+        if self.observer is not None:
+            self.observer(record)
 
     def finish(self, data: dict[str, Any]) -> TraceResult:
         """Return normal public output and retained immutable records, completing this trace context without extra

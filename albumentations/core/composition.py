@@ -13,7 +13,7 @@ import itertools
 import types
 import warnings
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 from time import perf_counter_ns
@@ -39,8 +39,13 @@ from .invocation import (
     ComposeInvocationState,
     InvocationContext,
     InvocationRngOwner,
+    _LambdaCallbackScope,
+    bind_lambda_call,
     clear_completed_observation,
     get_current_invocation,
+    lambda_callback_scope,
+    register_returned_helpers,
+    wrap_lambda_observer,
 )
 from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
@@ -455,6 +460,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         dispatch metadata, never call-local state or serialized random streams.
         """
         self._compiled_children = tuple(self._compile_child(transform) for transform in self.transforms)
+        self._lambda_graph_keys = self._configured_keys_for_lambda()
         self._adds_instances: bool = any(
             transform._adds_instances  # noqa: SLF001 - compiled graph metadata
             for transform in self.transforms
@@ -482,6 +488,23 @@ class BaseCompose(InvocationRngOwner, Serializable):
         self._unactivated_compiled_graph = getattr(self, "_frame_binding", None) is None and all(
             self._node_supports_unactivated_invocation(transform) for transform in self.transforms
         )
+
+    def _configured_keys_for_lambda(self) -> frozenset[object] | None:
+        """Protect configured occurrences of any leaf that a callback might also call directly."""
+        if not any(
+            node._lambda_graph_keys is not None if isinstance(node, BaseCompose) else node._is_lambda  # noqa: SLF001 - compiled graph metadata
+            for node in self.transforms
+        ):
+            return None
+        leaves: set[object] = set()
+        stack = list(self.transforms)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, BaseCompose):
+                stack.extend(node.transforms)
+            else:
+                leaves.add(node.invocation_key)
+        return frozenset(leaves)
 
     @classmethod
     def _compile_child(cls, transform: TransformType) -> _CompiledChild:
@@ -896,12 +919,37 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """Creates one call-local context whose worker stream is reserved only when needed, while explicit invocation
         seeds remain isolated from the default worker stream.
         """
-        return super()._create_invocation_context(
+        context = super()._create_invocation_context(
             collect_applied=self.save_applied_params if collect_applied is None else collect_applied,
             root_key=self.invocation_key,
             invocation_seed=invocation_seed,
             prime_py_random=prime_py_random,
         )
+
+        if context.collect_applied:
+            context.lambda_protected_keys = self._lambda_graph_keys
+        return context
+
+    def _call_direct_container(
+        self, args: tuple[Any, ...], data: dict[str, Any], *, force_apply: bool
+    ) -> dict[str, Any]:
+        """Open a standalone selector call from user code or reuse a live non-callback owner."""
+        parent = get_current_invocation()
+        scope = lambda_callback_scope(parent) if parent is not None and parent.lambda_callback_active else None
+        if parent is not None and scope is None:
+            self._validate_vector_fields_for_invocation(data, parent)
+            return self.apply_in_invocation(parent, *args, force_apply=force_apply, **data)
+        child = self._new_invocation_context()
+        if parent is not None:
+            child.prepare_lambda_call(parent)
+        try:
+            with child:
+                self._validate_vector_fields_for_invocation(data, child)
+                return self.apply_in_invocation(child, *args, force_apply=force_apply, **data)
+        finally:
+            if scope is not None:
+                child.finish_lambda_call()
+                register_returned_helpers(scope, child)
 
     def _validate_vector_fields_for_invocation(
         self,
@@ -1808,6 +1856,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """
         state = self._get_invocation_pickle_state()
         state.pop("_compiled_children", None)
+        state.pop("_lambda_graph_keys", None)
         state.pop("_unactivated_basic_children", None)
         state.pop("_unactivated_compiled_graph", None)
         return state
@@ -2296,7 +2345,8 @@ class Compose(BaseCompose, HubMixin):
             and self._frame_binding is None
         ):
             return data
-        if (
+        ambient = get_current_invocation()
+        standalone_fast = (
             trace is None
             and type(self) is Compose
             and self._unactivated_compiled_graph
@@ -2305,10 +2355,10 @@ class Compose(BaseCompose, HubMixin):
             and "applied_transforms" not in data
             and not self._configured_processors
             and not self._instance_binding
-            and get_current_invocation() is None
             and not tensor_boundary_state.has_tensor_inputs
             and not tensor_boundary_state.needs_numpy_channel_axis
-        ):
+        )
+        if standalone_fast and ambient is None:
             context = self._new_invocation_context(
                 collect_applied=False,
                 invocation_seed=invocation_seed,
@@ -2329,11 +2379,14 @@ class Compose(BaseCompose, HubMixin):
         context.has_tensor_inputs = tensor_boundary_state.has_tensor_inputs
         context.vector_fields_validated = True
         context.trace_session = trace
+        if trace is not None and self._lambda_graph_keys is not None and trace.context.observer is not None:
+            trace.context.observer = wrap_lambda_observer(trace.context.observer)
         if self._instance_binding and "bboxes" in self._instance_binding:
             context.compose_state(self).annotation_policy = self
         elif self._instance_binding and "keypoints" in self._instance_binding:
             context.keypoints_bound_to_masks = True
-        with context:
+        scope = lambda_callback_scope(ambient) if ambient is not None and ambient.lambda_callback_active else None
+        with context if scope is None else self._independent_lambda_call(context, scope, standalone_fast):
             return self._execute_with_preprocessing(
                 data,
                 tensor_boundary_state,
@@ -2341,6 +2394,20 @@ class Compose(BaseCompose, HubMixin):
                 force_apply=force_apply,
                 preprocess_before_draw=preprocess_before_draw,
             )
+
+    @contextlib.contextmanager
+    def _independent_lambda_call(
+        self, context: InvocationContext, scope: _LambdaCallbackScope, standalone_fast: bool
+    ) -> Generator[None, None, None]:
+        """Restore the caller's binding and propagate identities without forwarding configured observations."""
+        # An eligible ordinary pipeline would leave its last direct result in the completed slot.
+        try:
+            with (
+                bind_lambda_call(context, None) if standalone_fast and self._lambda_graph_keys is not None else context
+            ):
+                yield
+        finally:
+            register_returned_helpers(scope, context)
 
     def _execute_with_preprocessing(
         self,
@@ -4031,14 +4098,7 @@ class OneOf(BaseCompose):
             TypeError: If positional arguments are provided.
 
         """
-        invocation = get_current_invocation()
-        if invocation is None:
-            invocation = self._new_invocation_context()
-            with invocation:
-                self._validate_vector_fields_for_invocation(data, invocation)
-                return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
-        self._validate_vector_fields_for_invocation(data, invocation)
-        return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
+        return self._call_direct_container(args, data, force_apply=force_apply)
 
     def apply_in_invocation(
         self,
@@ -4170,14 +4230,7 @@ class SomeOf(BaseCompose):
             dict[str, Any]: Dictionary with transformed data.
 
         """
-        invocation = get_current_invocation()
-        if invocation is None:
-            invocation = self._new_invocation_context()
-            with invocation:
-                self._validate_vector_fields_for_invocation(data, invocation)
-                return self.apply_in_invocation(invocation, *arg, force_apply=force_apply, **data)
-        self._validate_vector_fields_for_invocation(data, invocation)
-        return self.apply_in_invocation(invocation, *arg, force_apply=force_apply, **data)
+        return self._call_direct_container(arg, data, force_apply=force_apply)
 
     def apply_in_invocation(
         self,
@@ -4340,14 +4393,7 @@ class OneOrOther(BaseCompose):
             dict[str, Any]: Dictionary with transformed data.
 
         """
-        invocation = get_current_invocation()
-        if invocation is None:
-            invocation = self._new_invocation_context()
-            with invocation:
-                self._validate_vector_fields_for_invocation(data, invocation)
-                return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
-        self._validate_vector_fields_for_invocation(data, invocation)
-        return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
+        return self._call_direct_container(args, data, force_apply=force_apply)
 
     def apply_in_invocation(
         self,
@@ -4442,14 +4488,7 @@ class SelectiveChannelTransform(BaseCompose):
             dict[str, Any]: Dictionary with transformed data.
 
         """
-        invocation = get_current_invocation()
-        if invocation is None:
-            invocation = self._new_invocation_context()
-            with invocation:
-                self._validate_vector_fields_for_invocation(data, invocation)
-                return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
-        self._validate_vector_fields_for_invocation(data, invocation)
-        return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
+        return self._call_direct_container(args, data, force_apply=force_apply)
 
     def apply_in_invocation(
         self,
@@ -5111,14 +5150,7 @@ class Sequential(BaseCompose):
             dict[str, Any]: Dictionary with transformed data.
 
         """
-        invocation = get_current_invocation()
-        if invocation is None:
-            invocation = self._new_invocation_context()
-            with invocation:
-                self._validate_vector_fields_for_invocation(data, invocation)
-                return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
-        self._validate_vector_fields_for_invocation(data, invocation)
-        return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **data)
+        return self._call_direct_container(args, data, force_apply=force_apply)
 
     def apply_in_invocation(
         self,

@@ -5,9 +5,13 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from functools import cache
+from numbers import Real
 from typing import TYPE_CHECKING
 
 import torch
+from torch import _foreach_add_, _foreach_mul
+
+from ._sampling import _cuda_sampling
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -32,6 +36,53 @@ class BrightnessContrastPlan:
     contrast: torch.Tensor
 
 
+def _sampling_device(device: torch.device | str, generator: torch.Generator) -> torch.device:
+    if not isinstance(generator, torch.Generator):
+        raise TypeError("Brightness and contrast require an explicit torch.Generator.")
+    source = generator.device
+    source_index = torch.cuda.current_device() if source.type == "cuda" and source.index is None else source.index
+    message = "Brightness and contrast require a generator on the batch's CPU or CUDA device."
+    if isinstance(device, str):
+        # Check the text first. torch.device can narrow cuda:256 to cuda:0.
+        if device.startswith("cuda:") and device != f"cuda:{source_index}":
+            raise ValueError(message)
+        try:
+            device = torch.device(device)
+        except RuntimeError as error:
+            raise ValueError(message) from error
+    if not isinstance(device, torch.device) or device.type != source.type or device.type not in ("cpu", "cuda"):
+        raise ValueError(message)
+    if device.type == "cuda":
+        index = torch.cuda.current_device() if device.index is None else device.index
+        if source_index != index:
+            raise ValueError(message)
+    if generator is torch.default_generator or (
+        device.type == "cuda"
+        and source_index is not None
+        and source_index < len(torch.cuda.default_generators)
+        and generator is torch.cuda.default_generators[source_index]
+    ):
+        raise ValueError("Brightness and contrast require a private generator. Default generators are global.")
+    return device
+
+
+def _adjustment_range(bounds: tuple[float, float], name: str) -> tuple[float, float]:
+    message = f"Brightness and contrast require -1 <= {name} minimum <= maximum, as float32 values."
+    if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+        raise ValueError(message)
+    low, high = bounds
+    if (
+        not isinstance(low, (float, int, Real))
+        or not isinstance(high, (float, int, Real))
+        or not -1 <= low <= high <= _FLOAT32_MAX
+    ):
+        raise ValueError(message)
+    low, high = float(low), float(high)
+    if high - low > _FLOAT32_MAX:
+        raise ValueError(message)
+    return low, high
+
+
 def sample_brightness_contrast(
     *,
     batch_size: int,
@@ -41,12 +92,14 @@ def sample_brightness_contrast(
     contrast_range: tuple[float, float] = (-0.2, 0.2),
     p: float = 0.5,
 ) -> BrightnessContrastPlan:
-    """Draw independent brightness and contrast factors for every sample.
+    """Draw independent brightness and contrast factors for each image or volume. One decision selects both adjustments
+    for all slices of a volume.
 
     Args:
         batch_size (int): Number of samples in the batch.
         device (torch.device): Device of the input batch and generator.
-        generator (torch.Generator): Random generator used for every draw.
+        generator (torch.Generator): Private generator used for every draw, including at p=0.
+            Sampling advances only this handle. CUDA state shared with other handles is separated on success.
         brightness_range (tuple[float, float]): Range of the brightness adjustment; the factor is `1 + adjustment`.
             Both endpoints must be at least -1 and, with their span, representable in float32. Defaults to (-0.2, 0.2).
         contrast_range (tuple[float, float]): Range of the contrast adjustment; the factor is `1 + adjustment`.
@@ -57,7 +110,9 @@ def sample_brightness_contrast(
         BrightnessContrastPlan: Factors equal to 1 for samples that are not adjusted.
 
     Raises:
-        ValueError: If the batch size, ranges or probability are invalid.
+        TypeError: If the generator is missing or invalid.
+        ValueError: If the batch size, ranges, probability or generator device are invalid, or the generator is global.
+        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
 
     Examples:
         >>> import torch
@@ -70,19 +125,61 @@ def sample_brightness_contrast(
         torch.Size([2, 3, 4, 4])
 
     """
-    if batch_size < 1:
+    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
         raise ValueError("Brightness and contrast require a positive batch size.")
-    for name, (low, high) in (("brightness_range", brightness_range), ("contrast_range", contrast_range)):
-        if not (-1 <= low <= high <= _FLOAT32_MAX and high - low <= _FLOAT32_MAX):
-            raise ValueError(f"Brightness and contrast require -1 <= {name} minimum <= maximum, as float32 values.")
-    if not 0 <= p <= 1:
+    device = _sampling_device(device, generator)
+    low_b, high_b = _adjustment_range(brightness_range, "brightness_range")
+    low_c, high_c = _adjustment_range(contrast_range, "contrast_range")
+    if not isinstance(p, (float, int, Real)) or not 0 <= p <= 1:
         raise ValueError("Brightness and contrast require 0 <= p <= 1.")
+    probability = float(p)
+    if device.type == "cpu":
+        return _draw_plan(batch_size, device, generator, probability, low_b, high_b, low_c, high_c)
+    return _draw_cuda_plan(batch_size, device, generator, probability, low_b, high_b, low_c, high_c)
+
+
+@_cuda_sampling
+def _draw_cuda_plan(
+    batch_size: int,
+    device: torch.device,
+    generator: torch.Generator,
+    probability: float,
+    low_b: float,
+    high_b: float,
+    low_c: float,
+    high_c: float,
+) -> BrightnessContrastPlan:
+    # Distinct CUDA handles can share the global state. Publish only a completed draw.
+    private = generator.clone_state()
+    draws = torch.rand((3, batch_size), generator=private, device=device, dtype=torch.float32)
+    first, second, selection = draws.unbind()
+    # Apply each operation to both rows in one launch. Keep FP32 rounding between the two operations.
+    brightness, contrast = _foreach_mul((first, second), [high_b - low_b, high_c - low_c])
+    _foreach_add_((brightness, contrast), [1 + low_b, 1 + low_c])
+    if probability < 1:
+        skipped = selection >= probability
+        brightness.masked_fill_(skipped, 1)
+        contrast.masked_fill_(skipped, 1)
+    plan = BrightnessContrastPlan(brightness, contrast)
+    generator.graphsafe_set_state(private)
+    return plan
+
+
+def _draw_plan(
+    batch_size: int,
+    device: torch.device,
+    generator: torch.Generator,
+    probability: float,
+    low_b: float,
+    high_b: float,
+    low_c: float,
+    high_c: float,
+) -> BrightnessContrastPlan:
     draws = torch.rand((3, batch_size), generator=generator, device=device, dtype=torch.float32)
-    selected = draws[2] < p
-    brightness = 1 + brightness_range[0] + (brightness_range[1] - brightness_range[0]) * draws[0]
-    contrast = 1 + contrast_range[0] + (contrast_range[1] - contrast_range[0]) * draws[1]
-    one = torch.ones((), device=device)
-    return BrightnessContrastPlan(torch.where(selected, brightness, one), torch.where(selected, contrast, one))
+    skipped = draws[2] >= probability
+    brightness = (draws[0] * (high_b - low_b)).add_(1 + low_b).masked_fill_(skipped, 1)
+    contrast = (draws[1] * (high_c - low_c)).add_(1 + low_c).masked_fill_(skipped, 1)
+    return BrightnessContrastPlan(brightness, contrast)
 
 
 @torch.no_grad()

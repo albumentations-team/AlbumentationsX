@@ -10,6 +10,7 @@ import torch
 from albucore.tensor_bridge import tensor_to_numpy_storage
 
 from ._flip_cuda import try_flip
+from ._sampling import _cuda_sampling
 
 FlipDirection = Literal["horizontal", "vertical"]
 _FLIP_DTYPES = {
@@ -72,14 +73,23 @@ def sample_flip(
         raise ValueError("Flip requires a nonnegative batch size and a probability between zero and one.")
     if not isinstance(generator, torch.Generator):
         raise TypeError("Flip sampling requires an explicit torch.Generator.")
-    target = torch.device(device)
-    if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
+    source = generator.device
+    target = device if isinstance(device, torch.device) else torch.device(device)
+    if target.type not in {"cpu", "cuda"} or source.type != target.type:
         raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
     if target.type == "cuda":
-        index = _cuda_index(generator.device)
+        index = _cuda_index(source)
         if _cuda_index(target) != index or (isinstance(device, str) and ":" in device and device != f"cuda:{index}"):
             raise ValueError("Flip generator and batch must use the same CUDA device.")
-    return FlipPlan(direction, torch.rand(batch_size, device=target, generator=generator) < p)
+        draws = _draw_cuda_flip(batch_size, target, generator)
+    else:
+        draws = torch.rand(batch_size, device=target, generator=generator)
+    return FlipPlan(direction, draws < p)
+
+
+@_cuda_sampling
+def _draw_cuda_flip(batch_size: int, device: torch.device, generator: torch.Generator) -> torch.Tensor:
+    return torch.rand(batch_size, device=device, generator=generator)
 
 
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:

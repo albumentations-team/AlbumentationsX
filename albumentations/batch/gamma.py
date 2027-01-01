@@ -164,7 +164,7 @@ def sample_gamma(
             supplied generator takes a private copy of its current state. Other generators that shared
             the state stop following it. Validation errors and p=0 leave these links intact.
             If CUDA sampling fails after a draw, that draw remains consumed.
-            Serialize other uses of the same CUDA generator outside the RGB shift, gain and gamma samplers.
+            Serialize external uses of this generator with all CUDA batch draws.
         gamma_range (tuple[float, float]): Ordered bounds in the same units as RandomGamma. Divide by 100 for
             the uniform exponent range. Both must be real scalars without gradients, at least 1
             and within float32 range. Defaults to (80, 120).
@@ -177,8 +177,7 @@ def sample_gamma(
     Raises:
         ValueError: If the batch size, range, probability or generator device is invalid or the generator is global.
         TypeError: If the generator is missing or has the wrong type.
-        RuntimeError: If a callback during a CUDA draw for RGB shifts, gains or gamma requests another
-            such draw on the same thread, even with a different generator.
+        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
 
     Examples:
         >>> import torch

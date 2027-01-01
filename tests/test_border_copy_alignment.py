@@ -1819,6 +1819,7 @@ def test_reflect101_padding_nested_failure_restores_binding(uniform: bool) -> No
     _assert_instances(pipeline(**_bound_data(spare=None)), peer(**_bound_data(spare=None)))
 
 
+@pytest.mark.parametrize("outer_mode", [_REFLECT, cv2.BORDER_CONSTANT], ids=["active", "idle"])
 @pytest.mark.parametrize(
     ("bound", "box_ids", "points"),
     [
@@ -1828,7 +1829,9 @@ def test_reflect101_padding_nested_failure_restores_binding(uniform: bool) -> No
     ],
     ids=["bound", "two-inner-boxes", "free"],
 )
-def test_reflect101_padding_nested_uniform_binding(bound: bool, box_ids: list[int], points: list[list[int]]) -> None:
+def test_reflect101_padding_nested_uniform_binding(
+    outer_mode: int, bound: bool, box_ids: list[int], points: list[list[int]]
+) -> None:
     count = len(box_ids) // 2
     entries = []
     outer = []
@@ -1868,13 +1871,15 @@ def test_reflect101_padding_nested_uniform_binding(bound: bool, box_ids: list[in
             assert entries == [(count, count if bound else 0)] * 2 + [(count, 0)]
             return super().apply_to_keypoints(keypoints, **params)
 
-    leaf = OuterPad(padding=(0, 7, 0, 0), border_mode=_REFLECT, p=1)
+    leaf = OuterPad(padding=(0, 7, 0, 0), border_mode=outer_mode, p=1)
+    active = int(outer_mode == _REFLECT)
+    free_y = [0, 0, 14] if active else [14]
     data = _bound_data(masks=True)
     data["spare"][0, 0] = 5
     if bound:
         result = _bound_pipeline(leaf, masks=True)(**data)
-        peer = _bound_pipeline(_edge_pad("pad"), masks=True, aliases=False)
-        _assert_instances(result, peer(**_bound_data(masks=True, spare=None)))
+        peer = _bound_pipeline(_edge_pad("pad", outer_mode), masks=True, aliases=False)
+        _assert_instances(result, peer(**_bound_data(masks=True, spare=None)), count=1 + active)
     else:
         # The same (1, 0) strides can also mean that the root binds only boxes and masks.
         instance = data["instances"][0]
@@ -1889,9 +1894,82 @@ def test_reflect101_padding_nested_uniform_binding(bound: bool, box_ids: list[in
             instance_binding=["bboxes", "masks"],
         )
         result = pipeline(**data)
-        np.testing.assert_array_equal(result["keypoints"], [[4, 0], [4, 0], [4, 14]])
-    assert sorted(outer) == [(4, (1, int(bound))), (5, (1, 0))]
-    np.testing.assert_array_equal(result["spare"], [[5, 0], [5, 0], [5, 14]])
+        np.testing.assert_array_equal(result["keypoints"], [[4, y] for y in free_y])
+    assert sorted(outer) == [(4, (active, active * bound)), (5, (active, 0))]
+    np.testing.assert_array_equal(result["spare"], [[5, y] for y in free_y])
+
+
+def _record_uniform_params(inner: A.DualTransform) -> dict[str, Any]:
+    recorder = A.ReplayCompose([deepcopy(inner)], bbox_params=A.BboxParams("pascal_voc"), seed=137)
+    record = recorder(image=_ramp(), bboxes=np.empty((0, 4), np.float32))
+    return record["replay"]["transforms"][0]["params"]["params"]
+
+
+@pytest.mark.parametrize("route", [*_DIRECT_PADS, "before_crop"])
+@pytest.mark.parametrize("masks", [False, True])
+def test_reflect101_padding_nested_uniform_instances(route: str, masks: bool) -> None:
+    # An outer transform can delegate preprocessed targets without itself making any border copies.
+    inner = (
+        A.CropAndPad(px=(7, 0, 0, -1), keep_size=False, border_mode=_REFLECT, p=1)
+        if route == "crop_and_pad"
+        else _edge_pad(route)
+    )
+    uniform = _record_uniform_params(inner)
+    inner.add_targets({"spare": "keypoints"})
+    calls = []
+
+    class Delegate(A.NoOp):
+        def apply_with_uniform_params(self, params: Any, *args: Any, **data: Any) -> dict[str, Any]:
+            assert (bbox_copy_id_stride(), keypoint_copy_id_stride()) == (0, 0)
+            expected = inner(**deepcopy(data))
+            actual = inner.apply_with_uniform_params(uniform, **data)
+            assert (bbox_copy_id_stride(), keypoint_copy_id_stride()) == (0, 0)
+            for name in ("bboxes", "keypoints", "spare"):
+                np.testing.assert_array_equal(actual[name], expected[name])
+            calls.append(len(data["bboxes"]))
+            return actual
+
+    data = _bound_data(route, masks=masks, spare=0 if route == "before_crop" else 7)
+    data["spare"][0, 0] = 5
+    if masks:
+        other = _bound_data(route, masks=True, label=33, spare=None)["instances"][0]
+        other["bbox"][[0, 2]] -= 2
+        other["keypoints"][0, 0] -= 2
+        other["mask"] = np.roll(other["mask"], -2, axis=1)
+        data["instances"].append(other)
+        data["spare"] = np.repeat(data["spare"], 2, axis=0)
+    reference = _bound_pipeline(deepcopy(inner), masks=masks)(**deepcopy(data))
+    result = _bound_pipeline(Delegate(p=1), masks=masks)(**data)
+    count = 2 if masks else 1
+    assert calls == [count]
+    _assert_instances(result, reference, count=2 * count)
+    np.testing.assert_array_equal(result["spare"], reference["spare"])
+    assert len(result["spare"]) == 3 * count
+    assert all(len(instance["keypoints"]) == 1 for instance in result["instances"])
+
+
+def test_reflect101_padding_nested_uniform_unbound_payloads() -> None:
+    inner = _edge_pad("pad")
+    inner.add_targets({"spare": "keypoints"})
+    calls = []
+
+    class Delegate(A.NoOp):
+        def apply_with_uniform_params(self, params: Any, *args: Any, **data: Any) -> dict[str, Any]:
+            result = inner.apply_with_uniform_params(
+                _uniform_padding_params("pad"),
+                image=data["image"],
+                bboxes=np.array([[0.375, 0.625, 0.75, 1, 66]], np.float32),
+                keypoints=np.array([[4, 7, 0, 0, 1, 137]], np.float32),
+                spare=np.array([[5, 7, 0, 0, 1, 138]], np.float32),
+            )
+            np.testing.assert_array_equal(result["bboxes"][:, -1], [66, 66])
+            for name, tag in (("keypoints", 137), ("spare", 138)):
+                np.testing.assert_array_equal(result[name][:, [1, 5]], [[0, tag], [0, tag], [14, tag]])
+            calls.append(True)
+            return data
+
+    A.Compose([Delegate(p=1)], seed=137)(image=_ramp())
+    assert calls == [True]
 
 
 @pytest.mark.parametrize(
@@ -1910,9 +1988,7 @@ def test_reflect101_padding_nested_uniform_binding(bound: bool, box_ids: list[in
 )
 def test_reflect101_padding_nested_uniform_consumers(inner: A.DualTransform, y: int) -> None:
     # Get the complete parameters from the real sampler, including the two different rotation matrices.
-    recorder = A.ReplayCompose([deepcopy(inner)], bbox_params=A.BboxParams("pascal_voc"), seed=137)
-    record = recorder(image=_ramp(), bboxes=np.empty((0, 4), np.float32))
-    uniform = record["replay"]["transforms"][0]["params"]["params"]
+    uniform = _record_uniform_params(inner)
     top = 5 if y == 7 else 0
     data = {
         "image": _ramp()[..., None],

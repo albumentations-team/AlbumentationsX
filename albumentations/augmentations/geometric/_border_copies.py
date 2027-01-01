@@ -106,25 +106,31 @@ class BorderCopyInstances:
         """Give a nested uniform call its own bound IDs, even inside a free padding alias."""
         dispatch = cast("DualTransform", super()).apply_with_uniform_params
         invocation = get_current_invocation()
-        if invocation is None or not invocation.copy_id_strides[0] or self.border_mode not in TILED_BORDER_MODES:
+        if invocation is None or self.border_mode not in TILED_BORDER_MODES:
             return dispatch(params, *args, **kwargs)
         boxes = kwargs.get("bboxes")
-        strides = self._uniform_copy_strides(invocation, 0 if boxes is None else len(boxes))
+        if isinstance(self, BasePaddingBorderCopies) and self.border_mode == cv2.BORDER_REFLECT_101:
+            # Binding can be active before any outer copies exist. Share the sampled call's
+            # setup and mask split, but dispatch the supplied parameters exactly once.
+            if (split := self._start_border_copies(boxes)) is not None:
+                result = None
+                try:
+                    result = dispatch(params, *args, **kwargs)
+                    return result
+                finally:
+                    split(result, params)
+            strides = invocation.copy_id_strides[0], 0
+        else:
+            strides = self._uniform_copy_strides(invocation, boxes)
         if strides == invocation.copy_id_strides:
             return dispatch(params, *args, **kwargs)
         with _copy_id_scope(invocation, strides):
             return dispatch(params, *args, **kwargs)
 
-    def _uniform_copy_strides(self, invocation: InvocationContext, count: int) -> tuple[int, int]:
-        # Uniform dispatch skips _start_border_copies. A zero point stride can be temporary
-        # (a padding alias) or permanent (only boxes and masks bound). The root distinguishes them.
+    def _uniform_copy_strides(self, invocation: InvocationContext, boxes: Any) -> tuple[int, int]:
+        # Other tiled consumers keep their box IDs. Only undo temporary alias suppression.
         box_stride, point_stride = invocation.copy_id_strides
-        if isinstance(self, BasePaddingBorderCopies) and self.border_mode == cv2.BORDER_REFLECT_101:
-            if not count:
-                return box_stride, 0
-            box_stride = count
-        elif not count or point_stride:
-            # Other consumers keep their original box IDs. Only undo temporary alias suppression.
+        if not box_stride or point_stride or boxes is None or not len(boxes):
             return invocation.copy_id_strides
         policy = invocation.annotation_policy
         binding = None if policy is None else policy._instance_binding  # noqa: SLF001 - root binding policy

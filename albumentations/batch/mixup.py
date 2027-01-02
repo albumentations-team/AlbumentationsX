@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import torch
 
+from ._capture import is_captured, is_transformed
 from ._sampling import _cuda_sampling, _is_cuda_generator
 
 if TYPE_CHECKING:
@@ -34,15 +35,6 @@ try:
     from torch.overrides import _get_current_function_mode
 except ImportError:
     _get_current_function_mode = None
-
-_is_tracing: Callable[[], bool] | None = getattr(torch._C, "_is_tracing", None) or getattr(  # noqa: SLF001
-    torch.jit, "is_tracing", None
-)
-_are_functorch_transforms_active: Callable[[], bool] | None = getattr(
-    torch._C,  # noqa: SLF001
-    "_are_functorch_transforms_active",
-    None,
-)
 
 MixingMode = Literal["pair", "element", "batch"]
 _MIXUP_WORKSPACE_BYTES: Final = 64 * 1024**2
@@ -143,13 +135,22 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
         >>> assert targets.tolist() == [[0.75, 0.25], [0.5, 0.5]]
 
     """
-    if values.ndim < 1 or len(values) != len(plan.permutation) or len(values) != len(plan.lambdas):
+    if values.ndim < 1 or values.shape[0] != plan.permutation.shape[0] or values.shape[0] != plan.lambdas.shape[0]:
         raise ValueError("Mixing plan batch size must match values.")
     if flip_donor and values.ndim < 3:
         raise ValueError("Donor flipping requires spatial tensors with at least three dimensions (BHW).")
     values = values.detach()
+    if plan.permutation.dtype not in (torch.int32, torch.int64):
+        # Indexing reads uint8 donors as a mask and rejects int8 and int16.
+        plan = MixUpPlan(plan.permutation.long(), plan.lambdas)
     if (fused := _mixup_with_cuda(values, plan, flip_donor=flip_donor)) is not None:
         return fused
+    mix = _mix_out_of_place if is_transformed() or torch.compiler.is_exporting() else _mix_in_blocks
+    return mix(values, plan, flip_donor=flip_donor)
+
+
+def _mix_in_blocks(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor:
+    """Blend into one output, a block of rows at a time, within the workspace budget."""
     result = torch.empty_like(values)
     for rows, donors, recipient_weight, donor_weight in _mixup_blocks(values, plan, flip_donor=flip_donor):
         paired = donors.flip((-1,)) if flip_donor else donors
@@ -181,6 +182,51 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
     return result
 
 
+def _mix_out_of_place(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor:
+    """Blend with the arithmetic of `_mix_in_blocks`, without `out=` variants or writes into a preallocated output.
+
+    Blocks of rows keep the FP32 intermediates within the workspace budget.
+    """
+    weights = plan.lambdas.detach().reshape((values.shape[0],) + (1,) * (values.ndim - 1)).float()
+    # A Python loop over the batch would pin its size in an exported program.
+    if torch.compiler.is_exporting():
+        return _blend_out_of_place(values, values[plan.permutation], weights, flip_donor=flip_donor)
+    # Donors, their FP32 copy, the recipients' FP32 copy and the blend.
+    block_size = max(1, _MIXUP_WORKSPACE_BYTES // max(4 * math.prod(values.shape[1:]) * torch.float32.itemsize, 1))
+    blocks = [
+        _blend_out_of_place(
+            values[start : start + block_size],
+            values[plan.permutation[start : start + block_size]],
+            weights[start : start + block_size],
+            flip_donor=flip_donor,
+        )
+        # An empty batch still needs one block, which is empty too.
+        for start in range(0, max(values.shape[0], 1), block_size)
+    ]
+    return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+
+
+def _blend_out_of_place(
+    values: torch.Tensor, donors: torch.Tensor, recipient_weight: torch.Tensor, *, flip_donor: bool
+) -> torch.Tensor:
+    donor_weight = 1 - recipient_weight
+    if flip_donor:
+        donors = donors.flip((-1,))
+    paired = donors.float()
+    if flip_donor and values.dtype in (torch.bfloat16, torch.float32, torch.float64):
+        return torch.addcmul(paired * donor_weight, values.float(), recipient_weight).to(values.dtype)
+    if values.dtype is torch.float32:
+        return torch.lerp(values, paired, donor_weight)
+    recipients = values.float()
+    if flip_donor:
+        mixed = torch.lerp(paired, recipients, recipient_weight)
+    else:
+        mixed = torch.lerp(recipients, paired, donor_weight)
+    if values.dtype is torch.uint8:
+        mixed = mixed.round().clamp(0, 255)
+    return mixed.to(values.dtype)
+
+
 @cache
 def _cuda_mixup_module(device: torch.device) -> ModuleType | None:
     if sys.platform != "linux" or torch.version.cuda is None or torch.cuda.get_device_capability(device) < (8, 0):
@@ -199,17 +245,13 @@ def _can_mix_directly(values: torch.Tensor, permutation: torch.Tensor, lambdas: 
         _get_proxy_mode is not None
         and _get_current_dispatch_mode is not None
         and _get_current_function_mode is not None
-        and _is_tracing is not None
-        and _are_functorch_transforms_active is not None
+        and not is_captured()
         and type(values) is torch.Tensor
         and type(permutation) is torch.Tensor
         and type(lambdas) is torch.Tensor
         and not values.is_neg()
         and not permutation.is_neg()
         and not lambdas.is_neg()
-        and not torch.compiler.is_compiling()
-        and not _is_tracing()
-        and not _are_functorch_transforms_active()
         and _get_proxy_mode() is None
         and _get_current_dispatch_mode() is None
         and _get_current_function_mode() is None
@@ -223,7 +265,7 @@ def _mixup_with_cuda(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool)
         values.is_cuda
         and values.dtype in (torch.uint8, torch.float16, torch.bfloat16, torch.float32)
         and values.ndim >= 2
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
         and permutation.device == values.device
         and lambdas.device == values.device
@@ -272,15 +314,17 @@ def _mixup_blocks(
         and permutation.device.type == "cpu"
         and permutation.ndim == 1
         and permutation.dtype in (torch.int32, torch.int64)
+        # A graph cannot read donor indices on the host.
+        and not is_captured()
     )
-    use_views = can_select_views and (len(values) == 1 or sample_elements >= _CPU_DONOR_VIEW_MIN_ELEMENTS)
+    use_views = can_select_views and (values.shape[0] == 1 or sample_elements >= _CPU_DONOR_VIEW_MIN_ELEMENTS)
     if can_select_views and not use_views:
         # Group small images to amortize dispatch without repeatedly copying a whole CPU batch.
         block_size = min(block_size, _CPU_DONOR_BLOCK_ELEMENTS // max(sample_elements, 1))
     block_size = max(1, block_size)
-    weights = plan.lambdas.detach().reshape((len(values),) + (1,) * (values.ndim - 1))
-    for start in range(0, len(values), block_size):
-        stop = min(start + block_size, len(values))
+    weights = plan.lambdas.detach().reshape((values.shape[0],) + (1,) * (values.ndim - 1))
+    for start in range(0, values.shape[0], block_size):
+        stop = min(start + block_size, values.shape[0])
         rows = slice(start, stop)
         recipient_weight = weights[rows].float()
         donor_weight = 1 - recipient_weight

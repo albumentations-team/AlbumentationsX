@@ -16,20 +16,12 @@ import torch
 from torch import _foreach_add_, _foreach_mul
 from torch.autograd.forward_ad import unpack_dual
 
+from ._capture import is_captured, is_transformed
 from ._sampling import _cuda_sampling
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from types import ModuleType
-
-_are_functorch_transforms_active: Callable[[], bool] | None
-_is_tracing: Callable[[], bool] | None
-is_in_torch_dispatch_mode: Callable[[], bool] | None
-try:
-    from torch._C import _are_functorch_transforms_active, _is_tracing
-    from torch.utils._python_dispatch import is_in_torch_dispatch_mode
-except ImportError:
-    _are_functorch_transforms_active = _is_tracing = is_in_torch_dispatch_mode = None
 
 _DTYPES = frozenset({torch.uint8, torch.float16, torch.float32})
 _VOLUME_RANK = 5
@@ -40,6 +32,7 @@ _GRAY_WEIGHTS = (0.299, 0.587, 0.114)
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _VOLUME_SETUP_FAILURES = count()
+_CAPTURED_VOLUME_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -248,7 +241,8 @@ def apply_brightness_contrast(values: torch.Tensor, plan: BrightnessContrastPlan
         True
 
     """
-    if torch.is_inference_mode_enabled():
+    # Dynamo cannot trace the inference-mode query, so compiled calls always leave the mode.
+    if torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
         # A later model backward may need to save the output.
         with torch.inference_mode(False):
             return _apply(values, plan)
@@ -266,8 +260,8 @@ def _apply(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
     if (
         values.dtype not in _DTYPES
         or values.ndim not in (_MASK_RANK, _IMAGE_RANK)
-        or plan.brightness.shape != (len(values),)
-        or plan.contrast.shape != (len(values),)
+        or plan.brightness.shape != (values.shape[0],)
+        or plan.contrast.shape != (values.shape[0],)
     ):
         raise ValueError(
             "Brightness and contrast need a uint8, float16 or float32 [B, C, H, W] or [B, H, W] batch and one "
@@ -283,9 +277,15 @@ def _apply(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
     offset = (_sample_means(source) * (1 - contrast)).contiguous()
     if (fused := _blend_with_cuda(values, contrast, offset, brightness)) is not None:
         return fused
-    shape = (len(values),) + (1,) * (values.ndim - 1)
+    shape = (values.shape[0],) + (1,) * (values.ndim - 1)
     top = 255.0 if values.dtype is torch.uint8 else 1.0
     gain = contrast.view(shape)
+    if is_transformed():
+        # vmap cannot write batched factors into an unbatched copy of the input.
+        result = (source.float() * gain + offset.view(shape)).clamp(0, top)
+        if values.dtype is torch.uint8:
+            result = result.floor()
+        return (result * brightness.view(shape)).clamp(0, top).to(values.dtype)
     result = values * gain if values.dtype is torch.float32 else source.float().mul_(gain)
     result.add_(offset.view(shape)).clamp_(0, top)
     if values.dtype is torch.uint8:
@@ -308,7 +308,7 @@ def _validate_volume(values: torch.Tensor, plan: BrightnessContrastPlan) -> None
             or field.device != values.device
             or field.layout != torch.strided
             or field.dtype != torch.float32
-            or field.shape != (len(values),)
+            or field.shape != (values.shape[0],)
             for field in (plan.brightness, plan.contrast)
         )
     ):
@@ -348,19 +348,16 @@ def _can_launch_volume(values: torch.Tensor, brightness: torch.Tensor, contrast:
     """Raw pointers cannot honor tensor overrides, lazy signs or intercepted operations."""
     tensors = (values, brightness, contrast)
     return (
-        all(type(tensor) is torch.Tensor and not tensor.is_neg() for tensor in tensors)
-        and not torch.compiler.is_compiling()
-        and _is_tracing is not None
-        and not _is_tracing()
+        not is_captured()
+        and all(type(tensor) is torch.Tensor and not tensor.is_neg() for tensor in tensors)
         and not torch.overrides.has_torch_function(tensors)
-        and is_in_torch_dispatch_mode is not None
-        and not is_in_torch_dispatch_mode()
-        and _are_functorch_transforms_active is not None
-        and not _are_functorch_transforms_active()
     )
 
 
 def _apply_volume(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
+    # vmap rejects writes into unbatched scratch, and Dynamo cannot trace the lazy-sign query.
+    if is_transformed() or torch.compiler.is_compiling():
+        return _apply_volume_out_of_place(values, brightness, contrast)
     if (
         values.dtype == torch.float16
         and values.is_cuda
@@ -409,7 +406,12 @@ def _volume_means(values: torch.Tensor, scratch: torch.Tensor | None = None) -> 
             tile = _copy_volume_tile(scratch, source)
             planes[index[:3]].add_(tile.sum(dim=(-2, -1)))
         planes = planes.div_(pixels).float()
-    if values.size(1) != _RGB_CHANNELS:
+    return _slice_luminance(planes)
+
+
+def _slice_luminance(planes: torch.Tensor) -> torch.Tensor:
+    """Reduce float32 (B, C, D) plane means to one luminance per (volume, slice)."""
+    if planes.size(1) != _RGB_CHANNELS:
         return planes.mean(dim=1)
     red, green, blue = planes.unbind(dim=1)
     return red.mul(_GRAY_WEIGHTS[0]).add_(green, alpha=_GRAY_WEIGHTS[1]).add_(blue, alpha=_GRAY_WEIGHTS[2])
@@ -448,6 +450,38 @@ def _apply_volume_portable(values: torch.Tensor, brightness: torch.Tensor, contr
     return result
 
 
+def _apply_volume_out_of_place(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
+    # A Python loop over the batch would pin its size in an exported program.
+    if torch.compiler.is_exporting():
+        return _blend_volume(values, brightness, contrast)
+    # Every depth slice is adjusted on its own, so blocks of volumes, or of slices in a large volume, bound FP32 copies.
+    _, channels, depth, height, width = values.shape
+    slices = max(1, _CAPTURED_VOLUME_BYTES // (2 * channels * height * width * torch.float32.itemsize))
+    volumes = max(1, slices // depth)
+    blocks = [
+        torch.cat(
+            [
+                _blend_volume(
+                    values[start : start + volumes, :, first : first + slices],
+                    brightness[start : start + volumes],
+                    contrast[start : start + volumes],
+                )
+                for first in range(0, depth, slices)
+            ],
+            dim=2,
+        )
+        for start in range(0, values.shape[0], volumes)
+    ]
+    return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+
+
+def _blend_volume(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
+    wide = values.float()
+    offset = _slice_luminance(wide.mean(dim=(-2, -1))) * (1 - contrast[:, None])
+    result = (wide * contrast[:, None, None, None, None] + offset[:, None, :, None, None]).clamp(0, 1)
+    return (result * brightness[:, None, None, None, None]).clamp(0, 1).to(values.dtype)
+
+
 def _sample_means(values: torch.Tensor) -> torch.Tensor:
     """Return each sample's mean luminance in the input's value scale as a float32 tensor of shape (B,)."""
     channel_means = _channel_means(values)
@@ -470,11 +504,17 @@ def _channel_means(values: torch.Tensor) -> torch.Tensor:
             return module.channel_means(values)
         except module.COMPILATION_ERRORS:
             pass
-    return values.mean(dim=(-2, -1), dtype=torch.float32).reshape(len(values), -1)
+    return values.mean(dim=(-2, -1), dtype=torch.float32).reshape(values.shape[0], -1)
 
 
 def _can_use_cuda(values: torch.Tensor) -> bool:
-    return values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous() and not values.is_neg()
+    return (
+        values.is_cuda
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
+        and values.is_contiguous()
+        and not is_captured()
+        and not values.is_neg()
+    )
 
 
 @cache

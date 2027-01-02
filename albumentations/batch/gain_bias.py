@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 import torch
 from torch.autograd.forward_ad import unpack_dual
-from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 
+from ._capture import is_captured, is_transformed
 from ._sampling import _cuda_sampling
 
 _Bounds = tuple[float, float] | list[float]
@@ -18,6 +18,7 @@ _PAIR = 2
 _MAX_CODE = 255
 _MAX_GAIN = torch.finfo(torch.float32).max
 _MAX_SIZE = torch.iinfo(torch.int64).max
+_WORKSPACE_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -305,13 +306,7 @@ def _validate(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> N
 
 def _active_byte_rows(controls: torch.Tensor, *, shift: bool) -> list[bool] | None:
     # Reading the plan is cheap on CPU. Traces and tensor transforms need data-independent control flow.
-    if (
-        type(controls) is not torch.Tensor
-        or torch.compiler.is_compiling()
-        or torch._C._is_tracing()  # noqa: SLF001 - avoid specializing a trace on the example plan.
-        or torch._C._are_functorch_transforms_active()  # noqa: SLF001 - vmap can hide the underlying storage.
-        or is_in_torch_dispatch_mode()
-    ):
+    if type(controls) is not torch.Tensor or is_captured():
         return None
     # A single gain per row needs no reduction, including per-channel plans for grayscale images.
     if controls.ndim == 1 or controls.size(1) == 1:
@@ -319,11 +314,34 @@ def _active_byte_rows(controls: torch.Tensor, *, shift: bool) -> list[bool] | No
     return (controls != (0 if shift else 1)).any(dim=1).tolist()
 
 
+def _apply_out_of_place(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+    # A Python loop over the batch would pin its size in an exported program.
+    if torch.compiler.is_exporting():
+        return _blend_controls(values, controls, shift=shift)
+    # Blocks of images bound the FP32 intermediates without writing into a preallocated output.
+    block_size = max(1, _WORKSPACE_BYTES // (math.prod(values.shape[1:]) * torch.float32.itemsize))
+    blocks = [
+        _blend_controls(values[start : start + block_size], controls[start : start + block_size], shift=shift)
+        for start in range(0, values.shape[0], block_size)
+    ]
+    return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+
+
+def _blend_controls(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+    if shift and values.dtype == torch.uint8:
+        controls = (controls * _MAX_CODE).trunc()
+    weights = controls.resolve_neg().view(values.size(0), -1, 1, 1)
+    work = values.resolve_neg().float()
+    work = work + weights if shift else work * weights
+    work = work.clamp(0, _MAX_CODE if values.dtype == torch.uint8 else 1)
+    return work.to(values.dtype, memory_format=torch.contiguous_format)
+
+
 def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
-    output = torch.empty_like(values, memory_format=torch.contiguous_format)
     byte = values.dtype == torch.uint8
     if shift and byte:
         controls = (controls * _MAX_CODE).trunc_()
+    output = torch.empty_like(values, memory_format=torch.contiguous_format)
     # Byte identities need neither clipping nor a float32 workspace, even for sub-code shifts.
     active = _active_byte_rows(controls, shift=shift) if byte and values.device.type == "cpu" else None
     if active is not None and not any(active):
@@ -364,22 +382,27 @@ def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> t
     return output
 
 
-def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool, compiling: bool) -> torch.Tensor:
     if values.dtype != torch.uint8:
         values = _primal(values)
     controls = _primal(controls)
     if values.numel() == 0:
         return values.clone()
+    # torch.compile cannot trace the negative-bit queries of the float32 route.
+    if compiling or is_transformed():
+        return _apply_out_of_place(values, controls, shift=shift)
     return _portable(values, controls, shift=shift)
 
 
 def _apply_gain_bias(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
     _validate(values, controls, shift=shift)
-    if torch.is_inference_mode_enabled():
+    # torch.compile cannot trace the inference mode query, so a compiled call always leaves the mode.
+    compiling = torch.compiler.is_compiling()
+    if compiling or torch.is_inference_mode_enabled():
         # A later training step must be able to save the result for backward.
         with torch.inference_mode(False):
-            return _apply_primals(values, controls, shift=shift)
-    return _apply_primals(values, controls, shift=shift)
+            return _apply_primals(values, controls, shift=shift, compiling=compiling)
+    return _apply_primals(values, controls, shift=shift, compiling=compiling)
 
 
 def apply_rgb_shift(values: torch.Tensor, plan: RGBShiftPlan) -> torch.Tensor:

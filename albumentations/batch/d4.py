@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 
 import torch
 
+from ._capture import is_captured
 from ._sampling import _sample_uniform
 
 if TYPE_CHECKING:
@@ -121,6 +122,7 @@ def apply_d4(values: torch.Tensor, plan: D4Plan) -> torch.Tensor:
         On the fused CUDA path an element index outside 0..7 does not raise `ValueError`: checking it on the host would
         synchronize the stream, so the kernel reports it through a device-side assertion that surfaces as a CUDA
         `RuntimeError` at the next synchronization.
+        Under tracing, `vmap` or `torch.compile` indices cannot be checked; such a sample stays unchanged.
 
     Examples:
         >>> import torch
@@ -134,12 +136,14 @@ def apply_d4(values: torch.Tensor, plan: D4Plan) -> torch.Tensor:
     if (
         values.ndim < _MIN_SPATIAL_DIMENSIONS
         or values.size(-1) != values.size(-2)
-        or elements.shape != (len(values),)
+        or elements.shape != (values.shape[0],)
         or elements.dtype.is_floating_point
         or elements.dtype is torch.bool
     ):
         raise ValueError("D4 needs a square [B, ..., H, W] batch and one integer element per sample.")
     values = values.detach()
+    if is_captured():
+        return _d4_captured(values, elements.to(values.device))
     if (fused := _d4_with_cuda(values, elements)) is not None:
         return fused
     present = elements.unique().tolist()
@@ -150,6 +154,15 @@ def apply_d4(values: torch.Tensor, plan: D4Plan) -> torch.Tensor:
         if element:
             rows = (elements == element).nonzero(as_tuple=True)[0]
             result[rows] = _TRANSFORMS[element](values[rows])
+    return result
+
+
+def _d4_captured(values: torch.Tensor, elements: torch.Tensor) -> torch.Tensor:
+    """Select every sample's symmetry with tensor operations, which a graph replays for new elements."""
+    shape = (-1,) + (1,) * (values.ndim - 1)
+    result = values
+    for element, transform in enumerate(_TRANSFORMS[1:], start=1):
+        result = torch.where((elements == element).view(shape), transform(values), result)
     return result
 
 
@@ -170,7 +183,7 @@ def _d4_with_cuda(values: torch.Tensor, elements: torch.Tensor) -> torch.Tensor 
     if not (
         values.is_cuda
         and values.dtype in _CUDA_DTYPES
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
         and values.is_contiguous()
         and elements.device == values.device

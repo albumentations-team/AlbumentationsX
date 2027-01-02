@@ -409,7 +409,37 @@ BboxParams(coord_format="pascal_voc", clip_after_transform=False)
 
 ## Filtering Parameters
 
-Filters are applied after each transform (after clamping):
+By default the processor filters after operations that can affect the boxes.
+Final processing applies any outstanding filter. With
+`check_each_transform=False` the processor filters only at the end.
+The width and height minima for horizontal boxes are inclusive and measured
+in output pixels.
+The processor compares the edges after any requested clipping. If clipping
+is disabled, a box can extend beyond the frame.
+
+Subtracting rounded coordinates can move a side above or below its true
+length. Close to a minimum, the filter checks whether the stored edges
+can represent a qualifying side. It accounts for rounding pixel corners,
+normalized coordinates and sizes used to construct corners. For example,
+Pascal VOC corners can round twice, first to float32 pixels and again
+during normalization. Native float64 normalized corners retain their
+own precision. A tie counts only if the endpoints could round to the
+stored values. The comparison leaves the returned coordinates unchanged.
+
+The area minimum is inclusive in square pixels. Both sides must be
+compatible with the same conversion for their product to qualify.
+Each enabled minimum must pass, along with the visibility and aspect
+ratio checks.
+
+Clipping can erase the original extent. For example, on a 640 × 640 image
+the COCO boxes `[0, 0, 63.999, 64]` and `[0, -32768, 63.999, 32832.0015]`
+produce identical float32 corners after input clipping. Both fall below
+`min_area=4096`. At a clipped edge, size conversion accounts for at most
+one float32 step of overhang at the scale of the stored high edge. It
+cannot reconstruct a larger lost offset. With post-transform clipping
+disabled, a crop can leave an earlier clipped X edge at zero while Y
+extends outside the new frame. The filter treats the axes independently.
+Visibility still uses the area before the current clipping step.
 
 ### Area-based Filtering
 

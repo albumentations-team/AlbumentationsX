@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from ._capture import is_captured
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -25,8 +27,6 @@ _MAX_GRID_X = 2**31 - 1
 _MAX_GRID_Y = 65535
 _RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)  # noqa: SLF001 - optional PyTorch fast path
 _CURRENT_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)  # noqa: SLF001 - avoid lazy_init
-_TRANSFORMS_ACTIVE = getattr(torch._C, "_are_functorch_transforms_active", None)  # noqa: SLF001 - vmap storage
-_IS_COMPILING = torch.compiler.is_compiling
 _COMPILE_LOCK = Lock()
 _LOGGER = logging.getLogger(__name__)
 
@@ -742,13 +742,7 @@ def _launch_half(
 
 
 def _can_launch(first: Tensor, second: Tensor) -> bool:
-    return (
-        type(first) is torch.Tensor
-        and type(second) is torch.Tensor
-        and not _IS_COMPILING()
-        and _TRANSFORMS_ACTIVE is not None
-        and not _TRANSFORMS_ACTIVE()
-    )
+    return type(first) is torch.Tensor and type(second) is torch.Tensor and not is_captured()
 
 
 def _run_tables(

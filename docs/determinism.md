@@ -6,6 +6,7 @@ that were actually applied.
 
 These guarantees assume the same configured graph, input values and target metadata, library revision, dependencies,
 platform, and supported execution path. Custom transforms and callbacks must obey the same sampling contract.
+For callbacks that call other transforms directly, also [match each helper's state](#calling-a-transform-from-lambda).
 
 ## Repeat an ordered sequence
 
@@ -46,10 +47,73 @@ Work scheduled during a call can inherit a copy of its Python context. If that w
 or raises, an augmentation validates its own inputs and uses its own random sources and observers. It cannot resume
 the completed call through the copied context. Calling the same configured pipeline again still advances its stream.
 
+### Calling a transform from Lambda
+
+A transform called directly by a `Lambda` target function uses its own stream, including when the outer
+pipeline is traced or saves applied parameters. For example, putting a `OneOf` in the list passed to
+`Compose` makes the pipeline choose the branch. Calling it from Python as below makes the selector choose
+from its own stream. Only the configured Lambda and its parent appear in the outer trace.
+
+```python
+import albumentations as A
+import numpy as np
+
+image = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+selector = A.OneOf([A.HorizontalFlip(p=1), A.NoOp(p=1)], p=1)
+selector.set_random_seed(271)
+
+
+def select(image, **params):
+    return selector(image=image)["image"]
+
+
+pipeline = A.Compose([A.Lambda(image=select, p=1)], seed=137)
+result = pipeline.run_with_trace(image=image)
+assert [record.node_path for record in result.records] == [(0,), ()]
+```
+
+The outer `invocation_seed` controls configured draws. The selector continues across calls, including retries.
+To repeat the whole result, start from equivalent helper state and make the same calls in the same order.
+
+A callback receives already encoded boxes or keypoints. A directly called helper can use the active box type
+and label mappings on those rows. Even a direct `Lambda(image=inner)` called with only the image receives
+`bbox_type="obb"` in `inner` when the outer callback holds oriented boxes. It can pass those captured rows to a
+flip. For a separate sample with its own annotation format or labels, call a separate `Compose`.
+
+### Reading a direct helper's result
+
+Inside Lambda, `helper.params` and `helper.applied_config` (also available through `get_applied_params()` and
+`get_applied_config()`) read the latest completed call for helpers that have entered direct execution.
+A later callback on the same invocation follows the same rule. A skip yields empty dictionaries. If another
+call replaces or clears the completed result, a missing helper reads empty too. An argument error before
+entry leaves the preceding result alone.
+
+Suppose a callback calls `flip(image=large)`, then a deterministic `Lambda(image=inner, p=1)` directly.
+On the fast path, `inner` can still read the large shape. If it calls `flip(image=small)` and raises, catching
+that error reveals the small shape. A successful return instead publishes the Lambda's own result. A call
+requiring a full invocation, such as a probabilistic Lambda, clears the completed result on failure. Its
+successful return can include several external helper results. A tracing or recording root retains each
+successful external result for observers, while a configured occurrence of the same object keeps its own
+record.
+
+For example, configure a flip before Lambda and reuse that flip in a second pipeline called from Lambda.
+When the second pipeline calls the flip directly for the first time and it skips, the next callback reads
+empty dictionaries. The configured flip can still have applied. A plain inner pipeline eligible for execution
+without activation can leave its last direct result available. An inner pipeline that must add a channel axis
+to an HW input always activates and completes its own invocation.
+
+A synchronous trace observer between two Lambdas reads the active root. Its own direct transform calls
+still use that root's stream. If the first Lambda calls a flip and the observer calls a separate pipeline or
+catches a rejected trace, the second Lambda can still read the flip's result. The observer restores the
+completed result when it returns. Doing the same work inside the first Lambda can clear that result.
+
+If a helper copies its Python context, the copy loses access to that helper's invocation as soon as the helper
+returns or raises. This holds even while the surrounding Lambda is still running.
+
 ## Repeat a sample independently of call order
 
 `pipeline(..., invocation_seed=137)` creates isolated sources for that call. Reusing that seed with the same graph
-and input repeats the sample, regardless of intervening calls. It does not advance or reset the configured stream.
+and input repeats the configured draws, regardless of intervening calls. It leaves the configured stream alone.
 The same option is available on `ReplayCompose` and `run_with_trace()`.
 
 ```python
@@ -205,10 +269,16 @@ np.testing.assert_array_equal(pipeline(image=image)["image"], reference(image=im
 An execution failure preserves every draw already consumed; there is no RNG rollback. This includes failures in a
 custom sampler, target handler, callback, or later execution validation. Retrying an ordinary call therefore need
 not repeat the failed sample. Retrying with the same explicit `invocation_seed` restarts that sample's isolated
-random sources, provided the input and configuration are unchanged. Failed calls publish no partial applied
-observation. See the [validation contract](validation.md) for rejection behavior.
+random sources, provided the input and configuration are unchanged. Direct helpers in Lambda retain the draws
+they consumed. A failed pipeline publishes no partial applied observation. See the [validation contract](validation.md)
+for rejection behavior.
 
 ## Choose the persistence contract
+
+Replay records configured visits. Even when a nested ReplayCompose and a callback share a flip, calling it
+directly leaves the configured visit intact. A flat deterministic transform called directly still expects its
+save key (normally `replay`) in the supplied data. Outer replay cannot reproduce private choices made by
+arbitrary Python callbacks.
 
 | Mechanism | What it saves | What it reproduces |
 | --- | --- | --- |

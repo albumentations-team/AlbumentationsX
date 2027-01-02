@@ -21,7 +21,7 @@ issues with multiprocessing, as lambdas cannot be properly pickled.
 """
 
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from types import LambdaType
 from typing import Any
 
@@ -29,6 +29,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from albumentations.augmentations.pixel import functional as fpixel
+from albumentations.core.invocation import TransformInvocationState, call_lambda_callback, get_current_invocation
 from albumentations.core.transforms_interface import BaseTransformInitSchema, NoOp
 from albumentations.core.utils import format_args
 
@@ -64,6 +65,7 @@ class Lambda(NoOp):
     """
 
     _sampling_spatial_rank = 2
+    _is_lambda = True
 
     class InitSchema(BaseTransformInitSchema):
         image: Callable[..., Any] | None
@@ -108,21 +110,39 @@ class Lambda(NoOp):
         self, img: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         fn = self.custom_apply_fns["image"]
-        return fn(img, **params)
+        if fn is fpixel.noop or (owner := get_current_invocation()) is None:
+            return fn(img, **params)
+        return call_lambda_callback(owner, fn, img, **params)
 
     def apply_to_mask(
         self, mask: NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32], **params: Any
     ) -> NDArray[np.uint8] | NDArray[np.float16] | NDArray[np.float32]:
         fn = self.custom_apply_fns["mask"]
-        return fn(mask, **params)
+        if fn is fpixel.noop or (owner := get_current_invocation()) is None:
+            return fn(mask, **params)
+        return call_lambda_callback(owner, fn, mask, **params)
 
     def apply_to_bboxes(self, bboxes: np.ndarray, **params: Any) -> np.ndarray:
         fn = self.custom_apply_fns["bboxes"]
-        return fn(bboxes, **params)
+        if fn is fpixel.noop or (owner := get_current_invocation()) is None:
+            return fn(bboxes, **params)
+        return call_lambda_callback(owner, fn, bboxes, **params)
 
     def apply_to_keypoints(self, keypoints: np.ndarray, **params: Any) -> np.ndarray:
         fn = self.custom_apply_fns["keypoints"]
-        return fn(keypoints, **params)
+        if fn is fpixel.noop or (owner := get_current_invocation()) is None:
+            return fn(keypoints, **params)
+        return call_lambda_callback(owner, fn, keypoints, **params)
+
+    def _build_applied_config(self, *, state: TransformInvocationState, overrides: Mapping[str, Any]) -> None:
+        """Keep Lambda's already selected constructor fields without filtering them a second time."""
+        if type(self) is not Lambda or overrides or self.get_applied_replay_class() is not Lambda:
+            super()._build_applied_config(state=state, overrides=overrides)
+            return
+        # The exact Lambda class stores callbacks separately. Both sources contain only constructor keys.
+        config = self.get_base_init_args()
+        config.update(self.get_transform_init_args())
+        state.applied_config = config
 
     @classmethod
     def is_serializable(cls) -> bool:

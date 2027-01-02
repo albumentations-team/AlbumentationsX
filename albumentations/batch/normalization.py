@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 import torch
 from torch import Tensor, nn
 
+from ._capture import is_captured
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from types import ModuleType
@@ -193,7 +195,8 @@ class InputNormalizer(nn.Module):
         standard_deviation = cast("Tensor", self.standard_deviation)
         channel_dimension = 0 if data.ndim == _UNBATCHED_IMAGE_DIMENSIONS else 1
         channels = data.shape[channel_dimension]
-        if mean.numel() not in {1, channels}:
+        # Not a set lookup: the JIT tracer reports `channels` as a tensor, which hashes by identity.
+        if mean.numel() != 1 and mean.numel() != channels:
             message = f"Fixed input statistics have {mean.numel()} channels, but input has {channels}."
             raise ValueError(message)
         if (
@@ -237,9 +240,8 @@ class InputNormalizer(nn.Module):
 def _can_fuse_input(data: Tensor) -> bool:
     return (
         data.device.type == "cuda"
-        and not torch.compiler.is_compiling()
+        and not is_captured()
         and type(data) is Tensor
-        and not torch._C._are_functorch_transforms_active()  # noqa: SLF001 - vmap tensors may lack addressable storage.
         and not data.is_neg()
         and not any(getattr(data, "names", ()))
         and 0 < data.numel() <= 2**31 - 1024

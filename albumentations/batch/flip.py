@@ -9,7 +9,9 @@ from typing import Literal
 import torch
 from albucore.tensor_bridge import tensor_to_numpy_storage
 
+from ._capture import is_captured
 from ._flip_cuda import try_flip
+from ._sampling import _cuda_sampling
 
 FlipDirection = Literal["horizontal", "vertical"]
 _FLIP_DTYPES = {
@@ -72,14 +74,23 @@ def sample_flip(
         raise ValueError("Flip requires a nonnegative batch size and a probability between zero and one.")
     if not isinstance(generator, torch.Generator):
         raise TypeError("Flip sampling requires an explicit torch.Generator.")
-    target = torch.device(device)
-    if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
+    source = generator.device
+    target = device if isinstance(device, torch.device) else torch.device(device)
+    if target.type not in {"cpu", "cuda"} or source.type != target.type:
         raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
     if target.type == "cuda":
-        index = _cuda_index(generator.device)
+        index = _cuda_index(source)
         if _cuda_index(target) != index or (isinstance(device, str) and ":" in device and device != f"cuda:{index}"):
             raise ValueError("Flip generator and batch must use the same CUDA device.")
-    return FlipPlan(direction, torch.rand(batch_size, device=target, generator=generator) < p)
+        draws = _draw_cuda_flip(batch_size, target, generator)
+    else:
+        draws = torch.rand(batch_size, device=target, generator=generator)
+    return FlipPlan(direction, draws < p)
+
+
+@_cuda_sampling
+def _draw_cuda_flip(batch_size: int, device: torch.device, generator: torch.Generator) -> torch.Tensor:
+    return torch.rand(batch_size, device=device, generator=generator)
 
 
 def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
@@ -88,6 +99,8 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     In eager mode the CUDA kernel swaps selected pixel pairs in place. The PyTorch fallback
     uses at most one sample of temporary pixels and keeps CUDA flags on the device.
     If an in-place operation fails after writing, retry with a fresh batch.
+    Under tracing, `vmap` or `torch.compile` the flip is recorded as tensor operations with one batch
+    of temporary pixels.
 
     Args:
         values (torch.Tensor): Writable CPU or CUDA raster with non-overlapping elements and shape
@@ -96,6 +109,7 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
         plan (FlipPlan): One flag per sample on the same device. Construction and assignment use
             ordinary tensor references. If a raster is a view of the flags' storage, the plan takes
             a copy of the flags before flipping so that paired targets see the same decisions.
+            Tracing, `vmap` and `torch.compile` always take the copy.
 
     Returns:
         torch.Tensor: The original tensor. Channels and depth slices move together.
@@ -121,8 +135,13 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     if values.numel() == 0 or values.size(dim) == 1:
         return values
 
-    if values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr():
+    # A graph cannot tell whether the inputs it replays with share storage, so it always copies the flags.
+    captured = is_captured()
+    if captured or values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr():
         plan.selected = selected = selected.clone()
+    if captured:
+        flags = selected.view((-1,) + (1,) * (values.ndim - 1))
+        return values.copy_(torch.where(flags, values.flip((dim,)), values))
     if values.is_cuda:
         if try_flip(values, selected, dim):
             return values

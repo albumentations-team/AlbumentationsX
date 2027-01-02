@@ -6,11 +6,12 @@ import copy
 import os
 import random
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 
@@ -596,6 +597,7 @@ class InvocationContext:
     lambda_protected_keys: frozenset[object] | None = None
     lambda_direct_keys: set[object] | None = None
     lambda_read_origin: _LambdaCallbackScope | None = None
+    observing: bool = False  # a trace observer is running, so its calls are helper calls
     _activation_token: Token[_InvocationBinding | None] | None = None
 
     def owns(self, node: InvocationOwner) -> bool:
@@ -661,12 +663,12 @@ class InvocationContext:
         if observation.transforms is not None:
             for key, state in observation.transforms.items():
                 if key is not helper.invocation_key:
-                    self._retain_external_state(_ObservationKey(key), state)
+                    self._retain_external_state(ObservationKey(key), state)
         elif (
             observation.first_transform_key is not None and observation.first_transform_key is not helper.invocation_key
         ):
             self._retain_external_state(
-                _ObservationKey(observation.first_transform_key), observation.first_transform_state
+                ObservationKey(observation.first_transform_key), observation.first_transform_state
             )
 
     def _retain_external_state(self, helper: InvocationOwner, source: TransformInvocationState | None) -> None:
@@ -1028,7 +1030,9 @@ def unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding 
 
 
 @dataclass(slots=True)
-class _ObservationKey:
+class ObservationKey:
+    """Stand for a transform by its identity alone, without retaining it."""
+
     invocation_key: object
 
 
@@ -1053,6 +1057,22 @@ def lambda_callback_scope(invocation: InvocationContext) -> _LambdaCallbackScope
     """Select a live target callback only on its own invocation."""
     scope = _LAMBDA_CALLBACK.get()
     return scope if scope is not None and scope.owner is invocation else None
+
+
+@contextmanager
+def helper_scope(invocation: InvocationContext, live: _LambdaCallbackScope | None) -> Generator[_LambdaCallbackScope]:
+    """Yield the scope that collects the helpers of one call: the live Lambda scope, or one lasting for this call."""
+    if live is not None:
+        yield live
+        return
+    scope = _LambdaCallbackScope(invocation, invocation.lambda_read_origin)
+    token = _LAMBDA_CALLBACK.set(scope)
+    try:
+        yield scope
+    finally:
+        scope.owner = None
+        scope.origin = None
+        _LAMBDA_CALLBACK.reset(token)
 
 
 def call_lambda_callback(owner: InvocationContext, fn: Callable[..., Any], value: Any, /, **params: Any) -> Any:
@@ -1109,14 +1129,19 @@ def register_returned_helpers(scope: _LambdaCallbackScope, child: InvocationCont
         owner.lambda_direct_keys.update(keys)
 
 
-def wrap_lambda_observer(observer: Callable[[TraceRecord], None]) -> Callable[[TraceRecord], None]:
-    """Keep calls made during notification from replacing the next callback's completed result."""
+def wrap_observer(observer: Callable[[TraceRecord], None]) -> Callable[[TraceRecord], None]:
+    """Run calls made during notification as helper calls that keep the next callback's completed result."""
 
+    # The active invocation is read at notification time: a closure over it would be a cycle through the trace.
     def notify(record: TraceRecord) -> None:
+        invocation = cast("InvocationContext", get_current_invocation())
         token = _LAST_COMPLETED_OBSERVATION.set(None)
+        outer = invocation.observing
+        invocation.observing = True
         try:
             observer(record)
         finally:
+            invocation.observing = outer
             _LAST_COMPLETED_OBSERVATION.reset(token)
 
     return notify

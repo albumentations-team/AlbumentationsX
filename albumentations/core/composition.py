@@ -39,15 +39,17 @@ from .invocation import (
     ComposeInvocationState,
     InvocationContext,
     InvocationRngOwner,
+    ObservationKey,
     _LambdaCallbackScope,
     bind_invocation,
     bind_lambda_call,
     clear_completed_observation,
     get_current_invocation,
+    helper_scope,
     lambda_callback_scope,
     register_returned_helpers,
     unbind_invocation,
-    wrap_lambda_observer,
+    wrap_observer,
 )
 from .keypoints_utils import KeypointParams, KeypointsProcessor
 from .label_manager import LabelReplayState, restore_label_array
@@ -946,7 +948,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         context.graph_keys = self._graph_keys
 
         if context.collect_applied:
-            context.lambda_protected_keys = self._lambda_graph_keys
+            context.lambda_protected_keys = self._graph_keys
         return context
 
     def _call_direct_container(
@@ -954,22 +956,33 @@ class BaseCompose(InvocationRngOwner, Serializable):
     ) -> dict[str, Any]:
         """Open a standalone selector call from user code or reuse a live non-callback owner."""
         parent = get_current_invocation()
-        scope = lambda_callback_scope(parent) if parent is not None and parent.lambda_callback_active else None
-        if parent is not None and scope is None and parent.owns(self):
-            self._validate_vector_fields_for_invocation(data, parent)
-            return self.apply_in_invocation(parent, *args, force_apply=force_apply, **data)
-        child = self._new_invocation_context()
-        if parent is not None:
-            child.prepare_lambda_call(parent)
-        try:
+        if parent is None:
+            child = self._new_invocation_context()
             with child:
                 self._validate_vector_fields_for_invocation(data, child)
                 return self.apply_in_invocation(child, *args, force_apply=force_apply, **data)
-        finally:
-            if parent is not None:
+        scope = lambda_callback_scope(parent) if parent.lambda_callback_active else None
+        if scope is None and not parent.observing and parent.owns(self):
+            self._validate_vector_fields_for_invocation(data, parent)
+            return self.apply_in_invocation(parent, *args, force_apply=force_apply, **data)
+        with helper_scope(parent, scope) as collecting:
+            # A helper container records its leaves, so the caller reads them the same way on every route.
+            child = self._new_invocation_context(collect_applied=True)
+            child.prepare_lambda_call(parent)
+            completed = False
+            try:
+                with child:
+                    self._validate_vector_fields_for_invocation(data, child)
+                    result = self.apply_in_invocation(child, *args, force_apply=force_apply, **data)
+                completed = True
+                return result
+            finally:
                 child.finish_lambda_call()
-            if scope is not None:
-                register_returned_helpers(scope, child)
+                owner = collecting.read_owner(parent)
+                for key in self._graph_keys:
+                    owner.register_lambda_helper(ObservationKey(key))
+                owner.record_lambda_result(self, completed=completed)
+                register_returned_helpers(collecting, child)
 
     def _validate_vector_fields_for_invocation(
         self,
@@ -2406,8 +2419,8 @@ class Compose(BaseCompose, HubMixin):
         context.has_tensor_inputs = tensor_boundary_state.has_tensor_inputs
         context.vector_fields_validated = True
         context.trace_session = trace
-        if trace is not None and self._lambda_graph_keys is not None and trace.context.observer is not None:
-            trace.context.observer = wrap_lambda_observer(trace.context.observer)
+        if trace is not None and trace.context.observer is not None:
+            trace.context.observer = wrap_observer(trace.context.observer)
         if self._instance_binding and "bboxes" in self._instance_binding:
             context.compose_state(self).annotation_policy = self
         elif self._instance_binding and "keypoints" in self._instance_binding:

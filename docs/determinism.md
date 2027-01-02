@@ -107,7 +107,8 @@ without activation can leave its last direct result available. An inner pipeline
 to an HW input always activates and completes its own invocation.
 
 A synchronous trace observer between two Lambdas reads the active root. Its own direct transform calls
-use those transforms' streams, so observing a call does not change its output. If the first Lambda calls a flip and the observer calls a separate pipeline or
+use those transforms' own streams, including a transform that is also part of the graph, so observing a call does
+not change its output. If the first Lambda calls a flip and the observer calls a separate pipeline or
 catches a rejected trace, the second Lambda can still read the flip's result. The observer restores the
 completed result when it returns. Doing the same work inside the first Lambda can clear that result.
 

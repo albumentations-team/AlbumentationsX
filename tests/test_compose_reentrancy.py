@@ -1670,10 +1670,76 @@ def test_user_code_draws_do_not_depend_on_the_route(
     assert _route_decisions(build(), route) == expected
 
 
-@pytest.mark.parametrize("route", ["plain", "save", "trace"])
-def test_custom_apply_reads_its_helper_params_on_every_route(route: str) -> None:
-    node = _custom_with_helper(lambda: A.RandomBrightnessContrast(p=1))
-    _route_decisions(node, route)
+class _ReadsNestedLeaf(A.ImageOnlyTransform):
+    def __init__(self, helper: Any, leaf: Any) -> None:
+        super().__init__(p=1)
+        self.helper = helper
+        self.leaf = leaf
+        self.seen: list[float | None] = []
 
-    assert len(node.seen_params) == 8
-    assert all("alpha" in params["params"] for params in node.seen_params)
+    def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+        result = self.helper(image=img)["image"]
+        self.seen.append(self.leaf.params.get("params", {}).get("alpha"))
+        return result
+
+
+def _sampled_alphas(wrap: Callable[[Any], Any], route: str) -> list[float | None]:
+    leaf = A.RandomBrightnessContrast(p=1)
+    leaf.set_random_seed(313)
+    helper = wrap(leaf)
+    if helper is not leaf:
+        helper.set_random_seed(271)
+    node = _ReadsNestedLeaf(helper, leaf)
+    _route_decisions(node, route)
+    return node.seen
+
+
+@pytest.mark.parametrize("route", ["plain", "save", "trace"])
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda leaf: leaf,
+        lambda leaf: A.OneOf([leaf], p=1),
+        lambda leaf: A.Sequential([leaf], p=1),
+        _CallsHelper,
+    ],
+    ids=["leaf", "one-of", "sequential", "nested-custom"],
+)
+def test_custom_apply_reads_current_helper_params_on_every_route(wrap: Callable[[Any], Any], route: str) -> None:
+    alphas = _sampled_alphas(wrap, route)
+
+    assert None not in alphas
+    assert len(set(alphas)) == 8
+    assert alphas == _sampled_alphas(wrap, "plain")
+
+
+def test_helper_call_keeps_the_record_of_a_shared_graph_node() -> None:
+    image = np.zeros((5, 7, 1), dtype=np.uint8)
+    shared = A.HorizontalFlip(p=1)
+
+    class _CallsShared(A.ImageOnlyTransform):
+        def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+            A.Compose([A.NoOp(p=1)])(image=img)
+            helper(image=img[:2, :3])
+            return img
+
+    helper = A.Sequential([shared], p=1)
+    A.Compose([shared, _CallsShared(p=1)], seed=137).run_with_trace(image=image)
+
+    assert shared.invocation_key is not helper.invocation_key
+    assert shared.params["params"]["shape"] == image.shape
+
+
+def test_observer_calling_a_graph_node_does_not_change_the_output() -> None:
+    image = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+    flip = A.HorizontalFlip(p=0.25)
+    pipeline = A.Compose([A.NoOp(p=1), flip], seed=137)
+    reference = A.Compose([A.NoOp(p=1), A.HorizontalFlip(p=0.25)], seed=137)
+
+    def observe(record: A.TraceRecord) -> None:
+        if record.node_path == (0,):
+            flip(image=image)
+
+    for _ in range(8):
+        traced = pipeline.run_with_trace(image=image, options=A.TraceOptions(observer=observe)).data["image"]
+        np.testing.assert_array_equal(traced, reference(image=image)["image"])

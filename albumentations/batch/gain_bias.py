@@ -382,14 +382,14 @@ def _portable(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> t
     return output
 
 
-def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool, compiling: bool) -> torch.Tensor:
     if values.dtype != torch.uint8:
         values = _primal(values)
     controls = _primal(controls)
     if values.numel() == 0:
         return values.clone()
     # torch.compile cannot trace the negative-bit queries of the float32 route.
-    if is_transformed() or torch.compiler.is_compiling():
+    if compiling or is_transformed():
         return _apply_out_of_place(values, controls, shift=shift)
     return _portable(values, controls, shift=shift)
 
@@ -397,11 +397,12 @@ def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool)
 def _apply_gain_bias(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
     _validate(values, controls, shift=shift)
     # torch.compile cannot trace the inference mode query, so a compiled call always leaves the mode.
-    if torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
+    compiling = torch.compiler.is_compiling()
+    if compiling or torch.is_inference_mode_enabled():
         # A later training step must be able to save the result for backward.
         with torch.inference_mode(False):
-            return _apply_primals(values, controls, shift=shift)
-    return _apply_primals(values, controls, shift=shift)
+            return _apply_primals(values, controls, shift=shift, compiling=compiling)
+    return _apply_primals(values, controls, shift=shift, compiling=compiling)
 
 
 def apply_rgb_shift(values: torch.Tensor, plan: RGBShiftPlan) -> torch.Tensor:

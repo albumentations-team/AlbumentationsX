@@ -921,6 +921,7 @@ def _warp_vector_field_plane_2d(
 
     (map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy), determinant, stable = _inverse_map.pull_jacobian(map_x, map_y)
     supported &= stable
+    del stable  # Release the map-sized mask before allocating transformed components.
 
     source_x, source_y = sampled[..., 0], sampled[..., 1]
     if semantics in {"gradient", "gradient3d", "normal", "normal3d"}:

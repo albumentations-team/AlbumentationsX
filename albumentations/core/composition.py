@@ -40,11 +40,13 @@ from .invocation import (
     InvocationContext,
     InvocationRngOwner,
     _LambdaCallbackScope,
+    bind_invocation,
     bind_lambda_call,
     clear_completed_observation,
     get_current_invocation,
     lambda_callback_scope,
     register_returned_helpers,
+    unbind_invocation,
     wrap_lambda_observer,
 )
 from .keypoints_utils import KeypointParams, KeypointsProcessor
@@ -460,7 +462,14 @@ class BaseCompose(InvocationRngOwner, Serializable):
         dispatch metadata, never call-local state or serialized random streams.
         """
         self._compiled_children = tuple(self._compile_child(transform) for transform in self.transforms)
+        self._graph_keys = self._configured_graph_keys()
         self._lambda_graph_keys = self._configured_keys_for_lambda()
+        self._runs_user_code: bool = any(
+            transform._runs_user_code  # noqa: SLF001 - compiled container metadata
+            if isinstance(transform, BaseCompose)
+            else not type(transform).__module__.startswith("albumentations.")
+            for transform in self.transforms
+        )
         self._adds_instances: bool = any(
             transform._adds_instances  # noqa: SLF001 - compiled graph metadata
             for transform in self.transforms
@@ -488,6 +497,15 @@ class BaseCompose(InvocationRngOwner, Serializable):
         self._unactivated_compiled_graph = getattr(self, "_frame_binding", None) is None and all(
             self._node_supports_unactivated_invocation(transform) for transform in self.transforms
         )
+
+    def _configured_graph_keys(self) -> frozenset[object]:
+        """Collect the identities of everything below this node."""
+        keys: set[object] = set()
+        for node in self.transforms:
+            keys.add(node.invocation_key)
+            if isinstance(node, BaseCompose):
+                keys.update(node._graph_keys)  # noqa: SLF001 - compiled graph metadata
+        return frozenset(keys)
 
     def _configured_keys_for_lambda(self) -> frozenset[object] | None:
         """Protect configured occurrences of any leaf that a callback might also call directly."""
@@ -925,6 +943,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
             invocation_seed=invocation_seed,
             prime_py_random=prime_py_random,
         )
+        context.graph_keys = self._graph_keys
 
         if context.collect_applied:
             context.lambda_protected_keys = self._lambda_graph_keys
@@ -936,7 +955,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """Open a standalone selector call from user code or reuse a live non-callback owner."""
         parent = get_current_invocation()
         scope = lambda_callback_scope(parent) if parent is not None and parent.lambda_callback_active else None
-        if parent is not None and scope is None:
+        if parent is not None and scope is None and parent.owns(self):
             self._validate_vector_fields_for_invocation(data, parent)
             return self.apply_in_invocation(parent, *args, force_apply=force_apply, **data)
         child = self._new_invocation_context()
@@ -947,8 +966,9 @@ class BaseCompose(InvocationRngOwner, Serializable):
                 self._validate_vector_fields_for_invocation(data, child)
                 return self.apply_in_invocation(child, *args, force_apply=force_apply, **data)
         finally:
-            if scope is not None:
+            if parent is not None:
                 child.finish_lambda_call()
+            if scope is not None:
                 register_returned_helpers(scope, child)
 
     def _validate_vector_fields_for_invocation(
@@ -1857,6 +1877,8 @@ class BaseCompose(InvocationRngOwner, Serializable):
         state = self._get_invocation_pickle_state()
         state.pop("_compiled_children", None)
         state.pop("_lambda_graph_keys", None)
+        state.pop("_graph_keys", None)
+        state.pop("_runs_user_code", None)
         state.pop("_unactivated_basic_children", None)
         state.pop("_unactivated_compiled_graph", None)
         return state
@@ -2368,7 +2390,12 @@ class Compose(BaseCompose, HubMixin):
             context.vector_fields_validated = True
             if not self._should_apply_in_context(context, force_apply=force_apply):
                 return data
-            return self._apply_unactivated_compiled_transforms(data, context)
+            run = (
+                self._apply_unactivated_user_code
+                if self._runs_user_code
+                else self._apply_unactivated_compiled_transforms
+            )
+            return run(data, context)
 
         context = self._new_invocation_context(
             collect_applied=True if trace is not None else None,
@@ -2483,6 +2510,20 @@ class Compose(BaseCompose, HubMixin):
                 data = transform.apply_in_invocation(invocation, force_apply=False, **data)
             return data
         return self._apply_unactivated_children(self, data, invocation)
+
+    def _apply_unactivated_user_code(
+        self,
+        data: dict[str, Any],
+        context: InvocationContext,
+    ) -> dict[str, Any]:
+        """Bind the invocation so that user code reads the pipeline's stream through `self.py_random`. Nothing is
+        observed on this route, so it skips the publication that `with context` performs.
+        """
+        token = bind_invocation(context)
+        try:
+            return self._apply_unactivated_compiled_transforms(data, context)
+        finally:
+            unbind_invocation(context, token)
 
     def _should_apply_in_context(self, context: InvocationContext, *, force_apply: bool) -> bool:
         """Evaluates root probability against the call-local Python stream, so concurrent calls never read a configured

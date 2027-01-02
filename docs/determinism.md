@@ -8,6 +8,10 @@ These guarantees assume the same configured graph, input values and target metad
 platform, and supported execution path. Custom transforms and callbacks must obey the same sampling contract.
 For callbacks that call other transforms directly, also [match each helper's state](#calling-a-transform-from-lambda).
 
+Transforms and containers that are part of the graph draw from the pipeline's streams, including `self.py_random` and
+`self.random_generator` inside a custom transform. Any other object, such as a transform that a custom method or a
+callback holds and calls, draws from its own streams. Plain, traced and parameter-saving calls follow the same rule.
+
 ## Repeat an ordered sequence
 
 `Compose(seed=137)` owns its Python and NumPy random sources. Global `random.seed()` and `np.random.seed()` do not
@@ -103,7 +107,7 @@ without activation can leave its last direct result available. An inner pipeline
 to an HW input always activates and completes its own invocation.
 
 A synchronous trace observer between two Lambdas reads the active root. Its own direct transform calls
-still use that root's stream. If the first Lambda calls a flip and the observer calls a separate pipeline or
+use those transforms' streams, so observing a call does not change its output. If the first Lambda calls a flip and the observer calls a separate pipeline or
 catches a rejected trace, the second Lambda can still read the flip's result. The observer restores the
 completed result when it returns. Doing the same work inside the first Lambda can clear that result.
 

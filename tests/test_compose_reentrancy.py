@@ -526,9 +526,10 @@ def test_expired_invocation_nested_root(inner_error: bool) -> None:
     graph = A.Compose([A.NoOp(p=1), A.HorizontalFlip(p=0.5)])
     inner = A.Compose([A.NoOp(p=1)])
     helper = A.HorizontalFlip(p=0.5)
+    helper.set_random_seed(271)
+    helper_expected = image[:, ::-1] if random.Random(271).random() < 0.5 else image
     oracle = random.Random(137)
-    helper_expected = image[:, ::-1] if oracle.random() < 0.5 else image
-    after_helper = oracle.getstate()
+    before_graph_draw = oracle.getstate()
     graph_expected = image[:, ::-1] if oracle.random() < 0.5 else image
     outer_copies: list[Context] = []
     inner_copies: list[Context] = []
@@ -557,7 +558,7 @@ def test_expired_invocation_nested_root(inner_error: bool) -> None:
         assert outer_copies[0].run(invocation_module.get_current_invocation) is outer
         assert inner_copies[0].run(invocation_module.get_current_invocation) is None
         assert_contract_values_equal(helper(image=image)["image"], helper_expected)
-        assert outer.py_random.getstate() == after_helper
+        assert outer.py_random.getstate() == before_graph_draw
 
     result = graph.run_with_trace(image=image, invocation_seed=137, options=A.TraceOptions(observer=observe))
     assert_contract_values_equal(result.data["image"], graph_expected)
@@ -1085,17 +1086,17 @@ def test_lambda_callback_public_trace_ownership(mode: int, caught: bool) -> None
         return value
 
     root = A.Compose([A.Lambda(image=outer, p=1)], seed=137, save_applied_params=mode >= 2)
-    first, second, observed = random.Random(271), random.Random(313), random.Random(137)
+    first, second, third = random.Random(271), random.Random(313), random.Random(911)
     for _ in range(2):
         _lambda_result(root, mode, image)
-        for stream, decision in zip((first, second, observed, first), decisions, strict=True):
+        for stream, decision in zip((first, second, third, first), decisions, strict=True):
             np.testing.assert_array_equal(decision, image[:, ::-1] if stream.random() < 0.25 else image)
         decisions.clear()
         assert invocation_module.get_current_invocation() is None
         assert outside.py_random.getstate() == first.getstate()
         assert inside.py_random.getstate() == second.getstate()
-        assert child.py_random.getstate() == observed.getstate()
-        assert probe.py_random.getstate() == random.Random(911).getstate()
+        assert child.py_random.getstate() == random.Random(137).getstate()
+        assert probe.py_random.getstate() == third.getstate()
         assert root.py_random.getstate() == random.Random(137).getstate()
 
 
@@ -1105,6 +1106,8 @@ def test_lambda_callback_live_observer_after_exit(copied: bool, container: bool)
     image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
     helper = A.Sequential([A.HorizontalFlip(p=1)], p=0.25) if container else A.HorizontalFlip(p=0.25)
     helper.set_random_seed(271)
+    stream = random.Random(271)
+    expected = image[:, ::-1] if stream.random() < 0.25 else image
     seen = []
     contexts = []
 
@@ -1116,15 +1119,13 @@ def test_lambda_callback_live_observer_after_exit(copied: bool, container: bool)
         if event.node_path == (0,) and not seen:
             seen.append(True)
             result = contexts[0].run(helper, image=image) if copied else helper(image=image)
-            np.testing.assert_array_equal(result["image"], image[:, ::-1])
+            np.testing.assert_array_equal(result["image"], expected)
 
     root = A.Compose([A.Lambda(image=callback, p=1)], seed=137)
     root.run_with_trace(image=image, options=A.TraceOptions(observer=observe))
     assert seen == [True]
-    stream = random.Random(137)
-    stream.random()
-    assert root.py_random.getstate() == stream.getstate()
-    assert helper.py_random.getstate() == random.Random(271).getstate()
+    assert root.py_random.getstate() == random.Random(137).getstate()
+    assert helper.py_random.getstate() == stream.getstate()
 
 
 def test_lambda_callback_overlapping_callers() -> None:
@@ -1591,3 +1592,88 @@ def test_lambda_callback_readback_shared_identity(position: str, restore: bool, 
         assert _flip_shape(flip) == (None if position == "skipped" else image.shape)
         if position == "external":
             assert _flip_shape(callback.flip) == (2, 3, 1)
+
+
+class _CallsHelper(A.ImageOnlyTransform):
+    def __init__(self, helper: Any, p: float = 1.0) -> None:
+        super().__init__(p=p)
+        self.helper = helper
+        self.seen_params: list[dict[str, Any]] = []
+
+    def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+        result = self.helper(image=img)["image"]
+        self.seen_params.append(getattr(self.helper, "params", {}))
+        return result
+
+
+class _DrawsFromOwnStream(A.ImageOnlyTransform):
+    def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+        return img[:, ::-1].copy() if self.py_random.random() < 0.5 else img
+
+
+def _helper_leaf() -> Any:
+    return A.HorizontalFlip(p=0.25)
+
+
+def _helper_selector() -> Any:
+    return A.OneOf([A.HorizontalFlip(p=1)], p=0.25)
+
+
+def _lambda_reading_helper_stream() -> Any:
+    helper = A.NoOp()
+    helper.set_random_seed(271)
+
+    def callback(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return value[:, ::-1].copy() if helper.py_random.random() < 0.25 else value
+
+    return A.Lambda(image=callback, p=1)
+
+
+def _custom_with_helper(factory: Callable[[], Any]) -> Any:
+    helper = factory()
+    helper.set_random_seed(271)
+    return _CallsHelper(helper)
+
+
+def _route_decisions(node: Any, route: str) -> list[bool]:
+    image = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+    pipeline = A.Compose([node], seed=137, save_applied_params=route == "save")
+    decisions = []
+    for _ in range(8):
+        data = pipeline.run_with_trace(image=image).data if route == "trace" else pipeline(image=image)
+        decisions.append(not np.array_equal(data["image"], image))
+    return decisions
+
+
+@pytest.mark.parametrize("route", ["plain", "save", "trace"])
+@pytest.mark.parametrize(
+    ("build", "seed", "probability"),
+    [
+        (lambda: _custom_with_helper(_helper_leaf), 271, 0.25),
+        (lambda: _custom_with_helper(_helper_selector), 271, 0.25),
+        (_lambda_reading_helper_stream, 271, 0.25),
+        (lambda: _DrawsFromOwnStream(p=1), 137, 0.5),
+        (lambda: A.OneOf([_DrawsFromOwnStream(p=1)], p=1), None, 0.5),
+    ],
+    ids=["helper-leaf", "helper-selector", "lambda-helper-stream", "own-stream", "nested-own-stream"],
+)
+def test_user_code_draws_do_not_depend_on_the_route(
+    build: Callable[[], Any], seed: int | None, probability: float, route: str
+) -> None:
+    """A node draws from the pipeline's stream and any other object from its own, traced or not."""
+    if seed is None:
+        expected = _route_decisions(build(), "plain")
+    else:
+        stream = random.Random(seed)
+        expected = [stream.random() < probability for _ in range(8)]
+
+    assert _route_decisions(build(), route) == expected
+
+
+@pytest.mark.parametrize("route", ["plain", "save", "trace"])
+def test_custom_apply_reads_its_helper_params_on_every_route(route: str) -> None:
+    node = _custom_with_helper(lambda: A.RandomBrightnessContrast(p=1))
+    _route_decisions(node, route)
+
+    assert len(node.seen_params) == 8
+    assert all("alpha" in params["params"] for params in node.seen_params)

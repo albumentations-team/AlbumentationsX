@@ -119,6 +119,8 @@ class InvocationRngOwner:
     active generator on the configured object.
     """
 
+    invocation_key: object  # set by every concrete owner
+
     def _initialize_invocation_rng(self, seed: int | None) -> None:
         """Initialize an owner's seed fields and lock during construction so concurrent first calls cannot race and
         sampling state stays outside the configured graph.
@@ -182,7 +184,7 @@ class InvocationRngOwner:
         without sharing active call state.
         """
         invocation = get_current_invocation()
-        if invocation is not None:
+        if invocation is not None and invocation.owns(self):
             return invocation.random_generator
         self._use_configured_random_sources()
         return self._configured_random_generator
@@ -200,7 +202,7 @@ class InvocationRngOwner:
         without sharing active call state.
         """
         invocation = get_current_invocation()
-        if invocation is not None:
+        if invocation is not None and invocation.owns(self):
             return invocation.py_random
         self._use_configured_random_sources()
         return self._configured_py_random
@@ -563,6 +565,7 @@ class InvocationContext:
     random_stream_reserver: Callable[[], _ReservedRandomStreams] | None = None
     collect_applied: bool = False
     root_key: object | None = None
+    graph_keys: frozenset[object] | None = None  # every node below a container root
     has_tensor_inputs: bool | None = None
     vector_fields_validated: bool = False
     frame_state: FrameBinding | None = None
@@ -594,6 +597,11 @@ class InvocationContext:
     lambda_direct_keys: set[object] | None = None
     lambda_read_origin: _LambdaCallbackScope | None = None
     _activation_token: Token[_InvocationBinding | None] | None = None
+
+    def owns(self, node: InvocationOwner) -> bool:
+        """Tell configured nodes of this call from helpers that user code holds. Only nodes use the call's streams."""
+        key = node.invocation_key
+        return key is self.root_key or (self.graph_keys is not None and key in self.graph_keys)
 
     def prepare_lambda_call(self, parent: InvocationContext) -> None:
         """Borrow the row schema even for an image-only intermediary that can forward captured rows."""
@@ -633,7 +641,9 @@ class InvocationContext:
         """Look up a direct call in the current completed observation and other keys on the read owner."""
         scope = lambda_callback_scope(self)
         owner = self if scope is None else scope.read_owner(self)
-        if scope is not None and owner.lambda_direct_keys and helper.invocation_key in owner.lambda_direct_keys:
+        entered = owner.lambda_direct_keys is not None and helper.invocation_key in owner.lambda_direct_keys
+        # An observing owner keeps its own record of the helper, so only a plain call reads the completed result.
+        if entered and (scope is not None or not owner.collect_applied):
             return get_completed_transform_state(helper)
         return owner.get_transform_state(helper) if owner.collect_applied else None
 
@@ -931,7 +941,7 @@ class InvocationContext:
         """Publishes this call-local context for dynamic transform access and saves its reset token, keeping configured
         graph nodes free of active execution data.
         """
-        self._activation_token = _bind_invocation(self)
+        self._activation_token = bind_invocation(self)
 
     def __exit__(
         self,
@@ -952,7 +962,7 @@ class InvocationContext:
             if token is None:
                 msg = "invocation context manager exited before entering"
                 raise RuntimeError(msg)
-            _unbind_invocation(self, token)
+            unbind_invocation(self, token)
             self._activation_token = None
 
 
@@ -1004,12 +1014,12 @@ _LAST_COMPLETED_OBSERVATION: ContextVar[InvocationObservation | None] = ContextV
 )
 
 
-def _bind_invocation(owner: InvocationContext) -> Token[_InvocationBinding | None]:
+def bind_invocation(owner: InvocationContext) -> Token[_InvocationBinding | None]:
     """Give each active call a binding shared with copies of its Python context."""
     return _CURRENT_INVOCATION.set(_InvocationBinding(owner))
 
 
-def _unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding | None]) -> None:
+def unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding | None]) -> None:
     """Restore the caller and expire the binding independently of observation publication."""
     binding = _CURRENT_INVOCATION.get()
     _CURRENT_INVOCATION.reset(token)
@@ -1069,12 +1079,12 @@ class _LambdaBinding:
     token: Token[_InvocationBinding | None] = field(init=False)
 
     def __enter__(self) -> None:
-        self.token = _bind_invocation(self.child)
+        self.token = bind_invocation(self.child)
         self.child.lambda_read_origin = self.origin
 
     def __exit__(self, *exc_info: object) -> None:
         self.child.lambda_read_origin = None
-        _unbind_invocation(self.child, self.token)
+        unbind_invocation(self.child, self.token)
 
 
 def bind_lambda_call(child: InvocationContext, origin: _LambdaCallbackScope | None) -> _LambdaBinding:

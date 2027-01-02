@@ -639,7 +639,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if invocation is None:
             state = get_completed_transform_state(self)
             return {} if state is None or state.params is None else state.params
-        if invocation.lambda_callback_active:
+        if invocation.lambda_callback_active or not invocation.owns(self):
             state = invocation.callback_transform_state(self)
         elif invocation.collect_applied:
             state = invocation.get_transform_state(self)
@@ -672,7 +672,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if invocation is None:
             state = get_completed_transform_state(self)
             return {} if state is None or state.applied_config is None else state.applied_config
-        if invocation.lambda_callback_active:
+        if invocation.lambda_callback_active or not invocation.owns(self):
             state = invocation.callback_transform_state(self)
         elif invocation.collect_applied:
             state = invocation.get_transform_state(self)
@@ -684,7 +684,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         """Creates a call-local observing context for direct execution, exposing parameters without storing sampled
         values or generators on the transform instance.
         """
-        context = super()._create_invocation_context(collect_applied=True)
+        context = super()._create_invocation_context(collect_applied=True, root_key=self.invocation_key)
         if self._is_lambda:
             context.lambda_protected_keys = frozenset((self.invocation_key,))
         return context
@@ -771,15 +771,20 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             context.vector_fields_validated = not skip_for_vector_fields
             with context:
                 return self.apply_in_invocation(context, *args, force_apply=force_apply, **kwargs)
-        if invocation.lambda_callback_active and (scope := lambda_callback_scope(invocation)) is not None:
-            return self._call_from_lambda(invocation, scope, force_apply, kwargs)
+        scope = lambda_callback_scope(invocation) if invocation.lambda_callback_active else None
+        if scope is not None or not invocation.owns(self):
+            return self._call_as_helper(invocation, scope, force_apply, kwargs)
         if not invocation.vector_fields_validated and not self.should_skip_for_vector_fields(kwargs):
             self._validate_vector_field_inputs(kwargs)
             invocation.vector_fields_validated = True
         return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **kwargs)
 
-    def _call_from_lambda(
-        self, parent: InvocationContext, scope: _LambdaCallbackScope, force_apply: bool, data: dict[str, Any]
+    def _call_as_helper(
+        self,
+        parent: InvocationContext,
+        scope: _LambdaCallbackScope | None,
+        force_apply: bool,
+        data: dict[str, Any],
     ) -> Any:
         """Give a public helper its standalone draws, validation and publication sequence."""
         direct = self.can_apply_without_invocation(force_apply=force_apply)
@@ -789,11 +794,11 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         child = self._new_invocation_context()
         child.vector_fields_validated = not skip
         child.prepare_lambda_call(parent)
-        owner = scope.read_owner(parent)
+        owner = parent if scope is None else scope.read_owner(parent)
         owner.register_lambda_helper(self)
         try:
             if direct:
-                with bind_lambda_call(child, scope.origin or scope):
+                with bind_lambda_call(child, None if scope is None else scope.origin or scope):
                     result = self.apply_in_invocation(child, force_apply=force_apply, **data)
                 publish_completed_transform_state(self, child.transform_state(self))
             else:
@@ -804,7 +809,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
                     owner.record_lambda_result(self, completed=False)
                     raise
                 finally:
-                    if child.lambda_direct_keys:
+                    if child.lambda_direct_keys and scope is not None:
                         register_returned_helpers(scope, child)
             owner.record_lambda_result(self, completed=True)
             return result

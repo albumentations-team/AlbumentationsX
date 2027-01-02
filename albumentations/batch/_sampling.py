@@ -6,6 +6,8 @@ from functools import wraps
 from threading import Lock, local
 from typing import TYPE_CHECKING, TypeVar, TypeVarTuple
 
+import torch
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -41,3 +43,18 @@ def _cuda_sampling(draw: Callable[[*_Args], _Result]) -> Callable[[*_Args], _Res
         return result
 
     return guarded
+
+
+def _is_cuda_generator(generator: torch.Generator) -> bool:
+    return isinstance(generator, torch.Generator) and generator.device.type == "cuda"
+
+
+@_cuda_sampling
+def _cuda_rand(size: tuple[int, ...], device: torch.device, generator: torch.Generator) -> torch.Tensor:
+    return torch.rand(size, generator=generator, device=device, dtype=torch.float32)
+
+
+def _sample_uniform(size: tuple[int, ...], device: torch.device, generator: torch.Generator) -> torch.Tensor:
+    if _is_cuda_generator(generator):
+        return _cuda_rand(size, device, generator)
+    return torch.rand(size, generator=generator, device=device, dtype=torch.float32)

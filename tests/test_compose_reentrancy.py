@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import pickle
 import random
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
@@ -1020,3 +1022,572 @@ def test_compose_uses_a_fresh_label_processor_session_per_call() -> None:
     assert first_result["labels"] == ["cat"]
     assert second_result["labels"] == ["dog"]
     assert compose._configured_processors["bboxes"].label_manager.metadata == {}
+
+
+def _flip_shape(flip: A.BasicTransform) -> tuple[int, ...] | None:
+    params = flip.get_applied_params()
+    config = flip.get_applied_config()
+    assert params == flip.params and config == flip.applied_config
+    assert bool(params) == bool(config)
+    if params:
+        assert config["p"] == flip.p
+        return params["params"]["shape"]
+    return None
+
+
+def _lambda_result(root: A.Compose, mode: int, image: np.ndarray) -> dict[str, Any]:
+    if mode % 2:
+        return root.run_with_trace(image=image).data
+    return root(image=image)
+
+
+@pytest.mark.parametrize("mode", range(4))
+@pytest.mark.parametrize("caught", [False, True])
+def test_lambda_callback_public_trace_ownership(mode: int, caught: bool) -> None:
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    outside, inside, probe = (A.HorizontalFlip(p=0.25) for _ in range(3))
+    outside.set_random_seed(271)
+    inside.set_random_seed(313)
+    probe.set_random_seed(911)
+    sentinel = ArithmeticError("inner")
+    decisions = []
+    owners = []
+
+    def inner(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        owners.append(invocation_module.get_current_invocation())
+        decisions.append(inside(image=value)["image"])
+        return value
+
+    child = A.Compose([A.Lambda(image=inner, p=1)], seed=137)
+
+    def observer(rec: A.TraceRecord) -> None:
+        if rec.node_path == (0,):
+            assert invocation_module.get_current_invocation() is owners[-1]
+            decisions.append(probe(image=image)["image"])
+            if caught:
+                raise sentinel
+
+    def outer(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        before = invocation_module.get_current_invocation()
+        assert (before is None) == (mode == 0)
+        decisions.append(outside(image=value)["image"])
+        assert invocation_module.get_current_invocation() is before
+        options = A.TraceOptions(observer=observer)
+        if caught:
+            with pytest.raises(ArithmeticError) as error:
+                child.run_with_trace(image=value, options=options)
+            assert error.value is sentinel
+        else:
+            child.run_with_trace(image=value, options=options)
+        assert owners[-1] is not None and owners[-1] is not before
+        assert invocation_module.get_current_invocation() is before
+        decisions.append(outside(image=value)["image"])
+        return value
+
+    root = A.Compose([A.Lambda(image=outer, p=1)], seed=137, save_applied_params=mode >= 2)
+    first, second, observed = random.Random(271), random.Random(313), random.Random(137)
+    for _ in range(2):
+        _lambda_result(root, mode, image)
+        for stream, decision in zip((first, second, observed, first), decisions, strict=True):
+            np.testing.assert_array_equal(decision, image[:, ::-1] if stream.random() < 0.25 else image)
+        decisions.clear()
+        assert invocation_module.get_current_invocation() is None
+        assert outside.py_random.getstate() == first.getstate()
+        assert inside.py_random.getstate() == second.getstate()
+        assert child.py_random.getstate() == observed.getstate()
+        assert probe.py_random.getstate() == random.Random(911).getstate()
+        assert root.py_random.getstate() == random.Random(137).getstate()
+
+
+@pytest.mark.parametrize("copied", [False, True])
+@pytest.mark.parametrize("container", [False, True])
+def test_lambda_callback_live_observer_after_exit(copied: bool, container: bool) -> None:
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    helper = A.Sequential([A.HorizontalFlip(p=1)], p=0.25) if container else A.HorizontalFlip(p=0.25)
+    helper.set_random_seed(271)
+    seen = []
+    contexts = []
+
+    def callback(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        contexts.append(copy_context())
+        return value
+
+    def observe(event: A.TraceRecord) -> None:
+        if event.node_path == (0,) and not seen:
+            seen.append(True)
+            result = contexts[0].run(helper, image=image) if copied else helper(image=image)
+            np.testing.assert_array_equal(result["image"], image[:, ::-1])
+
+    root = A.Compose([A.Lambda(image=callback, p=1)], seed=137)
+    root.run_with_trace(image=image, options=A.TraceOptions(observer=observe))
+    assert seen == [True]
+    stream = random.Random(137)
+    stream.random()
+    assert root.py_random.getstate() == stream.getstate()
+    assert helper.py_random.getstate() == random.Random(271).getstate()
+
+
+def test_lambda_callback_overlapping_callers() -> None:
+    local = threading.local()
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    barrier = threading.Barrier(2)
+
+    def callback(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        owner = invocation_module.get_current_invocation()
+        assert owner is not None
+        barrier.wait(timeout=5)
+        result = local.helper(image=value)
+        barrier.wait(timeout=5)
+        assert invocation_module.get_current_invocation() is owner
+        return result["image"]
+
+    root = A.Compose([A.Lambda(image=callback, p=1)], seed=137, save_applied_params=True)
+
+    def run(seed: int, invocation_seed: int) -> None:
+        local.helper = A.HorizontalFlip(p=0.25)
+        peer = A.HorizontalFlip(p=0.25)
+        local.helper.set_random_seed(seed)
+        peer.set_random_seed(seed)
+        reference = A.Compose([A.Lambda(p=1)], seed=137, save_applied_params=True)
+        try:
+            for _ in range(2):
+                actual = root.run_with_trace(image=image, invocation_seed=invocation_seed).data
+                assert invocation_module.get_current_invocation() is None
+                shape = _flip_shape(local.helper)
+                expected = peer(image=image)["image"]
+                np.testing.assert_array_equal(actual["image"], expected)
+                assert shape == _flip_shape(peer)
+                assert (
+                    actual["applied_transforms"]
+                    == reference(image=image, invocation_seed=invocation_seed)["applied_transforms"]
+                )
+            np.testing.assert_array_equal(local.helper(image=image)["image"], peer(image=image)["image"])
+        except BaseException:
+            barrier.abort()
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one = _submit(pool, lambda: run(271, 137))
+        two = _submit(pool, lambda: run(313, 911))
+        one.result(timeout=5)
+        two.result(timeout=5)
+
+
+_NESTED_FAILURES = {"before", "after", "fast_failure", "repair_failure", "saved_failure"}
+
+
+def _independent_callback(
+    route: str, prior: bool, image: np.ndarray, small: np.ndarray, flip: A.HorizontalFlip, logged: list[Any]
+) -> tuple[Callable[..., np.ndarray], A.Compose]:
+    other = A.NoOp(p=1)
+    sentinel = ValueError("independent call")
+    fail = route in _NESTED_FAILURES
+    direct = route in ("direct", "fast_failure")
+
+    def inner(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        preceding = small.shape if route == "fast_failure" and not fail else image.shape if direct and prior else None
+        assert _flip_shape(flip) == preceding
+        if fail and route == "before":
+            raise sentinel
+        if route == "identity":
+            return value
+        result = flip(image=value)
+        if fail:
+            raise sentinel
+        if route == "replace":
+            other(image=value)
+        return result["image"]
+
+    nested = A.Lambda(image=inner, p=1)
+    child = A.Compose(
+        [nested], p=0 if route == "skip" else 1, seed=313, save_applied_params=route in ("saved", "saved_failure")
+    )
+
+    def middle(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return child(image=value)["image"]
+
+    parent = A.Compose([A.Lambda(image=middle, p=1)], seed=911)
+    sample = image if route.startswith("same") else small[..., 0] if route.startswith("repair") else small
+
+    def invoke() -> np.ndarray:
+        if direct:
+            return nested(image=sample)["image"]
+        if route == "traced":
+            trace = child.run_with_trace(image=sample)
+            assert [r.node_path for r in trace.records] == [(0,), ()]
+            return trace.data["image"]
+        return (parent if route == "double" else child)(image=sample)["image"]
+
+    def first(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        nonlocal fail
+        owner = invocation_module.get_current_invocation()
+        if prior:
+            flip(image=value)
+        if fail:
+            with pytest.raises(ValueError) as error:
+                invoke()
+            assert error.value is sentinel
+            pixels = value
+        else:
+            pixels = invoke()
+            np.testing.assert_array_equal(pixels, sample if route in ("skip", "identity") else sample[:, ::-1])
+        assert invocation_module.get_current_invocation() is owner
+        logged.append(_flip_shape(flip))
+        decision = pixels if route.startswith("same") and logged[-1] else value[:, ::-1].copy() if logged[-1] else value
+        if fail:
+            fail = False
+            invoke()
+        return decision
+
+    return first, child
+
+
+def _assert_pixel_control(actual: dict[str, Any], control: dict[str, Any], mode: int) -> None:
+    np.testing.assert_array_equal(actual["image"], control["image"])
+    assert ("applied_transforms" in actual) == (mode >= 2)
+    assert actual.get("applied_transforms") == control.get("applied_transforms")
+
+
+@pytest.mark.parametrize("mode", range(4))
+@pytest.mark.parametrize(
+    "route",
+    [
+        "same",
+        "same_single",
+        "small",
+        "skip",
+        "identity",
+        "replace",
+        "repair",
+        "saved",
+        "traced",
+        "before",
+        "after",
+        "double",
+        "direct",
+        "fast_failure",
+        "repair_failure",
+        "saved_failure",
+    ],
+)
+@pytest.mark.parametrize("prior", [True, False])
+def test_lambda_callback_readback_nested_public_root(mode: int, route: str, prior: bool) -> None:
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    small = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+    flip = A.HorizontalFlip(p=1)
+    flip.set_random_seed(271)
+    direct = route in ("direct", "fast_failure")
+    expected = image.shape if route.startswith("same") else small.shape
+    if route in {"skip", "identity", "replace", "repair", "before", "repair_failure", "saved_failure"}:
+        expected = None
+    logged = []
+
+    first, child = _independent_callback(route, prior, image, small, flip, logged)
+
+    def second(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        if route not in _NESTED_FAILURES:
+            logged.append(_flip_shape(flip))
+        return value
+
+    def observe(event: A.TraceRecord) -> None:
+        if event.node_path and not direct:
+            assert _flip_shape(flip) == (image.shape if prior else None)
+
+    nodes = [A.Lambda(image=first, p=1)]
+    if route != "same_single":
+        nodes.append(A.Lambda(image=second, p=1))
+    root = A.Compose(nodes, seed=137, save_applied_params=mode >= 2)
+    if mode % 2:
+        result = root.run_with_trace(image=image, options=A.TraceOptions(observer=observe))
+        assert [r.node_path for r in result.records] == ([(0,), ()] if route == "same_single" else [(0,), (1,), ()])
+        out = result.data
+    else:
+        out = root(image=image)
+    assert logged == [None if route == "direct" else expected] * (1 if route in _NESTED_FAILURES else len(nodes))
+    np.testing.assert_array_equal(out["image"], image[:, ::-1] if expected and route != "direct" else image)
+    if mode and not direct:
+        assert _flip_shape(flip) == (image.shape if prior else None)
+    for obj, seed in [(root, 137), (child, 313), (flip, 271)]:
+        assert obj.py_random.getstate() == random.Random(seed).getstate()
+        assert obj.random_generator.bit_generator.state == np.random.default_rng(seed).bit_generator.state
+    if route == "same_single":
+
+        def reverse(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+            return value[:, ::-1].copy()
+
+        reference = A.Compose([A.Lambda(image=reverse, p=1)], seed=137, save_applied_params=mode >= 2)
+        _assert_pixel_control(out, reference(image=image), mode)
+
+
+def _first_skip_callback(
+    case: str, flip: A.HorizontalFlip, reads: list[Any], inner_images: list[tuple[np.ndarray, np.ndarray]]
+) -> tuple[A.Lambda, A.Compose]:
+    other = A.NoOp(p=1)
+
+    def inner_fn(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        if case == "untouched":
+            other(image=value)
+            return value
+        out = flip(image=value, force_apply=case == "replace")
+        if case == "error":
+            raise ArithmeticError("after skip")
+        if case == "replace":
+            other(image=value)
+            return value
+        return out["image"]
+
+    nested = A.Lambda(image=inner_fn, p=1)
+    sequence = A.Sequential([nested], p=1)
+
+    def wrapper(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return sequence(image=value)["image"]
+
+    inner_nodes = [A.Lambda(image=wrapper, p=1)] if case == "sequence" else [nested]
+    if case == "streams":
+        inner_nodes.insert(0, A.NoOp(p=0.5))
+    inner = A.Compose(inner_nodes, seed=313)
+
+    def intermediary(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return inner(image=value)["image"]
+
+    child = A.Compose([A.Lambda(image=intermediary, p=1)], seed=313) if case == "double" else inner
+
+    def outer_fn(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        before = _flip_shape(flip)
+        if case == "streams":
+            flip(image=value)
+        owner = invocation_module.get_current_invocation()
+        if case == "error":
+            with pytest.raises(ArithmeticError, match="after skip"):
+                child(image=value)
+        else:
+            incoming = value.copy()
+            returned = child(image=value)["image"]
+            inner_images.append((incoming, returned.copy()))
+        assert invocation_module.get_current_invocation() is owner
+        after = _flip_shape(flip)
+        reads.append(after)
+        if case == "untouched":
+            assert after == before
+            return value
+        if case == "replace":
+            assert other.params
+        return value[:, ::-1].copy() if after is not None else value
+
+    outer = A.Lambda(image=outer_fn, p=1)
+    return outer, inner
+
+
+@pytest.mark.parametrize("mode", range(4))
+@pytest.mark.parametrize("case", ["skip", "replace", "untouched", "error", "double", "sequence", "streams"])
+def test_lambda_callback_readback_nested_public_root_first_skip(mode: int, case: str) -> None:
+    original = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    image = original.copy()
+    flip = A.HorizontalFlip(p=0.25)
+    reads, observed, inner_images = [], [], []
+    outer, inner = _first_skip_callback(case, flip, reads, inner_images)
+    nodes = [outer, A.NoOp(p=0.5)] if case == "streams" else [flip, outer]
+    root = A.Compose(nodes, seed=137, save_applied_params=mode >= 2)
+    flip.set_random_seed(271)
+    py_root, py_flip, py_inner = random.Random(137), random.Random(271), random.Random(313)
+
+    def pixels(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return value[:, ::-1].copy() if applied else value
+
+    pixel_only = A.Lambda(image=pixels, p=1)
+    controls = [pixel_only, A.NoOp(p=0.5)] if case == "streams" else [A.HorizontalFlip(p=0.25), pixel_only]
+    reference = A.Compose(controls, seed=137, save_applied_params=mode >= 2)
+
+    def observer(event: A.TraceRecord) -> None:
+        if event.node_path == (1,) and case != "streams":
+            observed.append(_flip_shape(flip))
+
+    for step in range(8 if case in ("skip", "streams") else 1):
+        if case == "streams":
+            py_root.random()
+            py_inner.random()
+            py_flip.random()
+            configured = False
+        else:
+            configured = py_root.random() < 0.25
+        applied = case not in ("replace", "untouched") and py_flip.random() < 0.25
+        if mode % 2:
+            traced = root.run_with_trace(image=image, options=A.TraceOptions(observer=observer))
+            assert [rec.node_path for rec in traced.records] == [(0,), (1,), ()]
+            data = traced.data
+        else:
+            data = root(image=image)
+        if case != "untouched":
+            assert reads[-1] == (image.shape if applied else None), (configured, applied, data["image"].tolist())
+        np.testing.assert_array_equal(image, original)
+        if case != "error":
+            assert len(inner_images) == step + 1
+            incoming, returned = inner_images[step]
+            expected_input = original[:, ::-1] if configured else original
+            np.testing.assert_array_equal(incoming, expected_input)
+            np.testing.assert_array_equal(returned, expected_input[:, ::-1] if applied else expected_input)
+        np.testing.assert_array_equal(data["image"], original[:, ::-1] if configured != applied else original)
+        if mode and case != "streams":
+            expected = image.shape if configured else None
+            assert _flip_shape(flip) == expected
+            if mode % 2:
+                assert observed[-1] == expected
+        for obj, py, seed in [(root, py_root, 137), (flip, py_flip, 271), (inner, py_inner, 313)]:
+            assert obj.py_random.getstate() == py.getstate()
+            assert obj.random_generator.bit_generator.state == np.random.default_rng(seed).bit_generator.state
+        _assert_pixel_control(data, reference(image=original.copy()), mode)
+    np.testing.assert_array_equal(flip(image=image)["image"], image[:, ::-1] if py_flip.random() < 0.25 else image)
+
+
+class _NestedSharedFlip:
+    def __init__(self, route: str, small: np.ndarray) -> None:
+        self.route = route
+        self.small = small
+        self.flip = A.HorizontalFlip(p=1)
+        self.sentinel = ArithmeticError("after small flip")
+        self.visits: list[tuple[Any, Any]] = []
+        self.reads: list[tuple[Any, Any]] = []
+        self.nested = A.Lambda(image=self.inner, p=0.5 if route == "full" else 1)
+        self.independent = A.Compose([self.nested], seed=313)
+        self.nested.set_random_seed(137)
+
+    def inner(self, value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        self.visits.append((_flip_shape(self.flip), value.shape))
+        np.testing.assert_array_equal(self.flip(image=self.small)["image"], self.small[:, ::-1])
+        assert _flip_shape(self.flip) == self.small.shape
+        if self.route == "fast_error":
+            raise self.sentinel
+        return value
+
+    def read(self) -> tuple[Any, Any]:
+        return _flip_shape(self.flip), _flip_shape(self.nested)
+
+    def first(self, value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        owner = invocation_module.get_current_invocation()
+        if self.route == "full":
+            self.nested(image=value)
+        elif self.route == "public":
+            self.independent(image=self.small)
+        else:
+            self.flip(image=value)
+            with pytest.raises(ArithmeticError) as caught:
+                self.nested(image=value)
+            assert caught.value is self.sentinel
+        assert invocation_module.get_current_invocation() is owner
+        self.reads.append(self.read())
+        return value
+
+    def second(self, value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        self.reads.append(self.read())
+        return value[:, ::-1].copy() if self.reads[-1][0] == self.small.shape else value
+
+
+@pytest.mark.parametrize("mode", range(4))
+@pytest.mark.parametrize("hw", [False, True])
+@pytest.mark.parametrize("route", ["full", "fast_error", "public"])
+def test_lambda_callback_readback_shared_nested(mode: int, hw: bool, route: str) -> None:
+    """A secondary result can be external to the inner Lambda but configured on its receiver."""
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    public = image[..., 0] if hw else image
+    small = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+    probe = _NestedSharedFlip(route, small)
+    seen = []
+    intervention = A.Compose([A.NoOp(p=1)], seed=911)
+    nested_shape = image.shape if route == "full" else None
+
+    def observer(record: A.TraceRecord) -> None:
+        if record.node_path in ((1,), (2,)):
+            seen.append(probe.read())
+            if record.node_path == (1,):
+                intervention(image=small)
+                assert probe.read() == (image.shape, nested_shape)
+
+    def build(shared: A.HorizontalFlip, start: Callable[..., np.ndarray], end: Callable[..., np.ndarray]) -> A.Compose:
+        return A.Compose(
+            [A.Sequential([shared], p=1), A.Lambda(image=start, p=1), A.Lambda(image=end, p=1)],
+            seed=137,
+            save_applied_params=mode >= 2,
+        )
+
+    def identity(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return value
+
+    def reverse(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        return value[:, ::-1].copy()
+
+    root = build(probe.flip, probe.first, probe.second)
+    probe.flip.set_random_seed(271)
+    if mode % 2:
+        trace = root.run_with_trace(image=public, options=A.TraceOptions(observer=observer))
+        assert [entry.node_path for entry in trace.records] == [(0, 0), (0,), (1,), (2,), ()]
+        assert seen == [(image.shape, nested_shape)] * 2
+        result = trace.data
+    else:
+        result = root(image=public)
+    assert probe.visits == [
+        (image.shape if route == "fast_error" else None, small.shape if route == "public" else image.shape)
+    ]
+    assert probe.reads == [(small.shape, nested_shape)] * 2
+    if mode:
+        assert probe.read() == (image.shape, nested_shape)
+    np.testing.assert_array_equal(result["image"], public)
+    control = _lambda_result(build(A.HorizontalFlip(p=1), identity, reverse), mode, public)
+    assert result.get("applied_transforms") == control.get("applied_transforms")
+    for node, seed in [
+        (root, 137),
+        (probe.flip, 271),
+        (probe.nested, 137),
+        (probe.independent, 313),
+        (intervention, 911),
+    ]:
+        stream = random.Random(seed)
+        if node is probe.nested and route == "full":
+            assert stream.random() < 0.5
+        assert node.py_random.getstate() == stream.getstate()
+        assert node.random_generator.bit_generator.state == np.random.default_rng(seed).bit_generator.state
+
+
+class _ReadSharedFlip:
+    def __init__(self, flip: A.HorizontalFlip):
+        self.flip = flip
+
+    def __call__(self, value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        small = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+        self.flip(image=small)
+        assert _flip_shape(self.flip) == small.shape
+        return value
+
+
+@pytest.mark.parametrize("position", ["before", "after", "skipped", "external"])
+@pytest.mark.parametrize("restore", [False, True])
+@pytest.mark.parametrize("mode", range(4))
+def test_lambda_callback_readback_shared_identity(position: str, restore: bool, mode: int) -> None:
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    flip = A.HorizontalFlip(p=1)
+    configured = A.Sequential([flip], p=0 if position == "skipped" else 1)
+    callback = _ReadSharedFlip(A.HorizontalFlip(p=1) if position == "external" else flip)
+    node = A.Lambda(image=callback, p=1)
+    nodes = [node, configured] if position == "after" else [configured, node]
+    root = A.Compose(nodes, seed=137, save_applied_params=mode >= 2)
+    if restore:
+        root = pickle.loads(pickle.dumps(root))  # noqa: S301 - round-trip of a locally created Compose
+        configured, node = root.transforms[:: -1 if position == "after" else 1]
+        flip = configured.transforms[0]
+        callback = node.custom_apply_fns["image"]
+    assert (callback.flip is flip) == (position != "external")
+
+    def observer(rec: A.TraceRecord) -> None:
+        if rec.node_path == ((0,) if position == "after" else (1,)):
+            assert _flip_shape(flip) == (None if position in ("after", "skipped") else image.shape)
+
+    if mode % 2:
+        result = root.run_with_trace(image=image, options=A.TraceOptions(observer=observer))
+        data = result.data
+        assert len(result.records) == 4
+    else:
+        data = root(image=image)
+    np.testing.assert_array_equal(data["image"], image if position == "skipped" else image[:, ::-1])
+    if mode:
+        assert _flip_shape(flip) == (None if position == "skipped" else image.shape)
+        if position == "external":
+            assert _flip_shape(callback.flip) == (2, 3, 1)

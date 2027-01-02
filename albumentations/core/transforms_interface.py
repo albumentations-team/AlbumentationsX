@@ -32,9 +32,13 @@ from albumentations.core.invocation import (
     InvocationRngOwner,
     SamplingContext,
     TransformInvocationState,
+    _LambdaCallbackScope,
+    bind_lambda_call,
     get_completed_transform_state,
     get_current_invocation,
+    lambda_callback_scope,
     publish_completed_transform_state,
+    register_returned_helpers,
 )
 from albumentations.core.keypoints_utils import KeypointsProcessor
 from albumentations.core.memory_layout import c_order_copy
@@ -446,6 +450,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
     InitSchema: ClassVar[type[BaseTransformInitSchema]] = _BasicTransformInitSchema
     _valid_applied_config_keys_cache: ClassVar[frozenset[str] | None] = None
     _applied_replay_class: ClassVar[type["BasicTransform"] | None] = None
+    _is_lambda: ClassVar[bool] = False
     _sampling_spatial_rank: ClassVar[int | None] = None
     _replay_reference_shape: ClassVar[tuple[Literal[2, 3], str] | None] = None
     _runtime_param_materializer: ClassVar[_RuntimeParamMaterializer | None] = None
@@ -622,16 +627,24 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
     @property
     def params(self) -> dict[Any, Any]:
-        """Returns active parameters or caller-local observations. Normal Compose runs expose no child state, avoiding
-        stale or shared data.
+        """Return the observed parameters for this transform.
+
+        The active invocation normally takes precedence. Ordinary Compose keeps no child observation.
+        During a Lambda callback, a helper entered directly uses the caller's latest completed result.
+        Entry registers that identity even on a first skip inside an independent ordinary call. Configured
+        visits alone do not register it. Missing, skipped or displaced results give an empty dictionary.
+        See get_applied_params for failure and observer behavior.
         """
         invocation = get_current_invocation()
         if invocation is None:
             state = get_completed_transform_state(self)
             return {} if state is None or state.params is None else state.params
-        if not invocation.collect_applied:
+        if invocation.lambda_callback_active:
+            state = invocation.callback_transform_state(self)
+        elif invocation.collect_applied:
+            state = invocation.get_transform_state(self)
+        else:
             return {}
-        state = invocation.get_transform_state(self)
         return {} if state is None or state.params is None else state.params
 
     @params.setter
@@ -647,23 +660,34 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
 
     @property
     def applied_config(self) -> dict[str, Any]:
-        """Returns caller-local realized configuration observations. Normal Compose runs expose no child configuration,
-        avoiding stale or shared data.
+        """Return the observed constructor configuration for this transform.
+
+        The active invocation normally takes precedence. Ordinary Compose keeps no child observation.
+        During a Lambda callback, a helper entered directly uses the caller's latest completed result.
+        Entry registers that identity even on a first skip inside an independent ordinary call. Configured
+        visits alone do not register it. Missing, skipped or displaced results give an empty dictionary.
+        See get_applied_config for failure, observer and alias behavior.
         """
         invocation = get_current_invocation()
         if invocation is None:
             state = get_completed_transform_state(self)
             return {} if state is None or state.applied_config is None else state.applied_config
-        if not invocation.collect_applied:
+        if invocation.lambda_callback_active:
+            state = invocation.callback_transform_state(self)
+        elif invocation.collect_applied:
+            state = invocation.get_transform_state(self)
+        else:
             return {}
-        state = invocation.get_transform_state(self)
         return {} if state is None or state.applied_config is None else state.applied_config
 
     def _new_invocation_context(self) -> InvocationContext:
         """Creates a call-local observing context for direct execution, exposing parameters without storing sampled
         values or generators on the transform instance.
         """
-        return super()._create_invocation_context(collect_applied=True)
+        context = super()._create_invocation_context(collect_applied=True)
+        if self._is_lambda:
+            context.lambda_protected_keys = frozenset((self.invocation_key,))
+        return context
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore pickled transforms and clear runtime worker context so the first worker call
@@ -747,10 +771,45 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             context.vector_fields_validated = not skip_for_vector_fields
             with context:
                 return self.apply_in_invocation(context, *args, force_apply=force_apply, **kwargs)
+        if invocation.lambda_callback_active and (scope := lambda_callback_scope(invocation)) is not None:
+            return self._call_from_lambda(invocation, scope, force_apply, kwargs)
         if not invocation.vector_fields_validated and not self.should_skip_for_vector_fields(kwargs):
             self._validate_vector_field_inputs(kwargs)
             invocation.vector_fields_validated = True
         return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **kwargs)
+
+    def _call_from_lambda(
+        self, parent: InvocationContext, scope: _LambdaCallbackScope, force_apply: bool, data: dict[str, Any]
+    ) -> Any:
+        """Give a public helper its standalone draws, validation and publication sequence."""
+        direct = self.can_apply_without_invocation(force_apply=force_apply)
+        skip = self.should_skip_for_vector_fields(data)
+        if not skip:
+            self._validate_vector_field_inputs(data)
+        child = self._new_invocation_context()
+        child.vector_fields_validated = not skip
+        child.prepare_lambda_call(parent)
+        owner = scope.read_owner(parent)
+        owner.register_lambda_helper(self)
+        try:
+            if direct:
+                with bind_lambda_call(child, scope.origin or scope):
+                    result = self.apply_in_invocation(child, force_apply=force_apply, **data)
+                publish_completed_transform_state(self, child.transform_state(self))
+            else:
+                try:
+                    with child:
+                        result = self.apply_in_invocation(child, force_apply=force_apply, **data)
+                except BaseException:
+                    owner.record_lambda_result(self, completed=False)
+                    raise
+                finally:
+                    if child.lambda_direct_keys:
+                        register_returned_helpers(scope, child)
+            owner.record_lambda_result(self, completed=True)
+            return result
+        finally:
+            child.finish_lambda_call()
 
     def can_apply_without_invocation(self, *, force_apply: bool) -> bool:
         """Recognizes a pure direct leaf that needs no active state, preserving fast deterministic calls while all
@@ -1120,20 +1179,38 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         return self._apply_with_params(sampled_params, targets, **kwargs)
 
     def get_applied_params(self) -> dict[str, Any]:
-        """Return this transform's observed parameters from the active invocation or the caller's last completed
-        observation.
+        """Return the observed parameters from the active invocation or the caller's last completed call.
 
-        Return an empty dictionary when no parameters are available. Rejecting unknown trace snapshot targets
-        clears the caller's completed observation; an active outer invocation retains its own observation.
+        The active invocation normally takes precedence. Ordinary Compose keeps no child observation.
+        During a Lambda callback, a helper entered directly uses the caller's latest completed result.
+        Entry registers that identity even on a first skip inside an independent ordinary call. Configured
+        visits alone do not register it. Missing, skipped or displaced results give an empty dictionary.
+
+        A rejection before helper entry leaves the previous result intact. A failing deterministic
+        fast call leaves the last result from its body. An entered full call clears it on failure.
+
+        Rejecting unknown trace snapshot targets clears the caller's completed observation while the
+        active outer invocation keeps its own observations. An independent pipeline call or rejected
+        trace inside Lambda can therefore clear a direct read. Synchronous trace observers read the
+        active root and restore the completed result on return so the next callback still sees it.
         """
         return self.params
 
     def get_applied_config(self) -> dict[str, Any]:
         """Return this transform's observed, constructor-valid configuration for pipeline reconstruction.
 
-        The active invocation takes precedence over the caller's last completed observation. Return an empty
-        dictionary when no configuration is available. Rejecting unknown trace snapshot targets clears the caller's
-        completed observation; an active outer invocation retains its own observation.
+        The active invocation normally takes precedence. Ordinary Compose keeps no child observation.
+        During a Lambda callback, a helper entered directly uses the caller's latest completed result.
+        Entry registers that identity even on a first skip inside an independent ordinary call. Configured
+        visits alone do not register it. Missing, skipped or displaced results give an empty dictionary.
+
+        A rejection before helper entry leaves the previous result intact. A failing deterministic
+        fast call leaves the last result from its body. An entered full call clears it on failure.
+
+        Rejecting unknown trace snapshot targets clears the caller's completed observation while the
+        active outer invocation keeps its own observations. An independent pipeline call or rejected
+        trace inside Lambda can therefore clear a direct read. Synchronous trace observers read the
+        active root and restore the completed result on return so the next callback still sees it.
 
         Realized values written by sample_parameters replace their source constructor policy, and aliases expose
         the fields of their canonical replay class. Custom constructor values are retained and may require conversion

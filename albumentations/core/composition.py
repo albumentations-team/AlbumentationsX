@@ -2530,13 +2530,14 @@ class Compose(BaseCompose, HubMixin):
         data: dict[str, Any],
         context: InvocationContext,
     ) -> dict[str, Any]:
-        """Bind the invocation so that user code reads the pipeline's stream through `self.py_random`. Nothing is
-        observed on this route, so it skips the publication that `with context` performs.
+        """Bind the invocation so that user code reads the pipeline's stream through `self.py_random`. Like `with
+        context` on a call that observes nothing, it leaves no completed helper result behind, on success or failure.
         """
         token = bind_invocation(context)
         try:
             return self._apply_unactivated_compiled_transforms(data, context)
         finally:
+            clear_completed_observation()
             unbind_invocation(context, token)
 
     def _should_apply_in_context(self, context: InvocationContext, *, force_apply: bool) -> bool:

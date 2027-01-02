@@ -1785,3 +1785,39 @@ def test_lambda_callback_reads_no_helper_container_leaf_params_on_any_route(rout
     _route_decisions(A.Lambda(image=callback, p=1), route)
 
     assert seen == [False] * 8
+
+
+def test_observer_helper_calls_do_not_change_what_a_later_callback_reads() -> None:
+    image = np.arange(35, dtype=np.uint8).reshape(5, 7, 1)
+    flip = A.HorizontalFlip(p=1)
+    seen = []
+
+    def read(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        seen.append(bool(flip.params))
+        return value
+
+    def observe(record: A.TraceRecord) -> None:
+        if record.node_path == (0,):
+            flip(image=image)
+
+    pipeline = A.Compose([flip, A.Lambda(image=read, p=1)], seed=137)
+    pipeline.run_with_trace(image=image)
+    pipeline.run_with_trace(image=image, options=A.TraceOptions(observer=observe))
+
+    assert seen == [True, True]
+
+
+@pytest.mark.parametrize("route", ["plain", "save", "trace"])
+def test_failed_call_leaves_no_helper_result(route: str) -> None:
+    leaf = A.RandomBrightnessContrast(p=1)
+    helper = A.Sequential([leaf], p=1)
+
+    class _Raises(A.ImageOnlyTransform):
+        def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+            helper(image=img)
+            raise RuntimeError("after helper")
+
+    with pytest.raises(RuntimeError, match=r"^after helper$"):
+        _route_decisions(_Raises(p=1), route)
+
+    assert leaf.params == {}

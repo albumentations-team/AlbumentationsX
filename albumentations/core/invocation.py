@@ -1138,10 +1138,13 @@ def wrap_observer(observer: Callable[[TraceRecord], None]) -> Callable[[TraceRec
         token = _LAST_COMPLETED_OBSERVATION.set(None)
         outer = invocation.observing
         invocation.observing = True
+        entered = invocation.lambda_direct_keys
+        invocation.lambda_direct_keys = None if entered is None else entered.copy()
         try:
             observer(record)
         finally:
             invocation.observing = outer
+            invocation.lambda_direct_keys = entered
             _LAST_COMPLETED_OBSERVATION.reset(token)
 
     return notify

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import Any, cast
 
 import numpy as np
@@ -10,6 +11,8 @@ from albucore import remap, remap3d
 from numpy.typing import NDArray
 
 from albumentations.core.type_definitions import CV2_BORDER_CONSTANT, CV2_INTER_LINEAR
+
+from . import _inverse_map
 
 
 def _finite_vectors(field: NDArray[np.generic]) -> NDArray[np.bool_]:
@@ -855,24 +858,6 @@ def crop_and_resize_vector_field_2d(
     return warp_vector_field_2d(cropped, matrix, output_shape, semantics=semantics)
 
 
-def _pull_jacobian_2d(
-    map_x: NDArray[np.float32],
-    map_y: NDArray[np.float32],
-) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
-    """Differentiate a pixel-coordinate pull map along output X and Y."""
-    if min(map_x.shape) < 2:
-        invalid = np.full(map_x.shape, np.nan, dtype=np.float32)
-        return invalid, invalid.copy(), invalid.copy(), invalid.copy()
-    map_x_dy, map_x_dx = np.gradient(map_x.astype(np.float32, copy=False))
-    map_y_dy, map_y_dx = np.gradient(map_y.astype(np.float32, copy=False))
-    return (
-        np.asarray(map_x_dx, dtype=np.float32),
-        np.asarray(map_x_dy, dtype=np.float32),
-        np.asarray(map_y_dx, dtype=np.float32),
-        np.asarray(map_y_dy, dtype=np.float32),
-    )
-
-
 def _inverse_elastic_pull_points_2d(
     source_points: NDArray[np.float32],
     coefficients: NDArray[np.float32],
@@ -899,110 +884,6 @@ def _inverse_elastic_pull_points_2d(
     return transformed, converged
 
 
-def _newton_inverse_pull_map_2d(
-    target_x: NDArray[np.float32],
-    target_y: NDArray[np.float32],
-    query_x: NDArray[np.float32],
-    query_y: NDArray[np.float32],
-    valid: NDArray[np.bool_],
-    pull_map: NDArray[np.float32],
-    jacobian_map: NDArray[np.float32],
-) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_], NDArray[np.bool_]]:
-    converged = np.zeros(query_x.shape, dtype=bool)
-    for _ in range(12):
-        estimated_source, _ = resample_field_2d(pull_map, query_x, query_y)
-        residual_x = target_x - estimated_source[..., 0]
-        residual_y = target_y - estimated_source[..., 1]
-        residual_norm = np.hypot(residual_x, residual_y)
-        converged |= valid & (residual_norm <= np.float32(1e-3))
-        active = valid & ~converged & np.isfinite(residual_norm)
-        if not np.any(active):
-            break
-        jacobian, _ = resample_field_2d(jacobian_map, query_x, query_y)
-        a, b, c, d = (jacobian[..., index] for index in range(4))
-        determinant = a * d - b * c
-        stable = np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-        update_x = np.zeros_like(query_x)
-        update_y = np.zeros_like(query_y)
-        np.divide(d * residual_x - b * residual_y, determinant, out=update_x, where=stable)
-        np.divide(-c * residual_x + a * residual_y, determinant, out=update_y, where=stable)
-        valid &= stable | converged
-        query_x += np.where(active, update_x, np.float32(0))
-        query_y += np.where(active, update_y, np.float32(0))
-    return query_x, query_y, valid, converged
-
-
-def _resolve_elastic_pull_endpoints_2d(
-    target_x: NDArray[np.float32],
-    target_y: NDArray[np.float32],
-    query_x: NDArray[np.float32],
-    query_y: NDArray[np.float32],
-    valid: NDArray[np.bool_],
-    converged: NDArray[np.bool_],
-    map_shape: tuple[int, int],
-    inverse_model: NDArray[np.float32] | None,
-) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_]]:
-    inside_map = (query_x >= -0.5) & (query_x < map_shape[1] - 0.5) & (query_y >= -0.5) & (query_y < map_shape[0] - 0.5)
-    model_resolved = np.zeros(valid.shape, dtype=bool)
-    if inverse_model is not None:
-        fallback = valid & (~converged | ~inside_map)
-        if fallback.any():
-            endpoints = np.stack((target_x[fallback], target_y[fallback]), axis=-1)
-            mapped_points, mapped_valid = _inverse_elastic_pull_points_2d(endpoints, inverse_model, map_shape)
-            query_x[fallback] = mapped_points[:, 0]
-            query_y[fallback] = mapped_points[:, 1]
-            converged[fallback] = mapped_valid
-            model_resolved[fallback] = mapped_valid
-    return query_x, query_y, converged & (inside_map | model_resolved)
-
-
-def _push_displacements_through_pull_map_2d(
-    sampled: NDArray[np.float32],
-    map_x: NDArray[np.float32],
-    map_y: NDArray[np.float32],
-    supported: NDArray[np.bool_],
-    inverse_model: NDArray[np.float32] | None = None,
-) -> NDArray[np.float32]:
-    """Invert a smooth pull map at finite-displacement endpoints with bounded Newton steps."""
-    dsource_x = sampled[..., 0]
-    dsource_y = sampled[..., 1]
-    map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy = _pull_jacobian_2d(map_x, map_y)
-    determinant = map_dx_dx * map_dy_dy - map_dx_dy * map_dy_dx
-    supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
-    target_x = map_x + dsource_x
-    target_y = map_y + dsource_y
-    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        output_dx = (map_dy_dy * dsource_x - map_dx_dy * dsource_y) / determinant
-        output_dy = (-map_dy_dx * dsource_x + map_dx_dx * dsource_y) / determinant
-    output_x = np.arange(map_x.shape[1], dtype=np.float32)[None, :]
-    output_y = np.arange(map_x.shape[0], dtype=np.float32)[:, None]
-    pull_map = np.stack((map_x, map_y), axis=-1)
-    jacobian_map = np.stack((map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy), axis=-1)
-    query_x, query_y, valid, converged = _newton_inverse_pull_map_2d(
-        target_x,
-        target_y,
-        np.asarray(output_x + output_dx, dtype=np.float32),
-        np.asarray(output_y + output_dy, dtype=np.float32),
-        supported,
-        pull_map,
-        jacobian_map,
-    )
-    query_x, query_y, valid = _resolve_elastic_pull_endpoints_2d(
-        target_x,
-        target_y,
-        query_x,
-        query_y,
-        valid,
-        converged,
-        map_x.shape,
-        inverse_model,
-    )
-    np.subtract(query_x, output_x, out=sampled[..., 0])
-    np.subtract(query_y, output_y, out=sampled[..., 1])
-    sampled[~valid] = np.nan
-    return sampled
-
-
 def warp_vector_field_from_pull_map_2d(
     field: NDArray[np.float16] | NDArray[np.float32],
     map_x: NDArray[np.float32],
@@ -1011,33 +892,36 @@ def warp_vector_field_from_pull_map_2d(
     semantics: str,
     inverse_model: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float16] | NDArray[np.float32]:
-    """Resample fields through a pixel-coordinate pull map and apply its local differential."""
-    if field.ndim == 4:
-        transformed = np.stack(
-            [
-                warp_vector_field_from_pull_map_2d(
-                    field[z],
-                    map_x,
-                    map_y,
-                    semantics=semantics,
-                    inverse_model=inverse_model,
-                )
-                for z in range(field.shape[0])
-            ],
-            axis=0,
-        )
-        return cast("NDArray[np.float16] | NDArray[np.float32]", transformed)
-
+    """Resample a field and transform either finite endpoints or local vector components."""
     map_x = np.asarray(map_x, dtype=np.float32)
     map_y = np.asarray(map_y, dtype=np.float32)
-    sampled, supported = resample_field_2d(field, map_x, map_y)
+    inverse = None
     if semantics in {"displacement", "displacement3d"}:
-        result = _push_displacements_through_pull_map_2d(sampled, map_x, map_y, supported, inverse_model)
-        return restore_vector_field_dtype(result, field.dtype)
+        fallback = None
+        if inverse_model is not None:
+            fallback = partial(_inverse_elastic_pull_points_2d, coefficients=inverse_model, image_shape=map_x.shape)
+        inverse = _inverse_map.InverseMap((map_x, map_y), fallback)
+    if field.ndim == 4:
+        planes = [_warp_vector_field_plane_2d(plane, map_x, map_y, semantics, inverse) for plane in field]
+        del inverse  # Release map-sized arrays before stacking the results.
+        return cast("NDArray[np.float16] | NDArray[np.float32]", np.stack(planes, axis=0))
+    return _warp_vector_field_plane_2d(field, map_x, map_y, semantics, inverse)
 
-    map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy = _pull_jacobian_2d(map_x, map_y)
-    determinant = map_dx_dx * map_dy_dy - map_dx_dy * map_dy_dx
-    supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
+
+def _warp_vector_field_plane_2d(
+    field: NDArray[np.float16] | NDArray[np.float32],
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    semantics: str,
+    inverse: _inverse_map.InverseMap | None,
+) -> NDArray[np.float16] | NDArray[np.float32]:
+    sampled, supported = resample_field_2d(field, map_x, map_y)
+    if inverse is not None:
+        return restore_vector_field_dtype(inverse.push(sampled, supported), field.dtype)
+
+    (map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy), determinant, stable = _inverse_map.pull_jacobian(map_x, map_y)
+    supported &= stable
+    del stable  # Release the map-sized mask before allocating transformed components.
 
     source_x, source_y = sampled[..., 0], sampled[..., 1]
     if semantics in {"gradient", "gradient3d", "normal", "normal3d"}:

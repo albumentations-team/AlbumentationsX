@@ -22,7 +22,9 @@ TENSOR_BRIDGE_NAMES = frozenset(
     },
 )
 ALLOWED_ALBUCORE_NAMES = {
+    "augmentations/geometric/_bilinear.py": frozenset(),
     "augmentations/geometric/_functional_vector_fields.py": frozenset({"albucore.remap", "albucore.remap3d"}),
+    "augmentations/geometric/_inverse_map.py": frozenset(),
     "core/tensor.py": frozenset({"albucore.TensorLayout"})
     | {f"albucore.tensor_bridge.{n}" for n in TENSOR_BRIDGE_NAMES},
 }
@@ -42,5 +44,7 @@ def _imported_albucore_names(path: Path) -> set[str]:
 def test_vector_field_modules_import_only_nan_safe_albucore_names(relative_path: str) -> None:
     imported = _imported_albucore_names(PACKAGE_ROOT / relative_path)
 
-    assert imported, f"{relative_path} no longer imports Albucore; update this boundary test"
-    assert imported <= ALLOWED_ALBUCORE_NAMES[relative_path], sorted(imported - ALLOWED_ALBUCORE_NAMES[relative_path])
+    allowed = ALLOWED_ALBUCORE_NAMES[relative_path]
+    if allowed:
+        assert imported, f"{relative_path} no longer imports Albucore; update this boundary test"
+    assert imported <= allowed, sorted(imported - allowed)

@@ -115,15 +115,19 @@ Fields are the only AX data that contains NaN. Field targets may call only `rema
 `albucore.tensor_bridge` layout helpers (`numpy_to_tensor_layout`, `numpy_to_tensor_storage`,
 `tensor_to_numpy_channel_last`, `tensor_to_numpy_storage`); Albucore keeps NaN exact in these. Every other Albucore value
 operation (arithmetic, dtype conversion, clipping, LUT, statistics, normalization, flip, rotate, crop, pad, resize) is
-image, mask and volume only, and its result for NaN input is unspecified. Field code lives in
-`albumentations/augmentations/geometric/_functional_vector_fields.py`, and `tests/test_vector_field_albucore_boundary.py`
-fails when it imports any other Albucore name.
+image, mask and volume only, and its result for NaN input is unspecified. The field sampler in
+`_functional_vector_fields.py` uses the remap functions. The inverse solver in `_inverse_map.py` and `_bilinear.py`
+uses no Albucore operations. `tests/test_vector_field_albucore_boundary.py` checks imports in all three modules
+and the tensor bridge.
 
 ## Numerical limits and cost
 
-Interpolating transforms compute field components in float32 and cast the result back to the input dtype. If a result
-overflows that dtype, the complete vector becomes NaN. Use float32 when field magnitudes or transform scales may approach
-float16's finite range.
+Interpolating transforms sample fields in float32. When inverting a 2D pull map for a displacement, the solver uses
+float64 for coordinates, XY offsets and residuals so it can distinguish endpoints near a pixel boundary. This also
+applies to the XY calculation on each volume slice. The elastic control model uses float32 for its fallback calculation.
+
+Computed components are stored in float32 and cast back to the input dtype. If a result overflows that dtype, the
+complete vector becomes NaN. Use float32 when field magnitudes or transform scales may approach float16's finite range.
 
 Nonlinear displacement transforms may iteratively invert their spatial map. The work grows with field size, so high-
 resolution 3D fields can take substantially longer than affine transforms or local-vector fields.

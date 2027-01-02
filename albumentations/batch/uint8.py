@@ -13,6 +13,7 @@ import torch
 from albucore import apply_uint8_lut
 from albucore.tensor_bridge import tensor_to_numpy_storage
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, get_proxy_mode
+from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 from torch.utils.dlpack import from_dlpack
 
 from . import _solarize_cuda
@@ -59,19 +60,24 @@ class _Published:
     event: torch.cuda.Event
 
 
+def _tracing_plan() -> bool:
+    # Avoid the Python proxy lookup for an ordinary eager call.
+    return is_in_torch_dispatch_mode() and get_proxy_mode() is not None
+
+
 def _materialize(spec: _Spec) -> torch.Tensor:
+    if _tracing_plan():
+        # Lift the editable field into FX. Replaying its creation would discard edits or redraw the mask.
+        with disable_proxy_modes_tracing():
+            return _plan_tensor(spec)
+    return _plan_tensor(spec)
+
+
+def _plan_tensor(spec: _Spec) -> torch.Tensor:
     device, shape, code, draw = spec
     if draw is None:
         dtype = torch.int16 if code == _SKIP_SOLARIZE else torch.uint8
         return torch.full(shape, code, dtype=dtype, device=device)
-    if get_proxy_mode() is not None:
-        # Lift the fixed mask into FX. Recording the draw would resample on every graph call.
-        with disable_proxy_modes_tracing():
-            return _draw_mask(device, shape, code, draw)
-    return _draw_mask(device, shape, code, draw)
-
-
-def _draw_mask(device: torch.device, shape: tuple[int, ...], code: int, draw: _Draw) -> torch.Tensor:
     p, seed, offset = draw
     replay = torch.Generator(device=device).manual_seed(seed)
     replay.set_offset(offset)
@@ -433,7 +439,7 @@ def apply_solarize(values: torch.Tensor, plan: SolarizePlan) -> torch.Tensor:
     """
     if not isinstance(plan, SolarizePlan):
         raise TypeError("Solarize requires a SolarizePlan.")
-    if type(plan) is _SkippedSolarize and type(spec := plan.state) is tuple:
+    if type(plan) is _SkippedSolarize and type(spec := plan.state) is tuple and not _tracing_plan():
         _validate_constant(spec, values)
         return values.clone()
     thresholds = plan.thresholds
@@ -477,7 +483,7 @@ def apply_posterize(values: torch.Tensor, plan: PosterizePlan) -> torch.Tensor:
     """
     if not isinstance(plan, PosterizePlan):
         raise TypeError("Posterize requires a PosterizePlan.")
-    if type(plan) is _DeferredPosterize and type(spec := plan.state) is tuple:
+    if type(plan) is _DeferredPosterize and type(spec := plan.state) is tuple and not _tracing_plan():
         device, shape, code, draw = spec
         if draw is None:
             _validate_constant(spec, values)
@@ -527,7 +533,7 @@ def apply_invert(values: torch.Tensor, plan: InvertPlan) -> torch.Tensor:
     """
     if not isinstance(plan, InvertPlan):
         raise TypeError("Invert requires an InvertPlan.")
-    if type(plan) is _DeferredInvert and type(spec := plan.state) is tuple:
+    if type(plan) is _DeferredInvert and type(spec := plan.state) is tuple and not _tracing_plan():
         device, shape, code, draw = spec
         if draw is None:
             _validate_constant(spec, values)

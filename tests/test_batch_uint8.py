@@ -556,25 +556,35 @@ def test_invert_honors_torch_function_mode(device: torch.device) -> None:
 @_NVIDIA
 @pytest.mark.parametrize("pre_dispatch", [False, True])
 @pytest.mark.parametrize(
-    ("name", "kwargs"),
-    [("invert", {}), ("posterize", {"num_bits": (4, 4)}), ("posterize", {"num_bits": (1, 7)})],
-    ids=["invert", "posterize-fixed", "posterize-range"],
+    ("name", "p", "kwargs"),
+    [
+        ("solarize", 0, {}),
+        ("invert", 0, {}),
+        ("invert", 0.5, {}),
+        ("invert", 1, {}),
+        ("posterize", 0, {"num_bits": [(1, 7)]}),
+        ("posterize", 0.5, {"num_bits": (4, 4)}),
+        ("posterize", 0.5, {"num_bits": (1, 7)}),
+        ("posterize", 1, {"num_bits": (4, 4)}),
+        ("posterize", 1, {"num_bits": (1, 7)}),
+    ],
 )
-def test_cuda_trace_replays_unread_masks(name: str, kwargs: dict[str, Any], *, pre_dispatch: bool) -> None:
+def test_cuda_trace_replays_unread_fields(name: str, p: float, kwargs: dict[str, Any], *, pre_dispatch: bool) -> None:
     from torch.fx.experimental.proxy_tensor import make_fx
 
     apply = getattr(batch, f"apply_{name}")
     values = torch.full((32, 1, 8, 8), 253, dtype=torch.uint8, device="cuda")
     generator = torch.Generator(device=values.device).manual_seed(137)
-    plan = _sample(name, generator, len(values), p=0.5, **kwargs)
+    plan = _sample(name, generator, len(values), p=p, **kwargs)
     if not isinstance(plan, batch.uint8._DeferredPlan):
         pytest.skip("Requires CUDA Philox reservations")
     state = generator.get_state()
     graph = make_fx(lambda x: apply(x, plan), pre_dispatch=pre_dispatch)(values)
     for images in (values, ~values, values):
         assert torch.equal(graph(images), apply(images, plan))
-    plan.masks.fill_(0 if name == "invert" else 255)
-    assert torch.equal(graph(values), values)
+    params = plan.thresholds if name == "solarize" else plan.masks
+    params.fill_({"solarize": 128, "invert": 0 if p else 255, "posterize": 255 if p else 128}[name])
+    assert torch.equal(graph(values), apply(values, plan))
     assert torch.equal(generator.get_state(), state)
 
 

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._sampling import _sample_uniform
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -97,7 +99,7 @@ def sample_erasing(
             "Erasing requires scale_min <= scale_max <= 1, ratio_min <= ratio_max, 0 <= p <= 1, and scale and ratio "
             f"bounds between {_TINY:.3g} and {1 / _TINY:.3g}."
         )
-    draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
+    draws = _sample_uniform((5, batch_size), device, generator)
     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])
     aspect = torch.exp(math.log(ratio[0]) + (math.log(ratio[1]) - math.log(ratio[0])) * draws[1])
     box_height = (area / aspect).sqrt().round().clamp(1, height)
@@ -166,7 +168,7 @@ def sample_coarse_dropout(
             "sizes, and 0 <= p <= 1."
         )
     max_holes = num_holes[1]
-    draws = torch.rand((6, batch_size, max_holes), generator=generator, device=device, dtype=torch.float32)
+    draws = _sample_uniform((6, batch_size, max_holes), device, generator)
     counts = (draws[0, :, 0] * (num_holes[1] - num_holes[0] + 1)).floor().clamp_max(num_holes[1] - num_holes[0])
     counts = counts + num_holes[0]
     box_height = (height * (hole_height[0] + (hole_height[1] - hole_height[0]) * draws[1])).round().clamp(1, height)

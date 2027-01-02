@@ -1,12 +1,10 @@
 """Operations on collated PyTorch batches.
 
-RGB shift, multiplicative noise and gamma serialize their CUDA draws across threads.
-During a draw, a callback may sample on CPU or request a plan with p=0. A nested CUDA
-draw from these samplers raises RuntimeError, even with a different generator. Never
-wait in that callback for another thread to perform one of these draws.
-
-Coordinate other uses of a shared generator yourself, including CPU sampling, other
-batch operations such as flip, and direct PyTorch calls.
+CUDA samplers serialize their draws across threads. A nested CUDA draw on the same thread raises
+RuntimeError, even with another generator, since handles may share state. CPU sampling remains
+independent. Do not wait for another CUDA sampler from a callback inside a draw. Coordinate direct
+generator use outside these APIs yourself. Samplers that clone generator state must run outside
+CUDA graph capture. Replay their plans with the corresponding apply function.
 """
 
 from .brightness_contrast import BrightnessContrastPlan, apply_brightness_contrast, sample_brightness_contrast

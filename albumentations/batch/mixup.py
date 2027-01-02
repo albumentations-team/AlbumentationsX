@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import torch
 
+from ._sampling import _cuda_sampling, _is_cuda_generator
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import ModuleType
@@ -81,8 +83,20 @@ def sample_mixup(
         ValueError: If the batch size is nonpositive, alpha is invalid, or the mode is unsupported.
 
     """
+    _validate_mixing(batch_size, alpha, mode)
+    draw = _sample_cuda_mixup if _is_cuda_generator(generator) else _sample_mixup_unlocked
+    return draw(batch_size, alpha, device, generator, mode)
+
+
+def _validate_mixing(batch_size: int, alpha: float, mode: MixingMode) -> None:
     if batch_size < 1 or not math.isfinite(alpha) or alpha <= 0 or mode not in {"pair", "element", "batch"}:
         raise ValueError("Mixing requires a positive batch size, finite positive alpha, and a supported mode.")
+
+
+def _sample_mixup_unlocked(
+    batch_size: int, alpha: float, device: torch.device, generator: torch.Generator, mode: MixingMode
+) -> MixUpPlan:
+    """Draw donors and weights inside the caller's single MixUp or CutMix sampling section."""
     permutation = _permutation(batch_size, device, generator, mode)
     if batch_size == 1:
         return MixUpPlan(permutation, torch.ones(1, dtype=torch.float32, device=device))
@@ -92,6 +106,9 @@ def sample_mixup(
         lambdas = lambdas.expand(batch_size)
     lambdas = torch.where(permutation == torch.arange(batch_size, device=device), torch.ones_like(lambdas), lambdas)
     return MixUpPlan(permutation, lambdas)
+
+
+_sample_cuda_mixup = _cuda_sampling(_sample_mixup_unlocked)
 
 
 @torch.no_grad()

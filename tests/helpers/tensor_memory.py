@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 from typing import TYPE_CHECKING, Any, TypeVar
 from unittest.mock import patch
@@ -81,6 +82,8 @@ def assert_cuda_output_only(
     operation: Callable[[], torch.Tensor], source: torch.Tensor, expected: torch.Tensor
 ) -> bool:
     """Always check result, ownership and sync. Return whether the peak and release could also be checked."""
+    # Reclaim tensors held by reference cycles from earlier tests before taking the live-byte baseline.
+    gc.collect()
     # Calibrate allocator rounding before the call in case requested bytes disappear during it.
     calibration = _cuda_peak_deltas(lambda: source.new_empty(source.shape), source)
     measured = _cuda_peak_deltas(operation, source, expected)

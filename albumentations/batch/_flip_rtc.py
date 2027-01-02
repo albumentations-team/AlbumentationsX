@@ -1,25 +1,34 @@
-"""Compile the header-free flip kernel with the runtime compiler shipped with PyTorch."""
+"""Compile header-free batch kernels with the runtime compiler shipped with PyTorch."""
 
 import ctypes
 import logging
 from collections.abc import Callable
 from functools import cache
 from threading import Lock
+from typing import NamedTuple
 
 import torch
 from torch.cuda import _utils as cuda_utils
 
 THREADS_PER_BLOCK = 128
 _COMPILE_LOCK = Lock()
-_Kernel = tuple[Callable[..., int], ctypes.c_void_p]
 _Runtime = tuple[ctypes.CDLL, ctypes.CDLL, bytes, bool]
-_KERNELS: dict[tuple[str, torch.device], _Kernel] = {}
 _LOGGER = logging.getLogger(__name__)
+
+
+class Kernels(NamedTuple):
+    """Entry points from one module, kept loaded for the lifetime of the cache."""
+
+    functions: tuple[ctypes.c_void_p, ...]
+    launch: Callable[..., int]
+
+
+_KERNELS: dict[tuple[str, torch.device], Kernels] = {}
 
 
 def _check(status: int, operation: str) -> None:
     if status:
-        raise RuntimeError(f"GPU flip {operation} failed with status {status}")
+        raise RuntimeError(f"GPU batch {operation} failed with status {status}")
 
 
 def _target(rtc: ctypes.CDLL, device: torch.device) -> tuple[bytes, bool]:
@@ -49,9 +58,13 @@ def get_runtime(device: torch.device) -> _Runtime | None:
         rtc = cuda_utils._get_gpu_rtc_library()  # noqa: SLF001
         driver = cuda_utils._get_gpu_runtime_library()  # noqa: SLF001
         target, native = _target(rtc, device)
+    except torch.OutOfMemoryError:
+        raise
     except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
         _LOGGER.warning(
-            "Batch Flip is using PyTorch on %s because the GPU runtime compiler is unavailable: %s", device, error
+            "Batch operations are using PyTorch on %s because the GPU runtime compiler is unavailable: %s",
+            device,
+            str(error),
         )
         return None
     return rtc, driver, target, native
@@ -59,8 +72,8 @@ def get_runtime(device: torch.device) -> _Runtime | None:
 
 def _compile(source: str, rtc: ctypes.CDLL, target: bytes, native: bool) -> ctypes.Array[ctypes.c_char]:
     program = ctypes.c_void_p()
-    _check(rtc.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"flip_pairs.cu", 0, None, None), "creation")
     try:
+        _check(rtc.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"batch.cu", 0, None, None), "creation")
         status = rtc.nvrtcCompileProgram(program, 1, (ctypes.c_char_p * 1)(target))
         size = ctypes.c_size_t()
         if status:
@@ -68,39 +81,43 @@ def _compile(source: str, rtc: ctypes.CDLL, target: bytes, native: bool) -> ctyp
             log = ctypes.create_string_buffer(size.value)
             _check(rtc.nvrtcGetProgramLog(program, log), "compiler log retrieval")
             details = log.value.decode(errors="replace")
-            raise RuntimeError(f"GPU flip compilation failed with status {status}\n{details}")
+            raise RuntimeError(f"GPU batch compilation failed with status {status}\n{details}")
         get_size = rtc.nvrtcGetCUBINSize if native else rtc.nvrtcGetPTXSize
         get_code = rtc.nvrtcGetCUBIN if native else rtc.nvrtcGetPTX
         _check(get_size(program, ctypes.byref(size)), "binary size query")
         code = ctypes.create_string_buffer(size.value)
         _check(get_code(program, code), "binary retrieval")
     finally:
-        rtc.nvrtcDestroyProgram(ctypes.byref(program))
+        if program.value:
+            rtc.nvrtcDestroyProgram(ctypes.byref(program))
     return code
 
 
-def _load_kernel(source: str, runtime: _Runtime) -> _Kernel:
+def load_kernels(source: str, runtime: _Runtime, names: tuple[bytes, ...]) -> Kernels:
+    """Compile once and retrieve every entry point in the current device context."""
     rtc, driver, target, native = runtime
     code = _compile(source, rtc, target, native)
     module = ctypes.c_void_p()
-    _check(driver.cuModuleLoadData(ctypes.byref(module), code), "module load")
-    function = ctypes.c_void_p()
-    status = driver.cuModuleGetFunction(ctypes.byref(function), module, b"flip_pairs")
-    if status:
-        unload = driver.hipModuleUnload if torch.version.hip else driver.cuModuleUnload
-        unload(module)
-        _check(status, "kernel lookup")
-    # The device module stays loaded for the lifetime of the cached function.
-    return driver.cuLaunchKernel, function
+    try:
+        _check(driver.cuModuleLoadData(ctypes.byref(module), code), "module load")
+        functions = tuple(ctypes.c_void_p() for _ in names)
+        for name, function in zip(names, functions, strict=True):
+            _check(driver.cuModuleGetFunction(ctypes.byref(function), module, name), "kernel lookup")
+        return Kernels(functions, driver.cuLaunchKernel)
+    except BaseException:
+        if module.value:
+            unload = driver.hipModuleUnload if torch.version.hip else driver.cuModuleUnload
+            unload(module)
+        raise
 
 
-def _kernel(source: str, device: torch.device, runtime: _Runtime) -> _Kernel:
+def _kernel(source: str, device: torch.device, runtime: _Runtime) -> Kernels:
     key = (source, device)
     if key not in _KERNELS:
         # ctypes releases the GIL. Recheck while holding the lock before loading a module.
         with _COMPILE_LOCK:
             if key not in _KERNELS:
-                _KERNELS[key] = _load_kernel(source, runtime)
+                _KERNELS[key] = load_kernels(source, runtime, (b"flip_pairs",))
     return _KERNELS[key]
 
 
@@ -115,7 +132,7 @@ def launch_flip(
     """Compile and launch on the current stream for the raster's device."""
     device_index = values.get_device()
     with torch.cuda.device(device_index):
-        launch, function = _kernel(source, values.device, runtime)
+        (function,), launch = _kernel(source, values.device, runtime)
         pixels = ctypes.c_void_p(values.data_ptr())
         flags = ctypes.c_void_p(selected.data_ptr())
         args = (ctypes.c_void_p * 3)(ctypes.addressof(pixels), ctypes.addressof(flags), ctypes.addressof(layout))

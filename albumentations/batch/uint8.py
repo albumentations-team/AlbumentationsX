@@ -17,6 +17,8 @@ from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 from torch.utils.dlpack import from_dlpack
 
 from . import _solarize_cuda
+from ._capture import is_captured
+from ._sampling import _cuda_sampling, _sampling_device
 
 _IMAGE_RANK = 4
 _PAIR = 2
@@ -162,23 +164,7 @@ def _validate_sampling(
         raise ValueError("batch_size must be a positive integer.")
     if not isinstance(p, _PROBABILITY_TYPES) or isinstance(p, bool) or not 0 <= p <= 1:
         raise ValueError("p must be a number in [0, 1].")
-    if not isinstance(generator, torch.Generator):
-        raise TypeError("Sampling requires an explicit torch.Generator.")
-    if type(device) is not torch.device and not isinstance(device, str):
-        raise TypeError("device must be a CPU or CUDA device.")
-    target = generator.device
-    if target.type == "cuda":
-        if target.index is None:
-            target = torch.device("cuda", torch.cuda.current_device())
-        if device == target:
-            return target
-        # Resolve both spellings of the current device. Compare the original
-        # string before torch.device can narrow an ordinal like cuda:256.
-        if device == str(target) or (str(device) == "cuda" and torch.cuda.current_device() == target.index):
-            return target
-    elif target.type == "cpu" and str(device) in {"cpu", "cpu:0"}:
-        return target
-    raise ValueError("The generator must be on the requested CPU or CUDA device.")
+    return _sampling_device(device, generator)
 
 
 def _mask_skipped(parameters: torch.Tensor, p: float, identity: int, generator: torch.Generator) -> None:
@@ -188,8 +174,8 @@ def _mask_skipped(parameters: torch.Tensor, p: float, identity: int, generator: 
         parameters.masked_fill_(skipped if parameters.ndim == 1 else skipped.view(-1, 1), identity)
 
 
-def _threshold_range(bounds: tuple[float, float]) -> tuple[float, float]:
-    if not isinstance(bounds, tuple) or len(bounds) != _PAIR:
+def _threshold_range(bounds: tuple[float, float] | list[float]) -> tuple[float, float]:
+    if not isinstance(bounds, (tuple, list)) or len(bounds) != _PAIR:
         raise ValueError("threshold_range must be an ordered pair in [0, 1].")
     low, high = bounds
     if type(low) is not float or type(high) is not float:
@@ -206,7 +192,7 @@ def sample_solarize(
     batch_size: int,
     device: torch.device | str,
     generator: torch.Generator,
-    threshold_range: tuple[float, float] = (0.5, 0.5),
+    threshold_range: tuple[float, float] | list[float] = (0.5, 0.5),
     p: float = 0.5,
 ) -> SolarizePlan:
     """Choose which images to solarize and draw one threshold per selected image to vary how much of the highlights
@@ -215,8 +201,8 @@ def sample_solarize(
     Args:
         batch_size (int): Positive number of images.
         device (torch.device | str): CPU or CUDA device shared by the images and generator.
-        generator (torch.Generator): Source of all random draws.
-        threshold_range (tuple[float, float]): Ordered uniform bounds in [0, 1]. Defaults to (0.5, 0.5).
+        generator (torch.Generator): Private generator for all random draws.
+        threshold_range (tuple[float, float] | list[float]): Ordered uniform bounds in [0, 1]. Defaults to (0.5, 0.5).
         p (float): Probability of selecting each image, in [0, 1]. Defaults to 0.5.
 
     Returns:
@@ -237,6 +223,13 @@ def sample_solarize(
         if target.type == "cuda":
             return _SkippedSolarize.defer((target, (batch_size,), _SKIP_SOLARIZE, None))
         return SolarizePlan(torch.full((batch_size,), _SKIP_SOLARIZE, dtype=torch.int16, device=target))
+    draw = _draw_cuda_thresholds if target.type == "cuda" and (low != high or p < 1) else _draw_thresholds
+    return draw(batch_size, target, generator, low, high, p)
+
+
+def _draw_thresholds(
+    batch_size: int, target: torch.device, generator: torch.Generator, low: float, high: float, p: float
+) -> SolarizePlan:
     if target.type == "cuda" and torch.version.cuda is not None and (low != high or p < 1):
         thresholds = _solarize_cuda.sample_thresholds(batch_size, target, generator, low, high, p)
         if thresholds is not None:
@@ -261,6 +254,9 @@ def sample_solarize(
     return SolarizePlan(thresholds)
 
 
+_draw_cuda_thresholds = _cuda_sampling(_draw_thresholds)
+
+
 def _bit_range(pair: object) -> tuple[int, int]:
     if not isinstance(pair, tuple) or len(pair) != _PAIR:
         raise ValueError("Each num_bits range must be a tuple of two integers.")
@@ -277,13 +273,9 @@ def _cuda_posterize_plan(
     generator: torch.Generator,
     p: float,
 ) -> PosterizePlan | None:
-    if not p:
-        return _DeferredPosterize.defer((target, shape, 255, None))
     if len(pairs) == 1:
         low, high = pairs[0]
         draws = (low != high) + (p < 1)
-        if not draws:
-            return _DeferredPosterize.defer((target, shape, (255 << (8 - low)) & 255, None))
         if (draw := _solarize_cuda.reserve_draw(shape[0], target, generator, p, draws)) is not None:
             # Low three bits give the first shift. The next three give the number of possible shifts.
             bit_range = (8 - high) | ((high - low + 1) << 3)
@@ -308,7 +300,7 @@ def sample_posterize(
     Args:
         batch_size (int): Positive number of images.
         device (torch.device | str): CPU or CUDA device shared by the images and generator.
-        generator (torch.Generator): Source of all random draws.
+        generator (torch.Generator): Private generator for all random draws.
         num_bits (tuple[int, int] | Sequence[tuple[int, int]]): Inclusive integer bounds in [1, 7].
             Pass a tuple for one uniform draw per image or a sequence of tuples for independent draws per channel.
             Defaults to (4, 4).
@@ -337,9 +329,27 @@ def sample_posterize(
     if channels is not None and (type(channels) is not int or channels < 1 or (not shared and len(pairs) != channels)):
         raise ValueError("channels must be positive and match the number of per-channel ranges.")
     shape = (batch_size,) if shared else (batch_size, len(pairs))
+    # These recipes never touch the generator and need no sampling lock.
     if target.type == "cuda" and torch.version.cuda is not None:
-        # NumPy scalar comparisons can turn the sum of two draw counts into a boolean.
-        accelerated = _cuda_posterize_plan(shape, pairs, target, generator, float(p))
+        if not p:
+            return _DeferredPosterize.defer((target, shape, 255, None))
+        if p == 1 and len(pairs) == 1 and pairs[0][0] == pairs[0][1]:
+            mask = (255 << (8 - pairs[0][0])) & 255
+            return _DeferredPosterize.defer((target, shape, mask, None))
+    draw = _draw_cuda_masks if target.type == "cuda" else _draw_masks
+    return draw(shape, pairs, target, generator, float(p))
+
+
+def _draw_masks(
+    shape: tuple[int, ...],
+    pairs: tuple[tuple[int, int], ...],
+    target: torch.device,
+    generator: torch.Generator,
+    p: float,
+) -> PosterizePlan:
+    shared = len(shape) == 1
+    if target.type == "cuda" and torch.version.cuda is not None:
+        accelerated = _cuda_posterize_plan(shape, pairs, target, generator, p)
         if accelerated is not None:
             return accelerated
     if p == 0:
@@ -362,6 +372,9 @@ def sample_posterize(
     return PosterizePlan(masks)
 
 
+_draw_cuda_masks = _cuda_sampling(_draw_masks)
+
+
 def sample_invert(
     *,
     batch_size: int,
@@ -375,7 +388,7 @@ def sample_invert(
     Args:
         batch_size (int): Positive number of images.
         device (torch.device | str): CPU or CUDA device shared by the images and generator.
-        generator (torch.Generator): Source of all random draws.
+        generator (torch.Generator): Private generator for all random draws.
         p (float): Probability of inverting each image, in [0, 1]. Defaults to 0.5.
 
     Returns:
@@ -394,12 +407,20 @@ def sample_invert(
         if target.type == "cuda":
             return _DeferredInvert.defer((target, (batch_size,), 255 if p else 0, None))
         return InvertPlan(torch.full((batch_size,), 255 if p else 0, dtype=torch.uint8, device=target))
+    draw = _draw_cuda_invert if target.type == "cuda" else _draw_invert
+    return draw(batch_size, target, generator, p)
+
+
+def _draw_invert(batch_size: int, target: torch.device, generator: torch.Generator, p: float) -> InvertPlan:
     if target.type == "cuda" and torch.version.cuda is not None:
         draw = _solarize_cuda.reserve_draw(batch_size, target, generator, p)
         if draw is not None:
             return _DeferredInvert.defer((target, (batch_size,), 0, draw))
     masks = torch.empty(batch_size, dtype=torch.uint8, device=target)
     return InvertPlan(masks.bernoulli_(p, generator=generator).neg_())
+
+
+_draw_cuda_invert = _cuda_sampling(_draw_invert)
 
 
 def _validate_batch(values: torch.Tensor, parameters: torch.Tensor, dtype: torch.dtype) -> None:
@@ -448,6 +469,9 @@ def apply_solarize(values: torch.Tensor, plan: SolarizePlan) -> torch.Tensor:
         raise ValueError("Solarize requires one threshold per image.")
     if values.numel() == 0:
         return values.clone()
+    if is_captured():
+        # DLPack storage escapes the graph. vmap also requires an out-of-place comparison.
+        return torch.where(values >= thresholds.view(-1, 1, 1, 1), ~values, values)
     if values.is_cpu:
         codes = torch.arange(256, dtype=torch.uint8, device=values.device)
         tables = torch.where(codes >= thresholds[:, None], ~codes, codes)

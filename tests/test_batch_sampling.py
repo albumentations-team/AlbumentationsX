@@ -6,10 +6,11 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from albumentations import batch
 from albumentations.batch import _sampling, sample_brightness_contrast, sample_flip
 
 
-@pytest.mark.parametrize("inner", ["flip", "brightness_contrast"])
+@pytest.mark.parametrize("inner", ["flip", "brightness_contrast", "solarize", "posterize", "invert"])
 @pytest.mark.parametrize("propagate", [False, True])
 def test_cuda_sampling_reentry_and_recovery(inner: str, propagate: bool) -> None:
     # Forward a real CPU draw on the private copy, then invoke another sampler before publication.
@@ -35,8 +36,10 @@ def test_cuda_sampling_reentry_and_recovery(inner: str, propagate: bool) -> None
     def sample() -> None:
         if inner == "flip":
             sample_flip(batch_size=17, direction="horizontal", device=device, generator=handle)
-        else:
+        elif inner == "brightness_contrast":
             sample_brightness_contrast(batch_size=17, device=device, generator=handle, p=0)
+        else:
+            getattr(batch, f"sample_{inner}")(batch_size=17, device=device, generator=handle, p=0.5)
 
     def draw(
         size: tuple[int, ...], *, generator: torch.Generator, device: torch.device, dtype: torch.dtype

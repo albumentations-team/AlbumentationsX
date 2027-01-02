@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.jit._trace import trace as jit_trace
 
 from albumentations.augmentations.pixel.functional import gamma_transform
 from albumentations.batch import GammaPlan, _gamma_cuda, _sampling, apply_gamma, gamma, sample_gamma
@@ -2512,6 +2513,11 @@ def _fx_pre_dispatch_replay(
     return make_fx(_gamma_of_tensors, pre_dispatch=True)(*example)(values, exponents)
 
 
+def _jit_replay(values: torch.Tensor, exponents: torch.Tensor, example: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    # torch 2.16 dropped the public torch.jit.trace, but the tracer still runs, for example under ONNX export.
+    return jit_trace(_gamma_of_tensors, example)(values, exponents)
+
+
 def _compiled_replay(values: torch.Tensor, exponents: torch.Tensor, example: tuple[torch.Tensor, ...]) -> torch.Tensor:
     compiled = torch.compile(_gamma_of_tensors, backend="eager", fullgraph=True)
     compiled(*example)
@@ -2528,7 +2534,7 @@ def _gamma_of_tensors(values: torch.Tensor, exponents: torch.Tensor) -> torch.Te
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
-@pytest.mark.parametrize("replay", [_fx_replay, _fx_pre_dispatch_replay, _compiled_replay, _vmap_replay])
+@pytest.mark.parametrize("replay", [_fx_replay, _fx_pre_dispatch_replay, _jit_replay, _compiled_replay, _vmap_replay])
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("shape", [(3, 3, 16, 16), (3, 3, 1, 16, 16)])
 def test_captured_cpu_gamma_follows_new_values_and_plans(

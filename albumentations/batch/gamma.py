@@ -348,8 +348,10 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
 
 def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: int | None = None) -> torch.Tensor:
     if is_captured():
-        indices = values.reshape(values.size(0), -1).long()
-        return _uint8_tables(values, exponents).gather(1, indices).view(values.shape)
+        # One int32 index per pixel into all tables at once: half the memory of gather, and any batch size.
+        offsets = torch.arange(values.size(0), device=values.device, dtype=torch.int32).mul_(256)
+        indices = values.reshape(values.size(0), -1).int().add_(offsets.view(-1, 1))
+        return _uint8_tables(values, exponents).reshape(-1).index_select(0, indices.view(-1)).view(values.shape)
     if values.is_cuda and values.is_contiguous():
         idx = values.get_device() if device_index is None else device_index
         cuda_dev = _cuda_device(idx)

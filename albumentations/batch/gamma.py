@@ -13,6 +13,7 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from torch.autograd import forward_ad
 from torch.utils.dlpack import from_dlpack
 
+from ._capture import is_captured
 from ._sampling import _cuda_sampling
 
 if TYPE_CHECKING:
@@ -23,6 +24,8 @@ _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
 _DEFAULT_GAMMA_RANGE = (80, 120)
+# 256 entries per table: more tables than this put the last entry past int32.
+_MAX_INT32_TABLES = (torch.iinfo(torch.int32).max + 1) // 256
 _CUDA_DEVICES: dict[int, torch.device] = {}
 # Below 2 MiB of input elements, direct broadcast pow is competitive with launching the custom half kernel.
 _HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
@@ -164,7 +167,7 @@ def sample_gamma(
             supplied generator takes a private copy of its current state. Other generators that shared
             the state stop following it. Validation errors and p=0 leave these links intact.
             If CUDA sampling fails after a draw, that draw remains consumed.
-            Serialize other uses of the same CUDA generator outside the RGB shift, gain and gamma samplers.
+            Serialize external uses of this generator with all CUDA batch draws.
         gamma_range (tuple[float, float]): Ordered bounds in the same units as RandomGamma. Divide by 100 for
             the uniform exponent range. Both must be real scalars without gradients, at least 1
             and within float32 range. Defaults to (80, 120).
@@ -177,8 +180,7 @@ def sample_gamma(
     Raises:
         ValueError: If the batch size, range, probability or generator device is invalid or the generator is global.
         TypeError: If the generator is missing or has the wrong type.
-        RuntimeError: If a callback during a CUDA draw for RGB shifts, gains or gamma requests another
-            such draw on the same thread, even with a different generator.
+        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
 
     Examples:
         >>> import torch
@@ -296,13 +298,18 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
         return _apply_uint8(values, exponents, device_index if is_cuda else None)
     if dtype is torch.float16:
         return _apply_half(values, exponents, rank, is_cuda, device_index, elements)
-    powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
-    return values.pow(powers)
+    return values.pow(_broadcast_exponents(exponents, rank))
+
+
+def _broadcast_exponents(exponents: torch.Tensor, rank: int) -> torch.Tensor:
+    return exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
 
 
 def _apply_half(
     values: torch.Tensor, exponents: torch.Tensor, rank: int, is_cuda: bool, device_index: int, elements: int
 ) -> torch.Tensor:
+    if is_captured():
+        return values.pow(_broadcast_exponents(exponents, rank)).to(values.dtype)
     if not is_cuda:
         return _apply_cpu_half(values, exponents)
     if (
@@ -320,8 +327,7 @@ def _apply_half(
             is not None
         ):
             return output
-    powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
-    return torch.pow(values, powers, out=torch.empty_like(values))
+    return torch.pow(values, _broadcast_exponents(exponents, rank), out=torch.empty_like(values))
 
 
 def _apply_cpu_half(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
@@ -342,6 +348,12 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
 
 
 def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: int | None = None) -> torch.Tensor:
+    if is_captured():
+        # One int32 index per pixel into all tables at once: half the memory of gather, and any batch size.
+        index_dtype = torch.int32 if values.size(0) <= _MAX_INT32_TABLES else torch.int64
+        offsets = torch.arange(values.size(0), device=values.device, dtype=index_dtype).mul_(256)
+        indices = values.reshape(values.size(0), -1).to(index_dtype, copy=True).add_(offsets.view(-1, 1))
+        return _uint8_tables(values, exponents).reshape(-1).index_select(0, indices.view(-1)).view(values.shape)
     if values.is_cuda and values.is_contiguous():
         idx = values.get_device() if device_index is None else device_index
         cuda_dev = _cuda_device(idx)
@@ -354,11 +366,15 @@ def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: in
     return _apply_uint8_portable(values, exponents)
 
 
-def _apply_uint8_portable(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+def _uint8_tables(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
     codes = torch.arange(256, device=values.device, dtype=torch.float64)
     powers = exponents.view(-1, 1)
     # Even a double-precision power can land just below an integer at exponent 1.
-    tables = torch.where(powers == 1, codes, (codes / 255).pow(powers).mul_(255)).byte()
+    return torch.where(powers == 1, codes, (codes / 255).pow(powers).mul_(255)).byte()
+
+
+def _apply_uint8_portable(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+    tables = _uint8_tables(values, exponents)
     # The CPU NumPy bridge cannot expose a view with a lazy negative bit.
     if not values.is_cuda and not values.is_neg():
         # The CPU capsule shares bytes without a device lookup. Only its storage wrapper loses resizability.

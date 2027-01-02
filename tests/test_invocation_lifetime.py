@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import random
 import tracemalloc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -415,6 +416,54 @@ def test_expired_invocation_releases_owner(fail: bool, temporary_references: lis
     assert observer_ref() is None
     _assert_released(temporary_references)
     assert captured.run(invocation_module.get_current_invocation) is None
+
+
+@pytest.mark.usefixtures("refcount_only")
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "compose"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_lambda_callback_expired_invocation(
+    nested: bool, fail: bool, temporary_references: list[weakref.ReferenceType[Any]]
+) -> None:
+    """A helper's copied context expires on its own exit, even while the calling Lambda is active."""
+    copies: list[Context] = []
+
+    def capture(image: np.ndarray, **params: Any) -> np.ndarray:
+        assert invocation_module.get_current_invocation() is not None
+        copies.append(copy_context())
+        if fail:
+            raise RuntimeError("helper stopped")
+        return image
+
+    leaf = A.Lambda(image=capture, p=1)
+    helper = A.Compose([leaf], seed=137) if nested else leaf
+
+    def outer(image: np.ndarray, **params: Any) -> np.ndarray:
+        parent = invocation_module.get_current_invocation()
+        assert parent is not None
+        message = None
+        try:
+            helper(image=image)
+        except RuntimeError as error:
+            message = str(error)
+        assert message == ("helper stopped" if fail else None)
+        assert invocation_module.get_current_invocation() is parent
+        (captured,) = copies
+        assert captured.run(invocation_module.get_current_invocation) is None
+        return image
+
+    root = A.Compose([A.Lambda(image=outer, p=1)], seed=137)
+    root.run_with_trace(image=np.arange(35, dtype=np.uint8).reshape(5, 7, 1))
+    invocation_module.clear_completed_observation()
+    _assert_released(temporary_references)
+    (captured,) = copies
+    flip = A.HorizontalFlip(p=0.25)
+    flip.set_random_seed(271)
+    image = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+    np.testing.assert_array_equal(captured.run(flip, image=image)["image"], image)
+    expected = random.Random(271)
+    expected.random()
+    assert flip.py_random.getstate() == expected.getstate()
+    assert root.py_random.getstate() == random.Random(137).getstate()
 
 
 @pytest.mark.usefixtures("refcount_only")

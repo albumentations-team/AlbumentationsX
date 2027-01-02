@@ -27,6 +27,7 @@ from albumentations.core.random_utils import (
 if TYPE_CHECKING:
     from albumentations.core.binding import FrameBinding
     from albumentations.core.composition import BaseCompose, Compose, _CompiledChild
+    from albumentations.core.tracing import TraceRecord
     from albumentations.core.utils import DataProcessor
 
 
@@ -240,22 +241,24 @@ class InvocationRngOwner:
         """Creates a call-local context with lazy streams and primes Python randomness only for a root probability
         decision that runs before activation.
         """
-        streams: _ReservedRandomStreams | None = None
-        if prime_py_random:
-            streams = (
-                _ReservedRandomStreams(
-                    random_generator_factory=lambda: np.random.default_rng(invocation_seed),
-                    py_random=random.Random(invocation_seed),
-                )
-                if invocation_seed is not None
-                else self._reserve_invocation_streams()
+        reserve = None if invocation_seed is not None else self._reserve_invocation_streams
+        if not prime_py_random:
+            # The common path needs only the four leading fields, even with a Lambda in the graph.
+            return InvocationContext(invocation_seed, reserve, collect_applied, root_key)
+        streams = (
+            _ReservedRandomStreams(
+                random_generator_factory=lambda: np.random.default_rng(invocation_seed),
+                py_random=random.Random(invocation_seed),
             )
+            if invocation_seed is not None
+            else self._reserve_invocation_streams()
+        )
         return InvocationContext(
-            seed=invocation_seed,
-            random_stream_reserver=None if invocation_seed is not None else self._reserve_invocation_streams,
-            collect_applied=collect_applied,
-            root_key=root_key,
-            _py_random=None if streams is None else streams.get_py_random(),
+            invocation_seed,
+            reserve,
+            collect_applied,
+            root_key,
+            _py_random=streams.get_py_random(),
             _reserved_random_streams=streams,
         )
 
@@ -586,7 +589,83 @@ class InvocationContext:
     trace_session: Any | None = None
     replay_params: dict[object, dict[str, Any]] | None = None
     replay_plans: dict[object, dict[str, Any]] | None = None
+    lambda_callback_active: bool = False
+    lambda_protected_keys: frozenset[object] | None = None
+    lambda_direct_keys: set[object] | None = None
+    lambda_read_origin: _LambdaCallbackScope | None = None
     _activation_token: Token[_InvocationBinding | None] | None = None
+
+    def prepare_lambda_call(self, parent: InvocationContext) -> None:
+        """Borrow the row schema even for an image-only intermediary that can forward captured rows."""
+        self.active_processors = parent.active_processors
+        self._active_processors_by_id = parent._active_processors_by_id
+        self._processor_sessions = parent._processor_sessions
+        self.check_each_transform = parent.check_each_transform
+        self.frame_state = parent.frame_state
+        self.keypoints_bound_to_masks = parent.keypoints_bound_to_masks
+        self.handling_mask_keypoints = parent.handling_mask_keypoints
+        self.copy_id_strides = parent.copy_id_strides
+        policy = parent.annotation_policy
+        if policy is not None:
+            self.compose_state(policy).annotation_policy = policy
+        if parent.replay_params is not None:
+            self.replay_params = {}
+
+    def finish_lambda_call(self) -> None:
+        """Release borrowed processor and binding state on every exit, including sampler errors."""
+        self.active_processors = None
+        self._active_processors_by_id = None
+        self._processor_sessions = None
+        self.check_each_transform = None
+        self.frame_state = None
+        self.replay_params = None
+        if self._first_compose_state is not None:
+            self._first_compose_state.annotation_policy = None
+
+    def register_lambda_helper(self, helper: InvocationOwner) -> None:
+        """Record entry separately from publication. Even a first skip can hide a configured result."""
+        if self.lambda_direct_keys is None:
+            self.lambda_direct_keys = {helper.invocation_key}
+        else:
+            self.lambda_direct_keys.add(helper.invocation_key)
+
+    def callback_transform_state(self, helper: InvocationOwner) -> TransformInvocationState | None:
+        """Look up a direct call in the current completed observation and other keys on the read owner."""
+        scope = lambda_callback_scope(self)
+        owner = self if scope is None else scope.read_owner(self)
+        if scope is not None and owner.lambda_direct_keys and helper.invocation_key in owner.lambda_direct_keys:
+            return get_completed_transform_state(helper)
+        return owner.get_transform_state(helper) if owner.collect_applied else None
+
+    def record_lambda_result(self, helper: InvocationOwner, *, completed: bool) -> None:
+        """Retain successful external states for observers without replacing any configured graph result."""
+        if not self.collect_applied:
+            return
+        observation = _LAST_COMPLETED_OBSERVATION.get() if completed else None
+        if observation is None or observation.first_transform_key is helper.invocation_key:
+            self._retain_external_state(helper, None if observation is None else observation.first_transform_state)
+            if observation is None or observation.transforms is None:
+                return
+        else:
+            self._retain_external_state(helper, observation.get_transform_state(helper))
+        if observation.transforms is not None:
+            for key, state in observation.transforms.items():
+                if key is not helper.invocation_key:
+                    self._retain_external_state(_ObservationKey(key), state)
+        elif (
+            observation.first_transform_key is not None and observation.first_transform_key is not helper.invocation_key
+        ):
+            self._retain_external_state(
+                _ObservationKey(observation.first_transform_key), observation.first_transform_state
+            )
+
+    def _retain_external_state(self, helper: InvocationOwner, source: TransformInvocationState | None) -> None:
+        if self.lambda_protected_keys is not None and helper.invocation_key in self.lambda_protected_keys:
+            return
+        target = self.transform_state(helper)
+        target.params = None if source is None else source.params
+        target.applied_config = None if source is None else source.applied_config
+        target.skip_reason = None if source is None else source.skip_reason
 
     def apply_mask_bound_target(
         self, key: str, handler: Callable[..., Any], value: Any, params: Mapping[str, Any]
@@ -852,7 +931,7 @@ class InvocationContext:
         """Publishes this call-local context for dynamic transform access and saves its reset token, keeping configured
         graph nodes free of active execution data.
         """
-        self._activation_token = _CURRENT_INVOCATION.set(_InvocationBinding(self))
+        self._activation_token = _bind_invocation(self)
 
     def __exit__(
         self,
@@ -873,11 +952,8 @@ class InvocationContext:
             if token is None:
                 msg = "invocation context manager exited before entering"
                 raise RuntimeError(msg)
-            binding = _CURRENT_INVOCATION.get()
-            _CURRENT_INVOCATION.reset(token)
+            _unbind_invocation(self, token)
             self._activation_token = None
-            if binding is not None and binding.invocation is self:
-                binding.invocation = None
 
 
 @dataclass(slots=True)
@@ -926,6 +1002,114 @@ _LAST_COMPLETED_OBSERVATION: ContextVar[InvocationObservation | None] = ContextV
     "albumentations_completed_observation",
     default=None,
 )
+
+
+def _bind_invocation(owner: InvocationContext) -> Token[_InvocationBinding | None]:
+    """Give each active call a binding shared with copies of its Python context."""
+    return _CURRENT_INVOCATION.set(_InvocationBinding(owner))
+
+
+def _unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding | None]) -> None:
+    """Restore the caller and expire the binding independently of observation publication."""
+    binding = _CURRENT_INVOCATION.get()
+    _CURRENT_INVOCATION.reset(token)
+    if binding is not None and binding.invocation is owner:
+        binding.invocation = None
+
+
+@dataclass(slots=True)
+class _ObservationKey:
+    invocation_key: object
+
+
+@dataclass(slots=True)
+class _LambdaCallbackScope:
+    """Identify calls made by the current target function, expiring even in copies of its context."""
+
+    owner: InvocationContext | None
+    origin: _LambdaCallbackScope | None = None
+
+    def read_owner(self, current: InvocationContext) -> InvocationContext:
+        """Resolve a deterministic call's read origin only after matching the live routing owner."""
+        if self.origin is None or self.origin.owner is None:
+            return current
+        return self.origin.owner
+
+
+_LAMBDA_CALLBACK: ContextVar[_LambdaCallbackScope | None] = ContextVar("albumentations_lambda_callback", default=None)
+
+
+def lambda_callback_scope(invocation: InvocationContext) -> _LambdaCallbackScope | None:
+    """Select a live target callback only on its own invocation."""
+    scope = _LAMBDA_CALLBACK.get()
+    return scope if scope is not None and scope.owner is invocation else None
+
+
+def call_lambda_callback(owner: InvocationContext, fn: Callable[..., Any], value: Any, /, **params: Any) -> Any:
+    """Keep the active parent visible to callback code while distinguishing direct calls from graph edges."""
+    scope = _LambdaCallbackScope(owner, owner.lambda_read_origin)
+    token = _LAMBDA_CALLBACK.set(scope)
+    previous = owner.lambda_callback_active
+    owner.lambda_callback_active = True
+    try:
+        return fn(value, **params)
+    finally:
+        scope.owner = None
+        scope.origin = None
+        owner.lambda_callback_active = previous
+        _LAMBDA_CALLBACK.reset(token)
+
+
+@dataclass(slots=True)
+class _LambdaBinding:
+    """Bind a helper without publishing or clearing the body's latest result on exit."""
+
+    child: InvocationContext
+    origin: _LambdaCallbackScope | None
+    token: Token[_InvocationBinding | None] = field(init=False)
+
+    def __enter__(self) -> None:
+        self.token = _bind_invocation(self.child)
+        self.child.lambda_read_origin = self.origin
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.child.lambda_read_origin = None
+        _unbind_invocation(self.child, self.token)
+
+
+def bind_lambda_call(child: InvocationContext, origin: _LambdaCallbackScope | None) -> _LambdaBinding:
+    """Use a standalone deterministic publication boundary under a live parent."""
+    return _LambdaBinding(child, origin)
+
+
+def register_returned_helpers(scope: _LambdaCallbackScope, child: InvocationContext) -> None:
+    """Propagate direct identities across independent owners, including skipped or displaced results."""
+    keys = child.lambda_direct_keys
+    if (
+        not keys
+        or scope.owner is None
+        or get_current_invocation() is not scope.owner
+        or _LAMBDA_CALLBACK.get() is not scope
+    ):
+        return
+    owner = scope.read_owner(scope.owner)
+    if owner.lambda_direct_keys is None:
+        owner.lambda_direct_keys = keys.copy()
+    else:
+        owner.lambda_direct_keys.update(keys)
+
+
+def wrap_lambda_observer(observer: Callable[[TraceRecord], None]) -> Callable[[TraceRecord], None]:
+    """Keep calls made during notification from replacing the next callback's completed result."""
+
+    def notify(record: TraceRecord) -> None:
+        token = _LAST_COMPLETED_OBSERVATION.set(None)
+        try:
+            observer(record)
+        finally:
+            _LAST_COMPLETED_OBSERVATION.reset(token)
+
+    return notify
 
 
 def get_current_invocation() -> InvocationContext | None:

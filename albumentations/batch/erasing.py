@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._boxes import box_mask
+from ._capture import is_captured
+from ._sampling import _sample_uniform
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -97,7 +101,7 @@ def sample_erasing(
             "Erasing requires scale_min <= scale_max <= 1, ratio_min <= ratio_max, 0 <= p <= 1, and scale and ratio "
             f"bounds between {_TINY:.3g} and {1 / _TINY:.3g}."
         )
-    draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
+    draws = _sample_uniform((5, batch_size), device, generator)
     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])
     aspect = torch.exp(math.log(ratio[0]) + (math.log(ratio[1]) - math.log(ratio[0])) * draws[1])
     box_height = (area / aspect).sqrt().round().clamp(1, height)
@@ -166,7 +170,7 @@ def sample_coarse_dropout(
             "sizes, and 0 <= p <= 1."
         )
     max_holes = num_holes[1]
-    draws = torch.rand((6, batch_size, max_holes), generator=generator, device=device, dtype=torch.float32)
+    draws = _sample_uniform((6, batch_size, max_holes), device, generator)
     counts = (draws[0, :, 0] * (num_holes[1] - num_holes[0] + 1)).floor().clamp_max(num_holes[1] - num_holes[0])
     counts = counts + num_holes[0]
     box_height = (height * (hole_height[0] + (hole_height[1] - hole_height[0]) * draws[1])).round().clamp(1, height)
@@ -209,7 +213,7 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
     boxes = plan.boxes
     if (
         values.ndim < _MIN_SPATIAL_DIMENSIONS
-        or len(values) != len(boxes)
+        or values.shape[0] != boxes.shape[0]
         or boxes.ndim not in (2, 3)
         or boxes.shape[-1] != _BOX_FIELDS
     ):
@@ -218,6 +222,8 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
         boxes = boxes.unsqueeze(1)
     fill_value = _convert_fill(fill, values)
     values = values.detach()
+    if is_captured():
+        return torch.where(box_mask(boxes, values), fill_value, values)
     if (fused := _erase_with_cuda(values, boxes, fill_value)) is not None:
         return fused
     result = values.clone()
@@ -262,7 +268,7 @@ def _erase_with_cuda(values: torch.Tensor, boxes: torch.Tensor, fill: torch.Tens
     if not (
         values.is_cuda
         and values.dtype in _CUDA_DTYPES
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
         and values.is_contiguous()
         and boxes.device == values.device

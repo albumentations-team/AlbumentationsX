@@ -957,7 +957,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """Open a standalone selector call from user code or reuse a live non-callback owner."""
         parent = get_current_invocation()
         if parent is None:
-            child = self._new_invocation_context(collect_applied=True)
+            child = self._new_invocation_context()
             with child:
                 self._validate_vector_fields_for_invocation(data, child)
                 return self.apply_in_invocation(child, *args, force_apply=force_apply, **data)
@@ -966,8 +966,9 @@ class BaseCompose(InvocationRngOwner, Serializable):
             self._validate_vector_fields_for_invocation(data, parent)
             return self.apply_in_invocation(parent, *args, force_apply=force_apply, **data)
         with helper_scope(parent, scope) as collecting:
-            # A helper container records its leaves, so the caller reads them the same way on every route.
-            child = self._new_invocation_context(collect_applied=True)
+            # A helper container records its leaves for a custom transform or observer, which reads them the same way on
+            # every route. A plain Lambda call runs without an invocation, so Lambda records none on any route.
+            child = self._new_invocation_context(collect_applied=not parent.lambda_callback_active)
             child.prepare_lambda_call(parent)
             completed = False
             try:

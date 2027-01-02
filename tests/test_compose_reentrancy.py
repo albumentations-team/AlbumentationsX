@@ -1772,7 +1772,7 @@ def test_custom_apply_reads_only_the_latest_helper_call_on_every_route() -> None
 
 
 @pytest.mark.parametrize("route", ["plain", "save", "trace"])
-def test_lambda_callback_reads_helper_container_leaf_params_on_every_route(route: str) -> None:
+def test_lambda_callback_reads_no_helper_container_leaf_params_on_any_route(route: str) -> None:
     leaf = A.RandomBrightnessContrast(p=1)
     helper = A.Sequential([leaf], p=1)
     seen = []
@@ -1784,4 +1784,4 @@ def test_lambda_callback_reads_helper_container_leaf_params_on_every_route(route
 
     _route_decisions(A.Lambda(image=callback, p=1), route)
 
-    assert seen == [True] * 8
+    assert seen == [False] * 8

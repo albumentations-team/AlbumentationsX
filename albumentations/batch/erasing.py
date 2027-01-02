@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._boxes import box_mask
+from ._capture import is_captured
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -218,6 +221,8 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
         boxes = boxes.unsqueeze(1)
     fill_value = _convert_fill(fill, values)
     values = values.detach()
+    if is_captured():
+        return torch.where(box_mask(boxes, values), fill_value, values)
     if (fused := _erase_with_cuda(values, boxes, fill_value)) is not None:
         return fused
     result = values.clone()

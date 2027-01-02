@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._capture import is_captured
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -159,7 +161,7 @@ def _channel_means(values: torch.Tensor) -> torch.Tensor:
 
 
 def _can_use_cuda(values: torch.Tensor) -> bool:
-    return values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous()
+    return values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous() and not is_captured()
 
 
 @cache

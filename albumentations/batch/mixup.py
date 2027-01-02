@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import torch
 
+from ._capture import is_captured, is_transformed
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import ModuleType
@@ -133,6 +135,12 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
     values = values.detach()
     if (fused := _mixup_with_cuda(values, plan, flip_donor=flip_donor)) is not None:
         return fused
+    mix = _mix_out_of_place if is_transformed() else _mix_in_blocks
+    return mix(values, plan, flip_donor=flip_donor)
+
+
+def _mix_in_blocks(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor:
+    """Blend into one output, a block of rows at a time, within the workspace budget."""
     result = torch.empty_like(values)
     for rows, donors, recipient_weight, donor_weight in _mixup_blocks(values, plan, flip_donor=flip_donor):
         paired = donors.flip((-1,)) if flip_donor else donors
@@ -162,6 +170,28 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
             del mixed
         del paired, recipient_weight, donor_weight
     return result
+
+
+def _mix_out_of_place(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor:
+    """Blend the whole batch with the arithmetic of the block loop in `apply_mixup`, without `out=` variants."""
+    recipient_weight = plan.lambdas.detach().reshape((len(values),) + (1,) * (values.ndim - 1)).float()
+    donor_weight = 1 - recipient_weight
+    donors = values[plan.permutation]
+    if flip_donor:
+        donors = donors.flip((-1,))
+    paired = donors.float()
+    if flip_donor and values.dtype in (torch.bfloat16, torch.float32, torch.float64):
+        return torch.addcmul(paired * donor_weight, values.float(), recipient_weight).to(values.dtype)
+    if values.dtype is torch.float32:
+        return torch.lerp(values, paired, donor_weight)
+    recipients = values.float()
+    if flip_donor:
+        mixed = torch.lerp(paired, recipients, recipient_weight)
+    else:
+        mixed = torch.lerp(recipients, paired, donor_weight)
+    if values.dtype is torch.uint8:
+        mixed = mixed.round().clamp(0, 255)
+    return mixed.to(values.dtype)
 
 
 @cache
@@ -255,6 +285,8 @@ def _mixup_blocks(
         and permutation.device.type == "cpu"
         and permutation.ndim == 1
         and permutation.dtype in (torch.int32, torch.int64)
+        # A graph cannot read donor indices on the host.
+        and not is_captured()
     )
     use_views = can_select_views and (len(values) == 1 or sample_elements >= _CPU_DONOR_VIEW_MIN_ELEMENTS)
     if can_select_views and not use_views:

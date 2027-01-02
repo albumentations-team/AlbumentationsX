@@ -1,0 +1,339 @@
+"""Batch operations must follow new images and plans when a graph or `vmap` runs them."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+from torch.fx.experimental.proxy_tensor import make_fx
+
+from albumentations.batch import (
+    BrightnessContrastPlan,
+    CutMixPlan,
+    D4Plan,
+    ErasingPlan,
+    FlipPlan,
+    InputNormalizer,
+    MixUpPlan,
+    MultiplicativeNoisePlan,
+    RandomResizedCropPlan,
+    RGBShiftPlan,
+    apply_brightness_contrast,
+    apply_cutmix,
+    apply_d4,
+    apply_erasing,
+    apply_flip_,
+    apply_mixup,
+    apply_multiplicative_noise,
+    apply_random_resized_crop,
+    apply_rgb_shift,
+    brightness_contrast,
+    cutmix,
+    d4,
+    erasing,
+    flip,
+    mixup,
+    normalization,
+    random_resized_crop,
+    sample_brightness_contrast,
+    sample_coarse_dropout,
+    sample_cutmix,
+    sample_d4,
+    sample_erasing,
+    sample_flip,
+    sample_mixup,
+    sample_multiplicative_noise,
+    sample_random_resized_crop,
+    sample_rgb_shift,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import ModuleType
+
+_DTYPES = (torch.uint8, torch.float16, torch.float32)
+_BATCH = 4
+_SIZE = 16
+# Large enough for the CPU donor-view route of a flipped MixUp, which reads donor indices on the host.
+_LARGE_SIZE = 96
+_CPU = torch.device("cpu")
+
+
+def _generator(seed: int) -> torch.Generator:
+    return torch.Generator().manual_seed(seed)
+
+
+def _images(dtype: torch.dtype, seed: int, size: int = _SIZE) -> torch.Tensor:
+    images = torch.randint(0, 256, (_BATCH, 3, size, size), dtype=torch.uint8, generator=_generator(seed))
+    return images if dtype == torch.uint8 else images.to(dtype) / 255
+
+
+def _cutmix_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_cutmix(
+        batch_size=_BATCH, alpha=1.0, height=_SIZE, width=_SIZE, device=_CPU, generator=_generator(seed)
+    )
+    return plan.permutation, plan.lambdas, plan.boxes
+
+
+def _erasing_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_erasing(batch_size=_BATCH, height=_SIZE, width=_SIZE, device=_CPU, generator=_generator(seed), p=0.8)
+    return (plan.boxes,)
+
+
+def _dropout_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_coarse_dropout(
+        batch_size=_BATCH, height=_SIZE, width=_SIZE, device=_CPU, generator=_generator(seed), p=0.8
+    )
+    return (plan.boxes,)
+
+
+def _outside_boxes(seed: int) -> tuple[torch.Tensor, ...]:
+    # Boxes that leave the image, have negative ends or are inverted.
+    return (torch.randint(-_SIZE, 2 * _SIZE, (_BATCH, 4), dtype=torch.int32, generator=_generator(seed)),)
+
+
+def _flip_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    return (sample_flip(batch_size=_BATCH, direction="horizontal", device=_CPU, generator=_generator(seed)).selected,)
+
+
+def _d4_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    return (sample_d4(batch_size=_BATCH, device=_CPU, generator=_generator(seed)).elements,)
+
+
+def _mixup_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_mixup(batch_size=_BATCH, alpha=1.0, device=_CPU, generator=_generator(seed))
+    return plan.permutation, plan.lambdas
+
+
+def _shift_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    return (sample_rgb_shift(batch_size=_BATCH, device=_CPU, generator=_generator(seed), p=0.8).shifts,)
+
+
+def _gain_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_multiplicative_noise(
+        batch_size=_BATCH,
+        channels=3,
+        device=_CPU,
+        generator=_generator(seed),
+        multiplier_range=(0.5, 1.5),
+        per_channel=True,
+        p=0.8,
+    )
+    return (plan.multipliers,)
+
+
+def _brightness_contrast_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_brightness_contrast(batch_size=_BATCH, device=_CPU, generator=_generator(seed), p=0.8)
+    return plan.brightness, plan.contrast
+
+
+def _crop_plan(seed: int) -> tuple[torch.Tensor, ...]:
+    plan = sample_random_resized_crop(
+        batch_size=_BATCH, height=_SIZE, width=_SIZE, device=_CPU, generator=_generator(seed)
+    )
+    return (plan.boxes,)
+
+
+def _cutmix(values: torch.Tensor, *plan: torch.Tensor) -> torch.Tensor:
+    return apply_cutmix(values, CutMixPlan(*plan))
+
+
+def _erase(values: torch.Tensor, boxes: torch.Tensor) -> torch.Tensor:
+    return apply_erasing(values, ErasingPlan(boxes))
+
+
+def _flip_horizontal(values: torch.Tensor, selected: torch.Tensor) -> torch.Tensor:
+    return apply_flip_(values.clone(), FlipPlan("horizontal", selected))
+
+
+def _flip_vertical(values: torch.Tensor, selected: torch.Tensor) -> torch.Tensor:
+    return apply_flip_(values.clone(), FlipPlan("vertical", selected))
+
+
+def _d4(values: torch.Tensor, elements: torch.Tensor) -> torch.Tensor:
+    return apply_d4(values, D4Plan(elements))
+
+
+def _mix(values: torch.Tensor, *plan: torch.Tensor) -> torch.Tensor:
+    return apply_mixup(values, MixUpPlan(*plan))
+
+
+def _mix_flipped(values: torch.Tensor, *plan: torch.Tensor) -> torch.Tensor:
+    return apply_mixup(values, MixUpPlan(*plan), flip_donor=True)
+
+
+def _shift(values: torch.Tensor, shifts: torch.Tensor) -> torch.Tensor:
+    return apply_rgb_shift(values, RGBShiftPlan(shifts))
+
+
+def _gain(values: torch.Tensor, multipliers: torch.Tensor) -> torch.Tensor:
+    return apply_multiplicative_noise(values, MultiplicativeNoisePlan(multipliers))
+
+
+def _brightness_contrast(values: torch.Tensor, *plan: torch.Tensor) -> torch.Tensor:
+    return apply_brightness_contrast(values, BrightnessContrastPlan(*plan))
+
+
+def _crop(values: torch.Tensor, boxes: torch.Tensor) -> torch.Tensor:
+    return apply_random_resized_crop(values, RandomResizedCropPlan(boxes), (8, 8))
+
+
+_CASES = {
+    "cutmix": (_cutmix, _cutmix_plan, _SIZE),
+    "erasing": (_erase, _erasing_plan, _SIZE),
+    "coarse_dropout": (_erase, _dropout_plan, _SIZE),
+    "erasing_outside_image": (_erase, _outside_boxes, _SIZE),
+    "flip_horizontal": (_flip_horizontal, _flip_plan, _SIZE),
+    "flip_vertical": (_flip_vertical, _flip_plan, _SIZE),
+    "d4": (_d4, _d4_plan, _SIZE),
+    "mixup": (_mix, _mixup_plan, _SIZE),
+    "mixup_flipped_donor": (_mix_flipped, _mixup_plan, _SIZE),
+    "mixup_flipped_donor_large": (_mix_flipped, _mixup_plan, _LARGE_SIZE),
+    "rgb_shift": (_shift, _shift_plan, _SIZE),
+    "multiplicative_noise": (_gain, _gain_plan, _SIZE),
+    "brightness_contrast": (_brightness_contrast, _brightness_contrast_plan, _SIZE),
+    "random_resized_crop": (_crop, _crop_plan, _SIZE),
+}
+
+
+def _fx(operation: Callable[..., torch.Tensor], example: tuple, inputs: tuple) -> torch.Tensor:
+    return make_fx(operation, pre_dispatch=False)(*example)(*inputs)
+
+
+def _fx_pre_dispatch(operation: Callable[..., torch.Tensor], example: tuple, inputs: tuple) -> torch.Tensor:
+    return make_fx(operation, pre_dispatch=True)(*example)(*inputs)
+
+
+def _compiled(operation: Callable[..., torch.Tensor], example: tuple, inputs: tuple) -> torch.Tensor:
+    compiled = torch.compile(operation, backend="eager", fullgraph=True)
+    compiled(*example)
+    return compiled(*inputs)
+
+
+def _vmap(operation: Callable[..., torch.Tensor], example: tuple, inputs: tuple) -> torch.Tensor:
+    del example
+    return torch.vmap(operation)(*(tensor.unsqueeze(0) for tensor in inputs)).squeeze(0)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_compiler_cache() -> None:
+    # Every case compiles the same library code, which would otherwise exhaust the recompile limit.
+    torch._dynamo.reset()
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("replay", [_fx, _fx_pre_dispatch, _compiled, _vmap])
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("case", _CASES)
+def test_captured_operation_follows_new_images_and_plans(
+    case: str, dtype: torch.dtype, replay: Callable[..., torch.Tensor]
+) -> None:
+    operation, make_plan, size = _CASES[case]
+    images, changed = _images(dtype, 1, size), _images(dtype, 2, size)
+    new_plan = make_plan(3)
+    expected = operation(changed, *new_plan)
+
+    result = replay(operation, (images, *make_plan(137)), (changed, *new_plan))
+
+    assert result.dtype == dtype
+    assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("replay", [_fx, _vmap])
+@pytest.mark.parametrize("shape", [(_BATCH, _SIZE, _SIZE), (_BATCH, 3, 2, _SIZE, _SIZE)], ids=["masks", "volumes"])
+@pytest.mark.parametrize("case", ["cutmix", "erasing", "coarse_dropout", "flip_vertical", "d4", "mixup_flipped_donor"])
+def test_captured_operation_on_masks_and_volumes(
+    case: str, shape: tuple[int, ...], replay: Callable[..., torch.Tensor]
+) -> None:
+    operation, make_plan, _ = _CASES[case]
+    images, changed = (torch.randn(shape, generator=_generator(seed)) for seed in (1, 2))
+    new_plan = make_plan(3)
+    expected = operation(changed, *new_plan)
+
+    result = replay(operation, (images, *make_plan(137)), (changed, *new_plan))
+
+    assert torch.equal(result, expected)
+
+
+# In-place flips cannot write batched results into an unbatched raster.
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("case", [case for case in _CASES if not case.startswith("flip")])
+def test_vmap_over_plans_of_one_batch(case: str, dtype: torch.dtype) -> None:
+    operation, make_plan, size = _CASES[case]
+    images = _images(dtype, 1, size)
+    plans = [make_plan(3), make_plan(137)]
+    expected = torch.stack([operation(images, *plan) for plan in plans])
+
+    result = torch.vmap(lambda *plan: operation(images, *plan))(*map(torch.stack, zip(*plans, strict=True)))
+
+    assert torch.equal(result, expected)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("replay", [_fx, _compiled, _vmap])
+@pytest.mark.parametrize("mode", ["none", "fixed", "per_sample", "per_sample_nonzero"])
+def test_captured_normalizer_follows_new_images(mode: str, replay: Callable[..., torch.Tensor]) -> None:
+    statistics = {"mean": [1.0, 2.0, 3.0], "standard_deviation": [2.0, 3.0, 4.0]} if mode == "fixed" else {}
+    normalizer = InputNormalizer(mode, output_precision="fp32", **statistics)
+    images, changed = _images(torch.uint8, 1), _images(torch.uint8, 2)
+
+    result = replay(normalizer, (images,), (changed,))
+
+    assert torch.equal(result, normalizer(changed))
+
+
+@pytest.mark.parametrize(
+    ("module", "fused", "case"),
+    [(cutmix, "_cutmix_with_cuda", "cutmix"), (erasing, "_erase_with_cuda", "erasing"), (d4, "_d4_with_cuda", "d4")]
+    + [(mixup, "_cuda_mixup_module", "mixup"), (flip, "try_flip", "flip_horizontal")],
+)
+def test_fused_kernels_are_not_reached_while_captured(module: ModuleType, fused: str, case: str) -> None:
+    operation, make_plan, size = _CASES[case]
+    example = (_images(torch.uint8, 1, size), *make_plan(137))
+
+    with patch.object(module, fused, side_effect=AssertionError("raw kernel launches are not recorded")) as kernel:
+        make_fx(operation)(*example)
+
+    kernel.assert_not_called()
+
+
+def _cuda_raster() -> MagicMock:
+    raster = MagicMock(is_cuda=True)
+    raster.__len__.return_value = _BATCH
+    raster.is_contiguous.return_value = True
+    return raster
+
+
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+@pytest.mark.parametrize(
+    "can_launch",
+    [
+        lambda: brightness_contrast._can_use_cuda(_cuda_raster()),
+        lambda: random_resized_crop._resize_with_cuda(_cuda_raster(), MagicMock(), (8, 8)) is not None,
+    ],
+    ids=["brightness_contrast", "random_resized_crop"],
+)
+def test_cuda_launches_are_disabled_during_fx_tracing(can_launch: Callable[[], bool], pre_dispatch: bool) -> None:
+    def probe(values: torch.Tensor) -> torch.Tensor:
+        return values + int(can_launch())
+
+    with patch.object(random_resized_crop, "_cuda_module"):
+        assert can_launch()
+        graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
+
+    assert graph(torch.zeros(1)).item() == 0
+
+
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+def test_normalizer_cuda_fusion_is_disabled_during_fx_tracing(pre_dispatch: bool) -> None:
+    data = MagicMock(spec=torch.Tensor)
+    data.device = torch.device("cuda")
+
+    def probe(values: torch.Tensor) -> torch.Tensor:
+        return values + int(normalization._can_fuse_input(data))
+
+    graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
+
+    assert graph(torch.zeros(1)).item() == 0

@@ -9,6 +9,7 @@ from typing import Literal
 import torch
 from albucore.tensor_bridge import tensor_to_numpy_storage
 
+from ._capture import is_captured
 from ._flip_cuda import try_flip
 
 FlipDirection = Literal["horizontal", "vertical"]
@@ -88,6 +89,8 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     In eager mode the CUDA kernel swaps selected pixel pairs in place. The PyTorch fallback
     uses at most one sample of temporary pixels and keeps CUDA flags on the device.
     If an in-place operation fails after writing, retry with a fresh batch.
+    Under tracing, `vmap` or `torch.compile` the flip is recorded as tensor operations with one batch
+    of temporary pixels. Storage cannot be compared there, so flags that share it are not copied.
 
     Args:
         values (torch.Tensor): Writable CPU or CUDA raster with non-overlapping elements and shape
@@ -120,6 +123,9 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     dim = _flip_dim(plan.direction)
     if values.numel() == 0 or values.size(dim) == 1:
         return values
+    if is_captured():
+        flags = selected.view((-1,) + (1,) * (values.ndim - 1))
+        return values.copy_(torch.where(flags, values.flip((dim,)), values))
 
     if values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr():
         plan.selected = selected = selected.clone()

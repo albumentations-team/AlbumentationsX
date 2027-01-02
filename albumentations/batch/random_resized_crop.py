@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._capture import is_captured
+
 if TYPE_CHECKING:
     from types import ModuleType
 
@@ -205,7 +207,9 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
 
 def _resize_with_cuda(values: torch.Tensor, boxes: torch.Tensor, size: tuple[int, int]) -> torch.Tensor | None:
     """Crop and resize every sample in one fused kernel when the layout allows, else return None."""
-    if not (values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous()):
+    if not (
+        values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous() and not is_captured()
+    ):
         return None
     module = _cuda_module(values.device)
     if module is None:

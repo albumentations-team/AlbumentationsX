@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ._boxes import box_mask
+from ._capture import is_captured
 from .mixup import MixingMode, MixUpPlan, sample_mixup
 
 if TYPE_CHECKING:
@@ -130,6 +132,8 @@ def apply_cutmix(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
     ):
         raise ValueError("CutMix needs a [B, ..., H, W] batch and a plan with one donor and box per sample.")
     values = values.detach()
+    if is_captured():
+        return torch.where(box_mask(plan.boxes.unsqueeze(1), values), values[plan.permutation], values)
     if (fused := _cutmix_with_cuda(values, plan)) is not None:
         return fused
     result = values.clone()

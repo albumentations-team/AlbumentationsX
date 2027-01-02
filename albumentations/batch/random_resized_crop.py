@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ._capture import is_captured
+from ._sampling import _sample_uniform
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -84,7 +85,7 @@ def sample_random_resized_crop(
             "Random resized crop requires scale_min <= scale_max <= 1, ratio_min <= ratio_max, 0 <= p <= 1, and scale "
             f"and ratio bounds between {_TINY:.3g} and {1 / _TINY:.3g}."
         )
-    draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
+    draws = _sample_uniform((5, batch_size), device, generator)
     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])
     aspect = torch.exp(math.log(ratio[0]) + (math.log(ratio[1]) - math.log(ratio[0])) * draws[1])
     box_height = (area / aspect).sqrt().round().clamp(1, height)

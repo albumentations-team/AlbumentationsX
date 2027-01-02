@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, get_args
 import torch
 
 from ._capture import is_captured
+from ._sampling import _sample_uniform
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -82,7 +83,7 @@ def sample_d4(
     if not 0 <= p <= 1:
         raise ValueError("D4 requires 0 <= p <= 1.")
     choices = torch.tensor([D4_ELEMENTS.index(element) for element in elements], device=device)
-    draws = torch.rand((2, batch_size), generator=generator, device=device, dtype=torch.float32)
+    draws = _sample_uniform((2, batch_size), device, generator)
     picked = choices[(draws[0] * len(choices)).long().clamp_max(len(choices) - 1)]
     return D4Plan(torch.where(draws[1] < p, picked, torch.zeros_like(picked)))
 

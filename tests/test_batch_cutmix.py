@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 import torch
 
 import albumentations.batch.cutmix as cutting
-from albumentations.batch import CutMixPlan, apply_cutmix, apply_mixup, sample_cutmix
+import albumentations.batch.mixup as mixing
+from albumentations.batch import CutMixPlan, _sampling, apply_cutmix, apply_mixup, sample_cutmix
 from albumentations.batch.mixup import MixingMode
 
 CPU = torch.device("cpu")
@@ -33,6 +35,51 @@ def _pasted(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
         top, bottom, left, right = plan.boxes[row].tolist()
         result[row, ..., top:bottom, left:right] = values[donor, ..., top:bottom, left:right]
     return result
+
+
+@pytest.mark.parametrize("mode", ["pair", "element", "batch"])
+def test_cutmix_uses_one_sampling_section_for_donors_and_centers(mode: MixingMode) -> None:
+    # Exercise the CUDA synchronization policy on CPU without changing the actual random draws.
+    draws: list[str] = []
+    randperm, rand = torch.randperm, torch.rand
+
+    def donors(*args: Any, **kwargs: Any) -> torch.Tensor:
+        assert _sampling._CUDA_SAMPLE_LOCK.locked()
+        draws.append("donors")
+        return randperm(*args, **kwargs)
+
+    def centers(*args: Any, **kwargs: Any) -> torch.Tensor:
+        assert _sampling._CUDA_SAMPLE_LOCK.locked()
+        draws.append("centers")
+        return rand(*args, **kwargs)
+
+    with (
+        patch.object(cutting, "_is_cuda_generator", return_value=True) as lock,
+        patch.object(mixing, "_sample_cuda_mixup", side_effect=AssertionError("nested acquisition")),
+        patch.object(torch, "randperm", donors),
+        patch.object(torch, "rand", centers),
+    ):
+        _draw(5, 11, 13, mode=mode)
+    lock.assert_called_once()
+    assert draws == ["donors", "centers"]
+    assert not _sampling._CUDA_SAMPLE_LOCK.locked()
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "alpha", "mode"),
+    [(0, 1.0, "pair"), (4, 0.0, "batch"), (5, float("inf"), "element"), (4, 1.0, "unknown")],
+)
+def test_cutmix_validates_before_sampling(batch_size: int, alpha: float, mode: MixingMode) -> None:
+    generator = torch.Generator().manual_seed(137)
+    before = generator.get_state()
+    with (
+        patch.object(cutting, "_is_cuda_generator", side_effect=AssertionError),
+        pytest.raises(ValueError, match="Mixing"),
+    ):
+        sample_cutmix(
+            batch_size=batch_size, alpha=alpha, height=11, width=13, device=CPU, generator=generator, mode=mode
+        )
+    assert torch.equal(generator.get_state(), before)
 
 
 @pytest.mark.parametrize("mode", ["pair", "element", "batch"])

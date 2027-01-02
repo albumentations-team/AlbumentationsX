@@ -11,7 +11,8 @@ import torch
 
 from ._boxes import box_mask
 from ._capture import is_captured
-from .mixup import MixingMode, MixUpPlan, sample_mixup
+from ._sampling import _cuda_sampling, _is_cuda_generator
+from .mixup import MixingMode, MixUpPlan, _sample_mixup_unlocked, _validate_mixing
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -43,6 +44,17 @@ class CutMixPlan(MixUpPlan):
     """
 
     boxes: torch.Tensor
+
+
+def _draw_cutmix(
+    batch_size: int, alpha: float, device: torch.device, generator: torch.Generator, mode: MixingMode
+) -> tuple[MixUpPlan, torch.Tensor]:
+    plan = _sample_mixup_unlocked(batch_size, alpha, device, generator, mode)
+    centers = torch.rand((1 if mode == "batch" else batch_size, 2), generator=generator, device=device)
+    return plan, centers
+
+
+_draw_cuda_cutmix = _cuda_sampling(_draw_cutmix)
 
 
 def sample_cutmix(
@@ -87,9 +99,10 @@ def sample_cutmix(
     """
     if height < 1 or width < 1:
         raise ValueError("CutMix requires a positive image height and width.")
-    plan = sample_mixup(batch_size=batch_size, alpha=alpha, device=device, generator=generator, mode=mode)
+    _validate_mixing(batch_size, alpha, mode)
+    draw = _draw_cuda_cutmix if _is_cuda_generator(generator) else _draw_cutmix
+    plan, centers = draw(batch_size, alpha, device, generator, mode)
     side = (1 - plan.lambdas).sqrt()
-    centers = torch.rand((1 if mode == "batch" else batch_size, 2), generator=generator, device=device)
     centers = centers.expand(batch_size, 2)
     extent = torch.tensor([height, width], dtype=torch.float32, device=device)
     half = (side.unsqueeze(1) * extent / 2).floor()

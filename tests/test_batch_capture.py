@@ -350,6 +350,33 @@ def test_captured_erasing_without_holes_keeps_the_images() -> None:
     assert torch.equal(result, images)
 
 
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("replay", [_fx, _jit, _compiled, _vmap])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_captured_volume_brightness_contrast_follows_new_volumes_and_plans(
+    dtype: torch.dtype,
+    replay: Callable[..., torch.Tensor],
+) -> None:
+    volumes, changed = (torch.rand((_BATCH, 3, 2, 4, 5), generator=_generator(seed)).to(dtype) for seed in (1, 2))
+    new_plan = _brightness_contrast_plan(3)
+    expected = apply_brightness_contrast(changed, BrightnessContrastPlan(*new_plan))
+
+    result = replay(_brightness_contrast, (volumes, *_brightness_contrast_plan(137)), (changed, *new_plan))
+
+    torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_vmap_over_plans_of_one_volume(dtype: torch.dtype) -> None:
+    volumes = torch.rand((_BATCH, 3, 2, 4, 5), generator=_generator(1)).to(dtype)
+    plans = [_brightness_contrast_plan(3), _brightness_contrast_plan(137)]
+    expected = torch.stack([_brightness_contrast(volumes, *plan) for plan in plans])
+
+    result = torch.vmap(lambda *plan: _brightness_contrast(volumes, *plan))(*map(torch.stack, zip(*plans, strict=True)))
+
+    torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
+
+
 # In-place flips cannot write batched results into an unbatched raster.
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("case", [case for case in _CASES if not case.startswith("flip")])
@@ -398,6 +425,7 @@ def _cuda_raster() -> MagicMock:
     raster = MagicMock(is_cuda=True)
     raster.__len__.return_value = _BATCH
     raster.is_contiguous.return_value = True
+    raster.is_neg.return_value = False
     return raster
 
 

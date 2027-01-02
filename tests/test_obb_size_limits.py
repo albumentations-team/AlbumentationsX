@@ -16,7 +16,7 @@ TRANSFORMS = {
 
 
 @pytest.mark.parametrize("limits", [{"min_width": 64}, {"min_height": 64}, {"min_area": 4096}], ids=str)
-@pytest.mark.parametrize("shape", [(640, 640), (480, 640), (333, 517)])
+@pytest.mark.parametrize("shape", [(640, 640), (480, 640), (333, 517), (2000, 100), (100, 2000)])
 @pytest.mark.parametrize("transform_name", TRANSFORMS)
 def test_obb_size_limits_are_inclusive(transform_name: str, shape: tuple[int, int], limits: dict[str, int]) -> None:
     height, width = shape
@@ -54,3 +54,14 @@ def test_obb_size_limits_are_inclusive_outside_the_image(offset: int, limits: di
     filtered = filter_bboxes(exact, (640, 640), "obb", clip_after_transform=False, **limits)
 
     np.testing.assert_array_equal(filtered, exact)
+
+
+@pytest.mark.parametrize("axis", [0, 1], ids=["width", "height"])
+def test_obb_size_allowance_ignores_the_other_axis(axis: int) -> None:
+    boxes = np.array([[0.1, 0.1, 0.2, 100, 0]], np.float32)
+    boxes[0, 2] = 0.1 + (64 - 0.001) / 640
+    if axis:
+        boxes = boxes[:, [1, 0, 3, 2, 4]]
+    limit = {("min_width", "min_height")[axis]: 64}
+
+    assert len(filter_bboxes(boxes, (640, 640), "obb", clip_after_transform=False, **limit)) == 0

@@ -501,7 +501,9 @@ For OBB, transforms only affect the bounding rectangle coordinates:
 
 **Size limits**: `min_width`, `min_height` and `min_area` are inclusive. Normalized `float32` corners cannot store most
 positions exactly, so the filter allows each side to fall short by `image_side * 2**-22` pixels, about 0.00015 pixels on
-a 640-pixel side. The allowance is multiplied by the largest absolute normalized coordinate when that exceeds 1, because
+a 640-pixel side. With `clip_after_transform=True` the longer image side sets the allowance for both axes, because a
+rotated box on a narrow image can span several times the shorter side. With `clip_after_transform=False` each axis uses
+its own side, multiplied by the box's largest absolute normalized coordinate on that axis when that exceeds 1, because
 `float32` spacing grows with it. A side of zero or negative length never passes.
 
 **Example: Crop with OBB**

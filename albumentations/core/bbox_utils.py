@@ -40,6 +40,8 @@ BBOX_OBB_MIN_COLUMNS = 5
 _OBB_EDGE_TOLERANCE = 1e-6
 # Fraction of the image side that an OBB side can lose to float32 rounding, per unit of normalized coordinate magnitude.
 _OBB_SIZE_TOLERANCE = 2**-22
+# Lowest side floor, so that a zero or reversed side fails even when the allowance exceeds the limit.
+_SMALLEST_SIDE = float(np.finfo(np.float32).tiny)
 
 
 class BboxParams(Params):
@@ -59,8 +61,9 @@ class BboxParams(Params):
         bbox_type (Literal['hbb', 'obb']): Bounding box type.
             - 'hbb': axis-aligned boxes with 4 coords (default).
             - 'obb': oriented boxes with angle as the 5th coord. Their size and area minima are inclusive and allow
-              for float32 rounding: a side may fall short by `image_side * 2**-22` pixels, more for boxes several image
-              sizes outside the frame.
+              for float32 rounding: a side may fall short by `max(height, width) * 2**-22` pixels. With
+              clip_after_transform=False the allowance follows that axis's image side instead, and grows for boxes
+              outside the frame.
 
         label_fields (Sequence[str] | None): List of fields that are joined with boxes,
             e.g., ['class_labels', 'scores']. Default: None. A field that `KeypointParams.label_fields` also lists needs
@@ -1168,23 +1171,39 @@ def _obb_size_mask(
     bboxes: np.ndarray,
     widths: np.ndarray,
     heights: np.ndarray,
+    areas: np.ndarray,
     shape: tuple[int, int],
     min_width: float,
     min_height: float,
     min_area: float,
+    clip_after_transform: bool,
 ) -> np.ndarray:
     """Apply the inclusive size and area limits to OBB sides in pixels, allowing for float32 rounding of the corners.
     A reversed side never passes.
     """
-    keep = (widths >= min_width) & (heights >= min_height) & (widths * heights >= min_area)
-    if keep.all():
-        return keep
-    # float32 spacing grows with the coordinate, so boxes far outside the image need more slack.
-    slack = np.fmax(np.abs(bboxes[:, :4]).max(axis=1), 1).astype(float) * _OBB_SIZE_TOLERANCE
     height, width = shape[:2]
-    upper_widths, upper_heights = widths + width * slack, heights + height * slack
-    near = (upper_widths >= min_width) & (upper_heights >= min_height) & (upper_widths * upper_heights >= min_area)
-    return keep | (near & (widths > 0) & (heights > 0))
+    if clip_after_transform:
+        # A clipped box keeps its center in the frame, so the longer image side bounds both errors in pixels.
+        width_slack = height_slack = max(height, width) * _OBB_SIZE_TOLERANCE
+        width_floor = max(min_width - width_slack, _SMALLEST_SIDE)
+        height_floor = max(min_height - height_slack, _SMALLEST_SIDE)
+    else:
+        keep = (widths >= min_width) & (heights >= min_height) & (areas >= min_area)
+        if np.count_nonzero(keep) == len(keep):
+            return keep
+        # float32 spacing grows with the coordinate. x_max >= x_min, so max(x_max, -x_min) is the largest magnitude.
+        width_slack = width * _OBB_SIZE_TOLERANCE * np.fmax(np.fmax(bboxes[:, 2], -bboxes[:, 0]), 1)
+        height_slack = height * _OBB_SIZE_TOLERANCE * np.fmax(np.fmax(bboxes[:, 3], -bboxes[:, 1]), 1)
+        width_floor = np.fmax(min_width - width_slack, _SMALLEST_SIDE)
+        height_floor = np.fmax(min_height - height_slack, _SMALLEST_SIDE)
+    keep = (widths >= width_floor) & (heights >= height_floor)
+    if min_area > 0:
+        large = areas >= min_area
+        # The allowance costs three array operations, so apply it only when a box misses the exact limit.
+        if np.count_nonzero(large) != len(large):
+            large = (widths + width_slack) * (heights + height_slack) >= min_area
+        keep &= large
+    return keep
 
 
 def filter_bboxes_with_mask(
@@ -1251,7 +1270,17 @@ def filter_bboxes_with_mask(
         (denormalized_box_areas >= epsilon)
         & (clipped_box_areas >= epsilon)
         & (clipped_box_areas >= min_visibility * denormalized_box_areas)
-        & _obb_size_mask(clipped_bboxes, clipped_widths, clipped_heights, shape, min_width, min_height, min_area)
+        & _obb_size_mask(
+            clipped_bboxes,
+            clipped_widths,
+            clipped_heights,
+            clipped_box_areas,
+            shape,
+            min_width,
+            min_height,
+            min_area,
+            clip_after_transform,
+        )
         & valid_ratios
     )
 

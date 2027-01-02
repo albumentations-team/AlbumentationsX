@@ -3007,6 +3007,78 @@ def test_subpixel_route_shared_pull_geometry(
     _check_map_setup(work, x.shape)
 
 
+def _incomplete_two_root_map() -> tuple[np.ndarray, np.ndarray]:
+    # Two isolated patches invert (5, 5). The bottom-right patch only
+    # overlaps its axis bounds. Missing samples rule out global pruning.
+    y, x = np.mgrid[:129, :129].astype(np.float32) / 32 + 1
+    for grid in (x, y):
+        grid[65:] = grid[:, 65:] = grid[64, 64] = np.nan
+        grid[65:, 65:] = 8
+    x[90, 90] = y[91, 91] = 4
+    for row, col, scale in ((26, 90, 2), (90, 26, 3)):
+        x[row : row + 2, col : col + 2] = (4, 4 + scale)
+        y[row : row + 2, col : col + 2] = ((4,), (4 + scale,))
+    return x, y
+
+
+@pytest.mark.parametrize("case", ("split", "transpose", "smaller", "single", "incomplete"))
+@pytest.mark.parametrize("route", ("direct", "compose"))
+def test_subpixel_route_slice_root_order(monkeypatch: pytest.MonkeyPatch, case: str, route: str) -> None:
+    # The primer needs tighter bounds. Removing an impossible tile on the next
+    # plane can shift two valid roots across a batch boundary.
+    if case == "incomplete":
+        x, y = _incomplete_two_root_map()
+        plane = np.full((*x.shape, 3), np.nan, dtype=np.float32)
+        primer = plane.copy()
+        plane[1:4, 1:4, :2] = 5 - np.mgrid[1:4, 1:4][::-1].transpose(1, 2, 0)
+        plane[1:4, 1:4, 2] = -2
+        primer[1, 1] = (7, 7, 1)
+        point, roots = (21, 21), ((69.5, 5.5, -2), (16 / 3, 208 / 3, -2))
+    else:
+        # Three tiles overlap (2.5, 0.5) per target. Only the first and
+        # last contain a root. 1,365 targets fill 4,095 places in the batch.
+        height = 1365 if case == "smaller" else 1366
+        rows = np.arange(height, dtype=np.float32)
+        x = np.tile(np.array([0, 1, 3, 3, 4, 2, 1, 2, 5, 5, 5], dtype=np.float32), (height, 1))
+        if case == "single":
+            x[:, 7:] = 1
+        y = rows[:, None] + np.array([0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0], dtype=np.float32)
+        plane = np.full((*x.shape, 3), np.nan, dtype=np.float32)
+        primer = plane.copy()
+        plane[:, 0] = (2.5, 0, -2)
+        plane[:, 0, 1] = 0.5 - rows
+        primer[0, 0] = (2.5, 2.5, 1)
+        point = (height - 1, 0)
+        roots = ((1.75, 1.5 - height, -2), (43 / 6, 1.5 - height, -2))
+        if case == "transpose":
+            x, y = y.T, x.T
+            plane, primer = (p.transpose(1, 0, 2)[..., [1, 0, 2]] for p in (plane, primer))
+            point = point[::-1]
+            roots = tuple((dy, dx, z) for dx, dy, z in roots)
+
+    with _search_work() as cold:
+        expected = warp_vector_field_from_pull_map_2d(plane, x, y, semantics="displacement3d")
+    with _search_work() as warm:
+        other = warp_vector_field_from_pull_map_2d(primer, x, y, semantics="displacement3d")
+    choices = roots[:1] if case == "single" else roots
+    assert any(np.allclose(expected[point], root, rtol=0, atol=1e-5) for root in choices)
+    source = np.stack((np.full_like(plane, np.nan), plane, primer, plane, primer))
+    before = source.copy()
+    source.flags.writeable = False
+    with _search_work() as work:
+        if route == "direct":
+            result = warp_vector_field_from_pull_map_2d(source, x, y, semantics="displacement3d")
+        else:
+            compose = _fixed_remap(monkeypatch, x, y)
+            volume = np.zeros((*source.shape[:-1], 1), np.uint8)
+            result = compose(volume=volume, displacement3d=source)["displacement3d"]
+    np.testing.assert_array_equal(source, before)
+    assert np.isnan(result[0]).all()
+    np.testing.assert_array_equal(result[1:], np.stack((expected, other, expected, other)), strict=True)
+    assert 0 < work["boundary"] == max(cold["boundary"], warm["boundary"])
+    assert 0 < work["pairs"] <= 2 * (cold["pairs"] + warm["pairs"])
+
+
 def test_subpixel_remap_slice_geometry_lifetime() -> None:
     y, x = np.mgrid[:5, :7].astype(np.float32)
     source = np.full((2, 5, 7, 3), np.nan, dtype=np.float32)

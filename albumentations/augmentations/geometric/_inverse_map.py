@@ -8,7 +8,7 @@ in bounded batches and verify the chosen trial in the ordinary loop.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import cast
 
@@ -478,12 +478,12 @@ def _translated(grid: Grid, centers: Array) -> bool:
 
 @dataclass
 class InverseMap:
-    """Map-only state for one warp. Prepare each expensive array on its first supported plane."""
+    """Share lazy map geometry across the planes of one warp."""
 
     maps: Maps
     fallback: Callable[[Grid], tuple[Grid, Mask]] | None
-    diagonals: list[_Bounds] | None = None
     extent: tuple[float, float, float, float] | None = None
+    _use_diagonals: bool = field(init=False, default=False)
 
     @cached_property
     def translation(self) -> Point | None:
@@ -509,6 +509,10 @@ class InverseMap:
             x0, x1, y0, y1 = levels[-1]
             self.extent = x0.min(), x1.max(), y0.min(), y1.max()
         return levels
+
+    @cached_property
+    def diagonals(self) -> list[_Bounds]:
+        return _tile_bounds(*self.maps, diagonal=True)
 
     def _candidates(self, target: Point, selected: Mask) -> Iterator[tuple[Indices, Indices, Indices]]:
         """Visit all overlapping tiles in bounded batches until a trial wins."""
@@ -539,11 +543,11 @@ class InverseMap:
                 continue
             # A target at a tile corner can touch four neighbors. Above that
             # average, cache tighter bounds. Rows stay grouped by target.
-            if self.diagonals is None and keep.size > 4:
+            if not self._use_diagonals and keep.size > 4:
                 targets = 1 + np.count_nonzero(np.diff(rows[keep]))
                 if keep.size > 4 * targets:
-                    self.diagonals = _tile_bounds(*self.maps, diagonal=True)
-            if self.diagonals is not None:
+                    self._use_diagonals = True
+            if self._use_diagonals:
                 lo_sum, hi_sum, lo_diff, hi_diff = self.diagonals[depth - 1]
                 tile = top[keep], left[keep]
                 total = x[keep] + y[keep]
@@ -674,6 +678,9 @@ class InverseMap:
         return sampled
 
     def _push_blocks(self, sampled: Grid, supported: Mask) -> None:
+        # Filtering changes which roots compete in the same batch. Share the
+        # bounds, but let each plane activate them as it would in isolation.
+        self._use_diagonals = False
         map_x, map_y = self.maps
         xx, xy, yx, yy, stable = self.differential
         supported &= stable

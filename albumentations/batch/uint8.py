@@ -82,6 +82,8 @@ def _plan_tensor(spec: _Spec) -> torch.Tensor:
     if draw is None:
         dtype = torch.int16 if code == _SKIP_SOLARIZE else torch.uint8
         return torch.full(shape, code, dtype=dtype, device=device)
+    if (masks := _solarize_cuda.replay_masks(shape, device, code, draw)) is not None:
+        return masks
     p, seed, offset = draw
     replay = torch.Generator(device=device).manual_seed(seed)
     replay.set_offset(offset)

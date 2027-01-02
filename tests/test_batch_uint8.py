@@ -299,7 +299,10 @@ def test_apply_validates_batch_and_plan_before_dispatch(name: str, device: torch
 
 @_NVIDIA
 @pytest.mark.parametrize("size", [1, 16, 256, 257])
-@pytest.mark.parametrize("bounds", [(0.5, 0.5), (0.05, 0.95), (0.2, math.nextafter(0.2, 1.0))])
+@pytest.mark.parametrize(
+    "bounds",
+    [(0.5, 0.5), (0.05, 0.95), (0.2, 0.8), (0.2, math.nextafter(0.2, 1.0)), (0.0, math.ulp(0.0))],
+)
 def test_solarize_cuda_codes_match_portable_draws(size: int, bounds: tuple[float, float]) -> None:
     device = torch.device("cuda:0")
     kernel = cuda._kernel(device)
@@ -315,7 +318,8 @@ def test_solarize_cuda_codes_match_portable_draws(size: int, bounds: tuple[float
             reference = _sample("solarize", control, size, threshold_range=bounds, p=p)
         assert torch.equal(plan.thresholds, reference.thresholds)
         assert torch.equal(generator.get_state(), control.get_state())
-        if size <= 256 and p and (bounds == (0.05, 0.95) or (bounds[0] == bounds[1] and p < 1)):
+        variable = bounds[0] != bounds[1]
+        if size <= 256 and p and bounds[1] != math.ulp(0.0) and (variable or p < 1):
             launch.assert_called_once()
             assert launch.call_args.args[0] == kernel.functions[cuda._THRESHOLDS]
         else:
@@ -491,9 +495,16 @@ def test_cuda_pixel_launch_on_cpu(cuda_launch: Mock, name: str) -> None:
     cuda_launch.assert_not_called()
 
 
-def test_cuda_threshold_launch_on_cpu(cuda_launch: Mock) -> None:
+@pytest.mark.parametrize(
+    ("bounds", "uniform", "offset"),
+    [([0.375, 0.375], None, 0.375), ([0.05, 0.95], (0.05, 0.95), 0.0), ([0.2, 0.8], (0.0, 0.8 - 0.2), 0.2)],
+)
+def test_cuda_threshold_launch_on_cpu(
+    cuda_launch: Mock, bounds: list[float], uniform: tuple[float, float] | None, offset: float
+) -> None:
     generator = Mock(spec=torch.Generator, device=torch.device("cuda:0"))
     out = torch.empty(13, dtype=torch.int16)
+    draws = torch.empty(13, dtype=torch.float64)
     choices = torch.linspace(0, 1, 13)
 
     def select(*_args: Any, **kwargs: Any) -> torch.Tensor:
@@ -501,15 +512,23 @@ def test_cuda_threshold_launch_on_cpu(cuda_launch: Mock) -> None:
         assert kwargs["generator"] is generator
         return choices
 
-    with patch.object(torch, "empty", return_value=out), patch.object(torch, "rand", select):
-        plan = _sample("solarize", generator, 13, threshold_range=[0.375, 0.375], p=0.25)
+    with (
+        patch.object(torch, "empty", side_effect=[out, draws]),
+        patch.object(draws, "uniform_", return_value=draws) as fill,
+        patch.object(torch, "rand", select),
+    ):
+        plan = _sample("solarize", generator, 13, threshold_range=bounds, p=0.25)
+    if uniform is None:
+        fill.assert_not_called()
+    else:
+        fill.assert_called_once_with(*uniform, generator=generator)
     assert plan.thresholds is out
     assert _launch_args(cuda_launch, b"thresholds", (1, 1, 13), "PPPfd") == [
         out.data_ptr(),
-        0,
+        draws.data_ptr() if uniform else 0,
         choices.data_ptr(),
         0.25,
-        0.375,
+        offset,
     ]
 
 
@@ -565,7 +584,7 @@ def test_cuda_reserved_replay_on_cpu(cuda_launch: Mock, name: str) -> None:
     event.query.side_effect = [False, True]
     writer, reader = Mock(), Mock()
     with (
-        patch.object(batch.uint8, "_plan_tensor", return_value=masks) as materialize,
+        patch.object(torch, "empty", return_value=masks) as allocate,
         patch.object(torch.cuda, "Event", return_value=event),
         patch.object(torch.cuda, "current_stream", side_effect=[writer, reader]),
         patch.object(torch.Tensor, "record_stream") as record,
@@ -576,7 +595,16 @@ def test_cuda_reserved_replay_on_cpu(cuda_launch: Mock, name: str) -> None:
         reader.wait_event.assert_called_once_with(event)
         record.assert_called_once_with(reader)
         assert plan.masks is masks
-        materialize.assert_called_once_with((generator.device, (3,), 42 if options else 0, (0.25, 2**64 - 1, 48)))
+        allocate.assert_called_once_with((3,), dtype=torch.uint8, device=generator.device)
+        assert _launch_args(cuda_launch, b"sample_masks", (1, 1, 3), "PIQfQQ") == [
+            masks.data_ptr(),
+            1,
+            42 if options else 0,
+            0.25,
+            2**64 - 1,
+            48,
+        ]
+    cuda_launch.reset_mock()
     masks.fill_(255)
     assert torch.equal(getattr(batch, f"apply_{name}")(images, plan), images if options else ~images)
     cuda_launch.assert_not_called()
@@ -641,8 +669,32 @@ def test_invert_cuda_nested_launch_and_retry() -> None:
 
 
 @_NVIDIA
+@pytest.mark.parametrize("name", ["invert", "posterize"])
+def test_cuda_failed_mask_read_can_retry_without_kernel(name: str) -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._current_device is None or cuda._philox_state is None:
+        pytest.skip("Requires NVRTC and CUDA draw reservations")
+    generator = torch.Generator(device=device).manual_seed(137)
+    control = generator.clone_state()
+    options = {"num_bits": [(1, 7)]} if name == "posterize" else {}
+    plan = _sample(name, generator, 8, **options)
+    failed = Mock(return_value=500)
+    with (
+        patch.dict(cuda._KERNELS, {device: kernel._replace(launch=failed)}),
+        pytest.raises(RuntimeError, match="status 500"),
+    ):
+        _ = plan.masks
+    failed.assert_called_once()
+    with patch.dict(cuda._KERNELS, {device: None}):
+        expected = _sample(name, control, 8, **options).masks
+        assert torch.equal(plan.masks, expected)
+    assert torch.equal(generator.get_state(), control.get_state())
+
+
+@_NVIDIA
 @pytest.mark.parametrize("side", [64, 512])
-@pytest.mark.parametrize("first_read", ["transpose", "masks"])
+@pytest.mark.parametrize("first_read", ["slice", "masks"])
 def test_invert_cuda_independent_consumers(side: int, first_read: str) -> None:
     device = torch.device("cuda:0")
     generator = torch.Generator(device=device).manual_seed(137)
@@ -658,28 +710,29 @@ def test_invert_cuda_independent_consumers(side: int, first_read: str) -> None:
     with torch.cuda.stream(first):
         # Leave the producer queued while the other consumer starts. Both waited for sampling.
         torch.cuda._sleep(100_000_000)
-        view = images.transpose(2, 3)
-        left = batch.apply_invert(view, plan) if first_read == "transpose" else view ^ plan.masks[:, None, None, None]
+        # A non-dense slice forces materialization even when a transpose can run directly.
+        view = images[..., ::2]
+        left = batch.apply_invert(view, plan) if first_read == "slice" else view ^ plan.masks[:, None, None, None]
     with torch.cuda.stream(second):
         right = batch.apply_invert(images, plan)
     source.wait_stream(first)
     source.wait_stream(second)
-    assert torch.equal(left, expected.transpose(2, 3))
+    assert torch.equal(left, expected[..., ::2])
     assert torch.equal(right, expected), (right != expected).sum().item()
     assert torch.equal(plan.masks, masks)
     assert torch.equal(generator.get_state(), reference.get_state())
 
 
 @_NVIDIA
-@pytest.mark.parametrize("first_read", ["transpose", "masks"])
+@pytest.mark.parametrize("first_read", ["slice", "masks"])
 def test_invert_cuda_first_read_in_inference_mode(first_read: str) -> None:
     generator = torch.Generator(device="cuda:0").manual_seed(137)
     images = torch.full((4, 1, 32, 32), 51, device="cuda", dtype=torch.uint8)
     plan = _sample("invert", generator, 4, p=0.5)
     state = generator.get_state()
     with torch.inference_mode():
-        if first_read == "transpose":
-            batch.apply_invert(images.transpose(2, 3), plan)
+        if first_read == "slice":
+            batch.apply_invert(images[..., ::2], plan)
         else:
             assert plan.masks.size(0) == 4
     plan.masks.fill_(255)
@@ -1132,12 +1185,74 @@ def test_cuda_new_host_thread_initializes_context_once() -> None:
 
 
 @_NVIDIA
-@pytest.mark.parametrize("view", ["transpose", "negative_image", "negative_mask", "strided_mask"])
+@pytest.mark.parametrize("name", _OPERATIONS)
+@pytest.mark.parametrize("layout", ["transpose", "channels_last"])
+def test_cuda_dense_image_replay(name: str, layout: str) -> None:
+    device = torch.device("cuda:0")
+    kernel = cuda._kernel(device)
+    if kernel is None or cuda._current_device is None or cuda._philox_state is None:
+        pytest.skip("Requires NVRTC and CUDA draw reservations")
+    # Non-square, unaligned and above the threshold for applying a materialized mask.
+    owner = torch.arange(4 * 3 * 385 * 513 + 1, dtype=torch.uint8, device=device)
+    images = (
+        owner[1:].view(4, 3, 385, 513).mT if layout == "transpose" else owner[1:].view(4, 385, 513, 3).movedim(-1, 1)
+    )
+    saved = owner.clone()
+    rng = torch.Generator(device=device).manual_seed(137)
+    peer = rng.clone_state()
+    options = {"num_bits": (1, 7)} if name == "posterize" else {}
+    plan = _sample(name, rng, 4, **options)
+    with patch.dict(cuda._KERNELS, {device: None}):
+        reference = _sample(name, peer, 4, **options)
+    apply = getattr(batch, f"apply_{name}")
+    field = "thresholds" if name == "solarize" else "masks"
+    launch = Mock(wraps=kernel.launch)
+    with patch.dict(cuda._KERNELS, {device: kernel._replace(launch=launch)}):
+        result = apply(images, plan)
+        params = getattr(plan, field)
+        assert torch.equal(params, getattr(reference, field))
+        params.fill_(127)
+        replay = apply(images, plan)
+    functions = [call.args[0] for call in launch.call_args_list]
+    op = name.encode()
+    expected = [op, op] if name == "solarize" else [op + b"_draw", b"sample_masks", op]
+    assert functions == [kernel.functions[cuda._NAMES.index(entry)] for entry in expected]
+    with patch.dict(cuda._KERNELS, {device: None}):
+        assert torch.equal(result, apply(images, reference))
+        getattr(reference, field).fill_(127)
+        assert torch.equal(replay, apply(images, reference))
+    assert result.stride() == replay.stride() == images.stride()
+    assert result.data_ptr() != images.data_ptr()
+    assert torch.equal(owner, saved)
+    assert torch.equal(rng.get_state(), peer.get_state())
+
+
+@pytest.mark.parametrize("layout", ["crop", "planes", "batch", "expand"])
+def test_cuda_non_dense_images_use_pytorch(cuda_launch: Mock, layout: str) -> None:
+    # Each view has unit row stride, but the columns, planes or images are not adjacent.
+    images = torch.empty((4, 3, 5, 7), dtype=torch.uint8).mT
+    if layout == "crop":
+        images = images[:, :, :-1]
+    elif layout == "planes":
+        images = images[:, ::2]
+    elif layout == "batch":
+        images = images[::2]
+    else:
+        images = images[:1].expand_as(images)
+    thresholds = torch.full((images.size(0),), 128, dtype=torch.int16)
+    assert cuda.solarize(images, thresholds) is None
+    cuda_launch.assert_not_called()
+
+
+@_NVIDIA
+@pytest.mark.parametrize("view", ["transpose", "channels_last", "negative_image", "negative_mask", "strided_mask"])
 def test_cuda_posterize_logical_views_use_pytorch(view: str) -> None:
     images = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(8192).view(2, 2, 512, 1024)
     masks = torch.tensor([[128, 224], [240, 255]], dtype=torch.uint8, device="cuda")
     if view == "transpose":
         images = images.transpose(2, 3)
+    elif view == "channels_last":
+        images = images.contiguous(memory_format=torch.channels_last)
     elif view == "negative_image":
         images = torch._neg_view(images)
     elif view == "negative_mask":

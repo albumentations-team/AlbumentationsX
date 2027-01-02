@@ -97,9 +97,9 @@ extern "C" __global__ void invert(const Byte* x, const Byte* p, Byte* y, Size n)
     transform<2>(x, p[blockIdx.y], y, n);
 }
 
-extern "C" __global__ void thresholds(short* dst, const double* draws, const float* choices, float p, double fixed) {
+extern "C" __global__ void thresholds(short* dst, const double* draws, const float* choices, float p, double offset) {
     const unsigned row = threadIdx.x;
-    const double value = draws ? draws[row] : fixed;
+    const double value = draws ? __dadd_rn(draws[row], offset) : offset;
     dst[row] = choices && choices[row] >= p ? 256 : (short)ceil(value * 255.);
 }
 
@@ -157,6 +157,11 @@ extern "C" __global__ void sample_masks(
     Byte* dst, unsigned channels, Size ranges, float p, Size seed, Size offset
 ) {
     const unsigned row = threadIdx.x;
+    // Zero is not a valid packed bit range. It denotes an Invert mask.
+    if (!ranges) {
+        dst[row] = uniform_at(seed, offset, row) < p ? 255 : 0;
+        return;
+    }
     Byte* out = dst + row * channels;
     for (unsigned i = 0; i < channels; ++i, ranges >>= 8) {
         unsigned shift = ranges & 7;
@@ -253,13 +258,26 @@ def _tracing() -> bool:
     )
 
 
+def _dense_images(values: torch.Tensor) -> bool:
+    # A shared mask or threshold commutes with any pixel order within one image.
+    # In both layouts empty_like preserves that order without copying the input.
+    batch_stride, channel_stride, row_stride, column_stride = values.stride()
+    if channel_stride == 1 and values.is_contiguous(memory_format=torch.channels_last):
+        return True
+    if row_stride != 1:
+        return False
+    # H and W may be transposed. Require tightly packed columns, channel planes and images.
+    _, channels, height, width = values.shape
+    return column_stride == height and channel_stride == height * width and batch_stride == channels * channel_stride
+
+
 def _apply(values: torch.Tensor, params: torch.Tensor, op: int) -> torch.Tensor | None:
     # A group is one image or one channel plane for per-channel Posterize.
     if (
         _tracing()
         or type(values) is not torch.Tensor
         or type(params) is not torch.Tensor
-        or not values.is_contiguous()
+        or (not values.is_contiguous() and (params.ndim != 1 or not _dense_images(values)))
         or not params.is_contiguous()
         or values.is_neg()
         or params.is_neg()
@@ -302,7 +320,12 @@ def mask_draw(
         raise ValueError("Expected a strided uint8 batch of shape [B, C, H, W] on CPU or CUDA.")
     if not values.is_cuda or values.get_device() != index or values.size(0) != batch_size:
         raise ValueError("Expected one mask per image on the same device as the batch.")
-    if type(values) is not torch.Tensor or not values.is_contiguous() or values.is_neg() or _tracing():
+    if (
+        type(values) is not torch.Tensor
+        or values.is_neg()
+        or _tracing()
+        or (not values.is_contiguous() and not _dense_images(values))
+    ):
         return None
     size = values.numel() // batch_size
     blocks = (size + _BLOCK_BYTES - 1) // _BLOCK_BYTES
@@ -326,9 +349,10 @@ def sample_thresholds(
     """Fuse the conversion to first inverted codes with the per-image selection."""
     if batch_size > _THREADS or _tracing() or _current_device is None:
         return None
-    # Leave delicate intervals to the portable sampler, which corrects
-    # uniform_'s handling of a rounded upper endpoint.
-    if low != high and low + (high - low) * _LAST_UNIT >= high:
+    # Keep the portable sampler when even scaling a unit draw can round up to the width.
+    width = high - low
+    last = width * _LAST_UNIT
+    if low != high and last >= width:
         return None
     index = _current_device()
     if index != device.index or torch.cuda.is_current_stream_capturing():
@@ -338,15 +362,22 @@ def sample_thresholds(
         return None
     output = torch.empty(batch_size, dtype=torch.int16, device=device)
     draws = None
+    offset = low
     if low != high:
-        draws = torch.empty(batch_size, dtype=torch.float64, device=device).uniform_(low, high, generator=generator)
+        draws = torch.empty(batch_size, dtype=torch.float64, device=device)
+        if low + last < high:
+            draws.uniform_(low, high, generator=generator)
+            offset = 0.0
+        else:
+            # uniform_ wraps a rounded upper endpoint to low. Add low in the conversion kernel instead.
+            draws.uniform_(0, width, generator=generator)
     choices = torch.rand(batch_size, dtype=torch.float32, device=device, generator=generator) if p < 1 else None
     args = (
         output.data_ptr(),
         draws.data_ptr() if draws is not None else 0,
         choices.data_ptr() if choices is not None else 0,
         p,
-        low,
+        offset,
     )
     _run(kernel, _THRESHOLDS, index, 1, 1, batch_size, args)
     return output
@@ -360,6 +391,24 @@ def _pack_ranges(pairs: tuple[tuple[int, int], ...]) -> tuple[int, int]:
         ranges |= ((8 - high) | ((high - low + 1) << 3)) << (channel * 8)
         draws += low != high
     return ranges, draws
+
+
+def replay_masks(
+    shape: tuple[int, ...], device: torch.device, code: int, draw: tuple[float, int, int]
+) -> torch.Tensor | None:
+    """Decode a previously reserved draw into one editable mask per image."""
+    index = device.index
+    if index is None or _current_device is None or _current_device() != index or _tracing():
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    kernel = _kernel(device)
+    if kernel is None:
+        return None
+    p, seed, offset = draw
+    masks = torch.empty(shape, dtype=torch.uint8, device=device)
+    _run(kernel, _SAMPLE, index, 1, 1, shape[0], (masks.data_ptr(), 1, code, p, seed, offset))
+    return masks
 
 
 def sample_masks(

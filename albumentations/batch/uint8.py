@@ -12,6 +12,7 @@ from typing import Self
 import torch
 from albucore import apply_uint8_lut
 from albucore.tensor_bridge import tensor_to_numpy_storage
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, get_proxy_mode
 from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 from torch.utils.dlpack import from_dlpack
@@ -68,11 +69,12 @@ def _tracing_plan() -> bool:
 
 
 def _materialize(spec: _Spec) -> torch.Tensor:
-    if _tracing_plan():
-        # Lift the editable field into FX. Replaying its creation would discard edits or redraw the mask.
-        with disable_proxy_modes_tracing():
-            return _plan_tensor(spec)
-    return _plan_tensor(spec)
+    if not is_in_torch_dispatch_mode():
+        return _plan_tensor(spec)
+    # Publish real storage even when the first read happens during fake tracing.
+    # Recording the draw itself would discard edits or resample the mask at replay.
+    with disable_proxy_modes_tracing(), unset_fake_temporarily():
+        return _plan_tensor(spec)
 
 
 def _plan_tensor(spec: _Spec) -> torch.Tensor:

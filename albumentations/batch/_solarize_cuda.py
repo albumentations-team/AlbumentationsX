@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
 from functools import lru_cache
 from struct import Struct
@@ -12,6 +13,7 @@ import torch
 
 from ._capture import is_captured
 from ._flip_rtc import Kernels, get_runtime, load_kernels
+from ._rtc_errors import _CUDA_OUT_OF_MEMORY, _RtcSetupError
 
 # CPU builds and some PyTorch releases omit these fast paths.
 _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)  # noqa: SLF001
@@ -34,7 +36,7 @@ _LAYOUTS = (
     Struct("@QQQf4xQQ"),  # invert_draw
     Struct("@QQQf4xQQI4x"),  # posterize_draw
 )
-_CUDA_OUT_OF_MEMORY = 2
+_LOGGER = logging.getLogger(__name__)
 _PACKED_RANGES = 8
 _U64 = (1 << 64) - 1
 _THREADS = 256
@@ -185,8 +187,12 @@ def _kernel(device: torch.device) -> Kernels | None:
     if device not in _KERNELS:
         with _LOCK:
             if device not in _KERNELS:
-                runtime = get_runtime(device)
-                _KERNELS[device] = None if runtime is None else load_kernels(_SOURCE, runtime, _NAMES)
+                try:
+                    runtime = get_runtime(device)
+                    _KERNELS[device] = None if runtime is None else load_kernels(_SOURCE, runtime, _NAMES)
+                except _RtcSetupError as error:
+                    _LOGGER.warning("Using PyTorch for byte transforms on %s: %s", device, str(error))
+                    _KERNELS[device] = None
     return _KERNELS[device]
 
 

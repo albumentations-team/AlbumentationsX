@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import math
 import random
 import struct
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from threading import local
 from typing import Any
 from unittest.mock import Mock, patch
@@ -359,6 +361,25 @@ def test_invert_cuda_reserved_draw_matches_bernoulli_and_replay(size: int) -> No
     torch.cuda.current_stream().wait_stream(stream)
 
 
+@pytest.mark.parametrize(
+    "error", [OSError(errno.ENOMEM, "allocation failed"), OSError("libcuda.so: cannot allocate memory")]
+)
+def test_cuda_loader_allocation_failure_allows_retry_on_cpu(error: OSError) -> None:
+    device = torch.device("cuda:0")
+    runtime = _flip_rtc.get_runtime.__wrapped__
+    with (
+        patch.object(_flip_rtc.cuda_utils, "_get_gpu_rtc_library", side_effect=[error, Mock()]) as load,
+        patch.object(_flip_rtc.cuda_utils, "_get_gpu_runtime_library"),
+        patch.object(_flip_rtc, "_target", return_value=(b"target", True)),
+    ):
+        discover = cache(runtime)
+        with pytest.raises(OSError) as failure:
+            discover(device)
+        assert failure.value is error
+        assert discover(device) is not None
+        assert load.call_count == 2
+
+
 def test_cuda_incomplete_module_is_unloaded_on_cpu() -> None:
     def load_module(pointer: Any, _code: Any) -> int:
         ctypes.cast(pointer, ctypes.POINTER(ctypes.c_void_p))[0] = 137
@@ -371,7 +392,7 @@ def test_cuda_incomplete_module_is_unloaded_on_cpu() -> None:
     with (
         patch.object(torch.version, "hip", None),
         patch.object(_flip_rtc, "_compile") as compile_source,
-        pytest.raises(RuntimeError, match="kernel lookup failed with status 500"),
+        pytest.raises(RuntimeError, match="kernel lookup failed with CUDA status 500"),
     ):
         _flip_rtc.load_kernels(cuda._SOURCE, runtime, cuda._NAMES)
     compile_source.assert_called_once()
@@ -393,6 +414,51 @@ def cuda_launch(monkeypatch: pytest.MonkeyPatch) -> Mock:
     monkeypatch.setattr(torch.version, "cuda", "mock")
     monkeypatch.setattr(torch.Tensor, "get_device", lambda _self: 0)
     return launch
+
+
+@pytest.mark.parametrize("stage", ["compile", "load", "lookup"])
+def test_cuda_incompatible_module_falls_back_on_cpu(cuda_launch: Mock, stage: str) -> None:
+    device = torch.device("cuda:0")
+    generator = Mock(spec=torch.Generator, device=device)
+    rtc, driver = Mock(), Mock()
+    rtc.nvrtcCreateProgram.return_value = 0
+    rtc.nvrtcCompileProgram.return_value = 6 if stage == "compile" else 0
+    rtc.nvrtcGetProgramLogSize.return_value = rtc.nvrtcGetProgramLog.return_value = 0
+    rtc.nvrtcGetCUBINSize.return_value = rtc.nvrtcGetCUBIN.return_value = 0
+    driver.cuModuleLoadData.return_value = 209 if stage == "load" else 0
+    driver.cuModuleGetFunction.return_value = 500
+    with (
+        patch.dict(cuda._KERNELS, clear=True),
+        patch.object(cuda, "get_runtime", return_value=(rtc, driver, b"target", True)) as discover,
+        patch.object(cuda, "_philox_state") as reserve,
+    ):
+        for _ in range(2):
+            assert cuda.reserve_draw(8, device, generator, 0.5) is None
+        discover.assert_called_once_with(device)
+        reserve.assert_not_called()
+    cuda_launch.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "error"), [(2, torch.cuda.OutOfMemoryError), (700, RuntimeError)])
+def test_cuda_module_failure_does_not_disable_retries_on_cpu(
+    cuda_launch: Mock, status: int, error: type[Exception]
+) -> None:
+    device = torch.device("cuda:0")
+    driver = Mock()
+    driver.cuModuleLoadData.side_effect = [status, 0]
+    driver.cuModuleGetFunction.return_value = 0
+    with (
+        patch.dict(cuda._KERNELS, clear=True),
+        patch.object(cuda, "get_runtime", return_value=(Mock(), driver, b"target", True)),
+        patch.object(_flip_rtc, "_compile"),
+    ):
+        with pytest.raises(error, match=f"status {status}"):
+            cuda._kernel(device)
+        assert device not in cuda._KERNELS
+        assert cuda._kernel(device) is not None
+        assert driver.cuModuleLoadData.call_count == 2
+        driver.cuModuleUnload.assert_not_called()
+    cuda_launch.assert_not_called()
 
 
 def _launch_args(launch: Mock, name: bytes, grid: tuple[int, int, int], types: str) -> list[int | float]:
@@ -463,7 +529,8 @@ def test_cuda_channel_reservations_on_cpu(cuda_launch: Mock) -> None:
         plan = _sample("posterize", generator, 11, num_bits=ranges, p=0.25)
     reserve.assert_called_once_with(generator, 12)  # Two variable channels and a shared selection.
     assert plan.masks is masks
-    assert _launch_args(cuda_launch, b"sample_masks", (1, 1, 11), "QIQfQQ") == [
+    # The final two slots are independent 64-bit seed and offset values.
+    assert _launch_args(cuda_launch, b"sample_masks", (1, 1, 11), "PIQfQQ") == [
         masks.data_ptr(),
         3,
         0x310B1D,
@@ -749,8 +816,28 @@ def test_invert_honors_torch_function_mode(device: torch.device) -> None:
     assert torch.equal(batch.apply_invert(values, plan), ~values)
 
 
+@pytest.mark.parametrize("trace", [False, True])
+def test_fake_mode_keeps_deferred_plan_editable_on_cpu(trace: bool) -> None:
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    images = torch.arange(16, dtype=torch.uint8).view(2, 1, 2, 4)
+    plan = batch.uint8._DeferredInvert.defer((images.device, (2,), 255, None))
+    with patch.object(torch.cuda, "Event"), patch.object(torch.cuda, "current_stream"):
+        if trace:
+            make_fx(lambda x: batch.apply_invert(x, plan), tracing_mode="fake", _allow_non_fake_inputs=True)(images)
+        else:
+            with FakeTensorMode():
+                _ = plan.masks
+    assert type(plan.masks) is torch.Tensor
+    assert torch.equal(batch.apply_invert(images, plan), ~images)
+    plan.masks.zero_()
+    assert torch.equal(batch.apply_invert(images, plan), images)
+
+
 @_NVIDIA
 @pytest.mark.parametrize("pre_dispatch", [False, True])
+@pytest.mark.parametrize("fake", [False, True])
 @pytest.mark.parametrize(
     ("name", "p", "kwargs"),
     [
@@ -765,7 +852,9 @@ def test_invert_honors_torch_function_mode(device: torch.device) -> None:
         ("posterize", 1, {"num_bits": (1, 7)}),
     ],
 )
-def test_cuda_trace_replays_unread_fields(name: str, p: float, kwargs: dict[str, Any], *, pre_dispatch: bool) -> None:
+def test_cuda_trace_replays_unread_fields(
+    name: str, p: float, kwargs: dict[str, Any], *, pre_dispatch: bool, fake: bool
+) -> None:
     from torch.fx.experimental.proxy_tensor import make_fx
 
     apply = getattr(batch, f"apply_{name}")
@@ -775,7 +864,12 @@ def test_cuda_trace_replays_unread_fields(name: str, p: float, kwargs: dict[str,
     if not isinstance(plan, batch.uint8._DeferredPlan):
         pytest.skip("Requires CUDA Philox reservations")
     state = generator.get_state()
-    graph = make_fx(lambda x: apply(x, plan), pre_dispatch=pre_dispatch)(values)
+    graph = make_fx(
+        lambda x: apply(x, plan),
+        pre_dispatch=pre_dispatch,
+        tracing_mode="fake" if fake else "real",
+        _allow_non_fake_inputs=fake,
+    )(values)
     for images in (values, ~values, values):
         assert torch.equal(graph(images), apply(images, plan))
     params = plan.thresholds if name == "solarize" else plan.masks

@@ -10,6 +10,8 @@ from typing import NamedTuple
 import torch
 from torch.cuda import _utils as cuda_utils
 
+from ._rtc_errors import _NVRTC_SETUP_UNAVAILABLE, _check_cuda_setup, _check_nvrtc, _is_allocation_error, _RtcSetupError
+
 THREADS_PER_BLOCK = 128
 _COMPILE_LOCK = Lock()
 _Runtime = tuple[ctypes.CDLL, ctypes.CDLL, bytes, bool]
@@ -26,7 +28,7 @@ class Kernels(NamedTuple):
 _KERNELS: dict[tuple[str, torch.device], Kernels] = {}
 
 
-def _check(status: int, operation: str) -> None:
+def _check_launch(status: int, operation: str) -> None:
     if status:
         raise RuntimeError(f"GPU batch {operation} failed with status {status}")
 
@@ -39,9 +41,9 @@ def _target(rtc: ctypes.CDLL, device: torch.device) -> tuple[bytes, bool]:
 
     arch = f"{props.major}{props.minor}"
     count = ctypes.c_int()
-    _check(rtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)), "compiler architecture query")
+    _check_nvrtc(rtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)), "compiler architecture query")
     supported = (ctypes.c_int * count.value)()
-    _check(rtc.nvrtcGetSupportedArchs(supported), "compiler architecture query")
+    _check_nvrtc(rtc.nvrtcGetSupportedArchs(supported), "compiler architecture query")
     capability = int(arch)
     if capability in supported:
         return f"--gpu-architecture=sm_{arch}".encode(), True
@@ -61,6 +63,8 @@ def get_runtime(device: torch.device) -> _Runtime | None:
     except torch.OutOfMemoryError:
         raise
     except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
+        if isinstance(error, OSError) and _is_allocation_error(error):
+            raise
         _LOGGER.warning(
             "Batch operations are using PyTorch on %s because the GPU runtime compiler is unavailable: %s",
             device,
@@ -73,20 +77,24 @@ def get_runtime(device: torch.device) -> _Runtime | None:
 def _compile(source: str, rtc: ctypes.CDLL, target: bytes, native: bool) -> ctypes.Array[ctypes.c_char]:
     program = ctypes.c_void_p()
     try:
-        _check(rtc.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"batch.cu", 0, None, None), "creation")
+        _check_nvrtc(
+            rtc.nvrtcCreateProgram(ctypes.byref(program), source.encode(), b"batch.cu", 0, None, None), "creation"
+        )
         status = rtc.nvrtcCompileProgram(program, 1, (ctypes.c_char_p * 1)(target))
         size = ctypes.c_size_t()
         if status:
-            _check(rtc.nvrtcGetProgramLogSize(program, ctypes.byref(size)), "compiler log size query")
+            if status not in _NVRTC_SETUP_UNAVAILABLE:
+                _check_nvrtc(status, "compilation")
+            _check_nvrtc(rtc.nvrtcGetProgramLogSize(program, ctypes.byref(size)), "compiler log size query")
             log = ctypes.create_string_buffer(size.value)
-            _check(rtc.nvrtcGetProgramLog(program, log), "compiler log retrieval")
+            _check_nvrtc(rtc.nvrtcGetProgramLog(program, log), "compiler log retrieval")
             details = log.value.decode(errors="replace")
-            raise RuntimeError(f"GPU batch compilation failed with status {status}\n{details}")
+            raise _RtcSetupError(f"GPU batch compilation failed with status {status}\n{details}")
         get_size = rtc.nvrtcGetCUBINSize if native else rtc.nvrtcGetPTXSize
         get_code = rtc.nvrtcGetCUBIN if native else rtc.nvrtcGetPTX
-        _check(get_size(program, ctypes.byref(size)), "binary size query")
+        _check_nvrtc(get_size(program, ctypes.byref(size)), "binary size query")
         code = ctypes.create_string_buffer(size.value)
-        _check(get_code(program, code), "binary retrieval")
+        _check_nvrtc(get_code(program, code), "binary retrieval")
     finally:
         if program.value:
             rtc.nvrtcDestroyProgram(ctypes.byref(program))
@@ -99,10 +107,10 @@ def load_kernels(source: str, runtime: _Runtime, names: tuple[bytes, ...]) -> Ke
     code = _compile(source, rtc, target, native)
     module = ctypes.c_void_p()
     try:
-        _check(driver.cuModuleLoadData(ctypes.byref(module), code), "module load")
+        _check_cuda_setup(driver.cuModuleLoadData(ctypes.byref(module), code), "module load")
         functions = tuple(ctypes.c_void_p() for _ in names)
         for name, function in zip(names, functions, strict=True):
-            _check(driver.cuModuleGetFunction(ctypes.byref(function), module, name), "kernel lookup")
+            _check_cuda_setup(driver.cuModuleGetFunction(ctypes.byref(function), module, name), "kernel lookup")
         return Kernels(functions, driver.cuLaunchKernel)
     except BaseException:
         if module.value:
@@ -138,7 +146,7 @@ def launch_flip(
         args = (ctypes.c_void_p * 3)(ctypes.addressof(pixels), ctypes.addressof(flags), ctypes.addressof(layout))
         stream = ctypes.c_void_p(torch.cuda.current_stream(device_index).cuda_stream)
         try:
-            _check(launch(function, *grid, THREADS_PER_BLOCK, 1, 1, 0, stream, args, None), "kernel launch")
+            _check_launch(launch(function, *grid, THREADS_PER_BLOCK, 1, 1, 0, stream, args, None), "kernel launch")
         finally:
             # A launch can fail after submitting writes that PyTorch's in-place tracking cannot see.
             torch.autograd.graph.increment_version(values)

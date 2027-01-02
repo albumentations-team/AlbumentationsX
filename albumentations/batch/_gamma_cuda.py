@@ -13,6 +13,15 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import torch
 
 from ._capture import is_captured
+from ._rtc_errors import (
+    _CUDA_OUT_OF_MEMORY,
+    _NVRTC_OUT_OF_MEMORY,
+    _NVRTC_SETUP_UNAVAILABLE,
+    _check_cuda_setup,
+    _check_nvrtc,
+    _is_allocation_error,
+    _RtcSetupError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,22 +39,10 @@ _CURRENT_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device
 _COMPILE_LOCK = Lock()
 _LOGGER = logging.getLogger(__name__)
 
-# Status codes from CUDA 13.2 nvrtc.h and cuda.h.
-_NVRTC_OUT_OF_MEMORY = 1
-_NVRTC_SETUP_UNAVAILABLE = frozenset({2, 3, 5, 6, 7, 11})
-_CUDA_OUT_OF_MEMORY = 2
-_CUDA_SETUP_UNAVAILABLE = frozenset({3, 4, 34, 36, 100, 101, 200, 209, 218, 221, 222, 223, 302, 303, 500, 804})
 # Win32 LoadLibraryExW error codes for missing, inaccessible, or incompatible DLLs
 # (explicitly excluding OOM codes: 8 ERROR_NOT_ENOUGH_MEMORY, 14 ERROR_OUTOFMEMORY,
 # and 1455 ERROR_COMMITMENT_LIMIT).
 _WINDOWS_UNAVAILABLE_DLL_ERRORS = frozenset({2, 3, 5, 11, 123, 126, 127, 193, 1114})
-_POSIX_LOADER_OOM_FRAGMENTS = (
-    "cannot allocate",
-    "out of memory",
-    "not enough memory",
-    "not enough space",
-    "memory allocation failed",
-)
 _POSIX_UNAVAILABLE_LIBRARY_FRAGMENTS = (
     "cannot open shared object file",
     "no such file",
@@ -239,30 +236,6 @@ class _Kernels(NamedTuple):
 _KERNELS: dict[torch.device, _Kernels | None] = {}
 
 
-class _RtcSetupError(RuntimeError):
-    """Recoverable NVRTC or CUDA driver setup, compilation, or module-loading failure."""
-
-
-def _check_nvrtc(status: int, operation: str) -> None:
-    if not status:
-        return
-    if status == _NVRTC_OUT_OF_MEMORY:
-        raise MemoryError(f"GPU gamma {operation} failed with NVRTC out-of-memory status {status}")
-    if status in _NVRTC_SETUP_UNAVAILABLE:
-        raise _RtcSetupError(f"GPU gamma {operation} failed with NVRTC status {status}")
-    raise RuntimeError(f"GPU gamma {operation} failed with NVRTC status {status}")
-
-
-def _check_cuda_setup(status: int, operation: str) -> None:
-    if not status:
-        return
-    if status == _CUDA_OUT_OF_MEMORY:
-        raise torch.cuda.OutOfMemoryError(f"GPU gamma {operation} failed with CUDA out-of-memory status {status}")
-    if status in _CUDA_SETUP_UNAVAILABLE:
-        raise _RtcSetupError(f"GPU gamma {operation} failed with CUDA status {status}")
-    raise RuntimeError(f"GPU gamma {operation} failed with CUDA status {status}")
-
-
 def _check_cuda_launch(status: int, operation: str) -> None:
     if not status:
         return
@@ -295,9 +268,9 @@ def _is_windows_unavailable_library_error(error: OSError) -> bool:
 def _is_posix_unavailable_library_error(error: OSError) -> bool:
     if type(error) is not OSError or error.errno is not None:
         return False
-    message = str(error).lower()
-    if any(fragment in message for fragment in _POSIX_LOADER_OOM_FRAGMENTS):
+    if _is_allocation_error(error):
         return False
+    message = str(error).lower()
     return any(fragment in message for fragment in _POSIX_UNAVAILABLE_LIBRARY_FRAGMENTS)
 
 

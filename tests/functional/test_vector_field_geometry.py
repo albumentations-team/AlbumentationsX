@@ -3028,8 +3028,7 @@ def test_subpixel_route_slice_root_order(monkeypatch: pytest.MonkeyPatch, case: 
     # plane can shift two valid roots across a batch boundary.
     if case == "incomplete":
         x, y = _incomplete_two_root_map()
-        plane = np.full((*x.shape, 3), np.nan, dtype=np.float32)
-        primer = plane.copy()
+        plane, primer = np.full((2, *x.shape, 3), np.nan, dtype=np.float32)
         plane[1:4, 1:4, :2] = 5 - np.mgrid[1:4, 1:4][::-1].transpose(1, 2, 0)
         plane[1:4, 1:4, 2] = -2
         primer[1, 1] = (7, 7, 1)
@@ -3043,8 +3042,7 @@ def test_subpixel_route_slice_root_order(monkeypatch: pytest.MonkeyPatch, case: 
         if case == "single":
             x[:, 7:] = 1
         y = rows[:, None] + np.array([0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0], dtype=np.float32)
-        plane = np.full((*x.shape, 3), np.nan, dtype=np.float32)
-        primer = plane.copy()
+        plane, primer = np.full((2, *x.shape, 3), np.nan, dtype=np.float32)
         plane[:, 0] = (2.5, 0, -2)
         plane[:, 0, 1] = 0.5 - rows
         primer[0, 0] = (2.5, 2.5, 1)
@@ -3078,6 +3076,8 @@ def test_subpixel_route_slice_root_order(monkeypatch: pytest.MonkeyPatch, case: 
     assert 0 < work["boundary"] == max(cold["boundary"], warm["boundary"])
     assert 0 < work["pairs"] <= 2 * (cold["pairs"] + warm["pairs"])
     if case != "incomplete":
+        # The small batch can still succeed when the larger one loses the whole outer row or column.
+        np.testing.assert_array_equal(expected[..., 2], plane[..., 2])
         # Three tiles overlap each target. Stay within two full tiles' worth of cell solves on average.
         assert cold["pairs"] <= 8 * max(x.shape)
 

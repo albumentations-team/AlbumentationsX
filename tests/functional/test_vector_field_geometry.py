@@ -3077,6 +3077,9 @@ def test_subpixel_route_slice_root_order(monkeypatch: pytest.MonkeyPatch, case: 
     np.testing.assert_array_equal(result[1:], np.stack((expected, other, expected, other)), strict=True)
     assert 0 < work["boundary"] == max(cold["boundary"], warm["boundary"])
     assert 0 < work["pairs"] <= 2 * (cold["pairs"] + warm["pairs"])
+    if case != "incomplete":
+        # Three tiles overlap each target. Stay within two full tiles' worth of cell solves on average.
+        assert cold["pairs"] <= 8 * max(x.shape)
 
 
 def test_subpixel_remap_slice_geometry_lifetime() -> None:

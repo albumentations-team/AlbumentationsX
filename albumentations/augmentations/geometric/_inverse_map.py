@@ -385,6 +385,17 @@ def _tile_bounds(map_x: Grid, map_y: Grid, *, diagonal: bool = False) -> list[_B
     return levels
 
 
+def _candidate_cells(maps: Maps, left: Indices, top: Indices, target: Point) -> Mask:
+    """Exclude interior cells whose corner ranges cannot contain the target."""
+    height, width = maps[0].shape
+    inside = np.ones(left.size, dtype=bool)
+    for grid, value in zip(maps, target, strict=True):
+        corners = _corners(grid, left, top)
+        inside &= (corners.min(axis=0) <= value) & (value <= corners.max(axis=0))
+    # Perimeter cells extrapolate beyond the sampled corners.
+    return inside | (top == 0) | (left == 0) | (top == height - 2) | (left == width - 2)
+
+
 def _trial(
     maps: Maps,
     left: Indices,
@@ -516,6 +527,7 @@ class InverseMap:
 
     def _candidates(self, target: Point, selected: Mask) -> Iterator[tuple[Indices, Indices, Indices]]:
         """Visit all overlapping tiles in bounded batches until a trial wins."""
+        batch_size = 4096
         levels = self.levels
         shape = self.maps[0].shape
         rows = np.arange(target[0].size)
@@ -532,7 +544,12 @@ class InverseMap:
             parent, child = np.nonzero((top < height) & (left < width))
             rows, top, left = rows[parent], top[parent, child], left[parent, child]
             if not depth:
-                yield rows, top, left
+                # Expanding a batch of tiles can quadruple the work for the root solver.
+                if not self._use_diagonals and rows.size > batch_size:
+                    mask = _candidate_cells(self.maps, left, top, select(target, rows))
+                    rows, top, left = rows[mask], top[mask], left[mask]
+                if rows.size:
+                    yield rows, top, left
                 continue
             x0, x1, y0, y1 = levels[depth - 1]
             x, y = select(target, rows)
@@ -545,8 +562,7 @@ class InverseMap:
             # average, cache tighter bounds. Rows stay grouped by target.
             if not self._use_diagonals and keep.size > 4:
                 targets = 1 + np.count_nonzero(np.diff(rows[keep]))
-                if keep.size > 4 * targets:
-                    self._use_diagonals = True
+                self._use_diagonals = bool(keep.size > 4 * targets)
             if self._use_diagonals:
                 lo_sum, hi_sum, lo_diff, hi_diff = self.diagonals[depth - 1]
                 tile = top[keep], left[keep]
@@ -559,8 +575,8 @@ class InverseMap:
                     & (diff <= hi_diff[tile])
                 ]
             # Never truncate the search. Many bounds can overlap even for a unique inverse.
-            for start in range(0, keep.size, 4096):
-                idx = keep[start : start + 4096]
+            for start in range(0, keep.size, batch_size):
+                idx = keep[start : start + batch_size]
                 pending.append((depth - 1, rows[idx], top[idx], left[idx]))
 
     def _select_trial(

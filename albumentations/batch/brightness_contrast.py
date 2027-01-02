@@ -20,17 +20,8 @@ from ._capture import is_captured, is_transformed
 from ._sampling import _cuda_sampling
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
     from types import ModuleType
-
-_are_functorch_transforms_active: Callable[[], bool] | None
-_is_tracing: Callable[[], bool] | None
-is_in_torch_dispatch_mode: Callable[[], bool] | None
-try:
-    from torch._C import _are_functorch_transforms_active, _is_tracing
-    from torch.utils._python_dispatch import is_in_torch_dispatch_mode
-except ImportError:
-    _are_functorch_transforms_active = _is_tracing = is_in_torch_dispatch_mode = None
 
 _DTYPES = frozenset({torch.uint8, torch.float16, torch.float32})
 _VOLUME_RANK = 5
@@ -41,6 +32,7 @@ _GRAY_WEIGHTS = (0.299, 0.587, 0.114)
 _MAX_CUDA_BATCH_SIZE = 2**16 - 1
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _VOLUME_SETUP_FAILURES = count()
+_CAPTURED_VOLUME_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -268,8 +260,8 @@ def _apply(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
     if (
         values.dtype not in _DTYPES
         or values.ndim not in (_MASK_RANK, _IMAGE_RANK)
-        or plan.brightness.shape != (len(values),)
-        or plan.contrast.shape != (len(values),)
+        or plan.brightness.shape != (values.shape[0],)
+        or plan.contrast.shape != (values.shape[0],)
     ):
         raise ValueError(
             "Brightness and contrast need a uint8, float16 or float32 [B, C, H, W] or [B, H, W] batch and one "
@@ -285,7 +277,7 @@ def _apply(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
     offset = (_sample_means(source) * (1 - contrast)).contiguous()
     if (fused := _blend_with_cuda(values, contrast, offset, brightness)) is not None:
         return fused
-    shape = (len(values),) + (1,) * (values.ndim - 1)
+    shape = (values.shape[0],) + (1,) * (values.ndim - 1)
     top = 255.0 if values.dtype is torch.uint8 else 1.0
     gain = contrast.view(shape)
     if is_transformed():
@@ -316,7 +308,7 @@ def _validate_volume(values: torch.Tensor, plan: BrightnessContrastPlan) -> None
             or field.device != values.device
             or field.layout != torch.strided
             or field.dtype != torch.float32
-            or field.shape != (len(values),)
+            or field.shape != (values.shape[0],)
             for field in (plan.brightness, plan.contrast)
         )
     ):
@@ -356,15 +348,9 @@ def _can_launch_volume(values: torch.Tensor, brightness: torch.Tensor, contrast:
     """Raw pointers cannot honor tensor overrides, lazy signs or intercepted operations."""
     tensors = (values, brightness, contrast)
     return (
-        all(type(tensor) is torch.Tensor and not tensor.is_neg() for tensor in tensors)
-        and not torch.compiler.is_compiling()
-        and _is_tracing is not None
-        and not _is_tracing()
+        not is_captured()
+        and all(type(tensor) is torch.Tensor and not tensor.is_neg() for tensor in tensors)
         and not torch.overrides.has_torch_function(tensors)
-        and is_in_torch_dispatch_mode is not None
-        and not is_in_torch_dispatch_mode()
-        and _are_functorch_transforms_active is not None
-        and not _are_functorch_transforms_active()
     )
 
 
@@ -465,6 +451,31 @@ def _apply_volume_portable(values: torch.Tensor, brightness: torch.Tensor, contr
 
 
 def _apply_volume_out_of_place(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
+    # A Python loop over the batch would pin its size in an exported program.
+    if torch.compiler.is_exporting():
+        return _blend_volume(values, brightness, contrast)
+    # Every depth slice is adjusted on its own, so blocks of volumes, or of slices in a large volume, bound FP32 copies.
+    _, channels, depth, height, width = values.shape
+    slices = max(1, _CAPTURED_VOLUME_BYTES // (2 * channels * height * width * torch.float32.itemsize))
+    volumes = max(1, slices // depth)
+    blocks = [
+        torch.cat(
+            [
+                _blend_volume(
+                    values[start : start + volumes, :, first : first + slices],
+                    brightness[start : start + volumes],
+                    contrast[start : start + volumes],
+                )
+                for first in range(0, depth, slices)
+            ],
+            dim=2,
+        )
+        for start in range(0, values.shape[0], volumes)
+    ]
+    return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+
+
+def _blend_volume(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
     wide = values.float()
     offset = _slice_luminance(wide.mean(dim=(-2, -1))) * (1 - contrast[:, None])
     result = (wide * contrast[:, None, None, None, None] + offset[:, None, :, None, None]).clamp(0, 1)
@@ -493,13 +504,13 @@ def _channel_means(values: torch.Tensor) -> torch.Tensor:
             return module.channel_means(values)
         except module.COMPILATION_ERRORS:
             pass
-    return values.mean(dim=(-2, -1), dtype=torch.float32).reshape(len(values), -1)
+    return values.mean(dim=(-2, -1), dtype=torch.float32).reshape(values.shape[0], -1)
 
 
 def _can_use_cuda(values: torch.Tensor) -> bool:
     return (
         values.is_cuda
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.is_contiguous()
         and not is_captured()
         and not values.is_neg()

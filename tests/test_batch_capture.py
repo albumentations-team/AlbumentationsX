@@ -409,6 +409,44 @@ def test_vmap_over_plans_of_one_volume(dtype: torch.dtype) -> None:
     torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
 
 
+def _exported(operation: Callable[..., torch.Tensor], example: tuple[torch.Tensor, ...]) -> torch.nn.Module:
+    class Operation(torch.nn.Module):
+        def forward(self, values: torch.Tensor, *plan: torch.Tensor) -> torch.Tensor:
+            return operation(values, *plan)
+
+    batch = torch.export.Dim("batch", min=2, max=64)
+    shapes = ({0: batch}, tuple({0: batch} for _ in example[1:]))
+    return torch.export.export(Operation(), example, dynamic_shapes=shapes, strict=False).module()
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("case", _CASES)
+def test_exported_operation_accepts_other_batch_sizes(case: str, dtype: torch.dtype) -> None:
+    operation, make_plan, size = _CASES[case]
+    images, changed = _images(dtype, 1, size), _images(dtype, 2, size)
+    program = _exported(operation, (images, *make_plan(137)))
+    # Twice the batch, with a different plan for the second half.
+    larger = (torch.cat((images, changed)), *map(torch.cat, zip(make_plan(3), make_plan(137), strict=True)))
+
+    torch.testing.assert_close(program(*larger), operation(*larger), rtol=0, atol=2**-10)
+
+
+@pytest.mark.parametrize("replay", [_compiled, _vmap])
+@pytest.mark.parametrize("workspace", [1, 4 * 3 * 4 * 5 * 6])
+def test_captured_volume_brightness_contrast_in_blocks(
+    workspace: int, replay: Callable[..., torch.Tensor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volumes = torch.rand((5, 3, 3, 4, 5), generator=_generator(1))
+    plan = sample_brightness_contrast(batch_size=5, device=_CPU, generator=_generator(3), p=1.0)
+    inputs = (volumes, plan.brightness, plan.contrast)
+    expected = _brightness_contrast(*inputs)
+    # One depth slice at a time, then one volume at a time.
+    monkeypatch.setattr(brightness_contrast, "_CAPTURED_VOLUME_BYTES", workspace)
+
+    torch.testing.assert_close(replay(_brightness_contrast, inputs, inputs), expected, rtol=0, atol=2**-10)
+
+
 # In-place flips cannot write batched results into an unbatched raster.
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("case", [case for case in _CASES if not case.startswith("flip")])
@@ -455,7 +493,7 @@ def test_fused_kernels_are_not_reached_while_captured(module: ModuleType, fused:
 
 def _cuda_raster() -> MagicMock:
     raster = MagicMock(is_cuda=True)
-    raster.__len__.return_value = _BATCH
+    raster.shape = (_BATCH, 3, _SIZE, _SIZE)
     raster.is_contiguous.return_value = True
     raster.is_neg.return_value = False
     return raster

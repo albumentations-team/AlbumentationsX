@@ -315,11 +315,14 @@ def _active_byte_rows(controls: torch.Tensor, *, shift: bool) -> list[bool] | No
 
 
 def _apply_out_of_place(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+    # A Python loop over the batch would pin its size in an exported program.
+    if torch.compiler.is_exporting():
+        return _blend_controls(values, controls, shift=shift)
     # Blocks of images bound the FP32 intermediates without writing into a preallocated output.
     block_size = max(1, _WORKSPACE_BYTES // (math.prod(values.shape[1:]) * torch.float32.itemsize))
     blocks = [
         _blend_controls(values[start : start + block_size], controls[start : start + block_size], shift=shift)
-        for start in range(0, len(values), block_size)
+        for start in range(0, values.shape[0], block_size)
     ]
     return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
 

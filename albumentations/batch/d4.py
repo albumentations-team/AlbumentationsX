@@ -136,7 +136,7 @@ def apply_d4(values: torch.Tensor, plan: D4Plan) -> torch.Tensor:
     if (
         values.ndim < _MIN_SPATIAL_DIMENSIONS
         or values.size(-1) != values.size(-2)
-        or elements.shape != (len(values),)
+        or elements.shape != (values.shape[0],)
         or elements.dtype.is_floating_point
         or elements.dtype is torch.bool
     ):
@@ -183,7 +183,7 @@ def _d4_with_cuda(values: torch.Tensor, elements: torch.Tensor) -> torch.Tensor 
     if not (
         values.is_cuda
         and values.dtype in _CUDA_DTYPES
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
         and values.is_contiguous()
         and elements.device == values.device

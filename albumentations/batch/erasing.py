@@ -213,7 +213,7 @@ def apply_erasing(values: torch.Tensor, plan: ErasingPlan, *, fill: float = 0.0)
     boxes = plan.boxes
     if (
         values.ndim < _MIN_SPATIAL_DIMENSIONS
-        or len(values) != len(boxes)
+        or values.shape[0] != boxes.shape[0]
         or boxes.ndim not in (2, 3)
         or boxes.shape[-1] != _BOX_FIELDS
     ):
@@ -268,7 +268,7 @@ def _erase_with_cuda(values: torch.Tensor, boxes: torch.Tensor, fill: torch.Tens
     if not (
         values.is_cuda
         and values.dtype in _CUDA_DTYPES
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
         and values.is_contiguous()
         and boxes.device == values.device

@@ -1168,8 +1168,6 @@ def test_mixup_cuda_falls_back_on_cancelled_launch_async_compile_and_missing_det
         "_get_proxy_mode",
         "_get_current_dispatch_mode",
         "_get_current_function_mode",
-        "_is_tracing",
-        "_are_functorch_transforms_active",
     ):
         with (
             monkeypatch.context() as ctx,

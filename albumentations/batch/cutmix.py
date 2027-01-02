@@ -141,7 +141,7 @@ def apply_cutmix(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
 
     """
     if values.ndim < _MIN_SPATIAL_DIMENSIONS or not (
-        len(values) == len(plan.permutation) == len(plan.lambdas) == len(plan.boxes)
+        values.shape[0] == plan.permutation.shape[0] == plan.lambdas.shape[0] == plan.boxes.shape[0]
     ):
         raise ValueError("CutMix needs a [B, ..., H, W] batch and a plan with one donor and box per sample.")
     values = values.detach()
@@ -178,7 +178,7 @@ def _cutmix_with_cuda(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor | 
     if not (
         values.is_cuda
         and values.dtype in _CUDA_DTYPES
-        and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE
+        and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE
         and values.numel() > 0
         and values.is_contiguous()
         and permutation.device == values.device
@@ -186,7 +186,7 @@ def _cutmix_with_cuda(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor | 
         and permutation.ndim == 1
         and permutation.dtype in (torch.int32, torch.int64)
         and permutation.is_contiguous()
-        and boxes.shape == (len(values), 4)
+        and boxes.shape == (values.shape[0], 4)
         and boxes.dtype is torch.int32
         and boxes.is_contiguous()
     ):

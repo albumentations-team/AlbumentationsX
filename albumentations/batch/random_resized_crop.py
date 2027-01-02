@@ -134,7 +134,7 @@ def apply_random_resized_crop(
     if (
         values.dtype not in _DTYPES
         or values.ndim != _IMAGE_RANK
-        or boxes.shape != (len(values), _BOX_FIELDS)
+        or boxes.shape != (values.shape[0], _BOX_FIELDS)
         or boxes.dtype is not torch.int32
         or min(size) < 1
     ):
@@ -146,7 +146,7 @@ def apply_random_resized_crop(
         raise ValueError("Random resized crop needs images with a positive height and width.")
     values = values.detach()
     if values.numel() == 0:
-        return torch.empty((len(values), values.size(1), *size), dtype=values.dtype, device=values.device)
+        return torch.empty((values.shape[0], values.size(1), *size), dtype=values.dtype, device=values.device)
     boxes = boxes.to(values.device).contiguous()
     if (fused := _resize_with_cuda(values, boxes, size)) is not None:
         return fused
@@ -164,7 +164,7 @@ def _crop_bounds(boxes: torch.Tensor, image_size: tuple[int, int]) -> tuple[torc
 
 def _resize(values: torch.Tensor, boxes: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
     """Bilinear gather in float32, with the operation order of the fused kernel."""
-    batch_size = len(values)
+    batch_size = values.shape[0]
     top, left, bottom, right = _crop_bounds(boxes, (values.size(-2), values.size(-1)))
     step_y, step_x = (bottom - top).float() * (1.0 / size[0]), (right - left).float() * (1.0 / size[1])
     rows = torch.arange(size[0], device=values.device, dtype=torch.float32)
@@ -209,7 +209,7 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
 def _resize_with_cuda(values: torch.Tensor, boxes: torch.Tensor, size: tuple[int, int]) -> torch.Tensor | None:
     """Crop and resize every sample in one fused kernel when the layout allows, else return None."""
     if not (
-        values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous() and not is_captured()
+        values.is_cuda and 0 < values.shape[0] <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous() and not is_captured()
     ):
         return None
     module = _cuda_module(values.device)

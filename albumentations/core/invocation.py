@@ -6,11 +6,12 @@ import copy
 import os
 import random
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 
@@ -119,6 +120,8 @@ class InvocationRngOwner:
     active generator on the configured object.
     """
 
+    invocation_key: object  # set by every concrete owner
+
     def _initialize_invocation_rng(self, seed: int | None) -> None:
         """Initialize an owner's seed fields and lock during construction so concurrent first calls cannot race and
         sampling state stays outside the configured graph.
@@ -182,7 +185,7 @@ class InvocationRngOwner:
         without sharing active call state.
         """
         invocation = get_current_invocation()
-        if invocation is not None:
+        if invocation is not None and invocation.owns(self):
             return invocation.random_generator
         self._use_configured_random_sources()
         return self._configured_random_generator
@@ -200,7 +203,7 @@ class InvocationRngOwner:
         without sharing active call state.
         """
         invocation = get_current_invocation()
-        if invocation is not None:
+        if invocation is not None and invocation.owns(self):
             return invocation.py_random
         self._use_configured_random_sources()
         return self._configured_py_random
@@ -563,6 +566,7 @@ class InvocationContext:
     random_stream_reserver: Callable[[], _ReservedRandomStreams] | None = None
     collect_applied: bool = False
     root_key: object | None = None
+    graph_keys: frozenset[object] | None = None  # every node below a container root
     has_tensor_inputs: bool | None = None
     vector_fields_validated: bool = False
     frame_state: FrameBinding | None = None
@@ -593,7 +597,13 @@ class InvocationContext:
     lambda_protected_keys: frozenset[object] | None = None
     lambda_direct_keys: set[object] | None = None
     lambda_read_origin: _LambdaCallbackScope | None = None
+    observing: bool = False  # a trace observer is running, so its calls are helper calls
     _activation_token: Token[_InvocationBinding | None] | None = None
+
+    def owns(self, node: InvocationOwner) -> bool:
+        """Tell configured nodes of this call from helpers that user code holds. Only nodes use the call's streams."""
+        key = node.invocation_key
+        return key is self.root_key or (self.graph_keys is not None and key in self.graph_keys)
 
     def prepare_lambda_call(self, parent: InvocationContext) -> None:
         """Borrow the row schema even for an image-only intermediary that can forward captured rows."""
@@ -633,7 +643,9 @@ class InvocationContext:
         """Look up a direct call in the current completed observation and other keys on the read owner."""
         scope = lambda_callback_scope(self)
         owner = self if scope is None else scope.read_owner(self)
-        if scope is not None and owner.lambda_direct_keys and helper.invocation_key in owner.lambda_direct_keys:
+        entered = owner.lambda_direct_keys is not None and helper.invocation_key in owner.lambda_direct_keys
+        # Code reads the latest completed result on every route. Only a trace observer reads the retained records.
+        if entered and not self.observing:
             return get_completed_transform_state(helper)
         return owner.get_transform_state(helper) if owner.collect_applied else None
 
@@ -651,12 +663,12 @@ class InvocationContext:
         if observation.transforms is not None:
             for key, state in observation.transforms.items():
                 if key is not helper.invocation_key:
-                    self._retain_external_state(_ObservationKey(key), state)
+                    self._retain_external_state(ObservationKey(key), state)
         elif (
             observation.first_transform_key is not None and observation.first_transform_key is not helper.invocation_key
         ):
             self._retain_external_state(
-                _ObservationKey(observation.first_transform_key), observation.first_transform_state
+                ObservationKey(observation.first_transform_key), observation.first_transform_state
             )
 
     def _retain_external_state(self, helper: InvocationOwner, source: TransformInvocationState | None) -> None:
@@ -931,7 +943,7 @@ class InvocationContext:
         """Publishes this call-local context for dynamic transform access and saves its reset token, keeping configured
         graph nodes free of active execution data.
         """
-        self._activation_token = _bind_invocation(self)
+        self._activation_token = bind_invocation(self)
 
     def __exit__(
         self,
@@ -952,7 +964,7 @@ class InvocationContext:
             if token is None:
                 msg = "invocation context manager exited before entering"
                 raise RuntimeError(msg)
-            _unbind_invocation(self, token)
+            unbind_invocation(self, token)
             self._activation_token = None
 
 
@@ -1004,12 +1016,12 @@ _LAST_COMPLETED_OBSERVATION: ContextVar[InvocationObservation | None] = ContextV
 )
 
 
-def _bind_invocation(owner: InvocationContext) -> Token[_InvocationBinding | None]:
+def bind_invocation(owner: InvocationContext) -> Token[_InvocationBinding | None]:
     """Give each active call a binding shared with copies of its Python context."""
     return _CURRENT_INVOCATION.set(_InvocationBinding(owner))
 
 
-def _unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding | None]) -> None:
+def unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding | None]) -> None:
     """Restore the caller and expire the binding independently of observation publication."""
     binding = _CURRENT_INVOCATION.get()
     _CURRENT_INVOCATION.reset(token)
@@ -1018,7 +1030,9 @@ def _unbind_invocation(owner: InvocationContext, token: Token[_InvocationBinding
 
 
 @dataclass(slots=True)
-class _ObservationKey:
+class ObservationKey:
+    """Stand for a transform by its identity alone, without retaining it."""
+
     invocation_key: object
 
 
@@ -1045,6 +1059,22 @@ def lambda_callback_scope(invocation: InvocationContext) -> _LambdaCallbackScope
     return scope if scope is not None and scope.owner is invocation else None
 
 
+@contextmanager
+def helper_scope(invocation: InvocationContext, live: _LambdaCallbackScope | None) -> Generator[_LambdaCallbackScope]:
+    """Yield the scope that collects the helpers of one call: the live Lambda scope, or one lasting for this call."""
+    if live is not None:
+        yield live
+        return
+    scope = _LambdaCallbackScope(invocation, invocation.lambda_read_origin)
+    token = _LAMBDA_CALLBACK.set(scope)
+    try:
+        yield scope
+    finally:
+        scope.owner = None
+        scope.origin = None
+        _LAMBDA_CALLBACK.reset(token)
+
+
 def call_lambda_callback(owner: InvocationContext, fn: Callable[..., Any], value: Any, /, **params: Any) -> Any:
     """Keep the active parent visible to callback code while distinguishing direct calls from graph edges."""
     scope = _LambdaCallbackScope(owner, owner.lambda_read_origin)
@@ -1069,12 +1099,12 @@ class _LambdaBinding:
     token: Token[_InvocationBinding | None] = field(init=False)
 
     def __enter__(self) -> None:
-        self.token = _bind_invocation(self.child)
+        self.token = bind_invocation(self.child)
         self.child.lambda_read_origin = self.origin
 
     def __exit__(self, *exc_info: object) -> None:
         self.child.lambda_read_origin = None
-        _unbind_invocation(self.child, self.token)
+        unbind_invocation(self.child, self.token)
 
 
 def bind_lambda_call(child: InvocationContext, origin: _LambdaCallbackScope | None) -> _LambdaBinding:
@@ -1099,14 +1129,22 @@ def register_returned_helpers(scope: _LambdaCallbackScope, child: InvocationCont
         owner.lambda_direct_keys.update(keys)
 
 
-def wrap_lambda_observer(observer: Callable[[TraceRecord], None]) -> Callable[[TraceRecord], None]:
-    """Keep calls made during notification from replacing the next callback's completed result."""
+def wrap_observer(observer: Callable[[TraceRecord], None]) -> Callable[[TraceRecord], None]:
+    """Run calls made during notification as helper calls that keep the next callback's completed result."""
 
+    # The active invocation is read at notification time: a closure over it would be a cycle through the trace.
     def notify(record: TraceRecord) -> None:
+        invocation = cast("InvocationContext", get_current_invocation())
         token = _LAST_COMPLETED_OBSERVATION.set(None)
+        outer = invocation.observing
+        invocation.observing = True
+        entered = invocation.lambda_direct_keys
+        invocation.lambda_direct_keys = None if entered is None else entered.copy()
         try:
             observer(record)
         finally:
+            invocation.observing = outer
+            invocation.lambda_direct_keys = entered
             _LAST_COMPLETED_OBSERVATION.reset(token)
 
     return notify

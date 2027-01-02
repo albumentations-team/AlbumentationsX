@@ -644,8 +644,8 @@ class InvocationContext:
         scope = lambda_callback_scope(self)
         owner = self if scope is None else scope.read_owner(self)
         entered = owner.lambda_direct_keys is not None and helper.invocation_key in owner.lambda_direct_keys
-        # An observing owner keeps its own record of the helper, so only a plain call reads the completed result.
-        if entered and (scope is not None or not owner.collect_applied):
+        # Code reads the latest completed result on every route. Only a trace observer reads the retained records.
+        if entered and not self.observing:
             return get_completed_transform_state(helper)
         return owner.get_transform_state(helper) if owner.collect_applied else None
 

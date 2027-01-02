@@ -957,7 +957,7 @@ class BaseCompose(InvocationRngOwner, Serializable):
         """Open a standalone selector call from user code or reuse a live non-callback owner."""
         parent = get_current_invocation()
         if parent is None:
-            child = self._new_invocation_context()
+            child = self._new_invocation_context(collect_applied=True)
             with child:
                 self._validate_vector_fields_for_invocation(data, child)
                 return self.apply_in_invocation(child, *args, force_apply=force_apply, **data)

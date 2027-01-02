@@ -1743,3 +1743,45 @@ def test_observer_calling_a_graph_node_does_not_change_the_output() -> None:
     for _ in range(8):
         traced = pipeline.run_with_trace(image=image, options=A.TraceOptions(observer=observe)).data["image"]
         np.testing.assert_array_equal(traced, reference(image=image)["image"])
+
+
+class _CallsTwice(A.ImageOnlyTransform):
+    def __init__(self) -> None:
+        super().__init__(p=1)
+        self.leaves = [A.RandomBrightnessContrast(p=1), A.RandomGamma(p=1)]
+        self.helper = A.OneOf(self.leaves, p=1)
+        self.helper.set_random_seed(271)
+        self.seen: list[tuple[bool, ...]] = []
+
+    def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
+        for _ in range(2):
+            self.helper(image=img)
+            self.seen.append(tuple(bool(leaf.params) for leaf in self.leaves))
+        return img
+
+
+def test_custom_apply_reads_only_the_latest_helper_call_on_every_route() -> None:
+    seen = {}
+    for route in ("plain", "save", "trace"):
+        node = _CallsTwice()
+        _route_decisions(node, route)
+        seen[route] = node.seen
+
+    assert all(sum(visited) == 1 for visited in seen["plain"])
+    assert seen["save"] == seen["trace"] == seen["plain"]
+
+
+@pytest.mark.parametrize("route", ["plain", "save", "trace"])
+def test_lambda_callback_reads_helper_container_leaf_params_on_every_route(route: str) -> None:
+    leaf = A.RandomBrightnessContrast(p=1)
+    helper = A.Sequential([leaf], p=1)
+    seen = []
+
+    def callback(value: np.ndarray, **kwargs: Any) -> np.ndarray:
+        helper(image=value)
+        seen.append(bool(leaf.params))
+        return value
+
+    _route_decisions(A.Lambda(image=callback, p=1), route)
+
+    assert seen == [True] * 8

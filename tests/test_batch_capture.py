@@ -22,6 +22,7 @@ from albumentations.batch import (
     MultiplicativeNoisePlan,
     RandomResizedCropPlan,
     RGBShiftPlan,
+    SolarizePlan,
     apply_brightness_contrast,
     apply_cutmix,
     apply_d4,
@@ -32,6 +33,7 @@ from albumentations.batch import (
     apply_multiplicative_noise,
     apply_random_resized_crop,
     apply_rgb_shift,
+    apply_solarize,
     brightness_contrast,
     cutmix,
     d4,
@@ -251,6 +253,33 @@ def test_captured_operation_follows_new_images_and_plans(
     result = replay(operation, (images, *make_plan(137)), (changed, *new_plan))
 
     assert result.dtype == dtype
+    assert torch.equal(result, expected)
+
+
+class _Solarize(torch.nn.Module):
+    def forward(self, images: torch.Tensor, thresholds: torch.Tensor) -> torch.Tensor:
+        return apply_solarize(images, SolarizePlan(thresholds))
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize(
+    "replay",
+    [_fx, _fx_pre_dispatch, _jit, _compiled, _vmap, None],
+    ids=lambda fn: "export" if fn is None else fn.__name__,
+)
+def test_captured_solarize_follows_images_and_thresholds(replay: Callable[..., torch.Tensor] | None) -> None:
+    images = torch.arange(256, dtype=torch.uint8).view(1, 1, 16, 16).repeat(2, 1, 1, 1)
+    example = (images, torch.tensor([128, 256], dtype=torch.int16))
+    inputs = (images.roll(11, -1), torch.tensor([256, 64], dtype=torch.int16))
+    operation = _Solarize()
+    expected = operation(*inputs)
+
+    if replay is None:
+        result = torch.export.export(operation, example).module()(*inputs)
+    else:
+        result = replay(operation, example, inputs)
+
+    assert result.dtype == torch.uint8
     assert torch.equal(result, expected)
 
 

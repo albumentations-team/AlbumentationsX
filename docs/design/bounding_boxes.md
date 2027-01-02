@@ -499,6 +499,10 @@ For OBB, transforms only affect the bounding rectangle coordinates:
 - The bounding rectangle shifts/scales with the image
 - The angle represents the rotation of the object within that rectangle
 
+**Size limits**: `min_width`, `min_height` and `min_area` are inclusive. Normalized `float32` corners cannot store most
+positions exactly, so the filter allows each side to fall short by `image_side * 2**-22` pixels, about 0.00015 pixels on
+a 640-pixel side.
+
 **Example: Crop with OBB**
 ```python
 # Input OBB: [0.2, 0.2, 0.8, 0.8, 45.0]

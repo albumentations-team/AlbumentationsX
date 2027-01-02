@@ -38,6 +38,8 @@ __all__ = [
 BBOX_OBB_MIN_COLUMNS = 5
 # Normalized overshoot that float32 coordinates and trigonometry can add to a corner lying exactly on the image edge.
 _OBB_EDGE_TOLERANCE = 1e-6
+# Fraction of the image side that an OBB side can lose to float32 rounding of its normalized corners.
+_OBB_SIZE_TOLERANCE = 2**-22
 
 
 class BboxParams(Params):
@@ -1200,6 +1202,8 @@ def filter_bboxes_with_mask(
             clip_after_transform=clip_after_transform,
         )
 
+    height, width = shape[:2]
+    width_tolerance, height_tolerance = width * _OBB_SIZE_TOLERANCE, height * _OBB_SIZE_TOLERANCE
     denormalized_box_areas = calculate_bbox_areas_in_pixels(bboxes, shape)
 
     clipped_bboxes = bboxes if not clip_after_transform else clip_bboxes_geometry(bboxes, shape, bbox_type)
@@ -1223,12 +1227,13 @@ def filter_bboxes_with_mask(
     keep_mask = (
         (denormalized_box_areas >= epsilon)
         & (clipped_box_areas >= epsilon)
-        & (clipped_box_areas >= min_area - epsilon)
         & (clipped_box_areas >= min_visibility * denormalized_box_areas)
-        & (clipped_widths >= min_width - epsilon)
-        & (clipped_heights >= min_height - epsilon)
+        & (clipped_widths >= min_width - width_tolerance)
+        & (clipped_heights >= min_height - height_tolerance)
         & valid_ratios
     )
+    if min_area:
+        keep_mask &= (clipped_widths + width_tolerance) * (clipped_heights + height_tolerance) >= min_area
 
     filtered_bboxes = clipped_bboxes[keep_mask]
 

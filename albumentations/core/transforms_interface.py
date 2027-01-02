@@ -36,6 +36,7 @@ from albumentations.core.invocation import (
     bind_lambda_call,
     get_completed_transform_state,
     get_current_invocation,
+    helper_scope,
     lambda_callback_scope,
     publish_completed_transform_state,
     register_returned_helpers,
@@ -639,7 +640,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if invocation is None:
             state = get_completed_transform_state(self)
             return {} if state is None or state.params is None else state.params
-        if invocation.lambda_callback_active:
+        if invocation.lambda_callback_active or not invocation.owns(self):
             state = invocation.callback_transform_state(self)
         elif invocation.collect_applied:
             state = invocation.get_transform_state(self)
@@ -672,7 +673,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         if invocation is None:
             state = get_completed_transform_state(self)
             return {} if state is None or state.applied_config is None else state.applied_config
-        if invocation.lambda_callback_active:
+        if invocation.lambda_callback_active or not invocation.owns(self):
             state = invocation.callback_transform_state(self)
         elif invocation.collect_applied:
             state = invocation.get_transform_state(self)
@@ -684,7 +685,7 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
         """Creates a call-local observing context for direct execution, exposing parameters without storing sampled
         values or generators on the transform instance.
         """
-        context = super()._create_invocation_context(collect_applied=True)
+        context = super()._create_invocation_context(collect_applied=True, root_key=self.invocation_key)
         if self._is_lambda:
             context.lambda_protected_keys = frozenset((self.invocation_key,))
         return context
@@ -771,18 +772,25 @@ class BasicTransform(InvocationRngOwner, Serializable, metaclass=CombinedMeta):
             context.vector_fields_validated = not skip_for_vector_fields
             with context:
                 return self.apply_in_invocation(context, *args, force_apply=force_apply, **kwargs)
-        if invocation.lambda_callback_active and (scope := lambda_callback_scope(invocation)) is not None:
-            return self._call_from_lambda(invocation, scope, force_apply, kwargs)
+        scope = lambda_callback_scope(invocation) if invocation.lambda_callback_active else None
+        if scope is not None or invocation.observing or not invocation.owns(self):
+            with helper_scope(invocation, scope) as collecting:
+                return self._call_as_helper(invocation, collecting, force_apply, kwargs)
         if not invocation.vector_fields_validated and not self.should_skip_for_vector_fields(kwargs):
             self._validate_vector_field_inputs(kwargs)
             invocation.vector_fields_validated = True
         return self.apply_in_invocation(invocation, *args, force_apply=force_apply, **kwargs)
 
-    def _call_from_lambda(
-        self, parent: InvocationContext, scope: _LambdaCallbackScope, force_apply: bool, data: dict[str, Any]
+    def _call_as_helper(
+        self,
+        parent: InvocationContext,
+        scope: _LambdaCallbackScope,
+        force_apply: bool,
+        data: dict[str, Any],
     ) -> Any:
         """Give a public helper its standalone draws, validation and publication sequence."""
-        direct = self.can_apply_without_invocation(force_apply=force_apply)
+        # Only Lambda keeps the shortcut, which publishes this leaf alone and would displace its own helpers' results.
+        direct = parent.lambda_callback_active and self.can_apply_without_invocation(force_apply=force_apply)
         skip = self.should_skip_for_vector_fields(data)
         if not skip:
             self._validate_vector_field_inputs(data)

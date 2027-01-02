@@ -24,6 +24,8 @@ _BATCH_RANKS = (_IMAGE_RANK, 5)
 _FLOAT32_MAX = torch.finfo(torch.float32).max
 _PLAIN_NUMBERS = (float, int)
 _DEFAULT_GAMMA_RANGE = (80, 120)
+# 256 entries per table: more tables than this put the last entry past int32.
+_MAX_INT32_TABLES = (torch.iinfo(torch.int32).max + 1) // 256
 _CUDA_DEVICES: dict[int, torch.device] = {}
 # Below 2 MiB of input elements, direct broadcast pow is competitive with launching the custom half kernel.
 _HALF_MIN_ELEMENTS = 2 * 1024 * 1024 // 2
@@ -349,8 +351,9 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
 def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: int | None = None) -> torch.Tensor:
     if is_captured():
         # One int32 index per pixel into all tables at once: half the memory of gather, and any batch size.
-        offsets = torch.arange(values.size(0), device=values.device, dtype=torch.int32).mul_(256)
-        indices = values.reshape(values.size(0), -1).int().add_(offsets.view(-1, 1))
+        index_dtype = torch.int32 if values.size(0) <= _MAX_INT32_TABLES else torch.int64
+        offsets = torch.arange(values.size(0), device=values.device, dtype=index_dtype).mul_(256)
+        indices = values.reshape(values.size(0), -1).to(index_dtype, copy=True).add_(offsets.view(-1, 1))
         return _uint8_tables(values, exponents).reshape(-1).index_select(0, indices.view(-1)).view(values.shape)
     if values.is_cuda and values.is_contiguous():
         idx = values.get_device() if device_index is None else device_index

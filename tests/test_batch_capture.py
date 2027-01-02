@@ -16,6 +16,7 @@ from albumentations.batch import (
     D4Plan,
     ErasingPlan,
     FlipPlan,
+    GammaPlan,
     InputNormalizer,
     MixUpPlan,
     MultiplicativeNoisePlan,
@@ -26,6 +27,7 @@ from albumentations.batch import (
     apply_d4,
     apply_erasing,
     apply_flip_,
+    apply_gamma,
     apply_mixup,
     apply_multiplicative_noise,
     apply_random_resized_crop,
@@ -36,6 +38,7 @@ from albumentations.batch import (
     erasing,
     flip,
     gain_bias,
+    gamma,
     mixup,
     normalization,
     random_resized_crop,
@@ -315,6 +318,20 @@ def test_vmap_in_blocks_matches_eager(case: str) -> None:
     assert torch.equal(result, expected)
 
 
+@pytest.mark.parametrize("max_int32_tables", [0, _BATCH])
+def test_captured_gamma_table_indices(max_int32_tables: int) -> None:
+    images = _images(torch.uint8, 1)
+    plan = GammaPlan(torch.tensor([0.5, 1.0, 1.7, 2.2]))
+    expected = apply_gamma(images, plan)
+
+    with patch.object(gamma, "_MAX_INT32_TABLES", max_int32_tables):
+        result = _vmap(
+            lambda values, exponents: apply_gamma(values, GammaPlan(exponents)), (), (images, plan.exponents)
+        )
+
+    assert torch.equal(result, expected)
+
+
 def test_captured_erasing_without_holes_keeps_the_images() -> None:
     images = _images(torch.uint8, 1)
 
@@ -419,12 +436,18 @@ def test_flip_cuda_kernel_is_not_reached_while_captured(pre_dispatch: bool) -> N
 
 @pytest.mark.parametrize("pre_dispatch", [False, True])
 def test_normalizer_cuda_fusion_is_disabled_during_fx_tracing(pre_dispatch: bool) -> None:
-    data = MagicMock(spec=torch.Tensor)
+    data = MagicMock()
     data.device = torch.device("cuda")
+    data.is_neg.return_value = False
+    data.names = ()
+    data.numel.return_value = _BATCH
 
     def probe(values: torch.Tensor) -> torch.Tensor:
         return values + int(normalization._can_fuse_input(data))
 
-    graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
+    # Make the mock pass every other condition, so only the capture check can reject it.
+    with patch.object(normalization, "Tensor", type(data)):
+        assert normalization._can_fuse_input(data)
+        graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
 
     assert graph(torch.zeros(1)).item() == 0

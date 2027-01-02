@@ -1070,13 +1070,8 @@ def test_mixup_cuda_falls_back_for_vmap(
         assert not batches[0].is_contiguous()
     expected = torch.stack([_reference_mixup(batch, plan, flip_donor=flip_donor) for batch in batches])
     with patch.object(cuda, "mixup", side_effect=AssertionError("fused kernel executed inside vmap")):
-        if dtype is torch.float32 and flip_donor:
-            # PyTorch's unfused float32 reflected path uses addcmul(..., out=...), which vmap does not batch.
-            with pytest.raises(RuntimeError, match=r"aten::addcmul\.out"):
-                torch.vmap(lambda batch: apply_mixup(batch, plan, flip_donor=flip_donor))(batches)
-        else:
-            actual = torch.vmap(lambda batch: apply_mixup(batch, plan, flip_donor=flip_donor))(batches)
-            assert torch.equal(actual, expected)
+        actual = torch.vmap(lambda batch: apply_mixup(batch, plan, flip_donor=flip_donor))(batches)
+        assert torch.equal(actual, expected)
 
 
 @pytest.mark.usefixtures("triton_cuda")

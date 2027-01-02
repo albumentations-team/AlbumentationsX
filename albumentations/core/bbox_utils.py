@@ -38,8 +38,9 @@ __all__ = [
 BBOX_OBB_MIN_COLUMNS = 5
 # Normalized overshoot that float32 coordinates and trigonometry can add to a corner lying exactly on the image edge.
 _OBB_EDGE_TOLERANCE = 1e-6
-# Fraction of the image side that an OBB side can lose to float32 rounding, per unit of normalized coordinate magnitude.
-_OBB_SIZE_TOLERANCE = 2**-22
+# Fraction of the longer image side that an OBB side can lose to float32 rounding, per unit of normalized coordinate
+# magnitude. Transforms that refit corners measured up to 2**-22, and the rest is margin.
+_OBB_SIZE_TOLERANCE = 3 * 2**-23
 # Lowest side floor, so that a zero or reversed side fails even when the allowance exceeds the limit.
 _SMALLEST_SIDE = float(np.finfo(np.float32).tiny)
 
@@ -61,9 +62,8 @@ class BboxParams(Params):
         bbox_type (Literal['hbb', 'obb']): Bounding box type.
             - 'hbb': axis-aligned boxes with 4 coords (default).
             - 'obb': oriented boxes with angle as the 5th coord. Their size and area minima are inclusive and allow
-              for float32 rounding: a side may fall short by `max(height, width) * 2**-22` pixels. With
-              clip_after_transform=False the allowance follows that axis's image side instead, and grows for boxes
-              outside the frame.
+              for float32 rounding: a side may fall short by `max(height, width) * 3 * 2**-23` pixels, more for boxes
+              outside the frame with clip_after_transform=False.
 
         label_fields (Sequence[str] | None): List of fields that are joined with boxes,
             e.g., ['class_labels', 'scores']. Default: None. A field that `KeypointParams.label_fields` also lists needs
@@ -1181,19 +1181,25 @@ def _obb_size_mask(
     """Apply the inclusive size and area limits to OBB sides in pixels, allowing for float32 rounding of the corners.
     A reversed side never passes.
     """
-    height, width = shape[:2]
+    # A rotated side depends on both axes, so the longer image side sets the allowance for both.
+    slack = max(shape[:2]) * _OBB_SIZE_TOLERANCE
     if clip_after_transform:
-        # A clipped box keeps its center in the frame, so the longer image side bounds both errors in pixels.
-        width_slack = height_slack = max(height, width) * _OBB_SIZE_TOLERANCE
-        width_floor = max(min_width - width_slack, _SMALLEST_SIDE)
-        height_floor = max(min_height - height_slack, _SMALLEST_SIDE)
+        # A clipped box keeps its center in the frame, so no coordinate is large enough to need more.
+        width_slack = height_slack = slack
+        width_floor = max(min_width - slack, _SMALLEST_SIDE)
+        height_floor = max(min_height - slack, _SMALLEST_SIDE)
     else:
         keep = (widths >= min_width) & (heights >= min_height) & (areas >= min_area)
         if np.count_nonzero(keep) == len(keep):
             return keep
         # float32 spacing grows with the coordinate. x_max >= x_min, so max(x_max, -x_min) is the largest magnitude.
-        width_slack = width * _OBB_SIZE_TOLERANCE * np.fmax(np.fmax(bboxes[:, 2], -bboxes[:, 0]), 1)
-        height_slack = height * _OBB_SIZE_TOLERANCE * np.fmax(np.fmax(bboxes[:, 3], -bboxes[:, 1]), 1)
+        x_scale = np.fmax(np.fmax(bboxes[:, 2], -bboxes[:, 0]), 1)
+        y_scale = np.fmax(np.fmax(bboxes[:, 3], -bboxes[:, 1]), 1)
+        # Only an unrotated box keeps the axes apart: a far y coordinate must not loosen its width.
+        rotated = bboxes[:, 4] != 0
+        largest = np.fmax(x_scale, y_scale)
+        width_slack = slack * np.where(rotated, largest, x_scale)
+        height_slack = slack * np.where(rotated, largest, y_scale)
         width_floor = np.fmax(min_width - width_slack, _SMALLEST_SIDE)
         height_floor = np.fmax(min_height - height_slack, _SMALLEST_SIDE)
     keep = (widths >= width_floor) & (heights >= height_floor)

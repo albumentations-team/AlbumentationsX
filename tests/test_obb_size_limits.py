@@ -65,3 +65,39 @@ def test_obb_size_allowance_ignores_the_other_axis(axis: int) -> None:
     limit = {("min_width", "min_height")[axis]: 64}
 
     assert len(filter_bboxes(boxes, (640, 640), "obb", clip_after_transform=False, **limit)) == 0
+
+
+REFITTING_TRANSFORMS = {
+    "shift": lambda: A.Affine(translate_px=(3, 3), p=1),
+    "rot90": lambda: A.Affine(rotate=(90, 90), p=1),
+    "rot180": lambda: A.Affine(rotate=(180, 180), p=1),
+    "perspective": lambda: A.Perspective(scale=(0, 0), p=1),
+}
+
+
+@pytest.mark.parametrize("clip", [True, False])
+@pytest.mark.parametrize("angle", [0, 30, 45, 90])
+@pytest.mark.parametrize("shape", [(640, 640), (2000, 100), (100, 2000)])
+@pytest.mark.parametrize("transform_name", REFITTING_TRANSFORMS)
+def test_refitted_obb_at_the_size_limit_is_kept(
+    transform_name: str, shape: tuple[int, int], angle: int, clip: bool
+) -> None:
+    height, width = shape
+    rng = np.random.default_rng(137)
+    centers = rng.integers(20, (width - 20, height - 20), (500, 2)).astype(np.float32)
+    boxes = np.column_stack((centers - 8, centers + 8, np.full(len(centers), angle))).astype(np.float32)
+    image = np.zeros((height, width, 3), np.uint8)
+
+    def survivors(**limits: float) -> np.ndarray:
+        params = A.BboxParams(
+            coord_format="pascal_voc", bbox_type="obb", label_fields=["ids"], clip_after_transform=clip, **limits
+        )
+        transform = A.Compose([REFITTING_TRANSFORMS[transform_name]()], bbox_params=params, seed=137)
+        return transform(image=image, bboxes=boxes, ids=np.arange(len(boxes)))["ids"]
+
+    unlimited = survivors(min_width=1, min_height=1)
+    # A box that the transform moved across the edge is clipped to a smaller one, so compare with a lower limit too.
+    whole = survivors(min_width=15.99, min_height=15.99)
+
+    assert len(unlimited) > 0
+    np.testing.assert_array_equal(survivors(min_width=16, min_height=16, min_area=256), whole)

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
+from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -37,19 +38,15 @@ _StepData = tuple[_Slopes, _Slopes, Array, Mask, Mask]
 _Corners = tuple[Indices, Indices, Array, Array]
 
 
-def pull_jacobian(map_x: Grid, map_y: Grid) -> tuple[Grid, Grid, Grid, Grid]:
-    """Differentiate a pixel-coordinate pull map along output X and Y."""
+def pull_jacobian(map_x: Grid, map_y: Grid) -> tuple[tuple[Grid, Grid, Grid, Grid], Grid, Mask]:
+    """Compute the float32 derivatives, determinant and shared start validity mask."""
     if min(map_x.shape) < 2:
-        invalid = np.full(map_x.shape, np.nan, dtype=np.float32)
-        return invalid, invalid.copy(), invalid.copy(), invalid.copy()
-    map_x_dy, map_x_dx = np.gradient(map_x.astype(np.float32, copy=False))
-    map_y_dy, map_y_dx = np.gradient(map_y.astype(np.float32, copy=False))
-    return (
-        np.asarray(map_x_dx, dtype=np.float32),
-        np.asarray(map_x_dy, dtype=np.float32),
-        np.asarray(map_y_dx, dtype=np.float32),
-        np.asarray(map_y_dy, dtype=np.float32),
-    )
+        invalid = np.full_like(map_x, np.nan)
+        return (invalid, invalid, invalid, invalid), invalid, np.zeros_like(map_x, dtype=bool)
+    xy, xx = cast("tuple[Grid, Grid]", np.gradient(map_x))
+    yy, yx = cast("tuple[Grid, Grid]", np.gradient(map_y))
+    det = np.subtract(xx * yy, xy * yx, dtype=np.float32)
+    return (xx, xy, yx, yy), det, np.isfinite(det) & (np.abs(det) > MIN_DET)
 
 
 def _interpolate(start: Array, end: Array, fraction: Array) -> tuple[Array, Array]:
@@ -389,8 +386,7 @@ def _tile_bounds(map_x: Grid, map_y: Grid, *, diagonal: bool = False) -> list[_B
 
 
 def _trial(
-    map_x: Grid,
-    map_y: Grid,
+    maps: Maps,
     left: Indices,
     top: Indices,
     target: Point,
@@ -399,7 +395,6 @@ def _trial(
     previous: Indices | None,
 ) -> tuple[Array, Array, NDArray[np.int8]]:
     """Choose a representable shift from the two paired roots of a complete cell."""
-    maps = map_x, map_y
     (dx, dy, keep), (other_x, other_y, other) = bilinear.roots(maps, left, top, target, origin)
     # A target can have two roots in a cell and more in adjacent cells.
     # Compare their represented shifts before spending the next evaluation.
@@ -419,7 +414,7 @@ def _trial(
             subset = query.take(check)
             cells = _trial_cells(maps, subset, (col[check], row[check]))
             proven[check], _ = _contains(maps, cells, subset, np.zeros_like(proven[check]))
-        stored = inside_map(starts, (sx.astype(np.float32), sy.astype(np.float32)), map_x.shape)
+        stored = inside_map(starts, (sx.astype(np.float32), sy.astype(np.float32)), maps[0].shape)
         # A provisional trial can still pass the ordinary evaluation. Prefer
         # a proven location, then storage inside the domain and an exact hit.
         rank = 1 + proven + (proven & stored) + ((error == 0) & stored)
@@ -428,7 +423,7 @@ def _trial(
             # seam. The cell that just supplied a rejected trial cannot.
             repeated = (sx == rejected[0][indices]) & (sy == rejected[1][indices])
             if previous is not None:
-                same_cell = (previous[0, indices] == left[indices]) & (previous[1, indices] == top[indices])
+                same_cell = (previous[0, indices] == col) & (previous[1, indices] == row)
                 rank[repeated & same_cell] = 0
             rank[repeated & ~proven] = 0
         scores[pairs, indices] = rank
@@ -503,9 +498,8 @@ class InverseMap:
 
     @cached_property
     def differential(self) -> tuple[Grid, Grid, Grid, Grid, Mask]:
-        xx, xy, yx, yy = pull_jacobian(*self.maps)
-        det = xx * yy - xy * yx
-        return xx, xy, yx, yy, np.isfinite(det) & (np.abs(det) > MIN_DET)
+        jacobian, _, stable = pull_jacobian(*self.maps)
+        return *jacobian, stable
 
     @cached_property
     def levels(self) -> list[_Bounds]:
@@ -587,7 +581,7 @@ class InverseMap:
             starts = select(origin, points)
             skip = None if rejected is None else select(rejected, points)
             prior = None if previous is None else previous[:, points]
-            dx, dy, score = _trial(*self.maps, left, top, select(subset, rows), starts, skip, prior)
+            dx, dy, score = _trial(self.maps, left, top, select(subset, rows), starts, skip, prior)
             # The same point can occur more than once in one tile batch.
             np.maximum.at(best, rows, score)
             keep = (score > 0) & (score == best[rows])

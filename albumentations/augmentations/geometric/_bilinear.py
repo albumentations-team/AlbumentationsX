@@ -91,9 +91,10 @@ def _two_product(x: Array, y: Array) -> _Pair:
     return product, error
 
 
-def _multiply(x: _Pair, y: _Pair) -> _Pair:
-    product, error = _two_product(x[0], y[0])
-    return two_sum(product, error + (x[0] * y[1] + x[1] * y[0]))
+def _scale(factor: Array, value: _Pair) -> _Pair:
+    high, low = value
+    product, error = _two_product(factor, high)
+    return two_sum(product, error + factor * low)
 
 
 def _expand(terms: _Expansion) -> _Expansion:
@@ -157,9 +158,10 @@ class Query:
 
 def _samples(maps: Maps, left: Indices, top: Indices, flip_x: Mask, flip_y: Mask) -> Point:
     """Gather owned samples in local row order, before suppressing missing zero-weight terms."""
-    rows = np.stack((top + flip_y, top + flip_y, top + ~flip_y, top + ~flip_y))
-    cols = np.stack((left + flip_x, left + ~flip_x, left + flip_x, left + ~flip_x))
-    return maps[0][rows, cols].astype(np.float64), maps[1][rows, cols].astype(np.float64)
+    rows = np.stack((top + flip_y, top + ~flip_y))[:, None]
+    cols = np.stack((left + flip_x, left + ~flip_x))[None, :]
+    shape = (4, *left.shape)
+    return maps[0][rows, cols].reshape(shape).astype(np.float64), maps[1][rows, cols].reshape(shape).astype(np.float64)
 
 
 def _residual(samples: Point, u: Array, v: Array, target: Point) -> tuple[_Expansion, _Expansion]:
@@ -230,7 +232,7 @@ def _divide(numerators: _Expansion, determinants: _Expansion, denominator: _Pair
     numerator = _total(numerators)
     det = denominator[0]
     value = np.divide(numerator[0], det, out=np.zeros_like(numerator[0]), where=stable)
-    residual, _ = _subtract(numerator, _multiply((value, np.zeros_like(value)), denominator))
+    residual, _ = _subtract(numerator, _scale(value, denominator))
     correction = np.divide(residual, det, out=np.zeros_like(value), where=stable)
     proposal, tail = two_sum(value, correction)
 
@@ -435,7 +437,6 @@ def _has_root(
 
 def _axis(index: Indices, size: int, point: Array, shift: Array) -> tuple[Array, Mask, Mask]:
     """Bound a candidate by the midpoints between adjacent stored shifts, clipped to its cell."""
-    low, high = -0.5 * (index == 0), 1 + 0.5 * (index == size - 2)
     # Use the displacement's precision, not the spacing of a large absolute
     # coordinate. Recover the integral start without changing the actual shift.
     offset = np.rint(point - shift) - index
@@ -449,10 +450,12 @@ def _axis(index: Indices, size: int, point: Array, shift: Array) -> tuple[Array,
     reverse = offset == 1
     direction = np.where(reverse, -1.0, 1.0)
     base = offset - reverse
-    local_low = np.clip(base + (prev + stored) * 0.5, low - reverse, high - reverse)
-    local_high = np.clip(base + (following + stored) * 0.5, low - reverse, high - reverse)
-    axis = np.stack((low - reverse, high - reverse, local_low, local_high, base + shift))
-    closed = (high == 1) | (local_high < high - reverse)
+    outer = index == size - 2
+    low, high = -0.5 * (index == 0) - reverse, 1 + 0.5 * outer - reverse
+    local_low = np.clip(base + (prev + stored) * 0.5, low, high)
+    local_high = np.clip(base + (following + stored) * 0.5, low, high)
+    axis = np.stack((low, high, local_low, local_high, base + shift))
+    closed = ~outer | (local_high < high)
     return direction * axis, closed, reverse
 
 
@@ -613,7 +616,7 @@ def _root(coefficients: _Quadratic, signed_slope: _Pair) -> Array:
     numerator = np.where(conjugate, -2 * c[0], q[0]), np.where(conjugate, -2 * c[1], q[1])
     denominator = np.where(conjugate, q[0], 2 * a[0]), np.where(conjugate, q[1], 2 * a[1])
     root = numerator[0] / denominator[0]
-    error, _ = _subtract(numerator, _multiply((root, np.zeros_like(root)), denominator))
+    error, _ = _subtract(numerator, _scale(root, denominator))
     return root + error / denominator[0]
 
 
@@ -624,7 +627,7 @@ def _slope(discriminant: _Pair, center: Array, span: Array) -> _Pair:
     det = np.copysign(magnitude, center)
     remainder, _ = _subtract(discriminant, _two_product(det, det))
     correction = remainder / (2 * det)
-    return _multiply((det, correction), (span, np.zeros_like(span)))
+    return _scale(span, (det, correction))
 
 
 _Root = tuple[Array, Array, Mask]

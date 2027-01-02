@@ -820,6 +820,14 @@ def _checked_displacement(result: np.ndarray | torch.Tensor, source: np.ndarray 
     return result
 
 
+def _apply_image_field(
+    compose: A.Compose, image: np.ndarray, field: np.ndarray, *, tensor: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    source = _field_input(field, tensor=tensor)
+    result = compose(image=image, displacement=source)
+    return result["image"], _checked_displacement(result["displacement"], source)
+
+
 def _ramp(shape: tuple[int, int], step: int = 16) -> np.ndarray:
     return np.broadcast_to(step * np.arange(shape[1], dtype=np.uint8), shape)[..., None]
 
@@ -1252,12 +1260,7 @@ def _side_map(*, late: bool, folded: bool = True) -> tuple[np.ndarray, np.ndarra
 @pytest.mark.parametrize("transpose", (False, True))
 @pytest.mark.parametrize(("late", "folded"), ((True, True), (False, True), (False, False)))
 @pytest.mark.parametrize("epsilon", (0.0, -(2**-60), 2**-60))
-def test_subpixel_remap_inverse_cell_inherited_side(
-    epsilon: float,
-    late: bool,
-    folded: bool,
-    transpose: bool,
-) -> None:
+def test_subpixel_remap_inverse_cell_inherited_side(epsilon: float, late: bool, folded: bool, transpose: bool) -> None:
     x, y = _side_map(late=late, folded=folded)
     field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
     got = _solve_xy(field, x, y, transpose=transpose)[5, 0]
@@ -2339,10 +2342,8 @@ def test_subpixel_route_translation_rounding(
     image = np.arange(9, dtype=np.uint8).reshape(3, 3, 1)
     offset = (-0.5 - col, 0.25)
     field = np.full((3, 3, 2), offset, dtype=dtype)
-    source = _field_input(field, tensor=tensor)
-    result = compose(image=image, displacement=source)
-    np.testing.assert_array_equal(result["image"], image)
-    got = _checked_displacement(result["displacement"], source)
+    warped, got = _apply_image_field(compose, image, field, tensor=tensor)
+    np.testing.assert_array_equal(warped, image)
     expected = np.array([offset, offset], dtype=dtype)
     if e > 0:
         expected[0] = np.nan
@@ -2430,38 +2431,37 @@ def test_subpixel_route_inverse_cell_recovery(
         x, y = _plateau_support_map((3, 4 if shared else 5))
         dx, shift = (9 / 16, 17 / 12) if shared else (5 / 8, 1.5)
         origin, offset, expected = (2, 2), (dx, 0), (shift, 0)
-        source_rows, pixel, ramp = slice(2, 3), origin, 4
+        mask, pixel, ramp = (2, slice(None)), origin, 4
     elif case == "inherited_side":
         x, y = _side_map(late=True)
         origin, offset, expected = (5, 0), (-1, 0), (-0.5, -11 / 3)
-        source_rows, pixel, ramp = slice(0, 1), origin, 16
+        mask, pixel, ramp = (0, slice(None)), origin, 16
     elif case == "two_roots":
         x, y, u = _two_root_volume_map()
         origin, offset, expected = (4, 0), (-1, -1), (u, 7 / 8 - u / 4 - 4)
-        source_rows, pixel, ramp = slice(1, 2), origin, 16
+        mask, pixel, ramp = (1, slice(None)), origin, 16
     elif case in _CANCELLATION_CORNERS:
         x, y = _pinched_corner_map(*_CANCELLATION_CORNERS[case])
         origin, offset, expected = (0, 3), (-4, 1), (-3.5, -0.5)
-        source_rows, pixel, ramp = slice(0, 1), origin, 64
+        mask, pixel, ramp = (0, 4), origin, 64
     elif case == "narrow":
         # A larger delta keeps the half-precision displacement distinct from -0.5.
         delta = 2**-24 if dtype is np.float32 else 2**-11
         u, v = _narrow_fold_map(4, delta)
         x, y = v.T.copy(), u.T.copy()
         origin, offset, expected = (0, 0), (0.5, -0.5 + delta / 2), (2, 0.5)
-        source_rows, pixel, ramp = slice(0, 2), (0, 1), 4
+        mask, pixel, ramp = (slice(0, 2), slice(None)), (0, 1), 4
     elif case == "corner":
         x, y = _folded_corner_map()
         origin, offset, expected = (2, 0), (3 / 4, 5 / 8), (3.5, 1.25)
-        source_rows, pixel, ramp = slice(1, 2), (0, 0), 12
+        mask, pixel, ramp = (1, slice(None)), (0, 0), 12
     else:
         assert case in {"edge", "plateau"}
         x, y = _folded_edge_map(plateau=case == "plateau")
         origin, offset, expected = (0, 0), (21 / 32, 19 / 32), (0.5, 19 / 8)
-        source_rows, pixel, ramp = slice(0, 1), (0, 1), 10
+        mask, pixel, ramp = (0, slice(None)), (0, 1), 10
 
     compose = _fixed_remap(monkeypatch, x, y)
-    mask = source_rows, 4 if case in _CANCELLATION_CORNERS else slice(None)
     volume = _check_volume_pair(
         compose, _ramp(x.shape), dtype, offset, expected, tensor=tensor, origin=origin, mask=mask
     )
@@ -2496,10 +2496,8 @@ def test_subpixel_route_inverse_cell_recovery_image(
     compose = _fixed_remap(monkeypatch, x, y)
     image = np.broadcast_to(np.array([0, 16], dtype=np.uint8), x.shape).copy()
     field = np.full((*x.shape, 2), (-1, epsilon), dtype=np.float32)
-    source = _field_input(field, tensor=tensor)
-    result = compose(image=image, displacement=source)
-    assert result["image"][-1, 0] == 16
-    got = _checked_displacement(result["displacement"], source)
+    warped, got = _apply_image_field(compose, image, field, tensor=tensor)
+    assert warped[-1, 0] == 16
     np.testing.assert_array_equal(got[-1, 0], np.array(expected, dtype=np.float32))
 
 
@@ -2507,12 +2505,10 @@ def _check_side_volume(
     compose: A.Compose,
     dtype: type[np.generic],
     offset_y: float,
-    expected_y: float | None,
+    expected: tuple[float, float] | None,
     *,
     tensor: bool,
-    expected_x: float = -0.5,
 ) -> None:
-    expected = None if expected_y is None else (expected_x, expected_y)
     volume = _check_volume_pair(
         compose, _ramp((6, 2)), dtype, (-1, offset_y), expected, tensor=tensor, origin=(5, 0), mask=(0, 1)
     )
@@ -2533,7 +2529,7 @@ def test_subpixel_route_inverse_cell_inherited_side_product(
 ) -> None:
     x, y = _side_product_map(2**-60, factor, folded=folded, late=True)
     compose = _fixed_remap(monkeypatch, x, y)
-    _check_side_volume(compose, dtype, 0, None if factor == 4 else -11 / 3, tensor=tensor)
+    _check_side_volume(compose, dtype, 0, None if factor == 4 else (-0.5, -11 / 3), tensor=tensor)
 
 
 @pytest.mark.parametrize("t", (2**-60, -(2**-60), 0.0), ids=("positive", "negative", "zero"))
@@ -2551,7 +2547,7 @@ def test_subpixel_route_inverse_cell_inherited_side_rounded_zero(
 ) -> None:
     x, y = _rounded_zero_map(scale, delta, t)
     compose = _fixed_remap(monkeypatch, x, y)
-    _check_side_volume(compose, dtype, -scale, None if t else -4, tensor=tensor)
+    _check_side_volume(compose, dtype, -scale, None if t else (-0.5, -4), tensor=tensor)
 
 
 @pytest.mark.parametrize("tensor", (False, True))
@@ -2565,14 +2561,14 @@ def test_subpixel_route_inverse_cell_separated_roots(
     tensor: bool,
 ) -> None:
     x, y = _separated_roots_map(scale, 2**-60)
-    _check_side_volume(_fixed_remap(monkeypatch, x, y), dtype, scale, -3, tensor=tensor, expected_x=0.5)
+    _check_side_volume(_fixed_remap(monkeypatch, x, y), dtype, scale, (0.5, -3), tensor=tensor)
 
 
 @pytest.mark.parametrize("tensor", (False, True))
 def test_subpixel_route_inverse_cell_rejected_pair(monkeypatch: pytest.MonkeyPatch, *, tensor: bool) -> None:
     scale = 2.0**52
     x, y = _rejected_pair_map(scale, 2**-8)
-    _check_side_volume(_fixed_remap(monkeypatch, x, y), np.float32, 3 * scale, -3.25, tensor=tensor, expected_x=1)
+    _check_side_volume(_fixed_remap(monkeypatch, x, y), np.float32, 3 * scale, (1, -3.25), tensor=tensor)
 
 
 @pytest.mark.parametrize("tensor", (False, True))
@@ -2665,11 +2661,9 @@ def test_subpixel_route_inverse_cell_shifted_pair(
     compose = _fixed_remap(monkeypatch, x, y)
     image = np.arange(x.size, dtype=np.uint8).reshape((*x.shape, 1))
     field = np.full((*x.shape, 2), offset, dtype=dtype)
-    source = _field_input(field, tensor=tensor)
-    result = compose(image=image, displacement=source)
-    got = _checked_displacement(result["displacement"], source)
+    warped, got = _apply_image_field(compose, image, field, tensor=tensor)
     np.testing.assert_array_equal(got[origin], np.array(expected, dtype=dtype))
-    assert result["image"][origin][0] == cv2.remap(image, x, y, cv2.INTER_LINEAR)[origin]
+    assert warped[origin][0] == cv2.remap(image, x, y, cv2.INTER_LINEAR)[origin]
 
     # Mask every contributor to the fractional sample on just the first plane.
     rows = slice(int(y[origin]), int(np.ceil(y[origin])) + 1)
@@ -2684,8 +2678,8 @@ def test_subpixel_route_inverse_cell_hidden_residual(
 ) -> None:
     scale = 2.0**52
     x, y = _large_residual_map(scale, 2**-8, convex=convex, mixed=not convex)
-    dx, dy = (0.0, -5.0) if convex else (1.0, -3.25)
-    _check_side_volume(_fixed_remap(monkeypatch, x, y), np.float32, 3 * scale, dy, tensor=tensor, expected_x=dx)
+    expected = (0.0, -5.0) if convex else (1.0, -3.25)
+    _check_side_volume(_fixed_remap(monkeypatch, x, y), np.float32, 3 * scale, expected, tensor=tensor)
 
 
 def test_subpixel_route_inverse_cell(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2764,10 +2758,8 @@ def test_subpixel_route_inverse_cell_grid_plateau_fraction(
     compose = _fixed_remap(monkeypatch, x, y, transform=grid)
     image = np.broadcast_to(16 * np.arange(4, dtype=np.uint8), (4, 4)).copy()
     field = np.full((4, 4, 2), (dx, 1.5), dtype=dtype)
-    source = _field_input(field, tensor=tensor)
-    result = compose(image=image, displacement=source)
-    assert result["image"][0, 1] == 24
-    got = _checked_displacement(result["displacement"], source)
+    warped, got = _apply_image_field(compose, image, field, tensor=tensor)
+    assert warped[0, 1] == 24
     np.testing.assert_array_equal(got[0, 0], np.array((dx / 1.5, 1), dtype=dtype))
 
     volume = _check_volume_pair(compose, image[..., None], dtype, (dx, 1.5), (dx / 1.5, 1), tensor=tensor)
@@ -3216,13 +3208,7 @@ def test_subpixel_estimate_corner(root: float, reflected: bool) -> None:
     ("height", "scale", "dx", "dy"),
     ((4, 0.3, 1 / 16, 11 / 16), (4, 0.25, 3 / 16, 0.75), (5, 0, 9 / 16, 1 / 16)),
 )
-def test_subpixel_remap_inverse_compression(
-    height: int,
-    scale: float,
-    dx: float,
-    dy: float,
-    transpose: bool,
-) -> None:
+def test_subpixel_remap_inverse_compression(height: int, scale: float, dx: float, dy: float, transpose: bool) -> None:
     # The last half-cell folds for the compressed row. The interior pinch has zero width at y=3.
     y, x = np.mgrid[:height, :8].astype(np.float32)
     x[3] *= scale
@@ -3280,21 +3266,15 @@ def test_subpixel_remap_inverse_corner(endpoint: float, transpose: bool) -> None
 
 @pytest.mark.parametrize("dtype", (np.float16, np.float32))
 @pytest.mark.parametrize("tensor", (False, True))
-def test_subpixel_route_inverse_corner(
-    monkeypatch: pytest.MonkeyPatch,
-    dtype: type[np.generic],
-    tensor: bool,
-) -> None:
+def test_subpixel_route_inverse_corner(monkeypatch: pytest.MonkeyPatch, dtype: type[np.generic], tensor: bool) -> None:
     compose = _fixed_remap(monkeypatch, *_turning_pull_map())
     image = np.arange(25, dtype=np.uint8).reshape(5, 5, 1)
     field = np.full((5, 5, 2), np.nan, dtype=dtype)
     # P(0, 0) = (3, 2). P(1.5, 3.5) is halfway between the last two rays at radius 1.375.
     field[2, 3] = (-1.6875, -0.6875)
     original = field.copy()
-    source = _field_input(field, tensor=tensor)
-    result = compose(image=image, displacement=source)
-    assert result["image"][0, 0, 0] == 13
-    got = _checked_displacement(result["displacement"], source)
+    warped, got = _apply_image_field(compose, image, field, tensor=tensor)
+    assert warped[0, 0, 0] == 13
     np.testing.assert_array_equal(field, original)
     np.testing.assert_array_equal(got[0, 0], (1.5, 3.5))
     assert np.isnan(got[-1, -1]).all()

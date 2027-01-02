@@ -892,7 +892,7 @@ def warp_vector_field_from_pull_map_2d(
     semantics: str,
     inverse_model: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float16] | NDArray[np.float32]:
-    """Resample fields through a pixel-coordinate pull map and apply its local differential."""
+    """Resample a field and transform either finite endpoints or local vector components."""
     map_x = np.asarray(map_x, dtype=np.float32)
     map_y = np.asarray(map_y, dtype=np.float32)
     inverse = None
@@ -919,9 +919,8 @@ def _warp_vector_field_plane_2d(
     if inverse is not None:
         return restore_vector_field_dtype(inverse.push(sampled, supported), field.dtype)
 
-    map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy = _inverse_map.pull_jacobian(map_x, map_y)
-    determinant = map_dx_dx * map_dy_dy - map_dx_dy * map_dy_dx
-    supported &= np.isfinite(determinant) & (np.abs(determinant) > np.float32(1e-8))
+    (map_dx_dx, map_dx_dy, map_dy_dx, map_dy_dy), determinant, stable = _inverse_map.pull_jacobian(map_x, map_y)
+    supported &= stable
 
     source_x, source_y = sampled[..., 0], sampled[..., 1]
     if semantics in {"gradient", "gradient3d", "normal", "normal3d"}:

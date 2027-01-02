@@ -9,7 +9,7 @@ from typing import Literal
 import torch
 from albucore.tensor_bridge import tensor_to_numpy_storage
 
-from ._capture import is_captured
+from ._capture import is_captured, is_transformed
 from ._flip_cuda import try_flip
 
 FlipDirection = Literal["horizontal", "vertical"]
@@ -90,7 +90,7 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     uses at most one sample of temporary pixels and keeps CUDA flags on the device.
     If an in-place operation fails after writing, retry with a fresh batch.
     Under tracing, `vmap` or `torch.compile` the flip is recorded as tensor operations with one batch
-    of temporary pixels. Storage cannot be compared there, so flags that share it are not copied.
+    of temporary pixels.
 
     Args:
         values (torch.Tensor): Writable CPU or CUDA raster with non-overlapping elements and shape
@@ -99,6 +99,7 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
         plan (FlipPlan): One flag per sample on the same device. Construction and assignment use
             ordinary tensor references. If a raster is a view of the flags' storage, the plan takes
             a copy of the flags before flipping so that paired targets see the same decisions.
+            `vmap` and `torch.compile` cannot tell, so they always take the copy.
 
     Returns:
         torch.Tensor: The original tensor. Channels and depth slices move together.
@@ -123,12 +124,16 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     dim = _flip_dim(plan.direction)
     if values.numel() == 0 or values.size(dim) == 1:
         return values
-    if is_captured():
+
+    # vmap and torch.compile cannot read storage addresses, so they always keep the flags apart from the raster.
+    captured = is_captured()
+    if (captured and (is_transformed() or torch.compiler.is_compiling())) or (
+        values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr()
+    ):
+        plan.selected = selected = selected.clone()
+    if captured:
         flags = selected.view((-1,) + (1,) * (values.ndim - 1))
         return values.copy_(torch.where(flags, values.flip((dim,)), values))
-
-    if values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr():
-        plan.selected = selected = selected.clone()
     if values.is_cuda:
         if try_flip(values, selected, dim):
             return values

@@ -18,6 +18,7 @@ _PAIR = 2
 _MAX_CODE = 255
 _MAX_GAIN = torch.finfo(torch.float32).max
 _MAX_SIZE = torch.iinfo(torch.int64).max
+_WORKSPACE_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -316,6 +317,16 @@ def _active_byte_rows(controls: torch.Tensor, *, shift: bool) -> list[bool] | No
 
 
 def _apply_out_of_place(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
+    # Blocks of images bound the FP32 intermediates without writing into a preallocated output.
+    block_size = max(1, _WORKSPACE_BYTES // (math.prod(values.shape[1:]) * torch.float32.itemsize))
+    blocks = [
+        _blend_controls(values[start : start + block_size], controls[start : start + block_size], shift=shift)
+        for start in range(0, len(values), block_size)
+    ]
+    return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+
+
+def _blend_controls(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
     if shift and values.dtype == torch.uint8:
         controls = (controls * _MAX_CODE).trunc()
     weights = controls.resolve_neg().view(values.size(0), -1, 1, 1)
@@ -384,8 +395,8 @@ def _apply_primals(values: torch.Tensor, controls: torch.Tensor, *, shift: bool)
 
 def _apply_gain_bias(values: torch.Tensor, controls: torch.Tensor, *, shift: bool) -> torch.Tensor:
     _validate(values, controls, shift=shift)
-    # torch.compile cannot trace the inference mode query.
-    if not torch.compiler.is_compiling() and torch.is_inference_mode_enabled():
+    # torch.compile cannot trace the inference mode query, so a compiled call always leaves the mode.
+    if torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
         # A later training step must be able to save the result for backward.
         with torch.inference_mode(False):
             return _apply_primals(values, controls, shift=shift)

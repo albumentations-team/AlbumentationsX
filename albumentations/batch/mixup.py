@@ -173,10 +173,29 @@ def _mix_in_blocks(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -
 
 
 def _mix_out_of_place(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool) -> torch.Tensor:
-    """Blend the whole batch with the arithmetic of the block loop in `apply_mixup`, without `out=` variants."""
-    recipient_weight = plan.lambdas.detach().reshape((len(values),) + (1,) * (values.ndim - 1)).float()
+    """Blend with the arithmetic of `_mix_in_blocks`, without `out=` variants or writes into a preallocated output.
+
+    Blocks of rows keep the FP32 intermediates within the workspace budget.
+    """
+    weights = plan.lambdas.detach().reshape((len(values),) + (1,) * (values.ndim - 1)).float()
+    # Donors, their FP32 copy, the recipients' FP32 copy and the blend.
+    block_size = max(1, _MIXUP_WORKSPACE_BYTES // max(4 * math.prod(values.shape[1:]) * torch.float32.itemsize, 1))
+    blocks = [
+        _blend_out_of_place(
+            values[start : start + block_size],
+            values[plan.permutation[start : start + block_size]],
+            weights[start : start + block_size],
+            flip_donor=flip_donor,
+        )
+        for start in range(0, len(values), block_size)
+    ]
+    return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
+
+
+def _blend_out_of_place(
+    values: torch.Tensor, donors: torch.Tensor, recipient_weight: torch.Tensor, *, flip_donor: bool
+) -> torch.Tensor:
     donor_weight = 1 - recipient_weight
-    donors = values[plan.permutation]
     if flip_donor:
         donors = donors.flip((-1,))
     paired = donors.float()

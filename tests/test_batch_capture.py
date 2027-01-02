@@ -35,6 +35,7 @@ from albumentations.batch import (
     d4,
     erasing,
     flip,
+    gain_bias,
     mixup,
     normalization,
     random_resized_crop,
@@ -240,6 +241,9 @@ def test_captured_operation_follows_new_images_and_plans(
     images, changed = _images(dtype, 1, size), _images(dtype, 2, size)
     new_plan = make_plan(3)
     expected = operation(changed, *new_plan)
+    # A no-op, or an operation that ignores its plan, would agree with itself below.
+    assert not torch.equal(expected, changed)
+    assert not torch.equal(expected, operation(changed, *make_plan(137)))
 
     result = replay(operation, (images, *make_plan(137)), (changed, *new_plan))
 
@@ -261,6 +265,62 @@ def test_captured_operation_on_masks_and_volumes(
     result = replay(operation, (images, *make_plan(137)), (changed, *new_plan))
 
     assert torch.equal(result, expected)
+
+
+def _flip_a_raster_holding_its_flags(pixels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # The flags are the first column of the raster, which the flip overwrites.
+    raster = pixels.clone()
+    plan = FlipPlan("horizontal", raster[:, 0, 0])
+    paired = pixels.clone()
+    apply_flip_(raster, plan)
+    return raster, apply_flip_(paired, plan)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("replay", [_fx, _fx_pre_dispatch, _jit, _compiled])
+def test_captured_flip_keeps_flags_that_the_raster_views(replay: Callable[..., torch.Tensor]) -> None:
+    pixels = torch.tensor([[[True, False]], [[False, True]], [[True, True]], [[False, False]]])
+    expected = torch.tensor([[[False, True]], [[False, True]], [[True, True]], [[False, False]]])
+
+    raster, paired = replay(_flip_a_raster_holding_its_flags, (pixels,), (pixels,))
+
+    assert torch.equal(raster, expected)
+    assert torch.equal(paired, expected)
+
+
+@pytest.mark.parametrize("replay", [_compiled, _vmap])
+@pytest.mark.parametrize("case", ["rgb_shift", "multiplicative_noise"])
+def test_captured_results_from_inference_mode_can_be_trained_on(case: str, replay: Callable[..., torch.Tensor]) -> None:
+    operation, make_plan, _ = _CASES[case]
+    inputs = (_images(torch.float32, 1), *make_plan(3))
+    weight = torch.ones((), requires_grad=True)
+
+    with torch.inference_mode():
+        result = replay(operation, inputs, inputs)
+    (result * weight).sum().backward()
+
+    assert weight.grad is not None
+
+
+@pytest.mark.parametrize("case", ["mixup", "mixup_flipped_donor", "rgb_shift", "multiplicative_noise"])
+def test_vmap_in_blocks_matches_eager(case: str) -> None:
+    operation, make_plan, size = _CASES[case]
+    inputs = (_images(torch.uint8, 1, size), *make_plan(3))
+    expected = operation(*inputs)
+
+    # A budget of one byte puts every image in its own block.
+    with patch.object(mixup, "_MIXUP_WORKSPACE_BYTES", 1), patch.object(gain_bias, "_WORKSPACE_BYTES", 1):
+        result = _vmap(operation, inputs, inputs)
+
+    assert torch.equal(result, expected)
+
+
+def test_captured_erasing_without_holes_keeps_the_images() -> None:
+    images = _images(torch.uint8, 1)
+
+    result = _vmap(_erase, (), (images, torch.zeros((_BATCH, 0, 4), dtype=torch.int32)))
+
+    assert torch.equal(result, images)
 
 
 # In-place flips cannot write batched results into an unbatched raster.
@@ -285,15 +345,17 @@ def test_captured_normalizer_follows_new_images(mode: str, replay: Callable[...,
     normalizer = InputNormalizer(mode, output_precision="fp32", **statistics)
     images, changed = _images(torch.uint8, 1), _images(torch.uint8, 2)
 
+    expected = normalizer(changed)
+    assert not torch.equal(expected, normalizer(images))
+
     result = replay(normalizer, (images,), (changed,))
 
-    assert torch.equal(result, normalizer(changed))
+    assert torch.equal(result, expected)
 
 
 @pytest.mark.parametrize(
     ("module", "fused", "case"),
-    [(cutmix, "_cutmix_with_cuda", "cutmix"), (erasing, "_erase_with_cuda", "erasing"), (d4, "_d4_with_cuda", "d4")]
-    + [(mixup, "_cuda_mixup_module", "mixup"), (flip, "try_flip", "flip_horizontal")],
+    [(cutmix, "_cutmix_with_cuda", "cutmix"), (erasing, "_erase_with_cuda", "erasing"), (d4, "_d4_with_cuda", "d4")],
 )
 def test_fused_kernels_are_not_reached_while_captured(module: ModuleType, fused: str, case: str) -> None:
     operation, make_plan, size = _CASES[case]
@@ -330,6 +392,29 @@ def test_cuda_launches_are_disabled_during_fx_tracing(can_launch: Callable[[], b
         graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
 
     assert graph(torch.zeros(1)).item() == 0
+
+
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+def test_mixup_raw_cuda_launches_are_disabled_during_fx_tracing(pre_dispatch: bool) -> None:
+    def probe(values: torch.Tensor) -> torch.Tensor:
+        return values + int(mixup._can_mix_directly(values, values, values))
+
+    assert mixup._can_mix_directly(*[torch.zeros(1)] * 3)
+    graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
+
+    assert graph(torch.zeros(1)).item() == 0
+
+
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+def test_flip_cuda_kernel_is_not_reached_while_captured(pre_dispatch: bool) -> None:
+    def probe(values: torch.Tensor, selected: torch.Tensor) -> torch.Tensor:
+        with patch.object(torch.Tensor, "is_cuda", True):
+            return apply_flip_(values, FlipPlan("horizontal", selected))
+
+    with patch.object(flip, "try_flip", side_effect=AssertionError("raw kernel launches are not recorded")) as kernel:
+        make_fx(probe, pre_dispatch=pre_dispatch)(_images(torch.uint8, 1), *_flip_plan(137))
+
+    kernel.assert_not_called()
 
 
 @pytest.mark.parametrize("pre_dispatch", [False, True])

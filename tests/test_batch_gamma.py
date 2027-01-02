@@ -27,9 +27,10 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from albumentations.augmentations.pixel.functional import gamma_transform
-from albumentations.batch import GammaPlan, _sampling, apply_gamma, gamma, sample_gamma
+from albumentations.batch import GammaPlan, _gamma_cuda, _sampling, apply_gamma, gamma, sample_gamma
 from tests.helpers.tensor_memory import measure_peak_tensor_bytes
 
 if TYPE_CHECKING:
@@ -2499,3 +2500,57 @@ def test_cuda_does_not_widen_the_batch(dtype: torch.dtype) -> None:
     torch.cuda.synchronize()
     workspace = images[0].numel() * torch.int32.itemsize if portable.called else 0
     assert torch.cuda.memory_stats()["requested_bytes.all.peak"] - before <= output.nbytes + workspace + 65536
+
+
+def _fx_replay(values: torch.Tensor, exponents: torch.Tensor, example: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    return make_fx(_gamma_of_tensors, pre_dispatch=False)(*example)(values, exponents)
+
+
+def _fx_pre_dispatch_replay(
+    values: torch.Tensor, exponents: torch.Tensor, example: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    return make_fx(_gamma_of_tensors, pre_dispatch=True)(*example)(values, exponents)
+
+
+def _compiled_replay(values: torch.Tensor, exponents: torch.Tensor, example: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    compiled = torch.compile(_gamma_of_tensors, backend="eager", fullgraph=True)
+    compiled(*example)
+    return compiled(values, exponents)
+
+
+def _vmap_replay(values: torch.Tensor, exponents: torch.Tensor, example: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    del example
+    return torch.vmap(_gamma_of_tensors)(values.unsqueeze(0), exponents.unsqueeze(0)).squeeze(0)
+
+
+def _gamma_of_tensors(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+    return apply_gamma(values, GammaPlan(exponents))
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("replay", [_fx_replay, _fx_pre_dispatch_replay, _compiled_replay, _vmap_replay])
+@pytest.mark.parametrize("dtype", _DTYPES)
+@pytest.mark.parametrize("shape", [(3, 3, 16, 16), (3, 3, 1, 16, 16)])
+def test_captured_cpu_gamma_follows_new_values_and_plans(
+    dtype: torch.dtype, shape: tuple[int, ...], replay: Callable[..., torch.Tensor]
+) -> None:
+    images = _ramp(3, 3, dtype, "cpu").reshape(shape)
+    changed = 255 - images if dtype == torch.uint8 else 1 - images
+    exponents = torch.tensor([0.5, 1.0, 2.2])
+    new_exponents = torch.tensor([1.7, 0.4, 1.0])
+    expected = apply_gamma(changed, GammaPlan(new_exponents))
+
+    result = replay(changed, new_exponents, (images, exponents))
+
+    assert result.dtype == dtype
+    assert torch.equal(result, expected)
+
+
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+def test_gamma_raw_cuda_launches_are_disabled_during_fx_tracing(pre_dispatch: bool) -> None:
+    def probe(values: torch.Tensor) -> torch.Tensor:
+        return values + int(_gamma_cuda._can_launch(values, values))
+
+    graph = make_fx(probe, pre_dispatch=pre_dispatch)(torch.zeros(1))
+
+    assert graph(torch.zeros(1)).item() == 0

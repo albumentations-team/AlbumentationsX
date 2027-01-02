@@ -13,6 +13,7 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
 from torch.autograd import forward_ad
 from torch.utils.dlpack import from_dlpack
 
+from ._capture import is_captured
 from ._sampling import _cuda_sampling
 
 if TYPE_CHECKING:
@@ -296,13 +297,18 @@ def apply_gamma(values: torch.Tensor, plan: GammaPlan) -> torch.Tensor:
         return _apply_uint8(values, exponents, device_index if is_cuda else None)
     if dtype is torch.float16:
         return _apply_half(values, exponents, rank, is_cuda, device_index, elements)
-    powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
-    return values.pow(powers)
+    return values.pow(_broadcast_exponents(exponents, rank))
+
+
+def _broadcast_exponents(exponents: torch.Tensor, rank: int) -> torch.Tensor:
+    return exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
 
 
 def _apply_half(
     values: torch.Tensor, exponents: torch.Tensor, rank: int, is_cuda: bool, device_index: int, elements: int
 ) -> torch.Tensor:
+    if is_captured():
+        return values.pow(_broadcast_exponents(exponents, rank)).to(values.dtype)
     if not is_cuda:
         return _apply_cpu_half(values, exponents)
     if (
@@ -320,8 +326,7 @@ def _apply_half(
             is not None
         ):
             return output
-    powers = exponents.view(-1, 1, 1, 1) if rank == _IMAGE_RANK else exponents.view(-1, 1, 1, 1, 1)
-    return torch.pow(values, powers, out=torch.empty_like(values))
+    return torch.pow(values, _broadcast_exponents(exponents, rank), out=torch.empty_like(values))
 
 
 def _apply_cpu_half(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
@@ -342,6 +347,9 @@ def _cuda_module(device: torch.device) -> ModuleType | None:
 
 
 def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: int | None = None) -> torch.Tensor:
+    if is_captured():
+        indices = values.reshape(values.size(0), -1).long()
+        return _uint8_tables(values, exponents).gather(1, indices).view(values.shape)
     if values.is_cuda and values.is_contiguous():
         idx = values.get_device() if device_index is None else device_index
         cuda_dev = _cuda_device(idx)
@@ -354,11 +362,15 @@ def _apply_uint8(values: torch.Tensor, exponents: torch.Tensor, device_index: in
     return _apply_uint8_portable(values, exponents)
 
 
-def _apply_uint8_portable(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+def _uint8_tables(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
     codes = torch.arange(256, device=values.device, dtype=torch.float64)
     powers = exponents.view(-1, 1)
     # Even a double-precision power can land just below an integer at exponent 1.
-    tables = torch.where(powers == 1, codes, (codes / 255).pow(powers).mul_(255)).byte()
+    return torch.where(powers == 1, codes, (codes / 255).pow(powers).mul_(255)).byte()
+
+
+def _apply_uint8_portable(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:
+    tables = _uint8_tables(values, exponents)
     # The CPU NumPy bridge cannot expose a view with a lazy negative bit.
     if not values.is_cuda and not values.is_neg():
         # The CPU capsule shares bytes without a device lookup. Only its storage wrapper loses resizability.

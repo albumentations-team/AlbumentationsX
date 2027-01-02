@@ -149,6 +149,9 @@ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = Fal
     if flip_donor and values.ndim < 3:
         raise ValueError("Donor flipping requires spatial tensors with at least three dimensions (BHW).")
     values = values.detach()
+    if plan.permutation.dtype not in (torch.int32, torch.int64):
+        # Indexing reads uint8 donors as a mask and rejects int8 and int16.
+        plan = MixUpPlan(plan.permutation.long(), plan.lambdas)
     if (fused := _mixup_with_cuda(values, plan, flip_donor=flip_donor)) is not None:
         return fused
     mix = _mix_out_of_place if is_transformed() else _mix_in_blocks

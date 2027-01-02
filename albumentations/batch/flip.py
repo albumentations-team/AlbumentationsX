@@ -9,7 +9,7 @@ from typing import Literal
 import torch
 from albucore.tensor_bridge import tensor_to_numpy_storage
 
-from ._capture import is_captured, is_transformed
+from ._capture import is_captured
 from ._flip_cuda import try_flip
 from ._sampling import _cuda_sampling
 
@@ -109,7 +109,7 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
         plan (FlipPlan): One flag per sample on the same device. Construction and assignment use
             ordinary tensor references. If a raster is a view of the flags' storage, the plan takes
             a copy of the flags before flipping so that paired targets see the same decisions.
-            `vmap` and `torch.compile` cannot tell, so they always take the copy.
+            Tracing, `vmap` and `torch.compile` always take the copy.
 
     Returns:
         torch.Tensor: The original tensor. Channels and depth slices move together.
@@ -135,11 +135,9 @@ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
     if values.numel() == 0 or values.size(dim) == 1:
         return values
 
-    # vmap and torch.compile cannot read storage addresses, so they always keep the flags apart from the raster.
+    # A graph cannot tell whether the inputs it replays with share storage, so it always copies the flags.
     captured = is_captured()
-    if (captured and (is_transformed() or torch.compiler.is_compiling())) or (
-        values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr()
-    ):
+    if captured or values.untyped_storage().data_ptr() == selected.untyped_storage().data_ptr():
         plan.selected = selected = selected.clone()
     if captured:
         flags = selected.view((-1,) + (1,) * (values.ndim - 1))

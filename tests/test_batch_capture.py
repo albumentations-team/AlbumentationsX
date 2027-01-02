@@ -291,6 +291,38 @@ def test_captured_flip_keeps_flags_that_the_raster_views(replay: Callable[..., t
     assert torch.equal(paired, expected)
 
 
+@pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
+@pytest.mark.parametrize("replay", [_fx, _jit])
+def test_captured_flip_copies_flags_that_only_alias_at_replay(replay: Callable[..., torch.Tensor]) -> None:
+    pixels = torch.tensor([[[True, False]], [[False, True]], [[True, True]], [[False, False]]])
+    expected = torch.tensor([[[False, True]], [[False, True]], [[True, True]], [[False, False]]])
+
+    def flip_in_place(raster: torch.Tensor, selected: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        plan = FlipPlan("horizontal", selected)
+        paired = raster.clone()
+        return apply_flip_(raster, plan), apply_flip_(paired, plan)
+
+    raster = pixels.clone()
+    result, paired = replay(flip_in_place, (pixels.clone(), pixels[:, 0, 0].clone()), (raster, raster[:, 0, 0]))
+
+    assert torch.equal(result, expected)
+    assert torch.equal(paired, expected)
+
+
+@pytest.mark.parametrize("replay", [_fx, _vmap])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32])
+@pytest.mark.parametrize("case", ["cutmix", "mixup"])
+def test_donor_indices_of_any_integer_dtype(case: str, dtype: torch.dtype, replay: Callable[..., torch.Tensor]) -> None:
+    operation, make_plan, size = _CASES[case]
+    images = _images(torch.float32, 1, size)[:2]
+    wide = (torch.tensor([1, 0]), *(field[:2] for field in make_plan(3)[1:]))
+    narrow = (wide[0].to(dtype), *wide[1:])
+    expected = operation(images, *wide)
+
+    torch.testing.assert_close(operation(images, *narrow), expected, rtol=0, atol=0)
+    torch.testing.assert_close(replay(operation, (images, *narrow), (images, *narrow)), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("replay", [_compiled, _vmap])
 @pytest.mark.parametrize("case", ["rgb_shift", "multiplicative_noise"])
 def test_captured_results_from_inference_mode_can_be_trained_on(case: str, replay: Callable[..., torch.Tensor]) -> None:

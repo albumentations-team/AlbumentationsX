@@ -146,7 +146,8 @@ def apply_cutmix(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
         raise ValueError("CutMix needs a [B, ..., H, W] batch and a plan with one donor and box per sample.")
     values = values.detach()
     if is_captured():
-        return torch.where(box_mask(plan.boxes.unsqueeze(1), values), values[plan.permutation], values)
+        # Indexing reads uint8 as a mask and rejects int8 and int16. int64 donors are not copied.
+        return torch.where(box_mask(plan.boxes.unsqueeze(1), values), values[plan.permutation.long()], values)
     if (fused := _cutmix_with_cuda(values, plan)) is not None:
         return fused
     result = values.clone()

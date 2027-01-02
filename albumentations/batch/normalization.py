@@ -195,7 +195,8 @@ class InputNormalizer(nn.Module):
         standard_deviation = cast("Tensor", self.standard_deviation)
         channel_dimension = 0 if data.ndim == _UNBATCHED_IMAGE_DIMENSIONS else 1
         channels = data.shape[channel_dimension]
-        if mean.numel() not in {1, channels}:
+        # Not a set lookup: the JIT tracer reports `channels` as a tensor, which hashes by identity.
+        if mean.numel() != 1 and mean.numel() != channels:
             message = f"Fixed input statistics have {mean.numel()} channels, but input has {channels}."
             raise ValueError(message)
         if (

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.jit._trace import trace as jit_trace
 
 from albumentations.batch import (
     BrightnessContrastPlan,
@@ -206,6 +207,11 @@ def _fx_pre_dispatch(operation: Callable[..., torch.Tensor], example: tuple, inp
     return make_fx(operation, pre_dispatch=True)(*example)(*inputs)
 
 
+def _jit(operation: Callable[..., torch.Tensor], example: tuple, inputs: tuple) -> torch.Tensor:
+    # torch 2.16 dropped the public torch.jit.trace, but the tracer still runs, for example under ONNX export.
+    return jit_trace(operation, example)(*inputs)
+
+
 def _compiled(operation: Callable[..., torch.Tensor], example: tuple, inputs: tuple) -> torch.Tensor:
     compiled = torch.compile(operation, backend="eager", fullgraph=True)
     compiled(*example)
@@ -224,7 +230,7 @@ def _fresh_compiler_cache() -> None:
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
-@pytest.mark.parametrize("replay", [_fx, _fx_pre_dispatch, _compiled, _vmap])
+@pytest.mark.parametrize("replay", [_fx, _fx_pre_dispatch, _jit, _compiled, _vmap])
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("case", _CASES)
 def test_captured_operation_follows_new_images_and_plans(
@@ -272,7 +278,7 @@ def test_vmap_over_plans_of_one_batch(case: str, dtype: torch.dtype) -> None:
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning", "ignore::FutureWarning")
-@pytest.mark.parametrize("replay", [_fx, _compiled, _vmap])
+@pytest.mark.parametrize("replay", [_fx, _jit, _compiled, _vmap])
 @pytest.mark.parametrize("mode", ["none", "fixed", "per_sample", "per_sample_nonzero"])
 def test_captured_normalizer_follows_new_images(mode: str, replay: Callable[..., torch.Tensor]) -> None:
     statistics = {"mean": [1.0, 2.0, 3.0], "standard_deviation": [2.0, 3.0, 4.0]} if mode == "fixed" else {}

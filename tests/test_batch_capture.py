@@ -332,6 +332,16 @@ def test_captured_gamma_table_indices(max_int32_tables: int) -> None:
     assert torch.equal(result, expected)
 
 
+@pytest.mark.parametrize("flip_donor", [False, True])
+def test_vmap_mixup_keeps_an_empty_batch_empty(flip_donor: bool) -> None:
+    images = _images(torch.uint8, 1)[:0]
+    plan = MixUpPlan(torch.empty(0, dtype=torch.int64), torch.empty(0))
+
+    result = torch.vmap(lambda values: apply_mixup(values, plan, flip_donor=flip_donor))(images.unsqueeze(0))
+
+    assert result.shape == (1, *images.shape)
+
+
 def test_captured_erasing_without_holes_keeps_the_images() -> None:
     images = _images(torch.uint8, 1)
 

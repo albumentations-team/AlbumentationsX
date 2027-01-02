@@ -187,7 +187,8 @@ def _mix_out_of_place(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool
             weights[start : start + block_size],
             flip_donor=flip_donor,
         )
-        for start in range(0, len(values), block_size)
+        # An empty batch still needs one block, which is empty too.
+        for start in range(0, max(len(values), 1), block_size)
     ]
     return torch.cat(blocks) if len(blocks) > 1 else blocks[0]
 

@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import albumentations as A
+from albumentations.core.bbox_utils import filter_bboxes
 
 TRANSFORMS = {
     "noop": lambda: A.NoOp(p=1),
@@ -35,3 +36,21 @@ def test_obb_size_limits_are_inclusive(transform_name: str, shape: tuple[int, in
     result = transform(image=np.zeros((height, width, 3), np.uint8), bboxes=boxes, ids=np.arange(len(boxes)))
 
     np.testing.assert_array_equal(result["ids"], np.arange(len(exact)))
+
+
+def test_obb_with_two_reversed_sides_is_removed() -> None:
+    boxes = np.array([[0.5, 0.5, 0.5 - 2**-23, 0.5 - 2**-23, 0]], np.float32)
+
+    assert len(filter_bboxes(boxes, (4096, 4096), "obb", min_width=0, min_height=0)) == 0
+
+
+@pytest.mark.parametrize("limits", [{"min_width": 64}, {"min_height": 64}, {"min_area": 4096}], ids=str)
+@pytest.mark.parametrize("offset", [-8, -4, 4, 8])
+def test_obb_size_limits_are_inclusive_outside_the_image(offset: int, limits: dict[str, int]) -> None:
+    corners = np.arange(0, 500, 7, dtype=np.float64) + 640 * offset
+    pixels = np.column_stack((corners, corners, corners + 64, corners + 64, np.zeros_like(corners)))
+    exact = (pixels / (640, 640, 640, 640, 1)).astype(np.float32)
+
+    filtered = filter_bboxes(exact, (640, 640), "obb", clip_after_transform=False, **limits)
+
+    np.testing.assert_array_equal(filtered, exact)

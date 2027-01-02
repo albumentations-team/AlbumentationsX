@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
 import albumentations as A
 from albumentations import batch
@@ -531,6 +532,50 @@ def test_cuda_trace_replays_changed_plan(name: str, *, pre_dispatch: bool) -> No
     output = graph(values, controls)
     assert torch.equal(output[1], values[1])
     assert torch.equal(output[0], torch.full_like(values[0], 0 if name == "posterize" else 204))
+
+
+def test_invert_honors_torch_function_mode(device: torch.device) -> None:
+    class OverrideXor(TorchFunctionMode):
+        def __torch_function__(
+            self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None
+        ) -> Any:
+            if func is torch.Tensor.__xor__:
+                return torch.full_like(args[0], 17)
+            return func(*args, **(kwargs or {}))
+
+    values = torch.full((2, 1, 1024, 1024), 253, dtype=torch.uint8, device=device)
+    plan = batch.InvertPlan(torch.full((2,), 255, dtype=torch.uint8, device=device))
+    expected = torch.full_like(values, 17)
+    with OverrideXor(), patch.object(cuda, "_kernel", side_effect=AssertionError("unobserved driver call")):
+        assert torch.equal(batch.apply_invert(values, plan), expected)
+        assert torch.equal(batch.apply_invert(values.mT, plan), expected)
+        assert cuda._tracing()
+    assert torch.equal(batch.apply_invert(values, plan), ~values)
+
+
+@_NVIDIA
+@pytest.mark.parametrize("pre_dispatch", [False, True])
+@pytest.mark.parametrize(
+    ("name", "kwargs"),
+    [("invert", {}), ("posterize", {"num_bits": (4, 4)}), ("posterize", {"num_bits": (1, 7)})],
+    ids=["invert", "posterize-fixed", "posterize-range"],
+)
+def test_cuda_trace_replays_unread_masks(name: str, kwargs: dict[str, Any], *, pre_dispatch: bool) -> None:
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    apply = getattr(batch, f"apply_{name}")
+    values = torch.full((32, 1, 8, 8), 253, dtype=torch.uint8, device="cuda")
+    generator = torch.Generator(device=values.device).manual_seed(137)
+    plan = _sample(name, generator, len(values), p=0.5, **kwargs)
+    if not isinstance(plan, batch.uint8._DeferredPlan):
+        pytest.skip("Requires CUDA Philox reservations")
+    state = generator.get_state()
+    graph = make_fx(lambda x: apply(x, plan), pre_dispatch=pre_dispatch)(values)
+    for images in (values, ~values, values):
+        assert torch.equal(graph(images), apply(images, plan))
+    plan.masks.fill_(0 if name == "invert" else 255)
+    assert torch.equal(graph(values), values)
+    assert torch.equal(generator.get_state(), state)
 
 
 @_NVIDIA
@@ -1056,7 +1101,7 @@ def test_nvrtc_binary_import_is_scoped_to_requested_binding(
     loaders: dict[str, Mock], binding: str, name: str, reason: str, *, recover: bool
 ) -> None:
     target = f"cuda.bindings.{binding}"
-    path = f"/cuda/{binding}.so"
+    path = str(Path("/cuda", f"{binding}.so"))
     reported = {"short": binding, "full": target, "other": "other"}[name]
     error = ImportError(f"{path}: {reason}", name=reported, path=path)
     _check_import_failure(loaders[target], error, recover=recover)
@@ -1077,7 +1122,7 @@ def test_nvrtc_binary_import_is_scoped_to_requested_binding(
 def test_nvrtc_import_checks_binary_dependency(
     loaders: dict[str, Mock], binding: str, reported: str, filename: str, *, recover: bool
 ) -> None:
-    path = f"/cuda/{filename}"
+    path = str(Path("/cuda", filename))
     error = ImportError(f"{path}: invalid ELF header", name=reported, path=path)
     _check_import_failure(loaders[f"cuda.bindings.{binding}"], error, recover=recover)
 
@@ -1094,7 +1139,7 @@ def test_nvrtc_redirected_companion_requires_cython_initializer(
     module = f"{origin}.{binding}"
     initializer = FunctionType(fail.__code__.replace(co_name=f"init {module}"), {"__name__": module})
     name = f"cy{binding}"
-    path = f"/redirect/{name}.so"
+    path = str(Path("/redirect", f"{name}.so"))
     with pytest.raises(ImportError) as caught:
         initializer(ImportError(f"{path}: file too short", name=name, path=path))
     _check_import_failure(loaders[f"cuda.bindings.{binding}"], caught.value, recover=origin == "cuda.bindings")
@@ -1583,9 +1628,9 @@ def test_nvrtc_cython_from_import_checks_origin_module(
 def test_nvrtc_internal_extension_requires_its_package(
     loaders: dict[str, Mock], monkeypatch: pytest.MonkeyPatch, name: str, folder: str, *, recover: bool
 ) -> None:
-    package = SimpleNamespace(__path__=["/cuda/bindings/_internal"])
+    package = SimpleNamespace(__path__=[str(Path("/cuda/bindings/_internal"))])
     monkeypatch.setitem(sys.modules, "cuda.bindings._internal", package)
-    path = f"{folder}/utils.cpython-311-x86_64-linux-gnu.so"
+    path = str(Path(folder, "utils.cpython-311-x86_64-linux-gnu.so"))
     error = ImportError(f"{path}: file too short", name=name, path=path)
     _check_import_failure(loaders["cuda.bindings.driver"], error, recover=recover)
 
@@ -1614,7 +1659,8 @@ def test_nvrtc_extension_dependency_error(
 @pytest.mark.usefixtures("binary_package")
 @pytest.mark.parametrize("cause", [None, MemoryError(), OSError(errno.ENOMEM, "out of memory")])
 def test_nvrtc_binary_import_preserves_memory_failure(loaders: dict[str, Mock], cause: Exception | None) -> None:
-    error = ImportError("/cuda/nvrtc.so: file too short", name="nvrtc", path="/cuda/nvrtc.so")
+    path = str(Path("/cuda/nvrtc.so"))
+    error = ImportError(f"{path}: file too short", name="nvrtc", path=path)
     error.__cause__ = cause
     _check_import_failure(loaders["cuda.bindings.nvrtc"], error, recover=cause is None)
 

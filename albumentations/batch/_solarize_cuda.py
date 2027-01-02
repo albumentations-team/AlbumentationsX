@@ -27,6 +27,7 @@ _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)  # noqa: SLF0
 _current_device = getattr(torch._C, "_cuda_getDevice", None)  # noqa: SLF001
 _transforms_active = getattr(torch._C, "_are_functorch_transforms_active", None)  # noqa: SLF001
 _is_tracing = getattr(torch._C, "_is_tracing", None)  # noqa: SLF001
+_function_mode_enabled = getattr(torch._C, "_is_torch_function_mode_enabled", None)  # noqa: SLF001
 _dispatch_depth = getattr(torch._C, "_len_torch_dispatch_stack", None)  # noqa: SLF001
 _included = getattr(torch._C, "_dispatch_tls_is_dispatch_key_included", None)  # noqa: SLF001
 _pre_dispatch = getattr(getattr(torch._C, "DispatchKey", None), "PreDispatch", None)  # noqa: SLF001
@@ -720,12 +721,14 @@ def _launch(
 
 
 def _tracing() -> bool:
-    # Raw driver writes are invisible to FX and JIT tracing.
+    # Raw driver writes bypass tracing and active PyTorch modes, even for plain tensors.
     return (
         torch.compiler.is_compiling()
         or (_transforms_active is not None and _transforms_active())
         or _is_tracing is None
         or _is_tracing()
+        or _function_mode_enabled is None
+        or _function_mode_enabled()
         or _dispatch_depth is None
         or _dispatch_depth() != 0
         or _included is None

@@ -12,6 +12,7 @@ from typing import Self
 import torch
 from albucore import apply_uint8_lut
 from albucore.tensor_bridge import tensor_to_numpy_storage
+from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing, get_proxy_mode
 from torch.utils.dlpack import from_dlpack
 
 from . import _solarize_cuda
@@ -63,6 +64,14 @@ def _materialize(spec: _Spec) -> torch.Tensor:
     if draw is None:
         dtype = torch.int16 if code == _SKIP_SOLARIZE else torch.uint8
         return torch.full(shape, code, dtype=dtype, device=device)
+    if get_proxy_mode() is not None:
+        # Lift the fixed mask into FX. Recording the draw would resample on every graph call.
+        with disable_proxy_modes_tracing():
+            return _draw_mask(device, shape, code, draw)
+    return _draw_mask(device, shape, code, draw)
+
+
+def _draw_mask(device: torch.device, shape: tuple[int, ...], code: int, draw: _Draw) -> torch.Tensor:
     p, seed, offset = draw
     replay = torch.Generator(device=device).manual_seed(seed)
     replay.set_offset(offset)
